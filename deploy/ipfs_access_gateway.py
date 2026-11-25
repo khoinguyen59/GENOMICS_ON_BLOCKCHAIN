@@ -424,13 +424,14 @@ def resolve_client_ip(
         for hop in reversed(xff_hops):
             if not _ip_in_networks(hop, trusted_networks):
                 return str(hop)
-        return str(xff_hops[0])
 
-    # 2. Fallback to X-Real-IP when X-Forwarded-For is absent (e.g. direct Nginx/Caddy real-IP header)
+    # 2. Fallback to X-Real-IP when X-Forwarded-For is absent or contains only trusted proxy hops
     raw_real_ip = headers.get("X-Real-IP", "") if headers is not None else ""
     parsed_real = _parse_ip_address(raw_real_ip)
     if parsed_real is not None:
         return str(parsed_real)
+    if xff_hops:
+        return str(xff_hops[0])
     return normalized_peer
 
 
@@ -534,39 +535,122 @@ class SlidingWindowRateLimiter:
 
 
 class _DeadlineRFile:
-    """Thin wrapper around handler.rfile enforcing a total monotonic wall-clock deadline on header reads."""
+    """
+    Per-recv monotonic wall-clock deadline wrapper around handler.rfile.
+    Uses single-recv read1() + an internal bytearray buffer so C-level BufferedReader.readline()
+    and BufferedReader.read() loops can NEVER bypass header/body deadlines via slow 1-byte drips,
+    and partial upload bytes are returned immediately for H-08 bytes_spooled accounting.
+    """
 
-    def __init__(self, rfile, sock, deadline_mono: float):
+    def __init__(self, rfile, sock, deadline_mono: float | None = None):
         self._rfile = rfile
         self._sock = sock
-        self._deadline = float(deadline_mono)
+        self._deadline: float | None = float(deadline_mono) if deadline_mono is not None else None
+        self._buf = bytearray()
+        self._eof = False
         self.bytes_read = 0
 
+    def set_deadline(self, deadline_mono: float | None) -> None:
+        self._deadline = float(deadline_mono) if deadline_mono is not None else None
+
+    def drain_buffered(self, max_bytes: int) -> int:
+        if max_bytes <= 0 or not self._buf:
+            return 0
+        take = min(len(self._buf), int(max_bytes))
+        del self._buf[:take]
+        return take
+
     def _apply_timeout(self) -> None:
+        if self._deadline is None:
+            return
         remaining = self._deadline - time.monotonic()
         if remaining <= 0.0:
-            raise TimeoutError("HTTP header read deadline exceeded.")
+            raise TimeoutError("HTTP read deadline exceeded.")
         if self._sock is not None and hasattr(self._sock, "settimeout"):
             try:
-                self._sock.settimeout(max(0.02, remaining))
+                self._sock.settimeout(min(30.0, max(0.02, remaining)))
             except OSError:
                 pass
 
-    def readline(self, limit: int = -1) -> bytes:
+    def _fill_once(self, max_bytes: int = STREAM_CHUNK_BYTES) -> bytes:
+        if self._eof:
+            return b""
         self._apply_timeout()
-        data = self._rfile.readline(limit) if limit is not None and limit >= 0 else self._rfile.readline()
-        self.bytes_read += len(data)
-        if time.monotonic() > self._deadline and data:
-            raise TimeoutError("HTTP header read deadline exceeded.")
-        return data
+        read1_fn = getattr(self._rfile, "read1", self._rfile.read)
+        chunk = read1_fn(max(1, int(max_bytes)))
+        if not chunk:
+            self._eof = True
+            return b""
+        self.bytes_read += len(chunk)
+        return chunk
+
+    def readline(self, limit: int = -1) -> bytes:
+        has_limit = limit is not None and int(limit) >= 0
+        lim = int(limit) if has_limit else -1
+        if has_limit and lim == 0:
+            return b""
+        while True:
+            search_end = min(len(self._buf), lim) if has_limit else len(self._buf)
+            nl = self._buf.find(b"\n", 0, search_end)
+            if nl != -1:
+                out = bytes(self._buf[: nl + 1])
+                del self._buf[: nl + 1]
+                return out
+            if has_limit and len(self._buf) >= lim:
+                out = bytes(self._buf[:lim])
+                del self._buf[:lim]
+                return out
+            if self._deadline is not None and time.monotonic() > self._deadline:
+                raise TimeoutError("HTTP read deadline exceeded.")
+            want = min(4096, lim - len(self._buf)) if has_limit else 4096
+            chunk = self._fill_once(want)
+            if not chunk:
+                out = bytes(self._buf)
+                self._buf.clear()
+                return out
+            self._buf.extend(chunk)
+            if self._deadline is not None and time.monotonic() > self._deadline:
+                # Even if a byte just arrived, fail immediately if the monotonic wall-clock deadline expired
+                # before the line completed (blocks 1-byte/tick single-header Slowloris).
+                check_end = min(len(self._buf), lim) if has_limit else len(self._buf)
+                if self._buf.find(b"\n", 0, check_end) == -1 and (not has_limit or len(self._buf) < lim):
+                    raise TimeoutError("HTTP read deadline exceeded.")
+
+    def read1(self, size: int = -1) -> bytes:
+        if size == 0:
+            return b""
+        if self._buf:
+            if size is None or size < 0 or size >= len(self._buf):
+                out = bytes(self._buf)
+                self._buf.clear()
+                return out
+            out = bytes(self._buf[:size])
+            del self._buf[:size]
+            return out
+        want = STREAM_CHUNK_BYTES if size is None or size < 0 else min(STREAM_CHUNK_BYTES, int(size))
+        return self._fill_once(want)
 
     def read(self, size: int = -1) -> bytes:
-        self._apply_timeout()
-        data = self._rfile.read(size)
-        self.bytes_read += len(data)
-        if time.monotonic() > self._deadline and data:
-            raise TimeoutError("HTTP header read deadline exceeded.")
-        return data
+        if size == 0:
+            return b""
+        if size is None or size < 0:
+            parts: list[bytes] = []
+            while True:
+                piece = self.read1(STREAM_CHUNK_BYTES)
+                if not piece:
+                    break
+                parts.append(piece)
+            return b"".join(parts)
+        target = int(size)
+        parts = []
+        got = 0
+        while got < target:
+            piece = self.read1(target - got)
+            if not piece:
+                break
+            parts.append(piece)
+            got += len(piece)
+        return b"".join(parts)
 
     def __getattr__(self, name: str):
         return getattr(self._rfile, name)
@@ -585,13 +669,17 @@ def _read_chunked_upload_body(
     """
     Decode bounded HTTP/1.1 Transfer-Encoding: chunked request body directly into spool+hasher.
     Validates strict hex chunk size (`^[0-9A-Fa-f]{1,16}$`), enforces max_bytes, optional
-    incremental quota callback, AND monotonic total wall-clock deadline BEFORE reading each chunk
-    so oversized/over-quota/slow-drip streams abort immediately without spooling hundreds of MiB.
+    incremental quota callback, AND true per-recv monotonic wall-clock deadline BEFORE reading
+    each packet so oversized/over-quota/slow-drip streams abort immediately and debit every
+    spooled byte (H-08 / H-09).
     Returns (total_bytes, error_status_or_None, error_message_or_None).
     """
     total = 0
     prev_timeout = None
     has_timeout_api = bool(sock is not None and hasattr(sock, "gettimeout") and hasattr(sock, "settimeout"))
+    has_deadline_api = hasattr(rfile, "set_deadline")
+    prev_rfile_deadline = getattr(rfile, "_deadline", None) if has_deadline_api else None
+    read1_fn = getattr(rfile, "read1", rfile.read)
 
     def _check_deadline() -> bool:
         if deadline_mono is None:
@@ -612,6 +700,8 @@ def _read_chunked_upload_body(
                 prev_timeout = sock.gettimeout()
             except OSError:
                 has_timeout_api = False
+        if has_deadline_api and deadline_mono is not None:
+            rfile.set_deadline(deadline_mono)
 
         while True:
             if not _check_deadline():
@@ -666,7 +756,7 @@ def _read_chunked_upload_body(
                 if not _check_deadline():
                     return total, 408, "Upload body read deadline exceeded."
                 try:
-                    piece = rfile.read(min(STREAM_CHUNK_BYTES, remaining))
+                    piece = read1_fn(min(STREAM_CHUNK_BYTES, remaining))
                 except (TimeoutError, socket.timeout):
                     return total, 408, "Upload body read timed out."
                 except OSError:
@@ -677,20 +767,27 @@ def _read_chunked_upload_body(
                 spool.write(piece)
                 remaining -= len(piece)
                 total += len(piece)
-            if not _check_deadline():
-                return total, 408, "Upload body read deadline exceeded."
-            try:
-                crlf = rfile.read(2)
-            except (TimeoutError, socket.timeout):
-                return total, 408, "Upload body read timed out."
-            except OSError:
-                return total, 400, "Incomplete chunked upload body (client disconnected early)."
+            crlf = b""
+            while len(crlf) < 2:
+                if not _check_deadline():
+                    return total, 408, "Upload body read deadline exceeded."
+                try:
+                    c_piece = read1_fn(2 - len(crlf))
+                except (TimeoutError, socket.timeout):
+                    return total, 408, "Upload body read timed out."
+                except OSError:
+                    return total, 400, "Incomplete chunked upload body (client disconnected early)."
+                if not c_piece:
+                    return total, 400, "Incomplete chunked upload body (client disconnected early)."
+                crlf += c_piece
             if crlf != b"\r\n":
                 return total, 400, "Malformed chunked upload (missing trailing CRLF after chunk data)."
         if total <= 0:
             return 0, 400, "Upload payload must be non-empty."
         return total, None, None
     finally:
+        if has_deadline_api:
+            rfile.set_deadline(prev_rfile_deadline)
         if has_timeout_api and sock is not None:
             try:
                 sock.settimeout(prev_timeout)
@@ -5410,8 +5507,8 @@ def create_gateway_server(
     health_lock = threading.Lock()
     health_state = {
         "mono": 0.0,
-        "rpc_ok": True,
-        "kubo_ok": True,
+        "rpc_ok": False,
+        "kubo_ok": False,
         "in_progress": False,
         "event": threading.Event(),
     }
@@ -5473,8 +5570,10 @@ def create_gateway_server(
                 health_state["event"] = wait_ev
                 leader = True
         if not leader:
-            wait_ev.wait(timeout=5.0)
+            signaled = wait_ev.wait(timeout=5.0)
             with health_lock:
+                if not signaled and health_state["mono"] == 0.0:
+                    return False, False
                 return bool(health_state["rpc_ok"]), bool(health_state["kubo_ok"])
         rpc_ok = False
         kubo_ok = False
@@ -5568,10 +5667,15 @@ def create_gateway_server(
             return resolve_client_ip(peer_ip, getattr(self, "headers", None), trusted_networks)
 
         def handle_one_request(self):
-            """Enforce monotonic total header-read deadline before switching socket to 30s body timeout."""
-            raw_rfile = self.rfile
-            deadline_rfile = _DeadlineRFile(raw_rfile, getattr(self, "connection", None), time.monotonic() + eff_header_deadline)
-            self.rfile = deadline_rfile
+            """Enforce per-recv monotonic total header-read deadline before switching socket to 30s body timeout."""
+            sock = getattr(self, "connection", None)
+            if isinstance(self.rfile, _DeadlineRFile):
+                deadline_rfile = self.rfile
+                deadline_rfile.bytes_read = 0
+                deadline_rfile.set_deadline(time.monotonic() + eff_header_deadline)
+            else:
+                deadline_rfile = _DeadlineRFile(self.rfile, sock, time.monotonic() + eff_header_deadline)
+                self.rfile = deadline_rfile
             try:
                 self.raw_requestline = self.rfile.readline(65537)
                 if len(self.raw_requestline) > 65536:
@@ -5607,10 +5711,11 @@ def create_gateway_server(
                 self.close_connection = True
                 return
             finally:
-                self.rfile = raw_rfile
+                # Clear header deadline while keeping _DeadlineRFile installed so any body bytes already
+                # received alongside headers in _buf are preserved seamlessly for do_POST.
+                deadline_rfile.set_deadline(None)
 
             # Headers parsed cleanly within deadline: restore 30s steady-state socket timeout for body/response
-            sock = getattr(self, "connection", None)
             if sock is not None and hasattr(sock, "settimeout"):
                 try:
                     sock.settimeout(30.0)
@@ -5658,14 +5763,11 @@ def create_gateway_server(
 
         def _drain_bounded_unread_post_body(self, *, active_drain: bool = False) -> bool:
             """
-            Drain unread POST request bytes before sending an early-abort JSON rejection:
+            Drain unread POST request bytes before sending an early-abort JSON rejection (H-09):
             - When active_drain=False (ALL unauthenticated/ineligible 401/403/404/429 rejections):
-              * If unread > EARLY_ABORT_DRAIN_MAX_BYTES or unknown (chunked): perform ONLY a 0ms
-                non-blocking kernel buffer drain (<= 64 KiB) so stalled attackers NEVER tie up threads.
-              * If 0 < unread <= EARLY_ABORT_DRAIN_MAX_BYTES: drain fast-streaming clients with a
-                tight 10ms per-read / 150ms total ceiling + anti-trickle cutoff (< 1024 B mid-body
-                aborts immediately) so legitimate 4 MiB loopback uploads avoid TCP RST while 80
-                concurrent stalled/trickle attackers reject in < 25ms.
+              perform STRICTLY a 0ms non-blocking kernel buffer drain (<= 64 KiB via sock.settimeout(0.0)
+              + sock.recv(4096) until BlockingIOError/b"") so stalled or trickling attackers NEVER
+              tie up worker threads, followed by Connection: close + SHUT_WR.
             - When active_drain=True (ONLY after SIWE + upload eligibility succeeded):
               allow a tightly bounded active drain (per-read 50ms, total <= 0.5s, <= 8 MiB).
             Returns True if the fixed-length request body was fully drained, False otherwise.
@@ -5675,15 +5777,14 @@ def create_gateway_server(
                 return True
             sock = getattr(self, "connection", None)
             if not active_drain:
-                if sock is None or not hasattr(sock, "gettimeout") or not hasattr(sock, "settimeout"):
-                    return False
-                prev_timeout = None
-                try:
-                    prev_timeout = sock.gettimeout()
-                    # Unknown/chunked or oversize (> 8 MiB): 0ms non-blocking kernel drain only
-                    if not isinstance(unread, int) or unread < 0 or unread > EARLY_ABORT_DRAIN_MAX_BYTES:
+                drained = 0
+                if hasattr(self.rfile, "drain_buffered"):
+                    drained += int(self.rfile.drain_buffered(UNAUTH_KERNEL_DRAIN_MAX_BYTES))
+                if sock is not None and hasattr(sock, "gettimeout") and hasattr(sock, "settimeout"):
+                    prev_timeout = None
+                    try:
+                        prev_timeout = sock.gettimeout()
                         sock.settimeout(0.0)
-                        drained = 0
                         while drained < UNAUTH_KERNEL_DRAIN_MAX_BYTES:
                             try:
                                 chunk = sock.recv(min(4096, UNAUTH_KERNEL_DRAIN_MAX_BYTES - drained))
@@ -5692,46 +5793,17 @@ def create_gateway_server(
                             if not chunk:
                                 break
                             drained += len(chunk)
-                        return False
-
-                    # Fixed-length <= 8 MiB: drain buffered + fast-streaming body under strict 10ms/150ms caps
-                    read_fn = getattr(self.rfile, "read1", self.rfile.read)
-                    deadline = time.monotonic() + 0.15
-                    remaining = unread
-                    while remaining > 0:
-                        time_left = deadline - time.monotonic()
-                        if time_left <= 0.0:
-                            return False
-                        sock.settimeout(min(0.01, max(0.002, time_left)))
-                        try:
-                            chunk = read_fn(min(STREAM_CHUNK_BYTES, remaining))
-                        except (BlockingIOError, TimeoutError, socket.timeout):
-                            return False
-                        if not chunk:
-                            return False
-                        remaining -= len(chunk)
-                        self._post_unread_cl = remaining
-                        # Anti-trickle guard: abort slow-drip attackers immediately without burning 150ms
-                        if remaining > 0 and len(chunk) < 1024:
-                            sock.settimeout(0.0)
-                            try:
-                                extra = read_fn(min(STREAM_CHUNK_BYTES, remaining))
-                            except (BlockingIOError, TimeoutError, socket.timeout):
-                                return False
-                            if not extra:
-                                return False
-                            remaining -= len(extra)
-                            self._post_unread_cl = remaining
-                            if remaining > 0 and len(extra) < 1024:
-                                return False
-                    return True
-                except OSError:
-                    return False
-                finally:
-                    try:
-                        sock.settimeout(prev_timeout)
-                    except Exception:
+                    except OSError:
                         pass
+                    finally:
+                        try:
+                            sock.settimeout(prev_timeout)
+                        except Exception:
+                            pass
+                if isinstance(unread, int) and unread >= 0:
+                    self._post_unread_cl = max(0, unread - drained)
+                    return self._post_unread_cl == 0
+                return False
 
             if not isinstance(unread, int) or unread < 0 or unread > EARLY_ABORT_DRAIN_MAX_BYTES:
                 return False
@@ -5858,6 +5930,27 @@ def create_gateway_server(
                         pass
                 return True
 
+            def _write_chunk_with_deadline(data_bytes) -> bool:
+                if not data_bytes:
+                    return True
+                if sock is not None and hasattr(sock, "send"):
+                    self.wfile.flush()
+                    mv = memoryview(data_bytes)
+                    written = 0
+                    total_len = len(mv)
+                    while written < total_len:
+                        if not _apply_stream_deadline():
+                            return False
+                        n_sent = sock.send(mv[written:])
+                        if n_sent <= 0:
+                            raise BrokenPipeError("Socket closed while streaming response.")
+                        written += n_sent
+                    return True
+                if not _apply_stream_deadline():
+                    return False
+                self.wfile.write(data_bytes)
+                return True
+
             try:
                 if has_timeout_api:
                     try:
@@ -5910,10 +6003,9 @@ def create_gateway_server(
 
                         sent = 0
                         if first_chunk:
-                            if not _apply_stream_deadline():
+                            if not _write_chunk_with_deadline(first_chunk):
                                 self.close_connection = True
                                 return
-                            self.wfile.write(first_chunk)
                             sent += len(first_chunk)
                         while True:
                             if not _apply_stream_deadline():
@@ -5926,10 +6018,9 @@ def create_gateway_server(
                                 # Abort connection cleanly on stream cap breach
                                 self.close_connection = True
                                 break
-                            if not _apply_stream_deadline():
+                            if not _write_chunk_with_deadline(chunk):
                                 self.close_connection = True
                                 break
-                            self.wfile.write(chunk)
                             sent += len(chunk)
                     except (TimeoutError, socket.timeout, BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
                         self.close_connection = True
@@ -5970,10 +6061,9 @@ def create_gateway_server(
                 view = memoryview(content)
                 try:
                     for off in range(0, len(content), STREAM_CHUNK_BYTES):
-                        if not _apply_stream_deadline():
+                        if not _write_chunk_with_deadline(view[off : off + STREAM_CHUNK_BYTES]):
                             self.close_connection = True
                             break
-                        self.wfile.write(view[off : off + STREAM_CHUNK_BYTES])
                 except (TimeoutError, socket.timeout, BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
                     self.close_connection = True
             finally:
@@ -6253,12 +6343,17 @@ def create_gateway_server(
                     remaining = content_length
                     sock = getattr(self, "connection", None)
                     has_timeout_api = bool(sock is not None and hasattr(sock, "gettimeout") and hasattr(sock, "settimeout"))
+                    has_deadline_api = hasattr(self.rfile, "set_deadline")
+                    prev_rfile_deadline = getattr(self.rfile, "_deadline", None) if has_deadline_api else None
+                    read1_fn = getattr(self.rfile, "read1", self.rfile.read)
                     prev_timeout = None
                     if has_timeout_api:
                         try:
                             prev_timeout = sock.gettimeout()
                         except OSError:
                             has_timeout_api = False
+                    if has_deadline_api:
+                        self.rfile.set_deadline(upload_body_deadline)
                     try:
                         while remaining > 0:
                             time_left = upload_body_deadline - time.monotonic()
@@ -6280,7 +6375,7 @@ def create_gateway_server(
                                 except OSError:
                                     pass
                             try:
-                                chunk = self.rfile.read(min(STREAM_CHUNK_BYTES, remaining))
+                                chunk = read1_fn(min(STREAM_CHUNK_BYTES, remaining))
                             except (TimeoutError, socket.timeout):
                                 self._post_unread_cl = None
                                 if bytes_spooled > 0:
@@ -6323,6 +6418,8 @@ def create_gateway_server(
                             remaining -= len(chunk)
                             self._post_unread_cl = remaining
                     finally:
+                        if has_deadline_api:
+                            self.rfile.set_deadline(prev_rfile_deadline)
                         if has_timeout_api and sock is not None:
                             try:
                                 sock.settimeout(prev_timeout)

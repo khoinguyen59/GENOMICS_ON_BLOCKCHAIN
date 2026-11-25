@@ -58,7 +58,12 @@ import {
   extractPhenopacketBloodGroup,
   extractSafePhenopacketFields,
 } from "../frontend/src/utils/phenopacketSafeParser.js";
-import { decodeGenomicPayloadOnce, isBinaryGenomicPayload } from "../frontend/src/services/datasetService.js";
+import {
+  decodeGenomicPayloadOnce,
+  isBinaryGenomicPayload,
+  lookupReusableRegistrationCommitment,
+  computeRegistrationCommitKey,
+} from "../frontend/src/services/datasetService.js";
 import {
   computeIpfsCidV0,
   computeIpfsCidV1,
@@ -4272,23 +4277,51 @@ with tempfile.TemporaryDirectory() as td:
             kubo.on_pin_write = None
 
         # ------------------------------------------------------------------
-        # 5. BOOST-L01 / L3-02: 4096 KiB (4 MiB) Invalid-Nonce Upload Returns Clean HTTP 401 JSON (Zero TCP RST!)
-        #    + Chunked Unterminated/Oversized Trailer Returns HTTP 400
+        # 5. BOOST-L01 / L3-02 / H-09:
+        #    - Eligible caller 4 MiB early-abort (after eligible_ok==True -> bounded <=0.5s active drain)
+        #      returns clean HTTP 400 JSON with zero TCP RST!
+        #    - Unauthenticated 4 MiB early-abort (bad nonce -> 401) enforces stricter H-09 invariant:
+        #      strictly 0ms non-blocking kernel drain (<= 64 KiB) + SHUT_WR (zero worker starvation).
+        #    - Chunked Unterminated/Oversized Trailer Returns HTTP 400.
         # ------------------------------------------------------------------
         big_4mib = b"A" * (4 * 1024 * 1024)
-        bad_hdrs = sign_upload(ALICE, big_4mib, now_ts, "short")  # invalid nonce (<16 chars) -> early 401!
+        # 5a. Eligible caller (ALICE) early-abort after eligibility (quota 429 -> bounded <=0.5s active drain, 0 TCP RST!)
+        elig_4m_hdrs = sign_upload(ALICE, big_4mib, now_ts, "p8-elig-4m-early-abort1")
         req_4m = urllib.request.Request(
             f"http://127.0.0.1:{port}/api/v0/upload",
-            data=big_4mib, headers=bad_hdrs, method="POST",
+            data=big_4mib, headers=elig_4m_hdrs, method="POST",
         )
         st_4m = None
         body_4m = None
+        orig_max_bph = srv.gateway_upload_limiter._max_bytes
+        srv.gateway_upload_limiter._max_bytes = 1024 * 1024  # 1 MiB < 4 MiB -> eligible 429 early-abort!
         try:
             urllib.request.urlopen(req_4m, timeout=15)
         except urllib.error.HTTPError as e:
             st_4m = e.code
             body_4m = json.loads(e.read().decode("utf-8"))
-        assert st_4m == 401 and isinstance(body_4m, dict) and "error" in body_4m, f"BOOST-L01 4MiB early-abort failed: {(st_4m, body_4m)}"
+        finally:
+            srv.gateway_upload_limiter._max_bytes = orig_max_bph
+        assert st_4m == 429 and isinstance(body_4m, dict) and "error" in body_4m, f"BOOST-L01 4MiB eligible early-abort failed: {(st_4m, body_4m)}"
+
+        # 5b. Unauthenticated 4 MiB early-abort (bad nonce -> 401) MUST reject immediately via 0ms non-blocking drain (H-09)
+        bad_hdrs = sign_upload(ALICE, big_4mib, now_ts, "short")  # invalid nonce (<16 chars) -> early 401!
+        s_unauth_4m = socket.create_connection(("127.0.0.1", port), timeout=5)
+        try:
+            t_u0 = time.monotonic()
+            s_unauth_4m.sendall(
+                (
+                    f"POST /api/v0/upload HTTP/1.1\\r\\nHost: 127.0.0.1\\r\\nContent-Length: {len(big_4mib)}\\r\\n"
+                    + "".join(f"{k}: {v}\\r\\n" for k, v in bad_hdrs.items())
+                    + "\\r\\n"
+                ).encode("ascii")
+            )
+            s_unauth_4m.settimeout(2.0)
+            resp_u4m = s_unauth_4m.recv(4096)
+            dt_u4m = time.monotonic() - t_u0
+            assert b"401" in resp_u4m and dt_u4m < 0.2, f"H-09 unauth 4MiB 401 stalled: dt={dt_u4m:.3f}s resp={resp_u4m[:80]}"
+        finally:
+            s_unauth_4m.close()
 
         # Oversized chunked trailer line (> 4096 bytes) MUST fail closed with HTTP 400
         chunk_body_bytes = b"OK_CHUNK"
@@ -5394,8 +5427,12 @@ print("R18_06R_GATEWAY_CONCURRENCY_OK")
     expect(vcfSafe).to.include("<NON_REF>");
     expect(vcfSafe).to.include("<DEL:ME:ALU>");
     expect(vcfSafe).to.include("<b>ClinVar rs671</b>");
+    // O(N) non-quadratic guard: 15,000 unclosed <svg> tags must strip cleanly in < 100ms
+    const tSan0 = Date.now();
+    expect(sanitizeGenomicMetadata("<svg>".repeat(15000))).to.equal("");
+    expect(Date.now() - tSan0).to.be.below(100);
 
-    // 4. H-04 / NEW-S5-01: Zero raw PII / filename / col-10 / DONOR_ / SUBJ_ leakage
+    // 4. H-04 / NEW-S5-01: Zero raw PII / filename / col-10 / DONOR_ / SUBJ_ / non-mito FASTA header leakage
     const piiGenericVcf = "##fileformat=VCFv4.2\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tPATIENT_JOHN_DOE_MRN9988\nchr7\t55249071\trs9999999\tC\tT\t99\tPASS\tDP=64\tGT\t0/1\n";
     const vcfRes = parseVcfMetadata(piiGenericVcf, "John_Doe_MRN_998877.vcf");
     expect(vcfRes.detectedSubject).to.equal("SAMPLE_LOCAL_01");
@@ -5413,6 +5450,13 @@ print("R18_06R_GATEWAY_CONCURRENCY_OK")
     const fastaRes = parseVcfMetadata(">Bob_Private_Donor_ChrM\nACGTACGTACGT\n", "Bob_Private.fasta");
     expect(fastaRes.detectedSubject).to.equal("REF_FASTA_LOCAL_01");
     expect(JSON.stringify(fastaRes).toLowerCase()).to.not.include("bob");
+    // Non-mitochondrial FASTA header carrying donor name / MRN MUST NOT leak into detectedGene or detectedTrait
+    const fastaNonMitoRes = parseVcfMetadata(">Bob_Private_Donor_Chr1\nACGTACGTACGT\n", "Bob_Private_Chr1.fasta");
+    expect(fastaNonMitoRes.detectedSubject).to.equal("REF_FASTA_LOCAL_01");
+    expect(JSON.stringify(fastaNonMitoRes).toLowerCase()).to.not.include("bob");
+    expect(fastaNonMitoRes.detectedGene).to.include("CONTIG_LOCAL_01");
+    const fastaCanonicalRes = parseVcfMetadata(">chr12 Homo sapiens\nACGTACGT\n", "ref.fasta");
+    expect(fastaCanonicalRes.detectedGene).to.include("chr12");
 
     const jsonResPii = parseVcfMetadata(JSON.stringify({ subject: { id: "DONOR_John_Doe" } }), "donor.json");
     expect(jsonResPii.detectedSubject).to.equal("SUBJECT_PHENOPACKET");
@@ -5516,10 +5560,43 @@ print("R18_06R_GATEWAY_CONCURRENCY_OK")
     expect(isLocalRawKuboRpc("https://ipfs.genochain.example")).to.equal(false);
     expect(typeof isNonLocalConfiguredChain()).to.equal("boolean");
 
+    // Live EVM L-FE-04 probe: lookupReusableRegistrationCommitment queries REAL GenomicsRegistry.registrationCommitments(commitKey)
+    const rawHashCommit = "0x" + "55".repeat(32);
+    const saltCommit = "0x" + "77".repeat(32);
+    const innerCommitHash = ethers.solidityPackedKeccak256(
+      ["bytes32", "bytes32", "address"],
+      [rawHashCommit, saltCommit, seller.address]
+    );
+    const commitTxLive = await registry.connect(seller).commitGenomicData(innerCommitHash);
+    const commitRecLive = await commitTxLive.wait();
+    const expectedCommitKey = computeRegistrationCommitKey(innerCommitHash, seller.address);
+    expect(await registry.registrationCommitments(expectedCommitKey)).to.equal(BigInt(commitRecLive.blockNumber));
+    const memSession = new Map();
+    const fakeSessionStore = {
+      getItem: (k) => (memSession.has(k) ? memSession.get(k) : null),
+      setItem: (k, v) => memSession.set(k, String(v)),
+      removeItem: (k) => memSession.delete(k),
+    };
+    const cStorageKey = `GENO_COMMIT_REVEAL:${seller.address.toLowerCase()}:${rawHashCommit.toLowerCase()}`;
+    fakeSessionStore.setItem(
+      cStorageKey,
+      JSON.stringify({ commitHash: innerCommitHash, secretSalt: saltCommit, commitBlock: 0 })
+    );
+    const resumed = await lookupReusableRegistrationCommitment(
+      registry.connect(seller),
+      seller.address,
+      rawHashCommit,
+      fakeSessionStore
+    );
+    expect(resumed.secretSalt).to.equal(saltCommit);
+    expect(resumed.commitHash).to.equal(innerCommitHash);
+    expect(resumed.commitBlock).to.equal(Number(commitRecLive.blockNumber));
+
     const dsSrc = fs.readFileSync(path.resolve("frontend/src/services/datasetService.js"), "utf8");
     const adminSrc = fs.readFileSync(path.resolve("frontend/src/features/admin/AdminPortal.jsx"), "utf8");
     const deploySrc = fs.readFileSync(path.resolve("scripts/deploy/deploy.js"), "utf8");
     expect(dsSrc).to.include("timeoutMs = 90000");
+    expect(dsSrc).to.include("registrationCommitments");
     expect(dsSrc).to.include("GENO_COMMIT_REVEAL:");
     expect(adminSrc).to.include("tok.balanceOf(activeAddr)");
     expect(deploySrc).to.include("ALLOW_OPEN_FAUCET");
@@ -5835,7 +5912,7 @@ with tempfile.TemporaryDirectory() as td:
         assert hz_code == 200 and hz_dt < 0.5, f"/healthz stalled during 80 POST burst: {hz_dt:.3f}s"
         assert med_dt < 0.5 and burst_dt < 2.0, f"80 stalled POSTs too slow: median={med_dt:.3f}s total={burst_dt:.3f}s"
 
-        # 4G. Bonus #4: Drip-feed header deadline -> 408
+        # 4G. Bonus #4: Multi-header AND single-line 1-byte drip Slowloris MUST abort 408 near deadline!
         s_hdr = socket.create_connection(("127.0.0.1", port), timeout=5)
         try:
             s_hdr.sendall(b"GET /healthz HTTP/1.1\\r\\nHost: 127.0.0.1\\r\\n")
@@ -5857,6 +5934,98 @@ with tempfile.TemporaryDirectory() as td:
             assert b"408" in hdr_resp, f"Expected 408 on drip-feed header timeout, got {hdr_resp[:80]}"
         finally:
             s_hdr.close()
+
+        # 4G-2. Single-header-line 1-byte drip Slowloris MUST NOT bypass 0.45s header deadline via BufferedReader.readline!
+        s_line = socket.create_connection(("127.0.0.1", port), timeout=5)
+        try:
+            t_sl0 = time.monotonic()
+            s_line.sendall(b"GET /healthz HTTP/1.1\\r\\nX-Single-Line: ")
+            s_line.setblocking(False)
+            sl_resp = b""
+            for _ in range(12):
+                time.sleep(0.12)
+                try:
+                    ch = s_line.recv(1024)
+                    if ch:
+                        sl_resp += ch
+                        break
+                except BlockingIOError:
+                    pass
+                try:
+                    s_line.sendall(b"A")
+                except OSError:
+                    break
+            sl_dt = time.monotonic() - t_sl0
+            assert b"408" in sl_resp and sl_dt < 1.1, f"Single-line Slowloris bypassed header deadline: dt={sl_dt:.2f}s resp={sl_resp[:80]}"
+        finally:
+            s_line.close()
+
+        # 4G-3. H-09: 16 concurrent unauth 404 POSTs trickling 1024B/8ms MUST reject 0ms without starving /healthz!
+        def _trickle_404(_i):
+            t_tr0 = time.monotonic()
+            st = socket.create_connection(("127.0.0.1", port), timeout=5)
+            try:
+                st.sendall(b"POST /nonexistent HTTP/1.1\\r\\nHost: 127.0.0.1\\r\\nContent-Length: 8388608\\r\\n\\r\\n")
+                st.settimeout(1.5)
+                r = st.recv(1024)
+                return b"404" in r, (time.monotonic() - t_tr0)
+            finally:
+                st.close()
+        with concurrent.futures.ThreadPoolExecutor(max_workers=16) as ex:
+            tr_futs = [ex.submit(_trickle_404, i) for i in range(16)]
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/healthz", timeout=3) as rhz2:
+                assert rhz2.status == 200
+            tr_res = [f.result() for f in tr_futs]
+        assert all(ok and dt < 0.25 for ok, dt in tr_res), f"Unauth 404 trickle DoS stalled workers: {tr_res[:4]}"
+
+        # 4G-4. H-08: Both fixed-length 408 partial-buffer timeout AND chunked mid-stream disconnect MUST debit exact bytes_spooled!
+        now_box[0] += 3700  # advance past earlier 1h upload window so OWNER has fresh 3000B budget
+        t_408_sha = hashlib.sha256(b"Q" * 1500).hexdigest()
+        t_408_hdrs = sign_upload(OWNER, t_408_sha, now_box[0], "g20-408-partial-00001")
+        s_408 = socket.create_connection(("127.0.0.1", port), timeout=5)
+        try:
+            s_408.sendall(
+                (
+                    "POST /api/v0/upload HTTP/1.1\\r\\nHost: 127.0.0.1\\r\\nContent-Length: 1500\\r\\n"
+                    + "".join(f"{k}: {v}\\r\\n" for k, v in t_408_hdrs.items())
+                    + "\\r\\n"
+                ).encode("ascii") + (b"Q" * 1400)
+            )
+            s_408.settimeout(3.0)
+            resp_408 = s_408.recv(4096)
+            assert b"408" in resp_408, f"Expected 408 on stalled fixed-length upload, got {resp_408[:80]}"
+        finally:
+            s_408.close()
+
+        # Chunked mid-stream disconnect: 700B chunk 1 + 400B of 700B chunk 2 + EOF -> 400 + debits 1100B! (total 2500/3000)
+        ch_ab_sha = hashlib.sha256(b"C" * 1400).hexdigest()
+        ch_ab_hdrs = sign_upload(OWNER, ch_ab_sha, now_box[0], "g20-chunk-mid-abort-1")
+        s_cha = socket.create_connection(("127.0.0.1", port), timeout=5)
+        try:
+            s_cha.sendall(
+                (
+                    "POST /api/v0/upload HTTP/1.1\\r\\nHost: 127.0.0.1\\r\\nTransfer-Encoding: chunked\\r\\n"
+                    + "".join(f"{k}: {v}\\r\\n" for k, v in ch_ab_hdrs.items())
+                    + "\\r\\n"
+                ).encode("ascii") + b"2bc\\r\\n" + (b"C" * 700) + b"\\r\\n2bc\\r\\n" + (b"C" * 400)
+            )
+            s_cha.shutdown(socket.SHUT_WR)
+            s_cha.settimeout(3.0)
+            resp_cha = s_cha.recv(4096)
+            assert b"400" in resp_cha, f"Expected 400 on chunked mid-stream abort, got {resp_cha[:80]}"
+        finally:
+            s_cha.close()
+        time.sleep(0.15)
+        # 1400 + 1100 = 2500/3000 debited -> next 600B upload MUST hit 429!
+        req_over2 = urllib.request.Request(
+            f"http://127.0.0.1:{port}/api/v0/upload",
+            data=b"D" * 600, headers=sign_upload(OWNER, hashlib.sha256(b"D" * 600).hexdigest(), now_box[0], "g20-over-after-408-ch"), method="POST",
+        )
+        try:
+            urllib.request.urlopen(req_over2, timeout=5)
+            raise AssertionError("Expected 429 after 408 partial + chunked mid-stream abort quota debit")
+        except urllib.error.HTTPError as e:
+            assert e.code == 429, f"Expected 429 after 408+chunked debits, got {e.code}"
 
         # 4H. NEW-S2-01: Per-IP concurrent download stream cap (max=2 -> 3rd returns 429)
         gate = threading.Event()
@@ -5916,7 +6085,28 @@ with tempfile.TemporaryDirectory() as td:
     finally:
         srv.shutdown(); srv.server_close()
 
-    # 5. L-PY-02: Atomic swarm.key generation & symlink rejection
+    # 5. M-06 cold /healthz fail-closed check (degraded -> 503 with exact 3 keys)
+    class _DeadReg(G20Reg):
+        def is_connected(self): return False
+    srv_dead = gw.create_gateway_server(
+        host="127.0.0.1", port=0, chain_id=CHAIN_ID, registry_address=REGISTRY,
+        registry_adapter=_DeadReg(), kubo_adapter=kubo, state_db_path=os.path.join(td, "dead.sqlite"),
+        health_cache_ttl_sec=5.0,
+    )
+    dead_port = srv_dead.server_address[1]
+    threading.Thread(target=srv_dead.serve_forever, daemon=True).start()
+    try:
+        try:
+            urllib.request.urlopen(f"http://127.0.0.1:{dead_port}/healthz", timeout=5)
+            raise AssertionError("Expected 503 on degraded /healthz")
+        except urllib.error.HTTPError as e:
+            assert e.code == 503
+            hz_dead = json.loads(e.read().decode("utf-8"))
+            assert hz_dead == {"status": "degraded", "rpcConnected": False, "kuboConnected": True}
+    finally:
+        srv_dead.shutdown(); srv_dead.server_close()
+
+    # 6. L-PY-02: Atomic swarm.key generation & symlink rejection
     key_out = os.path.join(td, "swarm.key")
     res_p1 = keygen.generate_swarm_key_file(key_out, force=False)
     assert str(res_p1) == key_out and os.path.isfile(key_out)
@@ -6130,6 +6320,32 @@ with tempfile.TemporaryDirectory() as cp_td:
         error_selector_map={}, max_rotations_per_hour=5, build_tx_fn=lambda: _FakeBuildTx(),
     )
     assert st_d == "cleared_reprocess" and "inFlightTxHash" not in cp2["pendingOrders"]["2:0xdef"]
+
+    # Case 2E: RBF 'nonce too low' race MUST re-check original tx receipt before clearing!
+    cp3 = {"lastBlock": 10, "pendingOrders": {}, "dispatchedKeys": {}, "quarantined": {}, "rotationHistory": {}}
+    disp.record_inflight_tx(
+        cp3["pendingOrders"], "3:0x999", 3, "0x999", True, tx_orig,
+        {"nonce": 7, "gas": 300000, "maxFeePerGas": int(20 * 1e9), "maxPriorityFeePerGas": int(2 * 1e9)},
+        "pk3", False,
+    )
+    class _RaceEth(_FakeEth):
+        def __init__(self):
+            super().__init__({}, confirmed_nonce=7, send_err=Exception("nonce too low"))
+            self._rcpt_calls = 0
+        def get_transaction_receipt(self, tx_hash):
+            self._rcpt_calls += 1
+            if self._rcpt_calls >= 2:
+                return {"status": 1, "transactionHash": bytes.fromhex("12" * 32)}
+            raise Exception("Transaction not found")
+    st_e, _ = disp.reconcile_inflight_tx(
+        w3=_FakeW3(_RaceEth()), worker_account=WORKER_ADDR, private_key=None,
+        order_key="3:0x999", data_id=3, buyer="0x999",
+        checkpoint=cp3, checkpoint_file=cp_path, saved_block=10,
+        max_gas_limit=1_500_000, max_fee_wei=int(100 * 1e9), receipt_timeout=5.0,
+        error_selector_map={}, max_rotations_per_hour=5, build_tx_fn=lambda: (_FakeBuildTx(), "pk3_rotated"),
+    )
+    assert st_e == "mined_ok" and cp3["dispatchedKeys"]["3:0x999"]["pubkeyHash"] == "pk3"
+    assert "saved_inflight_pubkey_hash" in open("scripts/demo/capsule_dispatcher.py", "r", encoding="utf-8").read()
 
 # 3. NEW-S3-01 & NEW-S3-02: Non-blocking health server overflow + read_secret_file
 with tempfile.TemporaryDirectory() as td:

@@ -1260,7 +1260,8 @@ def reconcile_inflight_tx(
         tx_fn_for_sim = None
         if callable(build_tx_fn):
             try:
-                tx_fn_for_sim = build_tx_fn()
+                built_sim = build_tx_fn()
+                tx_fn_for_sim = built_sim[0] if isinstance(built_sim, tuple) and len(built_sim) == 2 else built_sim
             except Exception:
                 tx_fn_for_sim = None
         if tx_fn_for_sim is not None:
@@ -1336,7 +1337,19 @@ def reconcile_inflight_tx(
             pass
         return "waiting_fee_cap", fee_msg
 
-    tx_fn = build_tx_fn() if callable(build_tx_fn) else None
+    tx_fn = None
+    effective_pubkey_hash = in_flight_pubkey_hash
+    if callable(build_tx_fn):
+        try:
+            built = build_tx_fn()
+            if isinstance(built, tuple) and len(built) == 2:
+                tx_fn, built_pk_hash = built
+                if built_pk_hash:
+                    effective_pubkey_hash = str(built_pk_hash)
+            else:
+                tx_fn = built
+        except Exception as build_err:
+            return "waiting", f"rbf_build_tx_error: {build_err}"
     if tx_fn is None:
         return "waiting", "rbf_tx_unavailable"
 
@@ -1384,6 +1397,7 @@ def reconcile_inflight_tx(
         return "waiting", f"rbf_send_error: {send_err}"
 
     rbf_tx_hex = Web3.to_hex(rbf_tx_hash)
+    in_flight_pubkey_hash = effective_pubkey_hash
     record_inflight_tx(
         pending_orders,
         order_key,
@@ -1392,7 +1406,7 @@ def reconcile_inflight_tx(
         is_escrow_flag,
         rbf_tx_hex,
         tx_dict,
-        in_flight_pubkey_hash,
+        effective_pubkey_hash,
         in_flight_is_rotation,
         rbf_attempts=rbf_attempts + 1,
         reason=f"rbf_attempt_{rbf_attempts + 1}",
@@ -1620,17 +1634,30 @@ def main():
 
     # Fail fast on missing or malformed --private-key / --private-key-file BEFORE touching chain state
     resolved_private_key = (args.private_key or "").strip() or None
-    if not resolved_private_key and args.private_key_file:
-        try:
-            resolved_private_key = read_secret_file(args.private_key_file, required=False)
-        except Exception as pkf_err:
-            emit_log(
-                json_logs,
-                "error",
-                "invalid_private_key_file",
-                f"[!] Khong the doc --private-key-file ({args.private_key_file}): {pkf_err}",
-            )
-            sys.exit(1)
+    if not resolved_private_key:
+        pk_file_candidates = [
+            args.private_key_file,
+            os.getenv("DISPATCHER_PRIVATE_KEY_FILE"),
+            os.getenv("WORKER_PRIVATE_KEY_FILE"),
+        ]
+        seen_pk_files: set[str] = set()
+        for pk_cand in pk_file_candidates:
+            cand_s = str(pk_cand or "").strip()
+            if not cand_s or cand_s in seen_pk_files:
+                continue
+            seen_pk_files.add(cand_s)
+            try:
+                resolved_private_key = read_secret_file(cand_s, required=False)
+            except Exception as pkf_err:
+                emit_log(
+                    json_logs,
+                    "error",
+                    "invalid_private_key_file",
+                    f"[!] Khong the doc --private-key-file ({cand_s}): {pkf_err}",
+                )
+                sys.exit(1)
+            if resolved_private_key:
+                break
 
     worker_account = None
     if resolved_private_key:
@@ -1964,7 +1991,10 @@ def main():
 
                 # M-10: Reconcile any checkpointed inFlightTxHash FIRST (BEFORE estimate_gas / sending N+1)
                 if isinstance(pending_orders.get(order_key), dict) and pending_orders[order_key].get("inFlightTxHash"):
+                    saved_inflight_pubkey_hash = str(pending_orders[order_key].get("inFlightPubkeyHash") or "")
+
                     def _build_rbf_tx_fn(_d_id=data_id, _buyer=buyer):
+                        nonlocal saved_inflight_pubkey_hash
                         if _d_id not in seed_keys:
                             return None
                         _di = registry.functions.getGenomicData(_d_id).call()
@@ -1973,6 +2003,7 @@ def main():
                         _pk = registry.functions.researcherPublicKeys(_buyer).call()
                         if not _pk or not _pk.strip():
                             return None
+                        _cur_pk_hash = compute_pubkey_hash(_pk)
                         _cap_json = package_rsa_capsule(
                             seed_keys[_d_id],
                             _pk,
@@ -1980,7 +2011,8 @@ def main():
                             _owner,
                             summary_key_hex=seed_summary_keys.get(_d_id),
                         )
-                        return registry.functions.storeTransformedCapsule(_d_id, _buyer, _cap_json)
+                        saved_inflight_pubkey_hash = _cur_pk_hash
+                        return registry.functions.storeTransformedCapsule(_d_id, _buyer, _cap_json), _cur_pk_hash
 
                     rec_status, rec_payload = reconcile_inflight_tx(
                         w3=w3,
@@ -2021,9 +2053,7 @@ def main():
                                 "dataId": data_id,
                                 "buyer": buyer,
                                 "isEscrow": bool(task.get("isEscrow", False)),
-                                "pubkeyHash": str(
-                                    (pending_orders.get(order_key) or {}).get("inFlightPubkeyHash") or ""
-                                ),
+                                "pubkeyHash": saved_inflight_pubkey_hash,
                                 "dispatchedAt": int(time.time()),
                             }
                             pending_orders.pop(order_key, None)
@@ -2034,9 +2064,7 @@ def main():
                             quarantined[order_key] = {
                                 "dataId": data_id,
                                 "buyer": buyer,
-                                "pubkeyHash": str(
-                                    (pending_orders.get(order_key) or {}).get("inFlightPubkeyHash") or ""
-                                ),
+                                "pubkeyHash": saved_inflight_pubkey_hash,
                                 "reason": f"In-flight tx reverted ({rev_reason or 'invalid_capsule'}, tx={tx_hex_rev})",
                                 "timestamp": int(time.time()),
                             }

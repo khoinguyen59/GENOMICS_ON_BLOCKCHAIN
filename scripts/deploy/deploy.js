@@ -107,13 +107,16 @@ async function main() {
     );
   }
 
-  // H-03 trap prevention: on liveChainId === 31337n, explicitly target local Kubo :5001 when IPFS_RPC/KUBO_RPC
-  // is unset so stale non-local contractAddresses.json does not break localhost deployment.
-  if (liveChainIdBigInt === 31337n && !process.env.IPFS_RPC && !process.env.KUBO_RPC) {
+  // H-03 trap prevention: on liveChainId === 31337n, explicitly target local Kubo :5001 when no IPFS RPC/Gateway
+  // override is configured so stale non-local contractAddresses.json does not break localhost deployment.
+  const hasExplicitIpfsEnv = Boolean(
+    process.env.IPFS_RPC || process.env.KUBO_RPC || process.env.IPFS_GATEWAY || process.env.KUBO_GATEWAY
+  );
+  if (liveChainIdBigInt === 31337n && !hasExplicitIpfsEnv) {
     process.env.KUBO_RPC = "http://127.0.0.1:5001";
   }
   const kuboRpcPreflight =
-    liveChainIdBigInt === 31337n && !process.env.IPFS_RPC && !process.env.KUBO_RPC
+    liveChainIdBigInt === 31337n && !hasExplicitIpfsEnv
       ? "http://127.0.0.1:5001"
       : getKuboRpcEndpoint();
   if (requireIpfs && !skipSeeding) {

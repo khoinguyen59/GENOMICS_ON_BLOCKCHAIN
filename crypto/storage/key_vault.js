@@ -518,7 +518,8 @@ async function restoreCapsuleCollection(
       const cleanId = normalizeVaultDataId(item.dataId);
       const itemKey = formatBuyerItemKey(item.rawCid, cleanId);
       let capsuleToStore = item.capsule;
-      const portableRec = portableMap.get(itemKey) || portableMap.get(item.rawCid);
+      // Only fall back to legacy unscoped rawCid key when item has no composite dataId (prevents cross-dataId key mixing)
+      const portableRec = portableMap.get(itemKey) || (!cleanId ? portableMap.get(item.rawCid) : undefined);
       if (activePair && activePair.privateKey && activePair.publicKey && portableRec) {
         let localValid = false;
         try {

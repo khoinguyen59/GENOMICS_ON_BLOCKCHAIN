@@ -57,7 +57,7 @@ function stripLoopbackCspForNonLocalChains(chainIdRaw) {
 
 export default defineConfig(({ mode }) => {
   const env = loadEnv(mode, process.cwd(), "");
-  const envChainId = String(process.env.VITE_CHAIN_ID ?? env.VITE_CHAIN_ID ?? "").trim();
+  const envChainId = String(process.env.VITE_CHAIN_ID || env.VITE_CHAIN_ID || "").trim();
   // H-03: Fall back to baked contractAddresses.json chainId whenever VITE_CHAIN_ID is unset/empty
   const effectiveChainId = envChainId !== "" ? envChainId : resolveBakedChainId();
   const trimmedChainId = String(effectiveChainId || "").trim();

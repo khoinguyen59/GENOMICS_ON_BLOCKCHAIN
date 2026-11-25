@@ -56,11 +56,17 @@ export function parseVcfMetadata(content, filename = "genomic_specimen.vcf") {
   if (cleanFilename.endsWith(".fa") || cleanFilename.endsWith(".fasta") || content.startsWith(">")) {
     const firstLine = content.split("\n")[0] || ">CONTIG_1";
     const header = firstLine.replace(/^>/, "").trim();
-    const contigId = header.split(/\s+/)[0];
-    const isMito = header.toLowerCase().includes("chrm") || header.toLowerCase().includes("mitochon");
+    const rawContigToken = header.split(/\s+/)[0] || "";
+    const isMito = /(?:^|\b)(?:chrm|chr_?mt|mitochon|nc_012920)/i.test(header);
+    // H-04 / INV-01: Allow ONLY canonical GRCh38/RefSeq contig identifiers in public metadata (blocks >Donor_Name_MRN PII leaks)
+    const safeContigId = /^(?:chr(?:[1-9]|1\d|2[0-2]|X|Y|M|MT)|NC_\d+\.\d+|NT_\d+\.\d+|NW_\d+\.\d+|CONTIG_[A-Z0-9_-]{1,12}|c\d{1,3})$/i.test(
+      rawContigToken
+    )
+      ? rawContigToken
+      : "CONTIG_LOCAL_01";
     return formatResult({
-      detectedGene: isMito ? "Hệ Gen Ty Thể Người (16,569 bp chrM)" : `Trình Tự Contig Tham Chiếu: ${contigId}`,
-      detectedTrait: isMito ? "Hệ Gen Ty Thể Toàn Vẹn (Human Mitochondrial Genome)" : `Trình Tự Đồng Thuận Nhiễm Sắc Thể ${contigId}`,
+      detectedGene: isMito ? "Hệ Gen Ty Thể Người (16,569 bp chrM)" : `Trình Tự Contig Tham Chiếu: ${safeContigId}`,
+      detectedTrait: isMito ? "Hệ Gen Ty Thể Toàn Vẹn (Human Mitochondrial Genome)" : `Trình Tự Đồng Thuận Nhiễm Sắc Thể ${safeContigId}`,
       detectedVariantClass: "SO:0000340 - chromosome_contig",
       detectedRegion: "GRCh38 / Ensembl Reference Standard",
       detectedSubject: "REF_FASTA_LOCAL_01"

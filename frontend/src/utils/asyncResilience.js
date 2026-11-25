@@ -188,6 +188,8 @@ function stripHtmlTagsQuoteAware(input) {
   const n = input.length;
   let out = "";
   let i = 0;
+  // Track dangerous container tags already proven to have no closing tag ahead (keeps scanning strictly O(N))
+  const noClosingTag = new Set();
 
   while (i < n) {
     if (input.charCodeAt(i) !== 60 /* '<' */) {
@@ -266,9 +268,15 @@ function stripHtmlTagsQuoteAware(input) {
     // while unclosed non-raw containers (e.g. `<svg onload=x>ok`) strip the opening tag and
     // continue scanning subsequent text/nested tags safely.
     if (!isClosing && DANGEROUS_CONTAINER_TAGS.has(tagNameLower)) {
-      const closeRe = new RegExp(`</${tagNameLower}\\s*>`, "gi");
-      closeRe.lastIndex = tagEnd + 1;
-      const closeMatch = closeRe.exec(input);
+      let closeMatch = null;
+      if (!noClosingTag.has(tagNameLower)) {
+        const closeRe = new RegExp(`</${tagNameLower}\\s*>`, "gi");
+        closeRe.lastIndex = tagEnd + 1;
+        closeMatch = closeRe.exec(input);
+        if (!closeMatch) {
+          noClosingTag.add(tagNameLower);
+        }
+      }
       if (closeMatch) {
         i = closeMatch.index + closeMatch[0].length;
       } else if (RAW_TEXT_DANGEROUS_TAGS.has(tagNameLower)) {

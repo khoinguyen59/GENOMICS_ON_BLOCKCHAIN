@@ -133,6 +133,61 @@ export function computeBlindTagHex(traitKey, traitValue, datasetSaltHex = "GENOC
  * @param {{ timeoutMs?: number, pollIntervalMs?: number }} [options]
  * @returns {Promise<number>} Confirmed block number strictly greater than `commitBlock`
  */
+export function computeRegistrationCommitKey(commitHash, account) {
+  return ethers.solidityPackedKeccak256(["bytes32", "address"], [commitHash, account]);
+}
+
+export async function lookupReusableRegistrationCommitment(
+  registry,
+  account,
+  rawDataHash,
+  sessionStore = typeof window !== "undefined" ? window.sessionStorage : null
+) {
+  const commitStorageKey = `GENO_COMMIT_REVEAL:${String(account).toLowerCase()}:${String(rawDataHash).toLowerCase()}`;
+  if (!sessionStore) {
+    return { commitStorageKey, secretSalt: null, commitHash: null, commitBlock: 0 };
+  }
+  try {
+    const savedRaw = sessionStore.getItem(commitStorageKey);
+    if (savedRaw) {
+      const parsed = JSON.parse(savedRaw);
+      if (
+        parsed &&
+        typeof parsed.secretSalt === "string" &&
+        /^0x[0-9a-fA-F]{64}$/.test(parsed.secretSalt) &&
+        typeof parsed.commitHash === "string" &&
+        /^0x[0-9a-fA-F]{64}$/.test(parsed.commitHash)
+      ) {
+        const expectedHash = ethers.solidityPackedKeccak256(
+          ["bytes32", "bytes32", "address"],
+          [rawDataHash, parsed.secretSalt, account]
+        );
+        if (expectedHash.toLowerCase() === parsed.commitHash.toLowerCase()) {
+          let onChainCommitBlock = 0;
+          if (registry && typeof registry.registrationCommitments === "function") {
+            try {
+              const commitKey = computeRegistrationCommitKey(parsed.commitHash, account);
+              const blk = await registry.registrationCommitments(commitKey);
+              onChainCommitBlock = Number(blk || 0n);
+            } catch {
+              onChainCommitBlock = 0;
+            }
+          }
+          if (onChainCommitBlock > 0) {
+            return {
+              commitStorageKey,
+              secretSalt: parsed.secretSalt,
+              commitHash: parsed.commitHash,
+              commitBlock: onChainCommitBlock,
+            };
+          }
+        }
+      }
+    }
+  } catch {}
+  return { commitStorageKey, secretSalt: null, commitHash: null, commitBlock: 0 };
+}
+
 export async function waitForCommitRevealNextBlock(
   provider,
   commitBlock,
@@ -414,49 +469,15 @@ export async function publishGenomicDataset({
 
     if (useCommitReveal && typeof registryWithSigner.revealAndRegisterGenomicDataBundle === "function") {
       // L-FE-04: Persist commit-reveal secretSalt in sessionStorage keyed by (account, rawDataHash)
-      // so page reload / timeout retries reuse a valid on-chain commitment rather than stranding it.
-      const commitStorageKey = `GENO_COMMIT_REVEAL:${String(account).toLowerCase()}:${String(encryptedRaw.rawDataHash).toLowerCase()}`;
+      // and verify against GenomicsRegistry.registrationCommitments(keccak256(abi.encodePacked(commitHash, account))).
       const sessionStore = typeof window !== "undefined" ? window.sessionStorage : null;
-      let secretSalt = null;
-      let commitHash = null;
-      let commitBlock = 0;
-
-      if (sessionStore) {
-        try {
-          const savedRaw = sessionStore.getItem(commitStorageKey);
-          if (savedRaw) {
-            const parsed = JSON.parse(savedRaw);
-            if (
-              parsed &&
-              typeof parsed.secretSalt === "string" &&
-              /^0x[0-9a-fA-F]{64}$/.test(parsed.secretSalt) &&
-              typeof parsed.commitHash === "string" &&
-              /^0x[0-9a-fA-F]{64}$/.test(parsed.commitHash)
-            ) {
-              const expectedHash = ethers.solidityPackedKeccak256(
-                ["bytes32", "bytes32", "address"],
-                [encryptedRaw.rawDataHash, parsed.secretSalt, account]
-              );
-              if (expectedHash.toLowerCase() === parsed.commitHash.toLowerCase()) {
-                let onChainCommitBlock = 0;
-                if (typeof registryWithSigner.commitments === "function") {
-                  try {
-                    const blk = await registryWithSigner.commitments(parsed.commitHash);
-                    onChainCommitBlock = Number(blk || 0n);
-                  } catch {
-                    onChainCommitBlock = 0;
-                  }
-                }
-                if (onChainCommitBlock > 0) {
-                  secretSalt = parsed.secretSalt;
-                  commitHash = parsed.commitHash;
-                  commitBlock = onChainCommitBlock;
-                }
-              }
-            }
-          }
-        } catch {}
-      }
+      let { commitStorageKey, secretSalt, commitHash, commitBlock } =
+        await lookupReusableRegistrationCommitment(
+          registryWithSigner,
+          account,
+          encryptedRaw.rawDataHash,
+          sessionStore
+        );
 
       if (!secretSalt || !commitHash || commitBlock <= 0) {
         secretSalt = ethers.hexlify(ethers.randomBytes(32));

@@ -54,7 +54,7 @@ These 8 tracked media files survived intact in git and are directly referenced i
 
 | File (`assets/readme/`) | Size | SHA-256 Prefix | Description |
 | :--- | ---: | :--- | :--- |
-| [`genochain_banner.svg`](../../assets/readme/genochain_banner.svg) | 6,695 B | `336e1578488a8a3f` | Vector protocol architecture banner |
+| [`genochain_banner.svg`](../../assets/readme/genochain_banner.svg) | 6,599 B | `60278340f25b9892` | Vector protocol architecture banner |
 | [`genochain_walkthrough.gif`](../../assets/readme/genochain_walkthrough.gif) | 6,111,273 B | `0495ad50dea7673c` | Animated multi-role end-to-end walkthrough |
 | [`01_researcher_marketplace.png`](../../assets/readme/01_researcher_marketplace.png) | 750,628 B | `5b40a84eb6f30946` | Researcher Marketplace overview |
 | [`02_asset_escrow_modal.png`](../../assets/readme/02_asset_escrow_modal.png) | 354,937 B | `5b3229162a5839f0` | Asset detail & Escrow purchase modal |
@@ -69,4 +69,4 @@ These 8 tracked media files survived intact in git and are directly referenced i
 
 - Static security scan (`0 High / 0 Medium` on production contracts): [`docs/reports/slither_latest.json`](../reports/slither_latest.json)
 - Live WCAG 2.2 AA accessibility audit (`42/42` online scenarios, `0` blocking violations): [`docs/reports/ui_ux_axe_report.json`](../reports/ui_ux_axe_report.json)
-- Full 18-gate empirical verification ledger: [`docs/reports/08_project_master_audit_and_architecture_report.md`](../reports/08_project_master_audit_and_architecture_report.md)
+- Full 22-gate empirical verification ledger: [`docs/reports/08_project_master_audit_and_architecture_report.md`](../reports/08_project_master_audit_and_architecture_report.md)

@@ -1,4 +1,5 @@
 import React from "react";
+import ErrorBoundary from "./components/common/ErrorBoundary";
 import { ThemeProvider } from "./context/ThemeContext";
 import { LanguageProvider, useLanguage } from "./context/LanguageContext";
 import { Web3Provider, useWeb3, CONFIGURED_CHAIN_ID, CONFIGURED_CHAIN_NAME } from "./context/Web3Context";
@@ -474,14 +475,16 @@ function AppContent() {
 
 export default function App() {
   return (
-    <ThemeProvider>
-      <LanguageProvider>
-        <Web3Provider>
-          <DatasetProvider>
-            <AppContent />
-          </DatasetProvider>
-        </Web3Provider>
-      </LanguageProvider>
-    </ThemeProvider>
+    <ErrorBoundary>
+      <ThemeProvider>
+        <LanguageProvider>
+          <Web3Provider>
+            <DatasetProvider>
+              <AppContent />
+            </DatasetProvider>
+          </Web3Provider>
+        </LanguageProvider>
+      </ThemeProvider>
+    </ErrorBoundary>
   );
 }

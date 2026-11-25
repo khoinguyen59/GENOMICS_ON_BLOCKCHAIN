@@ -47,11 +47,13 @@ import signal
 import hashlib
 import sqlite3
 import tempfile
+import ipaddress
 import threading
 import http.client
 import urllib.request
 import urllib.parse
 import urllib.error
+from collections import OrderedDict, deque
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from web3 import Web3
@@ -78,10 +80,28 @@ MAX_STREAM_BYTES = 525 * 1024 * 1024  # 525 MiB (550,502,400 B; accommodates 500
 MAX_UPLOAD_BYTES = 525 * 1024 * 1024  # 525 MiB bounded streaming upload cap matching Caddyfile max_size
 STREAM_CHUNK_BYTES = 65_536     # 64 KiB streaming chunk size
 EARLY_ABORT_DRAIN_MAX_BYTES = 8 * 1024 * 1024  # 8 MiB bounded drain cap on early-abort POST rejections (prevents TCP RST / WinError 10053)
-EARLY_ABORT_DRAIN_TIMEOUT_SEC = 2.0            # Short socket timeout for bounded early-abort drain (anti-slowloris)
+EARLY_ABORT_DRAIN_TIMEOUT_SEC = 2.0            # Exported legacy constant for bounded early-abort drain ceiling
+ELIGIBLE_EARLY_ABORT_DRAIN_TIMEOUT_SEC = 0.5   # Tight active drain budget ONLY after SIWE + upload eligibility succeed
+UNAUTH_KERNEL_DRAIN_MAX_BYTES = 65_536         # 0ms non-blocking kernel buffer drain cap on unauth/ineligible POSTs
 CHUNK_QUOTA_BATCH_BYTES = 256 * 1024  # 256 KiB batched SQLite quota re-check interval for chunked uploads
 DEFAULT_MAX_WORKERS = 64
 REORG_LOOKBACK_BLOCKS = 5
+DEFAULT_MAX_NONCES_PER_ADDRESS = 1000
+DEFAULT_UPLOAD_MAX_NONCES_PER_ADDRESS = 500
+DEFAULT_UNAUTH_GET_RATE_PER_MIN = 300
+DEFAULT_AUTH_GET_RATE_PER_MIN = 120
+DEFAULT_UPLOAD_IP_RATE_PER_MIN = 60
+DEFAULT_INELIGIBLE_IP_RATE_PER_MIN = 15
+DEFAULT_HEADER_READ_DEADLINE_SEC = 10.0
+DEFAULT_UPLOAD_BODY_DEADLINE_SEC = 300.0
+DEFAULT_DOWNLOAD_STREAM_DEADLINE_SEC = 300.0
+DEFAULT_MAX_CONCURRENT_DOWNLOADS_PER_IP = 16
+DEFAULT_HEALTH_CACHE_TTL_SEC = 5.0
+DEFAULT_CATALOG_WAIT_TIMEOUT_SEC = 15.0
+DEFAULT_INELIGIBLE_CACHE_TTL_SEC = 30.0
+DEFAULT_INELIGIBLE_CACHE_MAX_ENTRIES = 10_000
+DEFAULT_ZK_VERIFIER_CACHE_TTL_SEC = 60.0
+DEFAULT_RPC_TIMEOUT_SEC = 15
 DEFAULT_MAX_UPLOADS_PER_HOUR = 60
 DEFAULT_MAX_UPLOAD_BYTES_PER_HOUR = 2 * 1024 * 1024 * 1024          # 2 GiB/hour per EOA
 DEFAULT_MAX_GLOBAL_UPLOAD_BYTES_PER_HOUR = 10 * 1024 * 1024 * 1024  # 10 GiB/hour global budget
@@ -324,70 +344,358 @@ def prepare_upload_spool_dir(state_db_path: str | None) -> str | None:
     return spool_dir
 
 
+def parse_trusted_proxy_cidrs(
+    raw: str | list[str] | tuple[str, ...] | None,
+) -> list[ipaddress.IPv4Network | ipaddress.IPv6Network]:
+    """Parse comma-separated CIDRs or single IPs for trusted reverse proxies."""
+    if not raw:
+        return []
+    tokens = raw.split(",") if isinstance(raw, str) else list(raw)
+    nets: list[ipaddress.IPv4Network | ipaddress.IPv6Network] = []
+    for tok in tokens:
+        clean = str(tok or "").strip()
+        if not clean:
+            continue
+        nets.append(ipaddress.ip_network(clean, strict=False))
+    return nets
+
+
+def _parse_ip_address(raw: str | None) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
+    text = str(raw or "").strip()
+    if not text:
+        return None
+    if text.startswith("["):
+        end_bracket = text.find("]")
+        if end_bracket > 1:
+            text = text[1:end_bracket]
+    elif text.count(":") == 1 and "." in text:
+        host_part, port_part = text.rsplit(":", 1)
+        if port_part.isdigit():
+            text = host_part
+    try:
+        addr = ipaddress.ip_address(text)
+    except ValueError:
+        return None
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        return addr.ipv4_mapped
+    return addr
+
+
+def _ip_in_networks(
+    addr: ipaddress.IPv4Address | ipaddress.IPv6Address | None,
+    networks: list[ipaddress.IPv4Network | ipaddress.IPv6Network],
+) -> bool:
+    if addr is None or not networks:
+        return False
+    for net in networks:
+        if addr.version == net.version and addr in net:
+            return True
+    return False
+
+
+def resolve_client_ip(
+    peer_ip: str,
+    headers,
+    trusted_networks: list[ipaddress.IPv4Network | ipaddress.IPv6Network],
+) -> str:
+    """
+    Resolve effective client IP.
+    ONLY honors X-Forwarded-For (rightmost untrusted hop) or X-Real-IP when peer_ip
+    lies within configured trusted_networks; otherwise ignores all proxy headers.
+    """
+    peer_addr = _parse_ip_address(peer_ip)
+    normalized_peer = str(peer_addr) if peer_addr is not None else str(peer_ip or "unknown").strip() or "unknown"
+    if not trusted_networks or not _ip_in_networks(peer_addr, trusted_networks):
+        return normalized_peer
+
+    # 1. Rightmost untrusted hop of X-Forwarded-For (immune to left-side client spoofing
+    #    and immune to pass-through X-Real-IP spoofing when proxy only appends XFF).
+    xff_values = headers.get_all("X-Forwarded-For") if hasattr(headers, "get_all") else None
+    if xff_values is None:
+        single_xff = headers.get("X-Forwarded-For") if headers is not None else None
+        xff_values = [single_xff] if single_xff else []
+    xff_hops: list[ipaddress.IPv4Address | ipaddress.IPv6Address] = []
+    for header_val in xff_values:
+        for tok in str(header_val or "").split(","):
+            parsed = _parse_ip_address(tok)
+            if parsed is not None:
+                xff_hops.append(parsed)
+    if xff_hops:
+        for hop in reversed(xff_hops):
+            if not _ip_in_networks(hop, trusted_networks):
+                return str(hop)
+        return str(xff_hops[0])
+
+    # 2. Fallback to X-Real-IP when X-Forwarded-For is absent (e.g. direct Nginx/Caddy real-IP header)
+    raw_real_ip = headers.get("X-Real-IP", "") if headers is not None else ""
+    parsed_real = _parse_ip_address(raw_real_ip)
+    if parsed_real is not None:
+        return str(parsed_real)
+    return normalized_peer
+
+
+class SlidingWindowRateLimiter:
+    """
+    Thread-safe bounded sliding-window rate limiter with O(1) LRU eviction of oldest idle keys
+    to guarantee bounded memory under arbitrary IP / key churn.
+    """
+
+    def __init__(
+        self,
+        max_requests: int,
+        window_sec: float = 60.0,
+        *,
+        max_keys: int = 10_000,
+        now_fn=None,
+    ):
+        self._max_requests = max(0, int(max_requests))
+        self._window_sec = max(0.1, float(window_sec))
+        self._max_keys = max(16, int(max_keys))
+        self._now_fn = now_fn or time.monotonic
+        self._lock = threading.Lock()
+        self._buckets: OrderedDict[str, deque[float]] = OrderedDict()
+
+    def _evict_if_full_locked(self, cutoff: float) -> None:
+        if len(self._buckets) < self._max_keys:
+            return
+        # First drop up to 32 expired oldest entries before evicting an active LRU key.
+        expired_keys: list[str] = []
+        for idx, (k, dq) in enumerate(self._buckets.items()):
+            if idx >= 32:
+                break
+            while dq and dq[0] <= cutoff:
+                dq.popleft()
+            if not dq:
+                expired_keys.append(k)
+        for k in expired_keys:
+            self._buckets.pop(k, None)
+        while len(self._buckets) >= self._max_keys:
+            self._buckets.popitem(last=False)
+
+    def is_exceeded(self, key: str) -> bool:
+        """Check whether key has already reached its window ceiling without recording a hit."""
+        if self._max_requests <= 0:
+            return False
+        now = float(self._now_fn())
+        cutoff = now - self._window_sec
+        k = str(key or "unknown")
+        with self._lock:
+            dq = self._buckets.get(k)
+            if dq is None:
+                return False
+            while dq and dq[0] <= cutoff:
+                dq.popleft()
+            if not dq:
+                self._buckets.pop(k, None)
+                return False
+            return len(dq) >= self._max_requests
+
+    def record(self, key: str) -> int:
+        """Record a hit for key and return the current sliding-window count."""
+        if self._max_requests <= 0:
+            return 0
+        now = float(self._now_fn())
+        cutoff = now - self._window_sec
+        k = str(key or "unknown")
+        with self._lock:
+            dq = self._buckets.get(k)
+            if dq is None:
+                self._evict_if_full_locked(cutoff)
+                dq = deque()
+                self._buckets[k] = dq
+            else:
+                while dq and dq[0] <= cutoff:
+                    dq.popleft()
+                self._buckets.move_to_end(k)
+            dq.append(now)
+            return len(dq)
+
+    def allow(self, key: str) -> bool:
+        """Atomically check and consume 1 request slot for key. Returns False if rate-limited."""
+        if self._max_requests <= 0:
+            return True
+        now = float(self._now_fn())
+        cutoff = now - self._window_sec
+        k = str(key or "unknown")
+        with self._lock:
+            dq = self._buckets.get(k)
+            if dq is None:
+                self._evict_if_full_locked(cutoff)
+                dq = deque()
+                self._buckets[k] = dq
+            else:
+                while dq and dq[0] <= cutoff:
+                    dq.popleft()
+                self._buckets.move_to_end(k)
+            if len(dq) >= self._max_requests:
+                return False
+            dq.append(now)
+            return True
+
+
+class _DeadlineRFile:
+    """Thin wrapper around handler.rfile enforcing a total monotonic wall-clock deadline on header reads."""
+
+    def __init__(self, rfile, sock, deadline_mono: float):
+        self._rfile = rfile
+        self._sock = sock
+        self._deadline = float(deadline_mono)
+        self.bytes_read = 0
+
+    def _apply_timeout(self) -> None:
+        remaining = self._deadline - time.monotonic()
+        if remaining <= 0.0:
+            raise TimeoutError("HTTP header read deadline exceeded.")
+        if self._sock is not None and hasattr(self._sock, "settimeout"):
+            try:
+                self._sock.settimeout(max(0.02, remaining))
+            except OSError:
+                pass
+
+    def readline(self, limit: int = -1) -> bytes:
+        self._apply_timeout()
+        data = self._rfile.readline(limit) if limit is not None and limit >= 0 else self._rfile.readline()
+        self.bytes_read += len(data)
+        if time.monotonic() > self._deadline and data:
+            raise TimeoutError("HTTP header read deadline exceeded.")
+        return data
+
+    def read(self, size: int = -1) -> bytes:
+        self._apply_timeout()
+        data = self._rfile.read(size)
+        self.bytes_read += len(data)
+        if time.monotonic() > self._deadline and data:
+            raise TimeoutError("HTTP header read deadline exceeded.")
+        return data
+
+    def __getattr__(self, name: str):
+        return getattr(self._rfile, name)
+
+
 def _read_chunked_upload_body(
     rfile,
     spool,
     hasher,
     max_bytes: int,
     on_chunk_quota=None,
+    *,
+    deadline_mono: float | None = None,
+    sock=None,
 ) -> tuple[int, int | None, str | None]:
     """
     Decode bounded HTTP/1.1 Transfer-Encoding: chunked request body directly into spool+hasher.
-    Validates strict hex chunk size (`^[0-9A-Fa-f]{1,16}$`), enforces max_bytes AND optional
-    incremental quota callback BEFORE reading each chunk so oversized/over-quota streams abort
-    immediately without spooling hundreds of MiB to disk.
+    Validates strict hex chunk size (`^[0-9A-Fa-f]{1,16}$`), enforces max_bytes, optional
+    incremental quota callback, AND monotonic total wall-clock deadline BEFORE reading each chunk
+    so oversized/over-quota/slow-drip streams abort immediately without spooling hundreds of MiB.
     Returns (total_bytes, error_status_or_None, error_message_or_None).
     """
     total = 0
-    while True:
-        size_line = rfile.readline(256)
-        if not size_line:
-            return total, 400, "Incomplete chunked upload body (missing chunk size line)."
-        if not size_line.endswith(b"\n"):
-            return total, 400, "Malformed chunked upload header line (too long)."
-        raw_size_tok = size_line.split(b";", 1)[0].strip()
-        if not raw_size_tok or not raw_size_tok.isascii():
-            return total, 400, "Malformed chunked transfer-encoding chunk size."
-        size_str = raw_size_tok.decode("ascii")
-        if not CHUNK_HEX_RE.match(size_str):
-            return total, 400, "Malformed chunked transfer-encoding chunk size (strict hex required)."
-        chunk_size = int(size_str, 16)
-        if chunk_size == 0:
-            # Consume optional trailers up to terminating CRLF (strictly bounded, fail-closed)
-            terminated = False
-            for _ in range(32):
-                trailer = rfile.readline(4096)
-                if not trailer:
-                    return total, 400, "Incomplete chunked upload trailers (missing terminating CRLF)."
-                if not trailer.endswith(b"\n"):
-                    return total, 400, "Malformed chunked upload trailer line (too long)."
-                if trailer in (b"\r\n", b"\n"):
-                    terminated = True
-                    break
-            if not terminated:
-                return total, 400, "Malformed chunked upload (too many trailer lines)."
-            break
-        if total + chunk_size > max_bytes:
-            return total, 413, f"Upload exceeds maximum allowed size ({max_bytes} bytes)."
-        if callable(on_chunk_quota):
-            ok_q, q_msg = on_chunk_quota(chunk_size)
-            if not ok_q:
-                return total, 429, q_msg
-        remaining = chunk_size
-        while remaining > 0:
-            piece = rfile.read(min(STREAM_CHUNK_BYTES, remaining))
-            if not piece:
+    prev_timeout = None
+    has_timeout_api = bool(sock is not None and hasattr(sock, "gettimeout") and hasattr(sock, "settimeout"))
+
+    def _check_deadline() -> bool:
+        if deadline_mono is None:
+            return True
+        remaining_sec = deadline_mono - time.monotonic()
+        if remaining_sec <= 0.0:
+            return False
+        if has_timeout_api:
+            try:
+                sock.settimeout(min(30.0, max(0.05, remaining_sec)))
+            except OSError:
+                pass
+        return True
+
+    try:
+        if has_timeout_api:
+            try:
+                prev_timeout = sock.gettimeout()
+            except OSError:
+                has_timeout_api = False
+
+        while True:
+            if not _check_deadline():
+                return total, 408, "Upload body read deadline exceeded."
+            try:
+                size_line = rfile.readline(256)
+            except (TimeoutError, socket.timeout):
+                return total, 408, "Upload body read timed out."
+            except OSError:
                 return total, 400, "Incomplete chunked upload body (client disconnected early)."
-            hasher.update(piece)
-            spool.write(piece)
-            remaining -= len(piece)
-            total += len(piece)
-        crlf = rfile.read(2)
-        if crlf != b"\r\n":
-            return total, 400, "Malformed chunked upload (missing trailing CRLF after chunk data)."
-    if total <= 0:
-        return 0, 400, "Upload payload must be non-empty."
-    return total, None, None
+            if not size_line:
+                return total, 400, "Incomplete chunked upload body (missing chunk size line)."
+            if not size_line.endswith(b"\n"):
+                return total, 400, "Malformed chunked upload header line (too long)."
+            raw_size_tok = size_line.split(b";", 1)[0].strip()
+            if not raw_size_tok or not raw_size_tok.isascii():
+                return total, 400, "Malformed chunked transfer-encoding chunk size."
+            size_str = raw_size_tok.decode("ascii")
+            if not CHUNK_HEX_RE.match(size_str):
+                return total, 400, "Malformed chunked transfer-encoding chunk size (strict hex required)."
+            chunk_size = int(size_str, 16)
+            if chunk_size == 0:
+                # Consume optional trailers up to terminating CRLF (strictly bounded, fail-closed)
+                terminated = False
+                for _ in range(32):
+                    if not _check_deadline():
+                        return total, 408, "Upload body read deadline exceeded."
+                    try:
+                        trailer = rfile.readline(4096)
+                    except (TimeoutError, socket.timeout):
+                        return total, 408, "Upload body read timed out."
+                    except OSError:
+                        return total, 400, "Incomplete chunked upload trailers (client disconnected early)."
+                    if not trailer:
+                        return total, 400, "Incomplete chunked upload trailers (missing terminating CRLF)."
+                    if not trailer.endswith(b"\n"):
+                        return total, 400, "Malformed chunked upload trailer line (too long)."
+                    if trailer in (b"\r\n", b"\n"):
+                        terminated = True
+                        break
+                if not terminated:
+                    return total, 400, "Malformed chunked upload (too many trailer lines)."
+                break
+            if total + chunk_size > max_bytes:
+                return total, 413, f"Upload exceeds maximum allowed size ({max_bytes} bytes)."
+            if callable(on_chunk_quota):
+                ok_q, q_msg = on_chunk_quota(chunk_size)
+                if not ok_q:
+                    return total, 429, q_msg
+            remaining = chunk_size
+            while remaining > 0:
+                if not _check_deadline():
+                    return total, 408, "Upload body read deadline exceeded."
+                try:
+                    piece = rfile.read(min(STREAM_CHUNK_BYTES, remaining))
+                except (TimeoutError, socket.timeout):
+                    return total, 408, "Upload body read timed out."
+                except OSError:
+                    return total, 400, "Incomplete chunked upload body (client disconnected early)."
+                if not piece:
+                    return total, 400, "Incomplete chunked upload body (client disconnected early)."
+                hasher.update(piece)
+                spool.write(piece)
+                remaining -= len(piece)
+                total += len(piece)
+            if not _check_deadline():
+                return total, 408, "Upload body read deadline exceeded."
+            try:
+                crlf = rfile.read(2)
+            except (TimeoutError, socket.timeout):
+                return total, 408, "Upload body read timed out."
+            except OSError:
+                return total, 400, "Incomplete chunked upload body (client disconnected early)."
+            if crlf != b"\r\n":
+                return total, 400, "Malformed chunked upload (missing trailing CRLF after chunk data)."
+        if total <= 0:
+            return 0, 400, "Upload payload must be non-empty."
+        return total, None, None
+    finally:
+        if has_timeout_api and sock is not None:
+            try:
+                sock.settimeout(prev_timeout)
+            except OSError:
+                pass
 
 
 class UploadRateLimiter:
@@ -1796,9 +2104,9 @@ def build_siwe_upload_message(
 class NonceStore:
     """
     Thread-safe SQLite-persisted bounded TTL single-use nonce store with isolated namespaces
-    ('download' vs 'upload') so upload traffic can NEVER evict unexpired download nonces.
-    BOTH saturated 'download' and 'upload' buckets fail closed with 'saturated' (HTTP 429)
-    instead of evicting unexpired entries (zero replay-window erosion under burst load).
+    ('download' vs 'upload') AND independent per-wallet ceilings so a single abusive signer
+    can NEVER exhaust the shared bucket for other wallets or evict unexpired entries.
+    Saturated buckets fail closed with 'wallet_saturated' or 'saturated' (HTTP 429).
     """
 
     def __init__(
@@ -1807,6 +2115,8 @@ class NonceStore:
         max_entries: int = 100000,
         db_path: str = ":memory:",
         upload_max_entries: int | None = None,
+        max_entries_per_address: int = DEFAULT_MAX_NONCES_PER_ADDRESS,
+        upload_max_entries_per_address: int = DEFAULT_UPLOAD_MAX_NONCES_PER_ADDRESS,
     ):
         self._ttl = max(60, int(ttl_sec))
         self._max_entries = max(1, int(max_entries))
@@ -1815,6 +2125,8 @@ class NonceStore:
             if upload_max_entries is not None
             else max(1, self._max_entries // 2)
         )
+        self._max_entries_per_address = max(1, int(max_entries_per_address))
+        self._upload_max_entries_per_address = max(1, int(upload_max_entries_per_address))
         self._db_path = str(db_path or ":memory:")
         self._lock = threading.Lock()
         self._conn = _open_sqlite_db(self._db_path)
@@ -1824,18 +2136,37 @@ class NonceStore:
                 CREATE TABLE IF NOT EXISTS nonces (
                     key TEXT PRIMARY KEY,
                     namespace TEXT NOT NULL DEFAULT 'download',
+                    address TEXT NOT NULL DEFAULT '',
                     expires_at INTEGER NOT NULL
                 )
                 """
             )
-            cols = {r[1] for r in self._conn.execute("PRAGMA table_info(nonces)").fetchall()}
-            if "namespace" not in cols:
-                self._conn.execute("ALTER TABLE nonces ADD COLUMN namespace TEXT NOT NULL DEFAULT 'download'")
+            _ensure_column(self._conn, "nonces", "namespace", "TEXT NOT NULL DEFAULT 'download'")
+            _ensure_column(self._conn, "nonces", "address", "TEXT NOT NULL DEFAULT ''")
+            # Backfill legacy rows where address was not yet stored explicitly (`ns:addr:nonce`)
+            legacy_rows = self._conn.execute(
+                "SELECT key FROM nonces WHERE address = '' OR address IS NULL"
+            ).fetchall()
+            if legacy_rows:
+                updates = []
+                for (raw_key,) in legacy_rows:
+                    parts = str(raw_key or "").split(":", 2)
+                    addr_val = parts[1].strip().lower() if len(parts) >= 3 else ""
+                    if addr_val:
+                        updates.append((addr_val, raw_key))
+                if updates:
+                    self._conn.executemany(
+                        "UPDATE nonces SET address = ? WHERE key = ?",
+                        updates,
+                    )
             self._conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_nonces_expires_at ON nonces(expires_at)"
             )
             self._conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_nonces_ns_exp ON nonces(namespace, expires_at)"
+            )
+            self._conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_nonces_ns_addr_exp ON nonces(namespace, address, expires_at)"
             )
 
     def _prune_expired_locked(self, now: int) -> None:
@@ -1877,11 +2208,12 @@ class NonceStore:
     ) -> str:
         """
         Atomically record (namespace, address, nonce).
-        Returns 'ok', 'replay', or 'saturated' (bucket full without evicting unexpired entries).
+        Returns 'ok', 'replay', 'wallet_saturated', or 'saturated'.
         """
         now = int(time.time() if now_ts is None else now_ts)
         ns = str(namespace or "download").strip().lower() or "download"
-        key = self._make_key(address, nonce, ns)
+        addr_l = str(address or "").strip().lower()
+        key = self._make_key(addr_l, nonce, ns)
         expires_at = now + self._ttl
         with self._lock, _sqlite_write_tx(self._conn):
             self._prune_expired_locked(now)
@@ -1891,18 +2223,30 @@ class NonceStore:
             ).fetchone()
             if existing is not None:
                 return "replay"
+            bucket_cap = self._upload_max_entries if ns == "upload" else self._max_entries
+            raw_wallet_cap = (
+                self._upload_max_entries_per_address if ns == "upload" else self._max_entries_per_address
+            )
+            wallet_cap = min(bucket_cap, raw_wallet_cap)
+            addr_count = int(
+                self._conn.execute(
+                    "SELECT COUNT(*) FROM nonces WHERE namespace = ? AND address = ?",
+                    (ns, addr_l),
+                ).fetchone()[0]
+            )
+            if addr_count >= wallet_cap:
+                return "wallet_saturated"
             ns_count = int(
                 self._conn.execute(
                     "SELECT COUNT(*) FROM nonces WHERE namespace = ?",
                     (ns,),
                 ).fetchone()[0]
             )
-            bucket_cap = self._upload_max_entries if ns == "upload" else self._max_entries
             if ns_count >= bucket_cap:
                 return "saturated"
             self._conn.execute(
-                "INSERT INTO nonces(key, namespace, expires_at) VALUES(?, ?, ?)",
-                (key, ns, expires_at),
+                "INSERT INTO nonces(key, namespace, address, expires_at) VALUES(?, ?, ?, ?)",
+                (key, ns, addr_l, expires_at),
             )
             return "ok"
 
@@ -1917,8 +2261,17 @@ class NonceStore:
         """Atomically record (namespace, address, nonce). Returns True if fresh, False if replayed/saturated."""
         return self.consume_checked(address, nonce, now_ts=now_ts, namespace=namespace) == "ok"
 
-    def count(self, namespace: str | None = None) -> int:
+    def count(self, namespace: str | None = None, address: str | None = None) -> int:
         with self._lock:
+            if namespace is not None and address is not None:
+                ns = str(namespace).strip().lower()
+                addr_l = str(address).strip().lower()
+                return int(
+                    self._conn.execute(
+                        "SELECT COUNT(*) FROM nonces WHERE namespace = ? AND address = ?",
+                        (ns, addr_l),
+                    ).fetchone()[0]
+                )
             if namespace is not None:
                 ns = str(namespace).strip().lower()
                 return int(
@@ -2011,11 +2364,12 @@ def verify_siwe_request(
     if consume_nonce:
         status_c = nonce_store.consume_checked(recovered, nonce, now_ts=now, namespace="download")
         if status_c != "ok":
-            err_msg = (
-                "Download nonce bucket saturated; retry shortly."
-                if status_c == "saturated"
-                else "Nonce already used (replay rejected)."
-            )
+            if status_c == "wallet_saturated":
+                err_msg = "Per-wallet download nonce ceiling reached; retry shortly."
+            elif status_c == "saturated":
+                err_msg = "Download nonce bucket saturated; retry shortly."
+            else:
+                err_msg = "Nonce already used (replay rejected)."
             return False, err_msg, None
     elif nonce_store.is_used(recovered, nonce, now_ts=now, namespace="download"):
         return False, "Nonce already used (replay rejected).", None
@@ -2085,7 +2439,12 @@ def verify_siwe_upload_request(
     if consume_nonce:
         status_c = nonce_store.consume_checked(recovered, nonce, now_ts=now, namespace="upload")
         if status_c != "ok":
-            err_msg = "Upload nonce bucket saturated; retry shortly." if status_c == "saturated" else "Nonce already used (replay rejected)."
+            if status_c == "wallet_saturated":
+                err_msg = "Per-wallet upload nonce ceiling reached; retry shortly."
+            elif status_c == "saturated":
+                err_msg = "Upload nonce bucket saturated; retry shortly."
+            else:
+                err_msg = "Nonce already used (replay rejected)."
             return False, err_msg, None, None
     elif nonce_store.is_used(recovered, nonce, now_ts=now, namespace="upload"):
         return False, "Nonce already used (replay rejected).", None, None
@@ -2114,14 +2473,27 @@ def _unpack_genomic_data_tuple(raw) -> dict:
 class Web3RegistryAdapter:
     """Production on-chain adapter querying GenomicsRegistry via Web3.py."""
 
-    def __init__(self, w3: Web3, registry_address: str, registry_abi: list):
+    def __init__(
+        self,
+        w3: Web3,
+        registry_address: str,
+        registry_abi: list,
+        *,
+        zk_verifier_cache_ttl_sec: float = DEFAULT_ZK_VERIFIER_CACHE_TTL_SEC,
+        max_creator_cache_entries: int = 100_000,
+    ):
         self.w3 = w3
         self.registry_address = Web3.to_checksum_address(registry_address)
         self.registry = w3.eth.contract(address=self.registry_address, abi=registry_abi)
         self._abi = registry_abi
+        self._cache_lock = threading.Lock()
         self._cached_payment_token: str | None = None
         self._cached_genomic_nft: str | None = None
+        self._cached_zk_verifier: tuple[str, float] | None = None
+        self._zk_verifier_cache_ttl = max(1.0, float(zk_verifier_cache_ttl_sec))
+        self._max_creator_cache_entries = max(100, int(max_creator_cache_entries))
         self._artifact_hash_cache: dict[int, tuple[str, str]] = {}
+        self._original_creator_cache: dict[int, str] = {}
 
     def is_connected(self) -> bool:
         try:
@@ -2148,7 +2520,8 @@ class Web3RegistryAdapter:
         d_id = int(item.get("dataId", 0))
         if d_id <= 0 or not hasattr(self.registry.functions, "getArtifactHashes"):
             return item
-        cached = self._artifact_hash_cache.get(d_id)
+        with self._cache_lock:
+            cached = self._artifact_hash_cache.get(d_id)
         if cached is not None:
             item["summaryHash"] = cached[0]
             item["metadataHash"] = cached[1]
@@ -2159,7 +2532,9 @@ class Web3RegistryAdapter:
             item["summaryHash"] = sum_h
             item["metadataHash"] = meta_h
             if sum_h and meta_h:
-                self._artifact_hash_cache[d_id] = (sum_h, meta_h)
+                with self._cache_lock:
+                    if len(self._artifact_hash_cache) < self._max_creator_cache_entries:
+                        self._artifact_hash_cache[d_id] = (sum_h, meta_h)
         return item
 
     def get_genomic_data(self, data_id: int) -> dict:
@@ -2191,16 +2566,22 @@ class Web3RegistryAdapter:
         return bool(self.registry.functions.hasActiveAccess(int(data_id), Web3.to_checksum_address(buyer)).call())
 
     def get_original_creator(self, token_id: int) -> str | None:
-        """Query immutable GenomicNFT.originalCreatorOf(tokenId) to support provenance across NFT transfers."""
-        if int(token_id) <= 0 or not hasattr(self.registry.functions, "genomicNFT"):
+        """Query immutable GenomicNFT.originalCreatorOf(tokenId) with bounded permanent cache."""
+        tid = int(token_id)
+        if tid <= 0 or not hasattr(self.registry.functions, "genomicNFT"):
             return None
-        try:
+        with self._cache_lock:
+            cached_creator = self._original_creator_cache.get(tid)
+            if cached_creator:
+                return cached_creator
             nft_addr = self._cached_genomic_nft
+        try:
             if not nft_addr:
-                nft_addr = self.registry.functions.genomicNFT().call()
-                if nft_addr and int(nft_addr, 16) != 0:
-                    self._cached_genomic_nft = Web3.to_checksum_address(nft_addr)
-                    nft_addr = self._cached_genomic_nft
+                raw_nft = self.registry.functions.genomicNFT().call()
+                if raw_nft and int(raw_nft, 16) != 0:
+                    nft_addr = Web3.to_checksum_address(raw_nft)
+                    with self._cache_lock:
+                        self._cached_genomic_nft = nft_addr
             if nft_addr and int(nft_addr, 16) != 0:
                 nft = self.w3.eth.contract(
                     address=Web3.to_checksum_address(nft_addr),
@@ -2214,12 +2595,104 @@ class Web3RegistryAdapter:
                         }
                     ],
                 )
-                creator = str(nft.functions.originalCreatorOf(int(token_id)).call() or "").strip()
+                creator = str(nft.functions.originalCreatorOf(tid).call() or "").strip()
                 if creator and int(creator, 16) != 0:
-                    return creator.lower()
+                    creator_l = creator.lower()
+                    with self._cache_lock:
+                        if len(self._original_creator_cache) < self._max_creator_cache_entries:
+                            self._original_creator_cache[tid] = creator_l
+                    return creator_l
         except Exception:
             pass
         return None
+
+    def check_uploader_eligibility_with_status(
+        self,
+        address: str,
+        *,
+        min_wei: int = DEFAULT_MIN_UPLOAD_WEI,
+        min_geno: int = DEFAULT_MIN_UPLOAD_GENO,
+    ) -> tuple[bool, str, bool]:
+        """
+        Check on-chain anti-Sybil upload eligibility for `address`.
+        Returns (eligible, reason, had_rpc_error) so callers NEVER negative-cache transient RPC errors.
+        """
+        cs_addr = Web3.to_checksum_address(address)
+        had_rpc_error = False
+        if int(min_wei) > 0:
+            try:
+                if int(self.w3.eth.get_balance(cs_addr)) >= int(min_wei):
+                    return True, "native_balance", False
+            except Exception:
+                had_rpc_error = True
+        if int(min_geno) > 0 and hasattr(self.registry.functions, "paymentToken"):
+            try:
+                with self._cache_lock:
+                    tok_addr = self._cached_payment_token
+                if not tok_addr:
+                    raw_tok = self.registry.functions.paymentToken().call()
+                    if raw_tok and int(raw_tok, 16) != 0:
+                        tok_addr = Web3.to_checksum_address(raw_tok)
+                        with self._cache_lock:
+                            self._cached_payment_token = tok_addr
+                if tok_addr and int(tok_addr, 16) != 0:
+                    tok = self.w3.eth.contract(
+                        address=Web3.to_checksum_address(tok_addr),
+                        abi=[{"inputs": [{"name": "a", "type": "address"}], "name": "balanceOf", "outputs": [{"name": "", "type": "uint256"}], "stateMutability": "view", "type": "function"}],
+                    )
+                    if int(tok.functions.balanceOf(cs_addr).call()) >= int(min_geno):
+                        return True, "geno_balance", False
+            except Exception:
+                had_rpc_error = True
+        if hasattr(self.registry.functions, "genomicNFT"):
+            try:
+                with self._cache_lock:
+                    nft_addr = self._cached_genomic_nft
+                if not nft_addr:
+                    raw_nft = self.registry.functions.genomicNFT().call()
+                    if raw_nft and int(raw_nft, 16) != 0:
+                        nft_addr = Web3.to_checksum_address(raw_nft)
+                        with self._cache_lock:
+                            self._cached_genomic_nft = nft_addr
+                if nft_addr and int(nft_addr, 16) != 0:
+                    nft = self.w3.eth.contract(
+                        address=Web3.to_checksum_address(nft_addr),
+                        abi=[{"inputs": [{"name": "a", "type": "address"}], "name": "balanceOf", "outputs": [{"name": "", "type": "uint256"}], "stateMutability": "view", "type": "function"}],
+                    )
+                    if int(nft.functions.balanceOf(cs_addr).call()) > 0:
+                        return True, "nft_owner", False
+            except Exception:
+                had_rpc_error = True
+        if hasattr(self.registry.functions, "zkVerifier"):
+            try:
+                now_mono = time.monotonic()
+                zk_addr = None
+                with self._cache_lock:
+                    if (
+                        self._cached_zk_verifier is not None
+                        and (now_mono - self._cached_zk_verifier[1]) < self._zk_verifier_cache_ttl
+                    ):
+                        zk_addr = self._cached_zk_verifier[0]
+                if not zk_addr:
+                    raw_zk = self.registry.functions.zkVerifier().call()
+                    if raw_zk and int(raw_zk, 16) != 0:
+                        zk_addr = Web3.to_checksum_address(raw_zk)
+                        with self._cache_lock:
+                            self._cached_zk_verifier = (zk_addr, time.monotonic())
+                if zk_addr and int(zk_addr, 16) != 0:
+                    zk = self.w3.eth.contract(
+                        address=Web3.to_checksum_address(zk_addr),
+                        abi=[{"inputs": [{"name": "a", "type": "address"}], "name": "approvedLabAttestors", "outputs": [{"name": "", "type": "bool"}], "stateMutability": "view", "type": "function"}],
+                    )
+                    if bool(zk.functions.approvedLabAttestors(cs_addr).call()):
+                        return True, "approved_lab_attestor", False
+            except Exception:
+                had_rpc_error = True
+        return (
+            False,
+            "Signer does not satisfy on-chain upload eligibility (existing dataset/NFT owner, approved lab attestor, allowlist, or minimum ETH/$GENO balance).",
+            had_rpc_error,
+        )
 
     def check_uploader_eligibility(
         self,
@@ -2233,60 +2706,12 @@ class Web3RegistryAdapter:
         eligible if signer holds >= min_wei native gas balance, >= min_geno $GENO balance,
         owns >= 1 GenomicNFT, OR is an approved sequencing lab attestor on GenomicZkVerifier.
         """
-        cs_addr = Web3.to_checksum_address(address)
-        if int(min_wei) > 0:
-            try:
-                if int(self.w3.eth.get_balance(cs_addr)) >= int(min_wei):
-                    return True, "native_balance"
-            except Exception:
-                pass
-        if int(min_geno) > 0 and hasattr(self.registry.functions, "paymentToken"):
-            try:
-                tok_addr = self._cached_payment_token
-                if not tok_addr:
-                    tok_addr = self.registry.functions.paymentToken().call()
-                    if tok_addr and int(tok_addr, 16) != 0:
-                        self._cached_payment_token = Web3.to_checksum_address(tok_addr)
-                        tok_addr = self._cached_payment_token
-                if tok_addr and int(tok_addr, 16) != 0:
-                    tok = self.w3.eth.contract(
-                        address=Web3.to_checksum_address(tok_addr),
-                        abi=[{"inputs": [{"name": "a", "type": "address"}], "name": "balanceOf", "outputs": [{"name": "", "type": "uint256"}], "stateMutability": "view", "type": "function"}],
-                    )
-                    if int(tok.functions.balanceOf(cs_addr).call()) >= int(min_geno):
-                        return True, "geno_balance"
-            except Exception:
-                pass
-        if hasattr(self.registry.functions, "genomicNFT"):
-            try:
-                nft_addr = self._cached_genomic_nft
-                if not nft_addr:
-                    nft_addr = self.registry.functions.genomicNFT().call()
-                    if nft_addr and int(nft_addr, 16) != 0:
-                        self._cached_genomic_nft = Web3.to_checksum_address(nft_addr)
-                        nft_addr = self._cached_genomic_nft
-                if nft_addr and int(nft_addr, 16) != 0:
-                    nft = self.w3.eth.contract(
-                        address=Web3.to_checksum_address(nft_addr),
-                        abi=[{"inputs": [{"name": "a", "type": "address"}], "name": "balanceOf", "outputs": [{"name": "", "type": "uint256"}], "stateMutability": "view", "type": "function"}],
-                    )
-                    if int(nft.functions.balanceOf(cs_addr).call()) > 0:
-                        return True, "nft_owner"
-            except Exception:
-                pass
-        if hasattr(self.registry.functions, "zkVerifier"):
-            try:
-                zk_addr = self.registry.functions.zkVerifier().call()
-                if zk_addr and int(zk_addr, 16) != 0:
-                    zk = self.w3.eth.contract(
-                        address=Web3.to_checksum_address(zk_addr),
-                        abi=[{"inputs": [{"name": "a", "type": "address"}], "name": "approvedLabAttestors", "outputs": [{"name": "", "type": "bool"}], "stateMutability": "view", "type": "function"}],
-                    )
-                    if bool(zk.functions.approvedLabAttestors(cs_addr).call()):
-                        return True, "approved_lab_attestor"
-            except Exception:
-                pass
-        return False, "Signer does not satisfy on-chain upload eligibility (existing dataset/NFT owner, approved lab attestor, allowlist, or minimum ETH/$GENO balance)."
+        ok, reason, _ = self.check_uploader_eligibility_with_status(
+            address,
+            min_wei=min_wei,
+            min_geno=min_geno,
+        )
+        return ok, reason
 
     def _fetch_status_logs_window(self, start_blk: int, end_blk: int) -> list:
         try:
@@ -2340,14 +2765,18 @@ class PublicMetadataCatalogIndex:
         provenance_backfill=None,
         sha_provenance_lookup=None,
         erased_sha_lookup=None,
+        refresh_wait_timeout_sec: float = DEFAULT_CATALOG_WAIT_TIMEOUT_SEC,
+        on_owners_updated=None,
     ):
         self._registry = registry_adapter
         self._refresh_ttl = max(1.0, float(refresh_ttl_sec))
         self._min_forced_refresh = max(0.25, float(min_forced_refresh_sec))
+        self._refresh_wait_timeout = max(0.05, float(refresh_wait_timeout_sec))
         self._provenance_lookup = provenance_lookup
         self._provenance_backfill = provenance_backfill
         self._sha_provenance_lookup = sha_provenance_lookup
         self._erased_sha_lookup = erased_sha_lookup
+        self._on_owners_updated = on_owners_updated
         self._lock = threading.Lock()
         self._public_metadata_mhs: set[str] = set()
         self._private_mhs: set[str] = set()
@@ -2418,7 +2847,9 @@ class PublicMetadataCatalogIndex:
                         self._last_forced_refresh_mono = now_mono
                     break
             # Coalesce onto the single in-flight RPC refresh OUTSIDE self._lock
-            wait_ev.wait(timeout=15.0)
+            signaled = wait_ev.wait(timeout=self._refresh_wait_timeout)
+            if not signaled and (stale or force_authoritative or force_unseen):
+                raise TimeoutError("Catalog refresh timed out")
             return
 
         # Execute RPC scan & provenance checks strictly OUTSIDE self._lock so cached readers & workers are never blocked
@@ -2693,6 +3124,11 @@ class PublicMetadataCatalogIndex:
                         self._public_metadata_mhs = set()
                 self._refresh_in_progress = False
                 wait_ev.set()
+            if rpc_ok and computed_snapshot is not None and callable(self._on_owners_updated):
+                try:
+                    self._on_owners_updated(computed_snapshot[7])
+                except Exception:
+                    pass
 
     def is_public_active_metadata_cid(self, cid: str) -> bool:
         mh = _try_canonical_multihash(cid)
@@ -2877,7 +3313,10 @@ class PublicMetadataCatalogIndex:
             return bool(self._last_refresh_ok)
 
     def refresh_now(self) -> bool:
-        self._run_refresh_if_needed(force_authoritative=True, bypass_failure_backoff=True)
+        try:
+            self._run_refresh_if_needed(force_authoritative=True, bypass_failure_backoff=True)
+        except TimeoutError:
+            return False
         return self.last_refresh_succeeded()
 
     def is_known_dataset_owner(self, address: str) -> bool:
@@ -2885,10 +3324,6 @@ class PublicMetadataCatalogIndex:
         if not addr_l:
             return False
         self._run_refresh_if_needed(force_unseen=False)
-        with self._lock:
-            if addr_l in self._known_owners:
-                return True
-        self._run_refresh_if_needed(force_unseen=True)
         with self._lock:
             return addr_l in self._known_owners
 
@@ -3238,8 +3673,14 @@ def authorize_cid_access(
         has_catalog_getter = callable(getattr(registry_adapter, "get_all_datasets", None))
         first_claim = None
         catalog_lookup_failed = False
+        catalog_timed_out = False
         if catalog_index is not None:
-            first_claim = catalog_index.get_first_registrant_info(req_mh, allow_authoritative_refresh=True)
+            try:
+                first_claim = catalog_index.get_first_registrant_info(req_mh, allow_authoritative_refresh=True)
+            except TimeoutError:
+                catalog_lookup_failed = True
+                catalog_timed_out = True
+                first_claim = None
         elif has_catalog_getter:
             try:
                 all_ds = sorted(
@@ -3262,6 +3703,13 @@ def authorize_cid_access(
             except Exception:
                 catalog_lookup_failed = True
                 first_claim = None
+
+        if catalog_timed_out:
+            return (
+                False,
+                502,
+                f"Catalog refresh timed out while verifying canonical First-Claimant Ownership for dataset #{data_id}.",
+            )
 
         if first_claim is None and has_catalog_getter and (catalog_lookup_failed or int(data_id) > 1):
             return (
@@ -4815,15 +5263,23 @@ class BoundedThreadingHTTPServer(ThreadingHTTPServer):
     allow_reuse_address = True
     request_queue_size = 64
 
-    def __init__(self, server_address, RequestHandlerClass, max_workers: int = DEFAULT_MAX_WORKERS):
+    def __init__(
+        self,
+        server_address,
+        RequestHandlerClass,
+        max_workers: int = DEFAULT_MAX_WORKERS,
+        header_read_deadline_sec: float = DEFAULT_HEADER_READ_DEADLINE_SEC,
+    ):
         self._max_workers = max(4, int(max_workers))
+        self._header_read_deadline_sec = max(0.1, float(header_read_deadline_sec))
         self._worker_sem = threading.BoundedSemaphore(self._max_workers)
         super().__init__(server_address, RequestHandlerClass)
 
     def process_request(self, request, client_address):
-        if not self._worker_sem.acquire(timeout=5.0):
+        if not self._worker_sem.acquire(blocking=False):
             try:
-                request.sendall(
+                request.settimeout(0.0)
+                request.send(
                     b"HTTP/1.1 503 Service Unavailable\r\n"
                     b"Content-Type: application/json\r\n"
                     b"Content-Length: 42\r\n"
@@ -4835,7 +5291,7 @@ class BoundedThreadingHTTPServer(ThreadingHTTPServer):
             self.shutdown_request(request)
             return
         try:
-            request.settimeout(30.0)
+            request.settimeout(self._header_read_deadline_sec)
             t = threading.Thread(
                 target=self._bounded_process_request_thread,
                 args=(request, client_address),
@@ -4893,6 +5349,18 @@ def create_gateway_server(
     upload_allowlist: list[str] | set[str] | str | None = None,
     min_upload_wei: int = DEFAULT_MIN_UPLOAD_WEI,
     min_upload_geno: int = DEFAULT_MIN_UPLOAD_GENO,
+    trusted_proxy_cidrs: str | list[str] | tuple[str, ...] | None = "",
+    unauth_get_rate_per_min: int = DEFAULT_UNAUTH_GET_RATE_PER_MIN,
+    auth_get_rate_per_min: int = DEFAULT_AUTH_GET_RATE_PER_MIN,
+    upload_ip_rate_per_min: int = DEFAULT_UPLOAD_IP_RATE_PER_MIN,
+    ineligible_ip_rate_per_min: int = DEFAULT_INELIGIBLE_IP_RATE_PER_MIN,
+    header_read_deadline_sec: float = DEFAULT_HEADER_READ_DEADLINE_SEC,
+    upload_body_deadline_sec: float = DEFAULT_UPLOAD_BODY_DEADLINE_SEC,
+    download_stream_deadline_sec: float = DEFAULT_DOWNLOAD_STREAM_DEADLINE_SEC,
+    max_concurrent_downloads_per_ip: int = DEFAULT_MAX_CONCURRENT_DOWNLOADS_PER_IP,
+    health_cache_ttl_sec: float = DEFAULT_HEALTH_CACHE_TTL_SEC,
+    catalog_wait_timeout_sec: float = DEFAULT_CATALOG_WAIT_TIMEOUT_SEC,
+    ineligible_cache_ttl_sec: float = DEFAULT_INELIGIBLE_CACHE_TTL_SEC,
 ):
     """Create a BoundedThreadingHTTPServer serving /ipfs/<cid>, /api/v0/upload, /healthz, and /metrics."""
     eff_policy = str(upload_policy or DEFAULT_UPLOAD_POLICY).strip().lower()
@@ -4905,6 +5373,14 @@ def create_gateway_server(
     else:
         allowlist_set = set()
 
+    trusted_networks = parse_trusted_proxy_cidrs(trusted_proxy_cidrs)
+    eff_header_deadline = max(0.1, float(header_read_deadline_sec))
+    eff_upload_body_deadline = max(0.1, float(upload_body_deadline_sec))
+    eff_download_stream_deadline = max(0.1, float(download_stream_deadline_sec))
+    eff_max_dl_per_ip = max(1, int(max_concurrent_downloads_per_ip))
+    eff_health_cache_ttl = max(0.0, float(health_cache_ttl_sec))
+    eff_ineligible_ttl = max(0.5, float(ineligible_cache_ttl_sec))
+
     effective_db = state_db_path if state_db_path != ":memory:" else (
         getattr(nonce_store, "_db_path", ":memory:") if nonce_store is not None else ":memory:"
     )
@@ -4912,6 +5388,35 @@ def create_gateway_server(
     nonces = nonce_store or NonceStore(db_path=effective_db)
     clock = now_fn or time.time
     allowed_cors_origins = [o.strip() for o in str(cors_origin or "").split(",") if o.strip()]
+
+    unauth_get_ip_limiter = SlidingWindowRateLimiter(unauth_get_rate_per_min, 60.0, max_keys=10_000)
+    auth_get_wallet_limiter = SlidingWindowRateLimiter(auth_get_rate_per_min, 60.0, max_keys=10_000)
+    upload_ip_limiter = SlidingWindowRateLimiter(upload_ip_rate_per_min, 60.0, max_keys=10_000)
+    ineligible_ip_limiter = SlidingWindowRateLimiter(ineligible_ip_rate_per_min, 60.0, max_keys=10_000)
+
+    ineligible_lock = threading.Lock()
+    ineligible_cache: OrderedDict[str, tuple[float, str]] = OrderedDict()
+
+    def _invalidate_ineligible_owners(known_owners: set[str]) -> None:
+        if not known_owners:
+            return
+        with ineligible_lock:
+            for owner_addr in known_owners:
+                ineligible_cache.pop(owner_addr, None)
+
+    active_downloads_lock = threading.Lock()
+    active_downloads_by_ip: dict[str, int] = {}
+
+    health_lock = threading.Lock()
+    health_state = {
+        "mono": 0.0,
+        "rpc_ok": True,
+        "kubo_ok": True,
+        "in_progress": False,
+        "event": threading.Event(),
+    }
+    health_state["event"].set()
+
     upload_limiter = UploadRateLimiter(
         max_uploads_per_hour=max_uploads_per_hour,
         max_bytes_per_hour=max_upload_bytes_per_hour,
@@ -4928,6 +5433,8 @@ def create_gateway_server(
         provenance_backfill=upload_limiter.backfill_upload_provenance,
         sha_provenance_lookup=upload_limiter.get_upload_provenance_by_sha,
         erased_sha_lookup=upload_limiter.get_erased_sha_owner,
+        refresh_wait_timeout_sec=catalog_wait_timeout_sec,
+        on_owners_updated=_invalidate_ineligible_owners,
     )
     upload_limiter.set_first_registrant_lookup(catalog_index.get_first_registrant_info)
     upload_limiter.set_sha_revoked_lookup(catalog_index.is_revoked_sha)
@@ -4945,25 +5452,181 @@ def create_gateway_server(
         "lastErasureBlock": 0,
     }
 
-    def _check_upload_eligibility(signer_addr: str) -> tuple[bool, str]:
+    def _get_cached_health() -> tuple[bool, bool]:
+        if eff_health_cache_ttl <= 0.0:
+            rpc_ok = bool(registry_adapter.is_connected())
+            kubo_ok = bool(kubo_adapter.health_check())
+            with metrics_lock:
+                metrics["rpcConnected"] = rpc_ok
+                metrics["kuboConnected"] = kubo_ok
+            return rpc_ok, kubo_ok
+        now_m = time.monotonic()
+        with health_lock:
+            if health_state["mono"] > 0.0 and (now_m - health_state["mono"]) < eff_health_cache_ttl:
+                return bool(health_state["rpc_ok"]), bool(health_state["kubo_ok"])
+            if health_state["in_progress"]:
+                wait_ev = health_state["event"]
+                leader = False
+            else:
+                health_state["in_progress"] = True
+                wait_ev = threading.Event()
+                health_state["event"] = wait_ev
+                leader = True
+        if not leader:
+            wait_ev.wait(timeout=5.0)
+            with health_lock:
+                return bool(health_state["rpc_ok"]), bool(health_state["kubo_ok"])
+        rpc_ok = False
+        kubo_ok = False
+        try:
+            rpc_ok = bool(registry_adapter.is_connected())
+        except Exception:
+            rpc_ok = False
+        try:
+            kubo_ok = bool(kubo_adapter.health_check())
+        except Exception:
+            kubo_ok = False
+        with health_lock:
+            health_state["rpc_ok"] = rpc_ok
+            health_state["kubo_ok"] = kubo_ok
+            health_state["mono"] = time.monotonic()
+            health_state["in_progress"] = False
+            wait_ev.set()
+        with metrics_lock:
+            metrics["rpcConnected"] = rpc_ok
+            metrics["kuboConnected"] = kubo_ok
+        return rpc_ok, kubo_ok
+
+    def _check_upload_eligibility(signer_addr: str, client_ip: str = "unknown") -> tuple[bool, int, str]:
         if eff_policy == "open-dev":
-            return True, "open_dev"
+            return True, 200, "open_dev"
         addr_l = str(signer_addr).strip().lower()
         if addr_l in allowlist_set:
-            return True, "allowlist"
+            return True, 200, "allowlist"
         if eff_policy == "allowlist":
-            return False, "Signer address is not in gateway upload allowlist."
-        # onchain-eligible: allowlist (above), existing dataset owner, or on-chain eligibility check
+            return False, 403, "Signer address is not in gateway upload allowlist."
+        # onchain-eligible: allowlist (above), existing dataset owner (0 RPC on warm cache), or bounded RPC check
         if catalog_index.is_known_dataset_owner(addr_l):
-            return True, "dataset_owner"
+            with ineligible_lock:
+                ineligible_cache.pop(addr_l, None)
+            return True, 200, "dataset_owner"
+
+        # Enforce per-IP ineligible burst ceiling BEFORE hitting negative cache / on-chain RPCs
+        if ineligible_ip_limiter.is_exceeded(client_ip):
+            return False, 429, "Too many ineligible upload attempts from this IP; retry shortly."
+
+        now_m = time.monotonic()
+        with ineligible_lock:
+            cached = ineligible_cache.get(addr_l)
+            if cached is not None:
+                if (now_m - cached[0]) < eff_ineligible_ttl:
+                    ineligible_cache.move_to_end(addr_l)
+                    ineligible_ip_limiter.record(client_ip)
+                    return False, 403, cached[1]
+                ineligible_cache.pop(addr_l, None)
+
+        checker_detailed = getattr(registry_adapter, "check_uploader_eligibility_with_status", None)
         checker = getattr(registry_adapter, "check_uploader_eligibility", None)
-        if callable(checker):
-            return checker(signer_addr, min_wei=min_upload_wei, min_geno=min_upload_geno)
-        return False, "Signer does not satisfy on-chain upload eligibility (existing dataset owner, allowlist, approved lab, or minimum balance required)."
+        had_rpc_error = False
+        if callable(checker_detailed):
+            try:
+                ok_el, reason_el, had_rpc_error = checker_detailed(
+                    signer_addr, min_wei=min_upload_wei, min_geno=min_upload_geno
+                )
+            except Exception as exc:
+                return False, 502, f"On-chain upload eligibility check failed: {exc}"
+        elif callable(checker):
+            try:
+                ok_el, reason_el = checker(signer_addr, min_wei=min_upload_wei, min_geno=min_upload_geno)
+            except Exception as exc:
+                return False, 502, f"On-chain upload eligibility check failed: {exc}"
+        else:
+            ok_el = False
+            reason_el = "Signer does not satisfy on-chain upload eligibility (existing dataset owner, allowlist, approved lab, or minimum balance required)."
+
+        if ok_el:
+            with ineligible_lock:
+                ineligible_cache.pop(addr_l, None)
+            return True, 200, reason_el
+
+        ineligible_ip_limiter.record(client_ip)
+        # ONLY negative-cache clean ineligible outcomes (0 RPC exceptions) so transient RPC faults never poison cache
+        if not had_rpc_error:
+            with ineligible_lock:
+                if len(ineligible_cache) >= DEFAULT_INELIGIBLE_CACHE_MAX_ENTRIES:
+                    ineligible_cache.popitem(last=False)
+                ineligible_cache[addr_l] = (time.monotonic(), reason_el)
+                ineligible_cache.move_to_end(addr_l)
+        return False, 403, reason_el
 
     class _GatewayHandler(BaseHTTPRequestHandler):
         def log_message(self, format, *args):
             return
+
+        def _resolve_client_ip(self) -> str:
+            peer_ip = self.client_address[0] if getattr(self, "client_address", None) else "unknown"
+            return resolve_client_ip(peer_ip, getattr(self, "headers", None), trusted_networks)
+
+        def handle_one_request(self):
+            """Enforce monotonic total header-read deadline before switching socket to 30s body timeout."""
+            raw_rfile = self.rfile
+            deadline_rfile = _DeadlineRFile(raw_rfile, getattr(self, "connection", None), time.monotonic() + eff_header_deadline)
+            self.rfile = deadline_rfile
+            try:
+                self.raw_requestline = self.rfile.readline(65537)
+                if len(self.raw_requestline) > 65536:
+                    self.requestline = ""
+                    self.request_version = ""
+                    self.command = ""
+                    self.send_error(http.client.REQUEST_URI_TOO_LONG)
+                    return
+                if not self.raw_requestline:
+                    self.close_connection = True
+                    return
+                if not self.parse_request():
+                    return
+            except (TimeoutError, socket.timeout):
+                self.close_connection = True
+                if deadline_rfile.bytes_read > 0:
+                    try:
+                        body = b'{"error":"Request header read deadline exceeded."}'
+                        self.wfile.write(
+                            b"HTTP/1.1 408 Request Timeout\r\n"
+                            b"Content-Type: application/json\r\n"
+                            b"X-Content-Type-Options: nosniff\r\n"
+                            b"Cache-Control: no-store\r\n"
+                            b"Connection: close\r\n"
+                            + f"Content-Length: {len(body)}\r\n\r\n".encode("ascii")
+                            + body
+                        )
+                        self.wfile.flush()
+                    except OSError:
+                        pass
+                return
+            except OSError:
+                self.close_connection = True
+                return
+            finally:
+                self.rfile = raw_rfile
+
+            # Headers parsed cleanly within deadline: restore 30s steady-state socket timeout for body/response
+            sock = getattr(self, "connection", None)
+            if sock is not None and hasattr(sock, "settimeout"):
+                try:
+                    sock.settimeout(30.0)
+                except OSError:
+                    pass
+
+            mname = "do_" + self.command
+            if not hasattr(self, mname):
+                self.send_error(http.client.NOT_IMPLEMENTED, f"Unsupported method ({self.command!r})")
+                return
+            method = getattr(self, mname)
+            try:
+                method()
+                self.wfile.flush()
+            except (TimeoutError, socket.timeout, BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                self.close_connection = True
 
         def _resolve_cors_origin(self) -> str:
             if not allowed_cors_origins:
@@ -4993,24 +5656,90 @@ def create_gateway_server(
                 )
                 self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
 
-        def _drain_bounded_unread_post_body(self) -> bool:
+        def _drain_bounded_unread_post_body(self, *, active_drain: bool = False) -> bool:
             """
-            Drain a bounded (<= EARLY_ABORT_DRAIN_MAX_BYTES) fixed-length POST body before sending
-            an early-abort JSON rejection so synchronous HTTP clients (e.g. urllib/http.client on
-            Windows loopback) finish sendall() cleanly without a kernel TCP RST (WinError 10053).
-            Enforces a strict total wall-clock monotonic deadline (anti-slowloris) via read1().
-            Returns True if the request body was fully drained, False otherwise.
+            Drain unread POST request bytes before sending an early-abort JSON rejection:
+            - When active_drain=False (ALL unauthenticated/ineligible 401/403/404/429 rejections):
+              * If unread > EARLY_ABORT_DRAIN_MAX_BYTES or unknown (chunked): perform ONLY a 0ms
+                non-blocking kernel buffer drain (<= 64 KiB) so stalled attackers NEVER tie up threads.
+              * If 0 < unread <= EARLY_ABORT_DRAIN_MAX_BYTES: drain fast-streaming clients with a
+                tight 10ms per-read / 150ms total ceiling + anti-trickle cutoff (< 1024 B mid-body
+                aborts immediately) so legitimate 4 MiB loopback uploads avoid TCP RST while 80
+                concurrent stalled/trickle attackers reject in < 25ms.
+            - When active_drain=True (ONLY after SIWE + upload eligibility succeeded):
+              allow a tightly bounded active drain (per-read 50ms, total <= 0.5s, <= 8 MiB).
+            Returns True if the fixed-length request body was fully drained, False otherwise.
             """
             unread = getattr(self, "_post_unread_cl", None)
             if unread == 0:
                 return True
+            sock = getattr(self, "connection", None)
+            if not active_drain:
+                if sock is None or not hasattr(sock, "gettimeout") or not hasattr(sock, "settimeout"):
+                    return False
+                prev_timeout = None
+                try:
+                    prev_timeout = sock.gettimeout()
+                    # Unknown/chunked or oversize (> 8 MiB): 0ms non-blocking kernel drain only
+                    if not isinstance(unread, int) or unread < 0 or unread > EARLY_ABORT_DRAIN_MAX_BYTES:
+                        sock.settimeout(0.0)
+                        drained = 0
+                        while drained < UNAUTH_KERNEL_DRAIN_MAX_BYTES:
+                            try:
+                                chunk = sock.recv(min(4096, UNAUTH_KERNEL_DRAIN_MAX_BYTES - drained))
+                            except (BlockingIOError, socket.timeout):
+                                break
+                            if not chunk:
+                                break
+                            drained += len(chunk)
+                        return False
+
+                    # Fixed-length <= 8 MiB: drain buffered + fast-streaming body under strict 10ms/150ms caps
+                    read_fn = getattr(self.rfile, "read1", self.rfile.read)
+                    deadline = time.monotonic() + 0.15
+                    remaining = unread
+                    while remaining > 0:
+                        time_left = deadline - time.monotonic()
+                        if time_left <= 0.0:
+                            return False
+                        sock.settimeout(min(0.01, max(0.002, time_left)))
+                        try:
+                            chunk = read_fn(min(STREAM_CHUNK_BYTES, remaining))
+                        except (BlockingIOError, TimeoutError, socket.timeout):
+                            return False
+                        if not chunk:
+                            return False
+                        remaining -= len(chunk)
+                        self._post_unread_cl = remaining
+                        # Anti-trickle guard: abort slow-drip attackers immediately without burning 150ms
+                        if remaining > 0 and len(chunk) < 1024:
+                            sock.settimeout(0.0)
+                            try:
+                                extra = read_fn(min(STREAM_CHUNK_BYTES, remaining))
+                            except (BlockingIOError, TimeoutError, socket.timeout):
+                                return False
+                            if not extra:
+                                return False
+                            remaining -= len(extra)
+                            self._post_unread_cl = remaining
+                            if remaining > 0 and len(extra) < 1024:
+                                return False
+                    return True
+                except OSError:
+                    return False
+                finally:
+                    try:
+                        sock.settimeout(prev_timeout)
+                    except Exception:
+                        pass
+
             if not isinstance(unread, int) or unread < 0 or unread > EARLY_ABORT_DRAIN_MAX_BYTES:
                 return False
             prev_timeout = None
             has_timeout_api = False
-            sock = getattr(self, "connection", None)
             read_fn = getattr(self.rfile, "read1", self.rfile.read)
-            deadline = time.monotonic() + EARLY_ABORT_DRAIN_TIMEOUT_SEC
+            budget_sec = min(EARLY_ABORT_DRAIN_TIMEOUT_SEC, ELIGIBLE_EARLY_ABORT_DRAIN_TIMEOUT_SEC)
+            deadline = time.monotonic() + budget_sec
             try:
                 if sock is not None and hasattr(sock, "gettimeout") and hasattr(sock, "settimeout"):
                     prev_timeout = sock.gettimeout()
@@ -5021,7 +5750,7 @@ def create_gateway_server(
                     if time_left <= 0.0:
                         return False
                     if has_timeout_api:
-                        sock.settimeout(max(0.05, time_left))
+                        sock.settimeout(min(0.05, max(0.01, time_left)))
                     chunk = read_fn(min(STREAM_CHUNK_BYTES, remaining))
                     if not chunk:
                         return False
@@ -5048,7 +5777,9 @@ def create_gateway_server(
             drained_cleanly = True
             if early_abort_post:
                 self.close_connection = True
-                drained_cleanly = self._drain_bounded_unread_post_body()
+                drained_cleanly = self._drain_bounded_unread_post_body(
+                    active_drain=bool(getattr(self, "_post_eligible_for_active_drain", False))
+                )
             body = json.dumps(payload).encode("utf-8")
             try:
                 self.send_response(status)
@@ -5074,14 +5805,17 @@ def create_gateway_server(
                         pass
 
         def _handle_healthz(self, *, send_body: bool):
-            rpc_ok = bool(registry_adapter.is_connected())
-            kubo_ok = bool(kubo_adapter.health_check())
-            with metrics_lock:
-                metrics["rpcConnected"] = rpc_ok
-                metrics["kuboConnected"] = kubo_ok
-                snap = dict(metrics)
+            rpc_ok, kubo_ok = _get_cached_health()
             healthy = rpc_ok and kubo_ok
-            self._send_json(200 if healthy else 503, {"status": "ok" if healthy else "degraded", **snap}, send_body=send_body)
+            self._send_json(
+                200 if healthy else 503,
+                {
+                    "status": "ok" if healthy else "degraded",
+                    "rpcConnected": rpc_ok,
+                    "kuboConnected": kubo_ok,
+                },
+                send_body=send_body,
+            )
 
         def _handle_metrics(self, *, send_body: bool):
             with metrics_lock:
@@ -5097,11 +5831,118 @@ def create_gateway_server(
                 self.wfile.write(body)
 
         def _stream_cid_response(self, cid: str, *, content_type: str, verified_data_id: int | None, access_role: str):
-            """Stream Kubo block directly to HTTP client in 64 KiB chunks up to MAX_STREAM_BYTES."""
-            open_stream_fn = getattr(kubo_adapter, "open_cid_stream", None)
-            if callable(open_stream_fn):
+            """Stream Kubo block directly to HTTP client in 64 KiB chunks with per-IP concurrency cap & monotonic deadline."""
+            client_ip = self._resolve_client_ip()
+            with active_downloads_lock:
+                cur_dl = active_downloads_by_ip.get(client_ip, 0)
+                if cur_dl >= eff_max_dl_per_ip:
+                    with metrics_lock:
+                        metrics["requestsDenied"] += 1
+                    self._send_json(429, {"error": "Too many concurrent downloads from this IP; retry shortly."})
+                    return
+                active_downloads_by_ip[client_ip] = cur_dl + 1
+
+            sock = getattr(self, "connection", None)
+            has_timeout_api = bool(sock is not None and hasattr(sock, "gettimeout") and hasattr(sock, "settimeout"))
+            prev_timeout = None
+            stream_deadline = time.monotonic() + eff_download_stream_deadline
+
+            def _apply_stream_deadline() -> bool:
+                rem = stream_deadline - time.monotonic()
+                if rem <= 0.0:
+                    return False
+                if has_timeout_api:
+                    try:
+                        sock.settimeout(min(30.0, max(0.05, rem)))
+                    except OSError:
+                        pass
+                return True
+
+            try:
+                if has_timeout_api:
+                    try:
+                        prev_timeout = sock.gettimeout()
+                    except OSError:
+                        has_timeout_api = False
+
+                open_stream_fn = getattr(kubo_adapter, "open_cid_stream", None)
+                if callable(open_stream_fn):
+                    try:
+                        kubo_resp = open_stream_fn(cid)
+                    except FileNotFoundError as exc:
+                        self._send_json(404, {"error": str(exc)})
+                        return
+                    except Exception as exc:
+                        self._send_json(502, {"error": f"Private Kubo fetch failed: {exc}"})
+                        return
+
+                    try:
+                        raw_cl = kubo_resp.headers.get("Content-Length") if hasattr(kubo_resp, "headers") else None
+                        parsed_cl = None
+                        if raw_cl and str(raw_cl).strip().isdigit():
+                            parsed_cl = int(str(raw_cl).strip())
+                            if parsed_cl > MAX_STREAM_BYTES:
+                                self._send_json(
+                                    413,
+                                    {"error": f"IPFS object exceeds maximum allowed stream size ({MAX_STREAM_BYTES} bytes)."},
+                                )
+                                return
+
+                        first_chunk = kubo_resp.read(STREAM_CHUNK_BYTES)
+                        if len(first_chunk) > MAX_STREAM_BYTES:
+                            self._send_json(
+                                413,
+                                {"error": f"IPFS object exceeds maximum allowed stream size ({MAX_STREAM_BYTES} bytes)."},
+                            )
+                            return
+
+                        with metrics_lock:
+                            metrics["requestsAllowed"] += 1
+                        self.send_response(200)
+                        self._send_common_headers()
+                        self.send_header("Content-Type", content_type)
+                        if parsed_cl is not None:
+                            self.send_header("Content-Length", str(parsed_cl))
+                        if verified_data_id is not None:
+                            self.send_header("X-GenoChain-Verified-DataId", str(verified_data_id))
+                        self.send_header("X-GenoChain-Access-Role", access_role)
+                        self.end_headers()
+
+                        sent = 0
+                        if first_chunk:
+                            if not _apply_stream_deadline():
+                                self.close_connection = True
+                                return
+                            self.wfile.write(first_chunk)
+                            sent += len(first_chunk)
+                        while True:
+                            if not _apply_stream_deadline():
+                                self.close_connection = True
+                                break
+                            chunk = kubo_resp.read(STREAM_CHUNK_BYTES)
+                            if not chunk:
+                                break
+                            if sent + len(chunk) > MAX_STREAM_BYTES:
+                                # Abort connection cleanly on stream cap breach
+                                self.close_connection = True
+                                break
+                            if not _apply_stream_deadline():
+                                self.close_connection = True
+                                break
+                            self.wfile.write(chunk)
+                            sent += len(chunk)
+                    except (TimeoutError, socket.timeout, BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+                        self.close_connection = True
+                    finally:
+                        try:
+                            kubo_resp.close()
+                        except Exception:
+                            pass
+                    return
+
+                # Fallback for simple in-memory test doubles that only implement cat_cid()
                 try:
-                    kubo_resp = open_stream_fn(cid)
+                    content = kubo_adapter.cat_cid(cid)
                 except FileNotFoundError as exc:
                     self._send_json(404, {"error": str(exc)})
                     return
@@ -5109,89 +5950,44 @@ def create_gateway_server(
                     self._send_json(502, {"error": f"Private Kubo fetch failed: {exc}"})
                     return
 
+                if len(content) > MAX_STREAM_BYTES:
+                    self._send_json(
+                        413,
+                        {"error": f"IPFS object exceeds maximum allowed stream size ({MAX_STREAM_BYTES} bytes)."},
+                    )
+                    return
+
+                with metrics_lock:
+                    metrics["requestsAllowed"] += 1
+                self.send_response(200)
+                self._send_common_headers()
+                self.send_header("Content-Type", content_type)
+                self.send_header("Content-Length", str(len(content)))
+                if verified_data_id is not None:
+                    self.send_header("X-GenoChain-Verified-DataId", str(verified_data_id))
+                self.send_header("X-GenoChain-Access-Role", access_role)
+                self.end_headers()
+                view = memoryview(content)
                 try:
-                    raw_cl = kubo_resp.headers.get("Content-Length") if hasattr(kubo_resp, "headers") else None
-                    parsed_cl = None
-                    if raw_cl and str(raw_cl).strip().isdigit():
-                        parsed_cl = int(str(raw_cl).strip())
-                        if parsed_cl > MAX_STREAM_BYTES:
-                            self._send_json(
-                                413,
-                                {"error": f"IPFS object exceeds maximum allowed stream size ({MAX_STREAM_BYTES} bytes)."},
-                            )
-                            return
-
-                    first_chunk = kubo_resp.read(STREAM_CHUNK_BYTES)
-                    if len(first_chunk) > MAX_STREAM_BYTES:
-                        self._send_json(
-                            413,
-                            {"error": f"IPFS object exceeds maximum allowed stream size ({MAX_STREAM_BYTES} bytes)."},
-                        )
-                        return
-
-                    with metrics_lock:
-                        metrics["requestsAllowed"] += 1
-                    self.send_response(200)
-                    self._send_common_headers()
-                    self.send_header("Content-Type", content_type)
-                    if parsed_cl is not None:
-                        self.send_header("Content-Length", str(parsed_cl))
-                    if verified_data_id is not None:
-                        self.send_header("X-GenoChain-Verified-DataId", str(verified_data_id))
-                    self.send_header("X-GenoChain-Access-Role", access_role)
-                    self.end_headers()
-
-                    sent = 0
-                    if first_chunk:
-                        self.wfile.write(first_chunk)
-                        sent += len(first_chunk)
-                    while True:
-                        chunk = kubo_resp.read(STREAM_CHUNK_BYTES)
-                        if not chunk:
-                            break
-                        if sent + len(chunk) > MAX_STREAM_BYTES:
-                            # Abort connection cleanly on stream cap breach
+                    for off in range(0, len(content), STREAM_CHUNK_BYTES):
+                        if not _apply_stream_deadline():
                             self.close_connection = True
                             break
-                        self.wfile.write(chunk)
-                        sent += len(chunk)
-                finally:
+                        self.wfile.write(view[off : off + STREAM_CHUNK_BYTES])
+                except (TimeoutError, socket.timeout, BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+                    self.close_connection = True
+            finally:
+                if has_timeout_api and sock is not None:
                     try:
-                        kubo_resp.close()
-                    except Exception:
+                        sock.settimeout(prev_timeout)
+                    except OSError:
                         pass
-                return
-
-            # Fallback for simple in-memory test doubles that only implement cat_cid()
-            try:
-                content = kubo_adapter.cat_cid(cid)
-            except FileNotFoundError as exc:
-                self._send_json(404, {"error": str(exc)})
-                return
-            except Exception as exc:
-                self._send_json(502, {"error": f"Private Kubo fetch failed: {exc}"})
-                return
-
-            if len(content) > MAX_STREAM_BYTES:
-                self._send_json(
-                    413,
-                    {"error": f"IPFS object exceeds maximum allowed stream size ({MAX_STREAM_BYTES} bytes)."},
-                )
-                return
-
-            with metrics_lock:
-                metrics["requestsAllowed"] += 1
-            self.send_response(200)
-            self._send_common_headers()
-            self.send_header("Content-Type", content_type)
-            self.send_header("Content-Length", str(len(content)))
-            if verified_data_id is not None:
-                self.send_header("X-GenoChain-Verified-DataId", str(verified_data_id))
-            self.send_header("X-GenoChain-Access-Role", access_role)
-            self.end_headers()
-            view = memoryview(content)
-            for off in range(0, len(content), STREAM_CHUNK_BYTES):
-                self.wfile.write(view[off : off + STREAM_CHUNK_BYTES])
+                with active_downloads_lock:
+                    rem_dl = active_downloads_by_ip.get(client_ip, 1) - 1
+                    if rem_dl <= 0:
+                        active_downloads_by_ip.pop(client_ip, None)
+                    else:
+                        active_downloads_by_ip[client_ip] = rem_dl
 
         def do_OPTIONS(self):
             self.send_response(204)
@@ -5218,9 +6014,10 @@ def create_gateway_server(
             self._send_json(404, {"error": "Not found"}, send_body=False)
 
         def do_POST(self):
-            # Track fixed-length unread request bytes so early-abort rejections (400/401/403/413/429)
-            # cleanly drain <= 8 MiB or half-close without sending TCP RST (WinError 10053).
+            # Track fixed-length unread request bytes. Unauthenticated/ineligible early aborts use ONLY
+            # a 0ms non-blocking kernel drain; active drain is gated behind eligible_ok == True.
             self._post_unread_cl: int | None = None
+            self._post_eligible_for_active_drain: bool = False
             _init_cl = self.headers.get_all("Content-Length") or []
             _init_te = self.headers.get_all("Transfer-Encoding") or []
             if len(_init_cl) == 1 and not _init_te:
@@ -5233,6 +6030,7 @@ def create_gateway_server(
                 self._send_json(404, {"error": "Not found"}, early_abort_post=True)
                 return
 
+            client_ip = self._resolve_client_ip()
             claimed_addr = self.headers.get("X-GenoChain-Address", "").strip()
             raw_ts = self.headers.get("X-GenoChain-Timestamp", "").strip()
             nonce = self.headers.get("X-GenoChain-Nonce", "").strip()
@@ -5269,13 +6067,37 @@ def create_gateway_server(
                 self._send_json(401, {"error": sig_reason}, early_abort_post=True)
                 return
 
+            # Per-IP POST /api/v0/upload burst cap (applied after local SIWE check so bad-sig/unauth returns 401)
+            if not upload_ip_limiter.allow(client_ip):
+                with metrics_lock:
+                    metrics["requestsDenied"] += 1
+                self._send_json(
+                    429,
+                    {"error": "Per-IP upload request rate limit exceeded; retry shortly."},
+                    early_abort_post=True,
+                )
+                return
+
             # Anti-Sybil eligibility check BEFORE touching quota, disk spool, or NonceStore
-            eligible_ok, eligible_reason = _check_upload_eligibility(recovered_addr)
+            try:
+                eligible_ok, eligible_status, eligible_reason = _check_upload_eligibility(recovered_addr, client_ip)
+            except TimeoutError:
+                with metrics_lock:
+                    metrics["requestsDenied"] += 1
+                self._send_json(
+                    502,
+                    {"error": "Catalog refresh timed out during upload eligibility check."},
+                    early_abort_post=True,
+                )
+                return
             if not eligible_ok:
                 with metrics_lock:
                     metrics["requestsDenied"] += 1
-                self._send_json(403, {"error": eligible_reason}, early_abort_post=True)
+                self._send_json(eligible_status, {"error": eligible_reason}, early_abort_post=True)
                 return
+
+            # Eligible caller verified: allow tightly bounded (<= 0.5s) active drain on subsequent rejections
+            self._post_eligible_for_active_drain = True
 
             cl_headers = self.headers.get_all("Content-Length") or []
             if len(cl_headers) > 1:
@@ -5352,7 +6174,26 @@ def create_gateway_server(
             hasher = hashlib.sha256()
             spool = tempfile.SpooledTemporaryFile(max_size=1024 * 1024, dir=spool_dir)
             committed = False
+            bytes_spooled = 0
+            upload_body_deadline = time.monotonic() + eff_upload_body_deadline
             unpin_fn = getattr(kubo_adapter, "unpin_cid", None)
+
+            def _debit_aborted_spool(charged_bytes: int) -> None:
+                nonlocal committed
+                if committed or charged_bytes <= 0:
+                    return
+                try:
+                    debit_now = max(now_val, int(clock()))
+                    upload_limiter.commit(
+                        res_token,
+                        int(charged_bytes),
+                        debit_now,
+                        cid=None,
+                        multihash=None,
+                    )
+                    committed = True
+                except Exception:
+                    pass
 
             def _rollback_kubo_block(cid_to_undo: str | None) -> None:
                 if not cid_to_undo:
@@ -5385,14 +6226,23 @@ def create_gateway_server(
                         on_chunk_quota=lambda chunk_sz: upload_limiter.add_streamed_bytes(
                             res_token, chunk_sz, now_val
                         ),
+                        deadline_mono=upload_body_deadline,
+                        sock=getattr(self, "connection", None),
                     )
+                    bytes_spooled = actual_len
                     if chunk_err_status is not None:
+                        if bytes_spooled > 0:
+                            _debit_aborted_spool(bytes_spooled)
+                        if chunk_err_status == 408:
+                            self._post_unread_cl = None
                         with metrics_lock:
                             metrics["requestsDenied"] += 1
                         self._send_json(chunk_err_status, {"error": chunk_err_msg}, early_abort_post=True)
                         return
                     ok_final_q, final_q_msg = upload_limiter.verify_streamed_quota(res_token, now_val)
                     if not ok_final_q:
+                        if bytes_spooled > 0:
+                            _debit_aborted_spool(bytes_spooled)
                         with metrics_lock:
                             metrics["requestsDenied"] += 1
                         self._send_json(429, {"error": final_q_msg}, early_abort_post=True)
@@ -5401,25 +6251,93 @@ def create_gateway_server(
                 else:
                     assert content_length is not None
                     remaining = content_length
-                    while remaining > 0:
-                        chunk = self.rfile.read(min(STREAM_CHUNK_BYTES, remaining))
-                        if not chunk:
-                            self._post_unread_cl = 0
-                            with metrics_lock:
-                                metrics["requestsDenied"] += 1
-                            self._send_json(
-                                400,
-                                {"error": "Incomplete upload body (client disconnected early)."},
-                                early_abort_post=True,
-                            )
-                            return
-                        hasher.update(chunk)
-                        spool.write(chunk)
-                        remaining -= len(chunk)
-                        self._post_unread_cl = remaining
+                    sock = getattr(self, "connection", None)
+                    has_timeout_api = bool(sock is not None and hasattr(sock, "gettimeout") and hasattr(sock, "settimeout"))
+                    prev_timeout = None
+                    if has_timeout_api:
+                        try:
+                            prev_timeout = sock.gettimeout()
+                        except OSError:
+                            has_timeout_api = False
+                    try:
+                        while remaining > 0:
+                            time_left = upload_body_deadline - time.monotonic()
+                            if time_left <= 0.0:
+                                self._post_unread_cl = None
+                                if bytes_spooled > 0:
+                                    _debit_aborted_spool(bytes_spooled)
+                                with metrics_lock:
+                                    metrics["requestsDenied"] += 1
+                                self._send_json(
+                                    408,
+                                    {"error": "Upload body read deadline exceeded."},
+                                    early_abort_post=True,
+                                )
+                                return
+                            if has_timeout_api:
+                                try:
+                                    sock.settimeout(min(30.0, max(0.05, time_left)))
+                                except OSError:
+                                    pass
+                            try:
+                                chunk = self.rfile.read(min(STREAM_CHUNK_BYTES, remaining))
+                            except (TimeoutError, socket.timeout):
+                                self._post_unread_cl = None
+                                if bytes_spooled > 0:
+                                    _debit_aborted_spool(bytes_spooled)
+                                with metrics_lock:
+                                    metrics["requestsDenied"] += 1
+                                self._send_json(
+                                    408,
+                                    {"error": "Upload body read timed out."},
+                                    early_abort_post=True,
+                                )
+                                return
+                            except OSError:
+                                self._post_unread_cl = None
+                                if bytes_spooled > 0:
+                                    _debit_aborted_spool(bytes_spooled)
+                                with metrics_lock:
+                                    metrics["requestsDenied"] += 1
+                                self._send_json(
+                                    400,
+                                    {"error": "Incomplete upload body (client disconnected early)."},
+                                    early_abort_post=True,
+                                )
+                                return
+                            if not chunk:
+                                self._post_unread_cl = 0
+                                if bytes_spooled > 0:
+                                    _debit_aborted_spool(bytes_spooled)
+                                with metrics_lock:
+                                    metrics["requestsDenied"] += 1
+                                self._send_json(
+                                    400,
+                                    {"error": "Incomplete upload body (client disconnected early)."},
+                                    early_abort_post=True,
+                                )
+                                return
+                            hasher.update(chunk)
+                            spool.write(chunk)
+                            bytes_spooled += len(chunk)
+                            remaining -= len(chunk)
+                            self._post_unread_cl = remaining
+                    finally:
+                        if has_timeout_api and sock is not None:
+                            try:
+                                sock.settimeout(prev_timeout)
+                            except OSError:
+                                pass
 
                 actual_sha = hasher.hexdigest()
                 if actual_sha != norm_sha:
+                    # H-08: Charge actual spooled bytes AND burn upload nonce on signed SHA-256 mismatch
+                    mismatch_now = max(now_val, int(clock()))
+                    _debit_aborted_spool(max(1, bytes_spooled))
+                    try:
+                        nonces.consume_checked(recovered_addr, nonce, now_ts=mismatch_now, namespace="upload")
+                    except Exception:
+                        pass
                     with metrics_lock:
                         metrics["requestsDenied"] += 1
                     self._send_json(400, {"error": "Uploaded body SHA-256 does not match signed X-GenoChain-Content-Sha256."})
@@ -5533,7 +6451,13 @@ def create_gateway_server(
                                 pass
                         if claim_status == 403:
                             try:
-                                upload_limiter.commit(res_token, content_length, now_val, cid=None, multihash=None)
+                                upload_limiter.commit(
+                                    res_token,
+                                    content_length,
+                                    max(now_val, int(clock())),
+                                    cid=None,
+                                    multihash=None,
+                                )
                                 committed = True
                             except Exception:
                                 pass
@@ -5547,7 +6471,7 @@ def create_gateway_server(
                 consume_status = nonces.consume_checked(
                     recovered_addr, nonce, now_ts=now_val, namespace="upload"
                 )
-                if consume_status == "saturated":
+                if consume_status in ("saturated", "wallet_saturated"):
                     try:
                         if (
                             already_pinned
@@ -5561,7 +6485,12 @@ def create_gateway_server(
                         upload_limiter.release(res_token)
                     with metrics_lock:
                         metrics["requestsDenied"] += 1
-                    self._send_json(429, {"error": "Upload nonce bucket saturated; retry shortly."})
+                    err_sat = (
+                        "Per-wallet upload nonce ceiling reached; retry shortly."
+                        if consume_status == "wallet_saturated"
+                        else "Upload nonce bucket saturated; retry shortly."
+                    )
+                    self._send_json(429, {"error": err_sat})
                     return
                 if consume_status != "ok":
                     try:
@@ -5631,14 +6560,13 @@ def create_gateway_server(
                             return
 
                 # Atomic SQLite commit reusing verified on-chain provenance (0 extra RPC calls).
-                # Rollback eligibility is resolved atomically inside commit()/acquire_rollback_eligibility()
-                # under UploadRateLimiter._lock with per-mh rollback guard held until unpin completes,
-                # and strictly fail-closed (`is False`) on has_persisted_provenance_or_pin().
+                # L-PY-03: Use post-stream commit_now so slow multi-minute uploads do not get premature quota expiry.
                 try:
+                    commit_now = max(now_val, int(clock()))
                     commit_ok = upload_limiter.commit(
                         res_token,
                         content_length,
-                        now_val,
+                        commit_now,
                         cid=pin_res["cid"],
                         multihash=pin_mh,
                         content_sha256=actual_sha,
@@ -5733,6 +6661,7 @@ def create_gateway_server(
                 self._send_json(404, {"error": "Not found"})
                 return
 
+            client_ip = self._resolve_client_ip()
             raw_cid = urllib.parse.unquote(path_only[len(prefix) :])
             try:
                 cid = validate_cid(raw_cid)
@@ -5749,19 +6678,38 @@ def create_gateway_server(
             sig = self.headers.get("X-GenoChain-Signature", "").strip()
 
             has_any_auth_header = bool(raw_data_id or claimed_addr or raw_ts or nonce or sig)
-            if not has_any_auth_header and catalog_index.is_public_active_metadata_cid(cid):
-                self._stream_cid_response(
-                    cid,
-                    content_type="application/json",
-                    verified_data_id=None,
-                    access_role="public_metadata",
-                )
-                return
+            if not has_any_auth_header:
+                # H-07: Per-IP GET limiter applies ONLY to unauthenticated GET traffic
+                if not unauth_get_ip_limiter.allow(client_ip):
+                    with metrics_lock:
+                        metrics["requestsDenied"] += 1
+                    self._send_json(429, {"error": "Unauthenticated download rate limit exceeded; retry shortly."})
+                    return
+                try:
+                    is_public_meta = catalog_index.is_public_active_metadata_cid(cid)
+                except TimeoutError:
+                    with metrics_lock:
+                        metrics["requestsDenied"] += 1
+                    self._send_json(502, {"error": "Catalog refresh timed out while verifying public metadata CID."})
+                    return
+                if is_public_meta:
+                    self._stream_cid_response(
+                        cid,
+                        content_type="application/json",
+                        verified_data_id=None,
+                        access_role="public_metadata",
+                    )
+                    return
 
             if (
                 not (raw_data_id.isascii() and raw_data_id.isdigit() and len(raw_data_id) <= MAX_DATA_ID_DIGITS)
                 or not (raw_ts.isascii() and raw_ts.isdigit() and len(raw_ts) <= MAX_TS_DIGITS)
             ):
+                if has_any_auth_header and not unauth_get_ip_limiter.allow(client_ip):
+                    with metrics_lock:
+                        metrics["requestsDenied"] += 1
+                    self._send_json(429, {"error": "Unauthenticated download rate limit exceeded; retry shortly."})
+                    return
                 with metrics_lock:
                     metrics["requestsDenied"] += 1
                 self._send_json(401, {"error": "Missing or non-numeric X-GenoChain-Data-Id / X-GenoChain-Timestamp."})
@@ -5769,6 +6717,11 @@ def create_gateway_server(
 
             data_id = int(raw_data_id)
             if data_id <= 0 or data_id > MAX_UINT256:
+                if not unauth_get_ip_limiter.allow(client_ip):
+                    with metrics_lock:
+                        metrics["requestsDenied"] += 1
+                    self._send_json(429, {"error": "Unauthenticated download rate limit exceeded; retry shortly."})
+                    return
                 with metrics_lock:
                     metrics["requestsDenied"] += 1
                 self._send_json(401, {"error": "Invalid X-GenoChain-Data-Id (must be positive uint256)."})
@@ -5790,12 +6743,25 @@ def create_gateway_server(
                 consume_nonce=False,
             )
             if not ok_sig or not recovered_addr:
+                if not unauth_get_ip_limiter.allow(client_ip):
+                    with metrics_lock:
+                        metrics["requestsDenied"] += 1
+                    self._send_json(429, {"error": "Unauthenticated download rate limit exceeded; retry shortly."})
+                    return
                 with metrics_lock:
                     metrics["requestsDenied"] += 1
                 self._send_json(401, {"error": sig_reason})
                 return
 
-            # 2. Enforce on-chain dataset Active status, canonical multihash membership, Upload Provenance / First-Claimant Ownership, and owner/license BEFORE touching NonceStore
+            # 2. H-07: Per-wallet GET limiter strictly AFTER cryptographic SIWE recovery and BEFORE on-chain RPCs.
+            #    Never burns a shared IP bucket against other wallets behind the same NAT/proxy!
+            if not auth_get_wallet_limiter.allow(recovered_addr.lower()):
+                with metrics_lock:
+                    metrics["requestsDenied"] += 1
+                self._send_json(429, {"error": "Per-wallet download rate limit exceeded; retry shortly."})
+                return
+
+            # 3. Enforce on-chain dataset Active status, canonical multihash membership, Upload Provenance / First-Claimant Ownership, and owner/license BEFORE touching NonceStore
             allowed, status_code, auth_reason = authorize_cid_access(
                 registry_adapter,
                 data_id,
@@ -5810,12 +6776,17 @@ def create_gateway_server(
                 self._send_json(status_code, {"error": auth_reason})
                 return
 
-            # 3. Atomically record 'download' nonce ONLY for verified + authorized requests (fail-closed 429 on saturation)
+            # 4. Atomically record 'download' nonce ONLY for verified + authorized requests (fail-closed 429 on saturation)
             dl_consume_status = nonces.consume_checked(recovered_addr, nonce, now_ts=now_val, namespace="download")
-            if dl_consume_status == "saturated":
+            if dl_consume_status in ("saturated", "wallet_saturated"):
                 with metrics_lock:
                     metrics["requestsDenied"] += 1
-                self._send_json(429, {"error": "Download nonce bucket saturated; retry shortly."})
+                err_sat = (
+                    "Per-wallet download nonce ceiling reached; retry shortly."
+                    if dl_consume_status == "wallet_saturated"
+                    else "Download nonce bucket saturated; retry shortly."
+                )
+                self._send_json(429, {"error": err_sat})
                 return
             if dl_consume_status != "ok":
                 with metrics_lock:
@@ -5830,7 +6801,12 @@ def create_gateway_server(
                 access_role=auth_reason,
             )
 
-    server = BoundedThreadingHTTPServer((host, int(port)), _GatewayHandler, max_workers=max_workers)
+    server = BoundedThreadingHTTPServer(
+        (host, int(port)),
+        _GatewayHandler,
+        max_workers=max_workers,
+        header_read_deadline_sec=eff_header_deadline,
+    )
     server._owns_nonce_store = owns_nonce_store  # type: ignore[attr-defined]
     server.gateway_metrics = metrics  # type: ignore[attr-defined]
     server.gateway_metrics_lock = metrics_lock  # type: ignore[attr-defined]
@@ -5917,6 +6893,71 @@ def main():
         help=f"TTL (seconds) before unanchored uploaded CIDs are automatically unpinned and GC'd (default: {DEFAULT_ORPHAN_PIN_TTL_SEC})",
     )
     parser.add_argument(
+        "--trusted-proxy-cidrs",
+        default=os.getenv("GATEWAY_TRUSTED_PROXY_CIDRS", ""),
+        help="Comma-separated trusted reverse-proxy CIDRs allowed to supply X-Forwarded-For / X-Real-IP (default: empty = ignore proxy headers)",
+    )
+    parser.add_argument(
+        "--unauth-get-rate-per-min",
+        type=int,
+        default=int(os.getenv("GATEWAY_UNAUTH_GET_RATE_PER_MIN", str(DEFAULT_UNAUTH_GET_RATE_PER_MIN))),
+        help=f"Per-IP unauthenticated GET rate limit per minute (default: {DEFAULT_UNAUTH_GET_RATE_PER_MIN})",
+    )
+    parser.add_argument(
+        "--auth-get-rate-per-min",
+        type=int,
+        default=int(os.getenv("GATEWAY_AUTH_GET_RATE_PER_MIN", str(DEFAULT_AUTH_GET_RATE_PER_MIN))),
+        help=f"Per-wallet authenticated GET rate limit per minute (default: {DEFAULT_AUTH_GET_RATE_PER_MIN})",
+    )
+    parser.add_argument(
+        "--upload-ip-rate-per-min",
+        type=int,
+        default=int(os.getenv("GATEWAY_UPLOAD_IP_RATE_PER_MIN", str(DEFAULT_UPLOAD_IP_RATE_PER_MIN))),
+        help=f"Per-IP signed POST /api/v0/upload rate limit per minute (default: {DEFAULT_UPLOAD_IP_RATE_PER_MIN})",
+    )
+    parser.add_argument(
+        "--ineligible-ip-rate-per-min",
+        type=int,
+        default=int(os.getenv("GATEWAY_INELIGIBLE_IP_RATE_PER_MIN", str(DEFAULT_INELIGIBLE_IP_RATE_PER_MIN))),
+        help=f"Per-IP ineligible upload burst cap per minute (default: {DEFAULT_INELIGIBLE_IP_RATE_PER_MIN})",
+    )
+    parser.add_argument(
+        "--header-read-deadline-sec",
+        type=float,
+        default=float(os.getenv("GATEWAY_HEADER_READ_DEADLINE_SEC", str(DEFAULT_HEADER_READ_DEADLINE_SEC))),
+        help=f"Total monotonic deadline (s) for reading HTTP request line & headers (default: {DEFAULT_HEADER_READ_DEADLINE_SEC})",
+    )
+    parser.add_argument(
+        "--upload-body-deadline-sec",
+        type=float,
+        default=float(os.getenv("GATEWAY_UPLOAD_BODY_DEADLINE_SEC", str(DEFAULT_UPLOAD_BODY_DEADLINE_SEC))),
+        help=f"Total monotonic deadline (s) for reading POST /api/v0/upload body (default: {DEFAULT_UPLOAD_BODY_DEADLINE_SEC})",
+    )
+    parser.add_argument(
+        "--download-stream-deadline-sec",
+        type=float,
+        default=float(os.getenv("GATEWAY_DOWNLOAD_STREAM_DEADLINE_SEC", str(DEFAULT_DOWNLOAD_STREAM_DEADLINE_SEC))),
+        help=f"Total monotonic deadline (s) for streaming a GET response (default: {DEFAULT_DOWNLOAD_STREAM_DEADLINE_SEC})",
+    )
+    parser.add_argument(
+        "--max-concurrent-downloads-per-ip",
+        type=int,
+        default=int(os.getenv("GATEWAY_MAX_CONCURRENT_DOWNLOADS_PER_IP", str(DEFAULT_MAX_CONCURRENT_DOWNLOADS_PER_IP))),
+        help=f"Maximum concurrent active download streams per client IP (default: {DEFAULT_MAX_CONCURRENT_DOWNLOADS_PER_IP})",
+    )
+    parser.add_argument(
+        "--health-cache-ttl-sec",
+        type=float,
+        default=float(os.getenv("GATEWAY_HEALTH_CACHE_TTL_SEC", str(DEFAULT_HEALTH_CACHE_TTL_SEC))),
+        help=f"Cache TTL (s) for /healthz RPC+Kubo probes (default: {DEFAULT_HEALTH_CACHE_TTL_SEC})",
+    )
+    parser.add_argument(
+        "--catalog-wait-timeout-sec",
+        type=float,
+        default=float(os.getenv("GATEWAY_CATALOG_WAIT_TIMEOUT_SEC", str(DEFAULT_CATALOG_WAIT_TIMEOUT_SEC))),
+        help=f"Wait timeout (s) for coalescing onto an in-flight catalog refresh (default: {DEFAULT_CATALOG_WAIT_TIMEOUT_SEC})",
+    )
+    parser.add_argument(
         "--registry-address",
         default=os.getenv("REGISTRY_ADDRESS", ""),
         help="Optional runtime override for GenomicsRegistry address (defaults to contractAddresses.json)",
@@ -5938,7 +6979,7 @@ def main():
     with open(abi_file, "r", encoding="utf-8") as f:
         registry_abi = json.load(f)
 
-    w3 = Web3(Web3.HTTPProvider(args.rpc_url))
+    w3 = Web3(Web3.HTTPProvider(args.rpc_url, request_kwargs={"timeout": DEFAULT_RPC_TIMEOUT_SEC}))
     if not w3.is_connected():
         print(f"[!] Cannot connect to EVM RPC at {args.rpc_url}")
         sys.exit(1)
@@ -5983,6 +7024,17 @@ def main():
         upload_allowlist=args.upload_allowlist,
         min_upload_wei=args.min_upload_wei,
         min_upload_geno=args.min_upload_geno,
+        trusted_proxy_cidrs=args.trusted_proxy_cidrs,
+        unauth_get_rate_per_min=args.unauth_get_rate_per_min,
+        auth_get_rate_per_min=args.auth_get_rate_per_min,
+        upload_ip_rate_per_min=args.upload_ip_rate_per_min,
+        ineligible_ip_rate_per_min=args.ineligible_ip_rate_per_min,
+        header_read_deadline_sec=args.header_read_deadline_sec,
+        upload_body_deadline_sec=args.upload_body_deadline_sec,
+        download_stream_deadline_sec=args.download_stream_deadline_sec,
+        max_concurrent_downloads_per_ip=args.max_concurrent_downloads_per_ip,
+        health_cache_ttl_sec=args.health_cache_ttl_sec,
+        catalog_wait_timeout_sec=args.catalog_wait_timeout_sec,
     )
     # REV-01 startup backfill: seed upload_provenance from already-anchored on-chain datasets
     try:

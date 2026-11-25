@@ -84,13 +84,38 @@ async function main() {
   const requireIpfs = parseEnvFlag("REQUIRE_IPFS");
   const skipSeeding = parseEnvFlag("SKIP_SEEDING");
   const disableFaucet = parseEnvFlag("DISABLE_FAUCET");
+  const allowOpenFaucet = parseEnvFlag("ALLOW_OPEN_FAUCET");
   const skipZkCeremony = parseEnvFlag("SKIP_ZK_CEREMONY");
   const enableTimelock = parseEnvFlag("ENABLE_TIMELOCK");
   const rawFaucetVoucherSigner = String(process.env.FAUCET_VOUCHER_SIGNER || "").trim();
   const rawCapsuleDispatcher = String(process.env.CAPSULE_DISPATCHER_ADDRESS || "").trim();
   const rawInitialLabAttestor = String(process.env.INITIAL_LAB_ATTESTOR || "").trim();
 
-  const kuboRpcPreflight = getKuboRpcEndpoint();
+  const targetNetwork =
+    process.env.DEPLOY_TARGET_NETWORK || hre.network?.name || hre.globalOptions?.network || "localhost";
+  const connection = await hre.network.connect(targetNetwork);
+  const { ethers } = connection;
+  const liveNetwork = await ethers.provider.getNetwork();
+  const liveChainIdBigInt = BigInt(liveNetwork.chainId);
+  const liveChainId = Number(liveChainIdBigInt);
+
+  // L-SC-05: Fail-fast on non-local chains unless faucet is explicitly disabled, voucher-gated, or opted in
+  if (liveChainIdBigInt !== 31337n && !disableFaucet && !rawFaucetVoucherSigner && !allowOpenFaucet) {
+    throw new Error(
+      `[TOKEN] Refusing open faucet deployment on non-local chainId=${liveChainIdBigInt.toString()}. ` +
+      `Set DISABLE_FAUCET=1, provide FAUCET_VOUCHER_SIGNER=0x..., or explicitly set ALLOW_OPEN_FAUCET=1.`
+    );
+  }
+
+  // H-03 trap prevention: on liveChainId === 31337n, explicitly target local Kubo :5001 when IPFS_RPC/KUBO_RPC
+  // is unset so stale non-local contractAddresses.json does not break localhost deployment.
+  if (liveChainIdBigInt === 31337n && !process.env.IPFS_RPC && !process.env.KUBO_RPC) {
+    process.env.KUBO_RPC = "http://127.0.0.1:5001";
+  }
+  const kuboRpcPreflight =
+    liveChainIdBigInt === 31337n && !process.env.IPFS_RPC && !process.env.KUBO_RPC
+      ? "http://127.0.0.1:5001"
+      : getKuboRpcEndpoint();
   if (requireIpfs && !skipSeeding) {
     let preflightOk = false;
     try {
@@ -106,12 +131,8 @@ async function main() {
     }
   }
 
-  const targetNetwork =
-    process.env.DEPLOY_TARGET_NETWORK || hre.network?.name || hre.globalOptions?.network || "localhost";
-  const connection = await hre.network.connect(targetNetwork);
-  const { ethers } = connection;
   const [deployer, account1, researcher] = await ethers.getSigners();
-  console.log(`Target Network     : ${targetNetwork}`);
+  console.log(`Target Network     : ${targetNetwork} (chainId=${liveChainIdBigInt.toString()})`);
   console.log(`Deployer Address   : ${deployer.address}`);
   if (account1) {
     console.log(`Provider (#1)      : ${account1.address}`);
@@ -1004,8 +1025,6 @@ async function main() {
   }
 
   // 6. Save addresses and ABIs for frontend (dynamic network, chainId & pre-deploy deployedBlock)
-  const liveNetwork = await ethers.provider.getNetwork();
-  const liveChainId = Number(liveNetwork.chainId);
   const deployedBlock = deployStartBlock;
   const addresses = {
     network: targetNetwork,

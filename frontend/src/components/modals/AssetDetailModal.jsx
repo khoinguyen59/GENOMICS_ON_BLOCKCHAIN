@@ -76,9 +76,22 @@ export default function AssetDetailModal({ onPurchase }) {
       clinvarId: selectedAssetModal.clinvarId || "",
       owner: selectedAssetModal.owner,
       originalCreator: selectedAssetModal.originalCreator,
-    }).then((res) => {
-      if (active) setZkStatus(res);
-    });
+    })
+      .then((res) => {
+        if (active) setZkStatus(res);
+      })
+      .catch(() => {
+        if (active) {
+          setZkStatus({
+            linked: false,
+            verifierAddress: "",
+            bountyCount: 0,
+            verified: false,
+            datasetBound: false,
+            verificationScope: "none",
+          });
+        }
+      });
     return () => {
       active = false;
     };

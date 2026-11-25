@@ -1,6 +1,6 @@
 # Báo Cáo Rà Soát Bảo Mật & Logic Toàn Bộ Repository (GenoChain)
 
-> **Phạm vi kiểm toán:** Toàn bộ mã nguồn tại `d:\Năm 4\Blockchain\geno-bak` bao gồm:
+> **Phạm vi kiểm toán:** Toàn bộ mã nguồn repository **GenoChain** bao gồm:
 > 1. **Smart Contracts & ZK-SNARKs:** `contracts/` (7 hợp đồng chính + interfaces + mocks), `circuits/`, `scripts/deploy/`, `scripts/zk/`
 > 2. **Backend Python & Hạ tầng Triển khai:** `deploy/ipfs_access_gateway.py`, `scripts/demo/capsule_dispatcher.py`, `scripts/demo/web3_demo.py`, `deploy/docker-compose.vps.yml`, `deploy/Caddyfile.example`, `deploy/Dockerfile.*`, `deploy/kubo-private-init.sh`, `deploy/generate_swarm_key.py`
 > 3. **Client Crypto, IPFS & Frontend React/Web3:** `crypto/`, `ipfs/`, `frontend/src/`, `frontend/index.html`, `frontend/vite.config.js`
@@ -202,7 +202,9 @@
 ## 5. Khuyến Nghị Thứ Tự Hành Động
 
 1. **Cho Đồ Án Môn Học (ưu tiên ngay & an toàn nhất):**
-   - Tầng **Smart Contracts (`contracts/`)** hiện đã sạch lỗi bảo mật nghiêm trọng (`0` Critical/High/Medium). Hãy thực hiện 3 đầu việc đã lên kế hoạch trong `docs/SMART_CONTRACT_TODO.md` (`verify_deployment.js`, `RubricAndSecurityAudit.test.js`, và báo cáo đối chiếu) để hoàn thiện phần bạn phụ trách mà không làm vỡ 501 test.
-   - Nên bổ sung ngay **`.gitattributes`** (`*.sh text eol=lf`) và sửa 2 lỗi dễ gặp khi demo trực tiếp là **`[H-01]`** (lỗi lưu `IpfsSettingsModal` ghi đè Private Gateway), **`[H-02]`** (bọc `try/catch` + `ErrorBoundary` chống crash sàn), và **`[H-06]`** (đổi `setInterval` sang `setTimeout` nối tiếp trong `LicensedDatasetsView`).
-2. **Nếu Triển Khai Server VPS Thực Tế (Production):**
-   - Khắc phục triệt để các mục **`[H-03]`**, **`[H-04]`**, **`[H-05]`**, **`[H-07]`**, **`[H-08]`**, **`[H-09]`** và **`[M-01]`..`[M-10]`** theo hướng dẫn chi tiết ở từng mục trên.
+   - Tầng **Smart Contracts (`contracts/`)** hiện đã sạch lỗi bảo mật nghiêm trọng (`0` Critical/High/Medium). Ba hạng mục đối chiếu đề bài (`scripts/deploy/verify_deployment.js`, `test/RubricAndSecurityAudit.test.js`, và [`docs/reports/smart_contract_audit_and_rubric.md`](reports/smart_contract_audit_and_rubric.md)) đã hoàn tất mà giữ nguyên `0-diff` trên `contracts/` và `circuits/`.
+   - Các cải tiến cốt lõi cho demo và tính ổn định (`.gitattributes`, `H-01`, `H-02`, `H-06`) đã được triển khai và kiểm chứng.
+2. **Triển Khai Server VPS Thực Tế (Production) — Trạng Thái Khắc Phục Round 1:**
+   - **Tất cả `9/9` mục High (`H-01..H-09`), `10/10` mục Medium (`M-01..M-10`), `L-SC-05`, `L-FE-01..04`, `L-PY-01..03`, `L-INFRA-01`, cùng các lỗ hổng mở rộng từ kiểm toán 3 hệ thống (`NEW-S2-01..02`, `NEW-S3-01..02`, `NEW-S4-01..02`, `NEW-S5-01..02`, `NEW-S6-01..02`, `NEW-06`) đã được khắc phục trong Round 1.**
+   - **Lưu ý kỹ thuật `M-09` (`DEFAULT_MAX_GAS_LIMIT`):** Đo đạc thực tế trên EVM (Gate 18 E2E) cho thấy `storeTransformedCapsule` với capsule RSA-2048 khóa kép (`keyCipher` + `summaryKeyCipher`) tiêu tốn `1,234,755` gas (`1.25x = 1,543,443` gas), và RSA-4096 khóa kép tốn `~2.15M` gas (`1.25x ~ 2.69M`). Vì vậy trần mặc định được hiệu chỉnh thực nghiệm ở **`3,000,000` gas** (`--max-gas-limit` / `DISPATCHER_MAX_GAS_LIMIT`) — thấp hơn `10x` giới hạn block 30M nhưng đảm bảo 100% giao dịch 2048..4096-bit hợp lệ không bị từ chối oan.
+   - **Kiểm chứng thực nghiệm (`genochain-kit v3.0`):** `518/518` tests (`34` file test, gồm `R18-07a..d` cho Gates 19–22) và `22/22` cổng xác minh thực nghiệm **PASS** (`OPEN_PORTS == []`). *(Kết quả 22/22 cổng chứng minh baseline + probe không hồi quy; không thay thế đánh giá đọc mã lạnh 6 bề mặt độc lập.)*

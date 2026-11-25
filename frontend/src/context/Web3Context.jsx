@@ -20,6 +20,8 @@ import {
   setPinataJwt as setPinataJwtStorage,
   setKuboRpcEndpoint as setKuboRpcStorage,
   setKuboGatewayEndpoint as setKuboGatewayStorage,
+  isLocalRawKuboGateway,
+  isLocalRawKuboRpc,
   clearLocalIpfsCache
 } from "../../../ipfs/pinata_uploader.js";
 import { executeSerializedTx, formatConfiguredChainText } from "../utils/asyncResilience";
@@ -116,7 +118,8 @@ export function Web3Provider({ children }) {
     // Validate BOTH endpoints BEFORE mutating sessionStorage so an invalid gateway URL never
     // leaves GENO_KUBO_RPC partially updated.
     const rawRpc = typeof rpc === "string" ? rpc.trim() : "";
-    if (rawRpc && !normalizeKuboEndpoint(rawRpc, null)) {
+    const normRpc = rawRpc ? normalizeKuboEndpoint(rawRpc, null) : "";
+    if (rawRpc && !normRpc) {
       throw new Error("Invalid Kubo RPC URL: expected an http:// or https:// endpoint.");
     }
     if (gateway !== undefined) {
@@ -125,11 +128,19 @@ export function Web3Provider({ children }) {
         throw new Error("Invalid Kubo Gateway URL: expected an http:// or https:// endpoint.");
       }
     }
-    const normalizedRpc = setKuboRpcStorage(rpc);
+    // H-01: Persist gateway FIRST, then auto-clear local raw Kubo RPC whenever a Private Gateway is configured
     const normalizedGw = gateway !== undefined ? setKuboGatewayStorage(gateway) : undefined;
+    const effectiveGw = normalizedGw !== undefined ? (normalizedGw || getKuboGatewayEndpoint()) : getKuboGatewayEndpoint();
+    const isPrivateGw = Boolean(effectiveGw && !isLocalRawKuboGateway(effectiveGw));
+    if (isPrivateGw && (!normRpc || isLocalRawKuboRpc(normRpc))) {
+      rpc = "";
+    }
+    const normalizedRpc = setKuboRpcStorage(rpc);
     setPinataJwtStorage(jwt);
-    const resolvedRpc = normalizedRpc || getKuboRpcEndpoint();
-    const resolvedGw = normalizedGw !== undefined ? (normalizedGw || getKuboGatewayEndpoint()) : getKuboGatewayEndpoint();
+    const resolvedRpc = isPrivateGw
+      ? (normalizedRpc || "")
+      : (normalizedRpc || getKuboRpcEndpoint() || "");
+    const resolvedGw = effectiveGw || "";
     setPinataJwtState(jwt);
     setKuboRpcState(resolvedRpc);
     setKuboRpcInput(resolvedRpc);
@@ -342,9 +353,15 @@ export function Web3Provider({ children }) {
     const myEpoch = ++connectionEpochRef.current;
     manualDisconnectRef.current = false;
     const targetIdx = typeof idx === "number" ? idx : 0;
+    const prevIdx = localAccountIndexRef.current;
     // Update ref synchronously BEFORE any await so in-flight EIP-1193 handlers abort immediately
     localAccountIndexRef.current = targetIdx;
     setLocalAccountIndex(targetIdx);
+    // M-01: Clear prior wallet keypair state BEFORE async getSigner() when switching accounts
+    if (accountRef.current && prevIdx !== targetIdx) {
+      setResearcherKeyPair(null);
+      setIsPubKeyRegisteredOnChain(false);
+    }
     try {
       const jsonRpc = LOCAL_RPC_PROVIDER;
       if (!jsonRpc) {
@@ -459,12 +476,15 @@ export function Web3Provider({ children }) {
         if (connectionEpochRef.current !== myEpoch) return null;
         if (accounts.length > 0) {
           const userAddr = accounts[0];
-          const s = await p.getSigner();
-          if (connectionEpochRef.current !== myEpoch) return null;
+          // M-01: Clear prior wallet keypair state strictly AFTER MetaMask returns and BEFORE async getSigner()
           if (accountRef.current && accountRef.current.toLowerCase() !== userAddr.toLowerCase()) {
             clearVaultMemoryCache();
             clearLocalIpfsCache();
+            setResearcherKeyPair(null);
+            setIsPubKeyRegisteredOnChain(false);
           }
+          const s = await p.getSigner();
+          if (connectionEpochRef.current !== myEpoch) return null;
           localAccountIndexRef.current = null;
           accountRef.current = userAddr;
           signerRef.current = s;
@@ -872,15 +892,19 @@ export function Web3Provider({ children }) {
           if (isStale()) return;
           setWrongChain(true);
         }
-        // Stop immediately on unsupported chains — clear stale signer/balance to prevent split-brain
+        // Stop immediately on unsupported chains — clear stale account/signer/keypair/balance to prevent split-brain (M-01)
         if (!onLocal || isStale()) {
           if (!isStale()) {
+            accountRef.current = "";
             signerRef.current = null;
             providerRef.current = null;
             contractsRef.current = null;
+            setAccount("");
             setSigner(null);
             setProvider(null);
             setContracts(null);
+            setResearcherKeyPair(null);
+            setIsPubKeyRegisteredOnChain(false);
             setGenoBalance(0);
           }
           return;

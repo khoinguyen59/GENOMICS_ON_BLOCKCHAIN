@@ -51,11 +51,54 @@ if sys.platform == "win32":
         pass
 
 MIN_RSA_KEY_BITS = 2048
+MAX_RSA_KEY_BITS = 4096
+MAX_RSA_PUBLIC_EXPONENT = 65537
+MAX_PEM_PUBKEY_BYTES = 4096
+MAX_JWK_PUBKEY_CHARS = 16384
+MAX_RSA_MODULUS_BYTES = 520
+# Real 2048-bit dual-key (raw + summary) storeTransformedCapsule uses ~1.23M gas (1.25x = ~1.54M),
+# and 4096-bit dual-key capsules use ~2.15M gas (1.25x = ~2.69M); 3.0M ceiling caps gas griefing
+# 10x below the 30M block limit while permitting every legitimate 2048..4096-bit capsule delivery.
+DEFAULT_MAX_GAS_LIMIT = 3_000_000
+DEFAULT_MAX_FEE_GWEI = 100.0
+DEFAULT_RECEIPT_TIMEOUT_SEC = 120.0
+DEFAULT_MAX_KEY_REG_EXPANSIONS = 256
+DEFAULT_RPC_TIMEOUT_SEC = 15
 DEFAULT_LOG_CHUNK_SIZE = 5000
 SHALLOW_REORG_THRESHOLD = 128
 VAULT_KDF_DOMAIN = "GENOCHAIN_SEED_VAULT_KDF_V2"
 VAULT_KDF_MIN_ITERATIONS = 210000
 DEFAULT_MAX_ROTATIONS_PER_HOUR = 20
+
+INFLIGHT_FIELDS = (
+    "inFlightTxHash",
+    "inFlightNonce",
+    "inFlightMaxFeePerGas",
+    "inFlightMaxPriorityFeePerGas",
+    "inFlightGasPrice",
+    "inFlightGasLimit",
+    "inFlightPubkeyHash",
+    "inFlightIsKeyRotation",
+    "rbfAttempts",
+)
+
+
+def read_secret_file(file_path: str | None, *, required: bool = False) -> str | None:
+    """Read a UTF-8 secret file (e.g. Docker /run/secrets/*), stripping whitespace/newlines. Ignores empty optional files."""
+    clean_path = str(file_path or "").strip()
+    if not clean_path:
+        return None
+    if not os.path.exists(clean_path):
+        if required:
+            raise FileNotFoundError(f"Required secret file not found: {clean_path}")
+        return None
+    with open(clean_path, "r", encoding="utf-8") as sf:
+        val = sf.read().strip()
+    if not val:
+        if required:
+            raise ValueError(f"Required secret file is empty: {clean_path}")
+        return None
+    return val
 
 _NON_RANGE_RPC_PATTERNS = (
     re.compile(r"\b429\b"),
@@ -122,8 +165,11 @@ def load_dispatcher_vault_key(
     vault_data: dict | None = None,
     vault_file: str | None = None,
 ) -> bytes:
-    """Load 256-bit vault key from salted PBKDF2-HMAC-SHA256 (v2), legacy v1 secret, LOCAL_VAULT_DIR, vault_file dir, or .local/dispatcher_vault.key."""
-    env_secret = os.environ.get("GENOCHAIN_SEED_VAULT_SECRET")
+    """Load 256-bit vault key from salted PBKDF2-HMAC-SHA256 (v2), legacy v1 secret, *_FILE, LOCAL_VAULT_DIR, vault_file dir, or .local/dispatcher_vault.key."""
+    env_secret = (os.environ.get("GENOCHAIN_SEED_VAULT_SECRET") or "").strip() or read_secret_file(
+        os.environ.get("GENOCHAIN_SEED_VAULT_SECRET_FILE"),
+        required=False,
+    )
     if env_secret:
         kdf_meta = vault_data.get("vaultKdf") if isinstance(vault_data, dict) else None
         vault_ver = int(vault_data.get("vaultVersion", 1) or 1) if isinstance(vault_data, dict) else 1
@@ -181,7 +227,17 @@ def _get_kms_client(kms_client=None):
             "AWS_KMS_KEY_ID is configured, but 'boto3' is not installed. Install boto3 or unset AWS_KMS_KEY_ID."
         ) from exc
     region = os.environ.get("AWS_REGION") or os.environ.get("AWS_DEFAULT_REGION")
-    return boto3.client("kms", region_name=region) if region else boto3.client("kms")
+    kwargs = {}
+    if region:
+        kwargs["region_name"] = region
+    if not (os.environ.get("AWS_SECRET_ACCESS_KEY") or "").strip():
+        aws_secret_from_file = read_secret_file(os.environ.get("AWS_SECRET_ACCESS_KEY_FILE"), required=False)
+        if aws_secret_from_file:
+            kwargs["aws_secret_access_key"] = aws_secret_from_file
+            aws_access_key = (os.environ.get("AWS_ACCESS_KEY_ID") or "").strip()
+            if aws_access_key:
+                kwargs["aws_access_key_id"] = aws_access_key
+    return boto3.client("kms", **kwargs)
 
 
 def kms_encrypt_seed_key(
@@ -394,9 +450,10 @@ class _BoundedHealthServer(ThreadingHTTPServer):
         super().__init__(server_address, RequestHandlerClass)
 
     def process_request(self, request, client_address):
-        if not self._worker_sem.acquire(timeout=2.0):
+        if not self._worker_sem.acquire(blocking=False):
             try:
-                request.sendall(
+                request.settimeout(0.0)
+                request.send(
                     b"HTTP/1.1 503 Service Unavailable\r\n"
                     b"Content-Type: application/json\r\n"
                     b"Content-Length: 43\r\n"
@@ -537,28 +594,46 @@ def b64url_decode(b64_str: str) -> bytes:
 
 
 def _validate_rsa_pubkey(pub_key):
-    """Ensure imported public key is RSA with modulus >= 2048 bits."""
+    """Ensure imported public key is RSA with bounded modulus [2048, 4096] bits and odd exponent [3, 65537]."""
     if not isinstance(pub_key, RSAPublicKey):
         raise ValueError(f"Unsupported public key type: expected RSA public key, got {type(pub_key).__name__}")
-    if pub_key.key_size < MIN_RSA_KEY_BITS:
+    if pub_key.key_size < MIN_RSA_KEY_BITS or pub_key.key_size > MAX_RSA_KEY_BITS:
         raise ValueError(
-            f"Weak RSA public key rejected: key_size={pub_key.key_size} bits < minimum {MIN_RSA_KEY_BITS} bits."
+            f"Unsupported RSA public key size rejected: key_size={pub_key.key_size} bits "
+            f"(allowed [{MIN_RSA_KEY_BITS}, {MAX_RSA_KEY_BITS}] bits)."
+        )
+    e_val = int(pub_key.public_numbers().e)
+    if e_val < 3 or e_val > MAX_RSA_PUBLIC_EXPONENT or (e_val & 1) == 0:
+        raise ValueError(
+            f"Invalid RSA public exponent e={e_val} (must be odd integer in [3, {MAX_RSA_PUBLIC_EXPONENT}])."
         )
     return pub_key
 
 
 def import_jwk_rsa_pubkey(jwk_str: str):
-    """Import and strictly validate an RSA (>= 2048-bit) public key from JWK JSON string or SPKI PEM."""
+    """Import and strictly validate an RSA (2048..4096-bit, odd e <= 65537) public key from JWK or SPKI PEM."""
     if not jwk_str:
         raise ValueError("Empty public key string.")
     if isinstance(jwk_str, str) and jwk_str.strip().startswith("-----BEGIN"):
         trimmed = jwk_str.strip()
+        pem_bytes = trimmed.encode("utf-8")
+        if len(pem_bytes) > MAX_PEM_PUBKEY_BYTES:
+            raise ValueError(
+                f"Oversized SPKI PEM public key rejected ({len(pem_bytes)} B > {MAX_PEM_PUBKEY_BYTES} B limit)."
+            )
         if trimmed.count("-----BEGIN PUBLIC KEY-----") != 1 or not trimmed.endswith("-----END PUBLIC KEY-----"):
             raise ValueError("Malformed or concatenated SPKI PEM public key block.")
-        pub_key = serialization.load_pem_public_key(trimmed.encode("utf-8"))
+        pub_key = serialization.load_pem_public_key(pem_bytes)
         return _validate_rsa_pubkey(pub_key)
 
-    jwk = json.loads(jwk_str) if isinstance(jwk_str, str) else jwk_str
+    if isinstance(jwk_str, str):
+        if len(jwk_str) > MAX_JWK_PUBKEY_CHARS:
+            raise ValueError(
+                f"Oversized JWK public key rejected ({len(jwk_str)} chars > {MAX_JWK_PUBKEY_CHARS} limit)."
+            )
+        jwk = json.loads(jwk_str)
+    else:
+        jwk = jwk_str
     if not isinstance(jwk, dict):
         raise ValueError("Invalid JWK public key: expected JSON object.")
     kty = jwk.get("kty")
@@ -566,12 +641,29 @@ def import_jwk_rsa_pubkey(jwk_str: str):
         raise ValueError(f"Unsupported JWK kty '{kty}': expected 'RSA'.")
     if "n" not in jwk or "e" not in jwk:
         raise ValueError("Invalid RSA JWK: missing required 'n' or 'e' component.")
+    if not isinstance(jwk["n"], str) or not isinstance(jwk["e"], str):
+        raise ValueError("Invalid RSA JWK: 'n' and 'e' must be base64url strings.")
+    if len(jwk["n"]) > 1024 or len(jwk["e"]) > 32:
+        raise ValueError("Oversized RSA JWK component ('n' or 'e') rejected before decoding.")
     n_bytes = b64url_decode(jwk["n"])
     e_bytes = b64url_decode(jwk["e"])
+    if len(n_bytes) > MAX_RSA_MODULUS_BYTES:
+        raise ValueError(
+            f"Oversized RSA JWK modulus rejected ({len(n_bytes)} B > {MAX_RSA_MODULUS_BYTES} B cap)."
+        )
+    if len(e_bytes) == 0 or len(e_bytes) > 8:
+        raise ValueError(f"Invalid RSA JWK public exponent byte length ({len(e_bytes)} B).")
     n_int = int.from_bytes(n_bytes, byteorder="big")
     e_int = int.from_bytes(e_bytes, byteorder="big")
-    if e_int < 3 or (e_int & 1) == 0:
-        raise ValueError(f"Invalid RSA public exponent e={e_int}.")
+    n_bits = n_int.bit_length()
+    if n_bits < MIN_RSA_KEY_BITS or n_bits > MAX_RSA_KEY_BITS:
+        raise ValueError(
+            f"Unsupported RSA JWK modulus bit length: {n_bits} bits (allowed [{MIN_RSA_KEY_BITS}, {MAX_RSA_KEY_BITS}])."
+        )
+    if e_int < 3 or e_int > MAX_RSA_PUBLIC_EXPONENT or (e_int & 1) == 0:
+        raise ValueError(
+            f"Invalid RSA public exponent e={e_int} (must be odd integer in [3, {MAX_RSA_PUBLIC_EXPONENT}])."
+        )
     pub_key = RSAPublicNumbers(e_int, n_int).public_key()
     return _validate_rsa_pubkey(pub_key)
 
@@ -930,6 +1022,14 @@ def classify_mined_revert(
     return "transient", "unknown_revert"
 
 
+def clear_inflight_fields(entry: dict | None) -> None:
+    """Remove all inFlight* and rbfAttempts tracking fields from a pendingOrders entry."""
+    if not isinstance(entry, dict):
+        return
+    for field in INFLIGHT_FIELDS:
+        entry.pop(field, None)
+
+
 def mark_pending_order(
     cp_pending: dict,
     key: str,
@@ -937,11 +1037,13 @@ def mark_pending_order(
     buyer_addr: str,
     is_escrow_flag: bool,
     reason: str,
-) -> None:
-    """Persist transiently skipped order into checkpoint pendingOrders so it survives >5 blocks."""
+    *,
+    clear_inflight: bool = False,
+) -> dict:
+    """Persist transiently skipped order into checkpoint pendingOrders, preserving inFlight* metadata unless cleared."""
     now_ts = int(time.time())
     existing = cp_pending.get(key)
-    cp_pending[key] = {
+    entry = {
         "dataId": int(data_id),
         "buyer": buyer_addr,
         "isEscrow": bool(is_escrow_flag or (existing.get("isEscrow") if isinstance(existing, dict) else False)),
@@ -949,6 +1051,81 @@ def mark_pending_order(
         "addedAt": int(existing.get("addedAt")) if isinstance(existing, dict) and existing.get("addedAt") else now_ts,
         "updatedAt": now_ts,
     }
+    if not clear_inflight and isinstance(existing, dict):
+        for field in INFLIGHT_FIELDS:
+            if field in existing:
+                entry[field] = existing[field]
+    cp_pending[key] = entry
+    return entry
+
+
+def record_inflight_tx(
+    cp_pending: dict,
+    key: str,
+    data_id: int,
+    buyer_addr: str,
+    is_escrow_flag: bool,
+    tx_hash_hex: str,
+    tx_dict: dict,
+    pubkey_hash: str,
+    is_key_rotation: bool,
+    *,
+    rbf_attempts: int = 0,
+    reason: str = "inflight_tx_sent",
+) -> dict:
+    """Record full in-flight transaction & fee metadata in pendingOrders before awaiting receipt."""
+    entry = mark_pending_order(
+        cp_pending,
+        key,
+        data_id,
+        buyer_addr,
+        is_escrow_flag,
+        reason,
+        clear_inflight=False,
+    )
+    entry["inFlightTxHash"] = str(tx_hash_hex)
+    entry["inFlightNonce"] = int(tx_dict["nonce"])
+    if tx_dict.get("maxFeePerGas") is not None:
+        entry["inFlightMaxFeePerGas"] = int(tx_dict["maxFeePerGas"])
+    else:
+        entry.pop("inFlightMaxFeePerGas", None)
+    if tx_dict.get("maxPriorityFeePerGas") is not None:
+        entry["inFlightMaxPriorityFeePerGas"] = int(tx_dict["maxPriorityFeePerGas"])
+    else:
+        entry.pop("inFlightMaxPriorityFeePerGas", None)
+    if tx_dict.get("gasPrice") is not None:
+        entry["inFlightGasPrice"] = int(tx_dict["gasPrice"])
+    else:
+        entry.pop("inFlightGasPrice", None)
+    entry["inFlightGasLimit"] = int(tx_dict.get("gas", 0) or 0)
+    entry["inFlightPubkeyHash"] = str(pubkey_hash or "")
+    entry["inFlightIsKeyRotation"] = bool(is_key_rotation)
+    entry["rbfAttempts"] = int(rbf_attempts)
+    return entry
+
+
+def check_gas_limit_ceiling(estimated_gas: int, max_gas_limit: int) -> tuple[bool, int, str]:
+    """
+    Validate buffered estimated gas (estimated * 1.25) against max_gas_limit.
+    Never clamps below estimated_gas or buffered gas; refuses at 0 gas if buffered exceeds ceiling.
+    """
+    est = max(0, int(estimated_gas))
+    cap = max(21_000, int(max_gas_limit))
+    buffered = int(est * 1.25)
+    if buffered > cap or est > cap:
+        return False, buffered, f"gas_limit_exceeded ({buffered} > max_gas_limit={cap})"
+    gas_limit = min(max(buffered, min(500_000, cap)), cap)
+    return True, gas_limit, "ok"
+
+
+def validate_fee_params_ceiling(fee_params: dict, max_fee_wei: int) -> tuple[bool, str]:
+    """Ensure EIP-1559 or legacy fee parameters do not exceed max_fee_wei (--max-fee-gwei)."""
+    cap = max(1, int(max_fee_wei))
+    for field in ("maxFeePerGas", "maxPriorityFeePerGas", "gasPrice"):
+        val = fee_params.get(field)
+        if val is not None and int(val) > cap:
+            return False, f"fee_cap_exceeded ({field}={int(val)} wei > max={cap} wei)"
+    return True, "ok"
 
 
 def unpack_abi_outputs(abi: list, fn_name: str, values) -> dict:
@@ -963,13 +1140,16 @@ def unpack_abi_outputs(abi: list, fn_name: str, values) -> dict:
     return {}
 
 
-def build_fee_params(w3: Web3, bump_factor: float = 1.0) -> dict:
+def build_fee_params(w3: Web3, bump_factor: float = 1.0, base_fee_override: int | None = None) -> dict:
     """Construct EIP-1559 fee parameters (with optional fee bump) or legacy gasPrice fallback."""
-    try:
-        latest_blk = w3.eth.get_block("latest")
-        base_fee = latest_blk.get("baseFeePerGas")
-    except Exception:
-        base_fee = None
+    if base_fee_override is not None:
+        base_fee = base_fee_override
+    else:
+        try:
+            latest_blk = w3.eth.get_block("latest")
+            base_fee = latest_blk.get("baseFeePerGas")
+        except Exception:
+            base_fee = None
 
     if base_fee is not None:
         try:
@@ -986,6 +1166,247 @@ def build_fee_params(w3: Web3, bump_factor: float = 1.0) -> dict:
         return {"gasPrice": max(int(w3.eth.gas_price * bump_factor), 1)}
     except Exception:
         return {}
+
+
+def _try_get_tx_receipt(w3: Web3, tx_hash_hex: str):
+    """Return mined receipt or None if still pending/not found; re-raises non-not-found RPC errors."""
+    try:
+        return w3.eth.get_transaction_receipt(tx_hash_hex)
+    except Exception as exc:
+        cls_name = type(exc).__name__.lower()
+        msg_l = str(exc).lower()
+        if "transactionnotfound" in cls_name or "not found" in msg_l or "unknown transaction" in msg_l:
+            return None
+        raise
+
+
+def _send_signed_or_unlocked(w3: Web3, tx_dict: dict, private_key: str | None):
+    if private_key:
+        signed_tx = w3.eth.account.sign_transaction(tx_dict, private_key=private_key)
+        raw_bytes = getattr(signed_tx, "rawTransaction", None) or getattr(
+            signed_tx, "raw_transaction", None
+        )
+        return w3.eth.send_raw_transaction(raw_bytes)
+    return w3.eth.send_transaction(tx_dict)
+
+
+def reconcile_inflight_tx(
+    *,
+    w3: Web3,
+    worker_account: str,
+    private_key: str | None,
+    order_key: str,
+    data_id: int,
+    buyer: str,
+    checkpoint: dict,
+    checkpoint_file: str,
+    saved_block: int,
+    max_gas_limit: int,
+    max_fee_wei: int,
+    receipt_timeout: float,
+    error_selector_map: dict[str, str],
+    max_rotations_per_hour: int,
+    build_tx_fn,
+    base_fee_override: int | None = None,
+) -> tuple[str, object]:
+    """
+    Reconcile a checkpointed inFlightTxHash BEFORE estimate_gas / sending a new nonce:
+    - Mined status==1 -> persist dispatchedKeys, clear pendingOrders & return ('mined_ok', receipt).
+    - Mined status==0 -> clear inFlight*, classify revert & return ('mined_revert', (receipt, action, reason)).
+    - Unmined & confirmed_nonce > inFlightNonce -> clear inFlight*, save checkpoint & return ('cleared_reprocess', reason).
+    - Unmined & confirmed_nonce <= inFlightNonce -> perform same-nonce RBF (>=1.15x fee bump capped by max_fee_wei).
+      Never falls through to N+1 when fee cap is exceeded; re-checks receipt on 'nonce too low'.
+    """
+    pending_orders = checkpoint["pendingOrders"]
+    dispatched_keys = checkpoint["dispatchedKeys"]
+    quarantined = checkpoint["quarantined"]
+    rotation_history = checkpoint["rotationHistory"]
+
+    entry = pending_orders.get(order_key)
+    if not isinstance(entry, dict) or not entry.get("inFlightTxHash"):
+        return "none", None
+
+    tx_hash_hex = str(entry["inFlightTxHash"])
+    in_flight_nonce = entry.get("inFlightNonce")
+    in_flight_gas_limit = int(entry.get("inFlightGasLimit", 0) or 0)
+    in_flight_pubkey_hash = str(entry.get("inFlightPubkeyHash") or "")
+    in_flight_is_rotation = bool(entry.get("inFlightIsKeyRotation", False))
+    rbf_attempts = int(entry.get("rbfAttempts", 0) or 0)
+    is_escrow_flag = bool(entry.get("isEscrow", False))
+
+    def _finalize_mined(receipt):
+        status = int(_receipt_field(receipt, "status", 0) or 0)
+        if status == 1:
+            if in_flight_is_rotation:
+                check_and_record_rotation_rate_limit(
+                    rotation_history, buyer, max_rotations_per_hour, record=True
+                )
+            pending_orders.pop(order_key, None)
+            quarantined.pop(order_key, None)
+            dispatched_keys[order_key] = {
+                "dataId": int(data_id),
+                "buyer": buyer,
+                "isEscrow": is_escrow_flag,
+                "pubkeyHash": in_flight_pubkey_hash,
+                "dispatchedAt": int(time.time()),
+            }
+            try:
+                save_checkpoint(checkpoint_file, checkpoint, saved_block)
+            except Exception:
+                pass
+            return "mined_ok", receipt
+        clear_inflight_fields(entry)
+        rev_action, rev_reason = "transient", "mined_revert"
+        tx_fn_for_sim = None
+        if callable(build_tx_fn):
+            try:
+                tx_fn_for_sim = build_tx_fn()
+            except Exception:
+                tx_fn_for_sim = None
+        if tx_fn_for_sim is not None:
+            rev_action, rev_reason = classify_mined_revert(
+                tx_fn_for_sim, worker_account, receipt, in_flight_gas_limit, error_selector_map
+            )
+        try:
+            save_checkpoint(checkpoint_file, checkpoint, saved_block)
+        except Exception:
+            pass
+        return "mined_revert", (receipt, rev_action, rev_reason)
+
+    try:
+        receipt = _try_get_tx_receipt(w3, tx_hash_hex)
+    except Exception as rpc_err:
+        return "waiting", f"receipt_rpc_error: {rpc_err}"
+
+    if receipt is not None:
+        return _finalize_mined(receipt)
+
+    # Still unmined: compare confirmed nonce against inFlightNonce
+    try:
+        confirmed_nonce = int(w3.eth.get_transaction_count(worker_account, "latest"))
+    except Exception as nonce_err:
+        return "waiting", f"confirmed_nonce_rpc_error: {nonce_err}"
+
+    if in_flight_nonce is None:
+        clear_inflight_fields(entry)
+        try:
+            save_checkpoint(checkpoint_file, checkpoint, saved_block)
+        except Exception:
+            pass
+        return "cleared_reprocess", "missing_inflight_nonce"
+
+    target_nonce = int(in_flight_nonce)
+    if confirmed_nonce > target_nonce:
+        clear_inflight_fields(entry)
+        entry["reason"] = "inflight_nonce_consumed_recheck"
+        entry["updatedAt"] = int(time.time())
+        try:
+            save_checkpoint(checkpoint_file, checkpoint, saved_block)
+        except Exception:
+            pass
+        return "cleared_reprocess", "nonce_consumed"
+
+    # confirmed_nonce <= target_nonce: perform strictly same-nonce RBF (>= 1.15x bump, capped by max_fee_wei)
+    cur_bumped = build_fee_params(w3, bump_factor=1.15, base_fee_override=base_fee_override)
+    prev_max_fee = entry.get("inFlightMaxFeePerGas")
+    prev_prio_fee = entry.get("inFlightMaxPriorityFeePerGas")
+    prev_gas_price = entry.get("inFlightGasPrice")
+    if prev_max_fee is not None or prev_prio_fee is not None or "maxFeePerGas" in cur_bumped:
+        min_prio = int(int(prev_prio_fee or 0) * 1.15) + (1 if prev_prio_fee else 0)
+        min_max = int(int(prev_max_fee or 0) * 1.15) + (1 if prev_max_fee else 0)
+        new_prio = max(min_prio, int(cur_bumped.get("maxPriorityFeePerGas", 0) or 0), int(w3.to_wei(1, "gwei")))
+        new_max = max(min_max, int(cur_bumped.get("maxFeePerGas", 0) or 0), new_prio)
+        rbf_fee_params = {
+            "maxPriorityFeePerGas": new_prio,
+            "maxFeePerGas": new_max,
+        }
+    else:
+        min_gp = int(int(prev_gas_price or 0) * 1.15) + (1 if prev_gas_price else 0)
+        rbf_fee_params = {
+            "gasPrice": max(min_gp, int(cur_bumped.get("gasPrice", 1) or 1)),
+        }
+
+    fee_ok, fee_msg = validate_fee_params_ceiling(rbf_fee_params, max_fee_wei)
+    if not fee_ok:
+        entry["reason"] = f"rbf_waiting_{fee_msg}"[:240]
+        entry["updatedAt"] = int(time.time())
+        try:
+            save_checkpoint(checkpoint_file, checkpoint, saved_block)
+        except Exception:
+            pass
+        return "waiting_fee_cap", fee_msg
+
+    tx_fn = build_tx_fn() if callable(build_tx_fn) else None
+    if tx_fn is None:
+        return "waiting", "rbf_tx_unavailable"
+
+    rbf_gas_limit = in_flight_gas_limit
+    if rbf_gas_limit <= 0:
+        try:
+            est_g = tx_fn.estimate_gas({"from": worker_account})
+            ok_g, rbf_gas_limit, g_msg = check_gas_limit_ceiling(est_g, max_gas_limit)
+            if not ok_g:
+                return "waiting_gas_cap", g_msg
+        except Exception as est_err:
+            return "waiting", f"rbf_estimate_gas_error: {est_err}"
+    elif rbf_gas_limit > max_gas_limit:
+        return "waiting_gas_cap", f"gas_limit_exceeded ({rbf_gas_limit} > max_gas_limit={max_gas_limit})"
+
+    tx_params = {
+        "from": worker_account,
+        "nonce": target_nonce,
+        "gas": rbf_gas_limit,
+        **rbf_fee_params,
+    }
+    tx_dict = tx_fn.build_transaction(tx_params)
+    try:
+        rbf_tx_hash = _send_signed_or_unlocked(w3, tx_dict, private_key)
+    except Exception as send_err:
+        err_l = str(send_err).lower()
+        if "nonce too low" in err_l or "already known" in err_l:
+            try:
+                rec_after = _try_get_tx_receipt(w3, tx_hash_hex)
+                if rec_after is not None:
+                    return _finalize_mined(rec_after)
+            except Exception:
+                pass
+            try:
+                confirmed_after = int(w3.eth.get_transaction_count(worker_account, "latest"))
+                if confirmed_after > target_nonce:
+                    clear_inflight_fields(entry)
+                    entry["reason"] = "rbf_nonce_too_low_consumed"
+                    entry["updatedAt"] = int(time.time())
+                    save_checkpoint(checkpoint_file, checkpoint, saved_block)
+                    return "cleared_reprocess", "nonce_too_low_consumed"
+            except Exception:
+                pass
+            return "waiting", f"rbf_nonce_too_low_pending: {send_err}"
+        return "waiting", f"rbf_send_error: {send_err}"
+
+    rbf_tx_hex = Web3.to_hex(rbf_tx_hash)
+    record_inflight_tx(
+        pending_orders,
+        order_key,
+        data_id,
+        buyer,
+        is_escrow_flag,
+        rbf_tx_hex,
+        tx_dict,
+        in_flight_pubkey_hash,
+        in_flight_is_rotation,
+        rbf_attempts=rbf_attempts + 1,
+        reason=f"rbf_attempt_{rbf_attempts + 1}",
+    )
+    try:
+        save_checkpoint(checkpoint_file, checkpoint, saved_block)
+    except Exception:
+        pass
+
+    try:
+        rbf_receipt = w3.eth.wait_for_transaction_receipt(rbf_tx_hash, timeout=receipt_timeout)
+    except Exception:
+        return "timeout_pending", rbf_tx_hex
+    return _finalize_mined(rbf_receipt)
 
 
 def main():
@@ -1020,7 +1441,12 @@ def main():
     parser.add_argument(
         "--private-key",
         default=os.getenv("DISPATCHER_PRIVATE_KEY") or os.getenv("WORKER_PRIVATE_KEY"),
-        help="Private key cua worker de ky giao dich offline (bat buoc tru khi truyen --unlocked-local-signer)",
+        help="Private key cua worker de ky giao dich offline (bat buoc tru khi truyen --private-key-file hoac --unlocked-local-signer)",
+    )
+    parser.add_argument(
+        "--private-key-file",
+        default=os.getenv("DISPATCHER_PRIVATE_KEY_FILE") or os.getenv("WORKER_PRIVATE_KEY_FILE"),
+        help="Duong dan tep chua private key cua worker (vi du: /run/secrets/dispatcher_private_key)",
     )
     parser.add_argument(
         "--unlocked-local-signer",
@@ -1071,6 +1497,30 @@ def main():
         help=f"Gioi han xoay khoa RSA toi da moi gio cho moi nguoi mua (mac dinh: {DEFAULT_MAX_ROTATIONS_PER_HOUR})",
     )
     parser.add_argument(
+        "--max-gas-limit",
+        type=int,
+        default=int(os.getenv("DISPATCHER_MAX_GAS_LIMIT", str(DEFAULT_MAX_GAS_LIMIT))),
+        help=f"Tran gas limit toi da cho moi giao dich storeTransformedCapsule (mac dinh: {DEFAULT_MAX_GAS_LIMIT})",
+    )
+    parser.add_argument(
+        "--max-fee-gwei",
+        type=float,
+        default=float(os.getenv("DISPATCHER_MAX_FEE_GWEI", str(DEFAULT_MAX_FEE_GWEI))),
+        help=f"Tran phi toi da (Gwei) cho moi giao dich va RBF (mac dinh: {DEFAULT_MAX_FEE_GWEI})",
+    )
+    parser.add_argument(
+        "--receipt-timeout",
+        type=float,
+        default=float(os.getenv("DISPATCHER_RECEIPT_TIMEOUT", str(DEFAULT_RECEIPT_TIMEOUT_SEC))),
+        help=f"Thoi gian cho bien lai giao dich (giay) truoc khi giu inFlightTxHash de RBF (mac dinh: {DEFAULT_RECEIPT_TIMEOUT_SEC})",
+    )
+    parser.add_argument(
+        "--max-key-reg-expansions",
+        type=int,
+        default=int(os.getenv("DISPATCHER_MAX_KEY_REG_EXPANSIONS", str(DEFAULT_MAX_KEY_REG_EXPANSIONS))),
+        help=f"Gioi han mo rong ResearcherKeyRegistered tren cold-start cat ngang (mac dinh: {DEFAULT_MAX_KEY_REG_EXPANSIONS})",
+    )
+    parser.add_argument(
         "--json-logs",
         action="store_true",
         help="Xuat nhat ky dang JSON cau truc cho he thong thu thap log production",
@@ -1086,16 +1536,21 @@ def main():
         default="127.0.0.1",
         help="Dia chi bind cua HTTP health/metrics server (mac dinh: 127.0.0.1)",
     )
-    args, _unknown = parser.parse_known_args()
+    args = parser.parse_args()
     json_logs = bool(args.json_logs)
     max_rotations_per_hour = max(1, int(args.max_rotations_per_hour))
+    max_gas_limit = max(21_000, int(args.max_gas_limit))
+    max_fee_gwei = max(0.001, float(args.max_fee_gwei))
+    max_fee_wei = max(1, int(Web3.to_wei(max_fee_gwei, "gwei")))
+    receipt_timeout = max(0.5, float(args.receipt_timeout))
+    max_key_reg_expansions = max(0, int(args.max_key_reg_expansions))
 
     emit_log(json_logs, "info", "startup", "=" * 75)
     emit_log(json_logs, "info", "startup", "[DAEMON] AUTOMATED GENOMICS CAPSULE DISPATCHER - GENOCHAIN PROTOCOL")
     emit_log(json_logs, "info", "startup", "=" * 75)
 
     rpc_url = args.rpc_url
-    w3 = Web3(Web3.HTTPProvider(rpc_url))
+    w3 = Web3(Web3.HTTPProvider(rpc_url, request_kwargs={"timeout": DEFAULT_RPC_TIMEOUT_SEC}))
 
     base_dir = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
     contracts_dir = os.path.join(base_dir, "frontend", "src", "contracts")
@@ -1163,11 +1618,24 @@ def main():
             vaultFile=seed_vault_file,
         )
 
-    # Fail fast on missing or malformed --private-key BEFORE touching chain state (zero silent Deployer fallback)
-    worker_account = None
-    if args.private_key:
+    # Fail fast on missing or malformed --private-key / --private-key-file BEFORE touching chain state
+    resolved_private_key = (args.private_key or "").strip() or None
+    if not resolved_private_key and args.private_key_file:
         try:
-            worker_account = w3.eth.account.from_key(args.private_key).address
+            resolved_private_key = read_secret_file(args.private_key_file, required=False)
+        except Exception as pkf_err:
+            emit_log(
+                json_logs,
+                "error",
+                "invalid_private_key_file",
+                f"[!] Khong the doc --private-key-file ({args.private_key_file}): {pkf_err}",
+            )
+            sys.exit(1)
+
+    worker_account = None
+    if resolved_private_key:
+        try:
+            worker_account = w3.eth.account.from_key(resolved_private_key).address
         except Exception as pk_err:
             emit_log(json_logs, "error", "invalid_private_key", f"[!] Loi --private-key khong hop le (tu choi fallback ve Deployer): {pk_err}")
             sys.exit(1)
@@ -1188,7 +1656,7 @@ def main():
             json_logs,
             "error",
             "missing_private_key",
-            "[!] Thieu DISPATCHER_PRIVATE_KEY / WORKER_PRIVATE_KEY / --private-key. Tu choi tu dong fallback sang tai khoan Deployer (chi dung --unlocked-local-signer cho dev cuc bo).",
+            "[!] Thieu DISPATCHER_PRIVATE_KEY / DISPATCHER_PRIVATE_KEY_FILE / WORKER_PRIVATE_KEY / --private-key. Tu choi tu dong fallback sang tai khoan Deployer (chi dung --unlocked-local-signer cho dev cuc bo).",
         )
         sys.exit(1)
 
@@ -1341,7 +1809,11 @@ def main():
             if not w3.is_connected():
                 raise ConnectionError(f"Lost RPC connectivity to {rpc_url}")
 
-            latest_block = w3.eth.block_number
+            # L-PY-01: Fetch latest block ONCE per cycle and reuse (number, timestamp, baseFeePerGas)
+            latest_blk = w3.eth.get_block("latest")
+            latest_block = int(latest_blk["number"])
+            latest_chain_ts = int(latest_blk["timestamp"])
+            latest_base_fee = latest_blk.get("baseFeePerGas")
             try:
                 chain_id = int(w3.eth.chain_id)
             except Exception:
@@ -1443,16 +1915,28 @@ def main():
                     if key not in latest_delivered_pos or pos > latest_delivered_pos[key]:
                         latest_delivered_pos[key] = pos
 
+            known_buyers = {c["buyer"].lower() for c in candidate_map.values()}
+            is_truncated_cold_start = saved_block == 0 and start_block > deployed_block
+            cold_start_expansions = 0
             latest_key_reg_pos: dict[str, tuple[int, int]] = {}
             if hasattr(registry.events, "ResearcherKeyRegistered"):
                 for ev in get_logs_chunked(registry.events.ResearcherKeyRegistered, start_block, latest_block, chunk_size):
                     r_checksum = Web3.to_checksum_address(ev.args.researcher)
                     r_lower = r_checksum.lower()
                     pos = (int(ev.blockNumber), int(ev.logIndex))
-                    if r_lower not in latest_key_reg_pos or pos > latest_key_reg_pos[r_lower]:
-                        latest_key_reg_pos[r_lower] = pos
-                    for d_id in seed_keys.keys():
-                        add_candidate(d_id, r_checksum, is_escrow=False, confirmed_order=False)
+                    if r_lower in known_buyers:
+                        if r_lower not in latest_key_reg_pos or pos > latest_key_reg_pos[r_lower]:
+                            latest_key_reg_pos[r_lower] = pos
+                    elif is_truncated_cold_start and cold_start_expansions < max_key_reg_expansions:
+                        if r_lower not in latest_key_reg_pos or pos > latest_key_reg_pos[r_lower]:
+                            latest_key_reg_pos[r_lower] = pos
+                        for d_id in seed_keys.keys():
+                            if cold_start_expansions >= max_key_reg_expansions:
+                                break
+                            cand_key = f"{int(d_id)}:{r_lower}"
+                            if cand_key not in candidate_map:
+                                add_candidate(d_id, r_checksum, is_escrow=False, confirmed_order=False)
+                                cold_start_expansions += 1
 
             tasks_to_process = list(candidate_map.values())
             emit_log(
@@ -1467,12 +1951,123 @@ def main():
             quarantined_count = 0
             skipped_count = 0
             rotation_rate_limited_count = 0
+            interrupted_mid_cycle = False
             next_nonce = w3.eth.get_transaction_count(worker_account, "pending")
 
             for task in tasks_to_process:
+                if stop_event.is_set():
+                    interrupted_mid_cycle = True
+                    break
                 order_key = task["orderKey"]
                 data_id = task["dataId"]
                 buyer = task["buyer"]
+
+                # M-10: Reconcile any checkpointed inFlightTxHash FIRST (BEFORE estimate_gas / sending N+1)
+                if isinstance(pending_orders.get(order_key), dict) and pending_orders[order_key].get("inFlightTxHash"):
+                    def _build_rbf_tx_fn(_d_id=data_id, _buyer=buyer):
+                        if _d_id not in seed_keys:
+                            return None
+                        _di = registry.functions.getGenomicData(_d_id).call()
+                        _df = unpack_abi_outputs(registry_abi, "getGenomicData", _di)
+                        _owner = Web3.to_checksum_address(_df.get("currentOwner", _di[2]))
+                        _pk = registry.functions.researcherPublicKeys(_buyer).call()
+                        if not _pk or not _pk.strip():
+                            return None
+                        _cap_json = package_rsa_capsule(
+                            seed_keys[_d_id],
+                            _pk,
+                            _buyer,
+                            _owner,
+                            summary_key_hex=seed_summary_keys.get(_d_id),
+                        )
+                        return registry.functions.storeTransformedCapsule(_d_id, _buyer, _cap_json)
+
+                    rec_status, rec_payload = reconcile_inflight_tx(
+                        w3=w3,
+                        worker_account=worker_account,
+                        private_key=resolved_private_key,
+                        order_key=order_key,
+                        data_id=data_id,
+                        buyer=buyer,
+                        checkpoint=checkpoint,
+                        checkpoint_file=checkpoint_file,
+                        saved_block=saved_block,
+                        max_gas_limit=max_gas_limit,
+                        max_fee_wei=max_fee_wei,
+                        receipt_timeout=receipt_timeout,
+                        error_selector_map=error_selector_map,
+                        max_rotations_per_hour=max_rotations_per_hour,
+                        build_tx_fn=_build_rbf_tx_fn,
+                        base_fee_override=latest_base_fee,
+                    )
+                    if rec_status == "mined_ok":
+                        dispatched_count += 1
+                        tx_hex_ok = Web3.to_hex(_receipt_field(rec_payload, "transactionHash"))
+                        emit_log(
+                            json_logs,
+                            "info",
+                            "inflight_capsule_mined",
+                            f"    [+] Giao dich in-flight da xac nhan thanh cong! TxHash: {tx_hex_ok}",
+                            dataId=data_id,
+                            buyer=buyer,
+                            txHash=tx_hex_ok,
+                        )
+                        continue
+                    if rec_status == "mined_revert":
+                        rev_rcpt, rev_action, rev_reason = rec_payload
+                        tx_hex_rev = Web3.to_hex(_receipt_field(rev_rcpt, "transactionHash"))
+                        if rev_action == "already_delivered":
+                            dispatched_keys[order_key] = {
+                                "dataId": data_id,
+                                "buyer": buyer,
+                                "isEscrow": bool(task.get("isEscrow", False)),
+                                "pubkeyHash": str(
+                                    (pending_orders.get(order_key) or {}).get("inFlightPubkeyHash") or ""
+                                ),
+                                "dispatchedAt": int(time.time()),
+                            }
+                            pending_orders.pop(order_key, None)
+                            quarantined.pop(order_key, None)
+                        elif rev_action == "prune":
+                            prune_order_state(pending_orders, dispatched_keys, quarantined, order_key)
+                        elif rev_action == "quarantine":
+                            quarantined[order_key] = {
+                                "dataId": data_id,
+                                "buyer": buyer,
+                                "pubkeyHash": str(
+                                    (pending_orders.get(order_key) or {}).get("inFlightPubkeyHash") or ""
+                                ),
+                                "reason": f"In-flight tx reverted ({rev_reason or 'invalid_capsule'}, tx={tx_hex_rev})",
+                                "timestamp": int(time.time()),
+                            }
+                            pending_orders.pop(order_key, None)
+                            quarantined_count += 1
+                        else:
+                            mark_pending_order(
+                                pending_orders,
+                                order_key,
+                                data_id,
+                                buyer,
+                                bool(task.get("isEscrow", False)),
+                                f"inflight_mined_revert ({rev_reason or 'race'}): tx={tx_hex_rev}",
+                                clear_inflight=True,
+                            )
+                        skipped_count += 1
+                        continue
+                    if rec_status in ("waiting", "waiting_fee_cap", "waiting_gas_cap", "timeout_pending"):
+                        emit_log(
+                            json_logs,
+                            "warn",
+                            f"inflight_{rec_status}",
+                            f"    [!] Giu nguyen giao dich in-flight dataId={data_id}, buyer={buyer[:10]}... ({rec_status}: {rec_payload})",
+                            dataId=data_id,
+                            buyer=buyer,
+                            status=rec_status,
+                            detail=str(rec_payload)[:200],
+                        )
+                        skipped_count += 1
+                        continue
+                    # rec_status == "cleared_reprocess": fall through to normal on-chain evaluation!
 
                 if data_id not in seed_keys:
                     has_tracked_state = (
@@ -1515,7 +2110,7 @@ def main():
                                             mk_should_prune_all = True
 
                                 if keep_missing_key:
-                                    latest_ts_mk = int(w3.eth.get_block("latest")["timestamp"])
+                                    latest_ts_mk = latest_chain_ts
                                     dep_mk_raw = registry.functions.escrowDeposits(data_id, buyer).call()
                                     dep_mk = unpack_abi_outputs(registry_abi, "escrowDeposits", dep_mk_raw)
                                     mk_amt = int(dep_mk["amount"])
@@ -1624,7 +2219,7 @@ def main():
                             paused_is_escrow = bool(task["isEscrow"])
                             needs_new_paused_escrow = False
                             try:
-                                latest_ts_paused = int(w3.eth.get_block("latest")["timestamp"])
+                                latest_ts_paused = latest_chain_ts
                                 dep_p_raw = registry.functions.escrowDeposits(data_id, buyer).call()
                                 dep_p = unpack_abi_outputs(registry_abi, "escrowDeposits", dep_p_raw)
                                 p_amt = int(dep_p["amount"])
@@ -1666,7 +2261,7 @@ def main():
                         skipped_count += 1
                         continue
 
-                    latest_chain_ts = w3.eth.get_block("latest")["timestamp"]
+                    # Reuse single cycle-start latest_chain_ts (0 redundant get_block('latest') RPCs per order)
 
                     # Inspect authoritative on-chain escrow & access grant state (ABI field-name unpacked)
                     dep_raw = registry.functions.escrowDeposits(data_id, buyer).call()
@@ -1990,7 +2585,6 @@ def main():
                     tx_fn = registry.functions.storeTransformedCapsule(data_id, buyer, capsule_json)
                     try:
                         estimated_gas = tx_fn.estimate_gas({"from": worker_account})
-                        gas_limit = max(int(estimated_gas * 1.25), 500_000)
                     except Exception as est_err:
                         err_str = str(est_err)
                         est_action, decoded_err = classify_store_capsule_error(
@@ -2075,6 +2669,53 @@ def main():
                         )
                         continue
 
+                    # M-09: Enforce hard --max-gas-limit ceiling (never clamp below estimated_gas; refuse at 0 gas)
+                    gas_ok, gas_limit, gas_msg = check_gas_limit_ceiling(estimated_gas, max_gas_limit)
+                    if not gas_ok:
+                        mark_pending_order(
+                            pending_orders,
+                            order_key,
+                            data_id,
+                            buyer,
+                            is_pending_escrow,
+                            gas_msg,
+                        )
+                        skipped_count += 1
+                        emit_log(
+                            json_logs,
+                            "warn",
+                            "gas_limit_exceeded",
+                            f"    [!] Tu choi gui giao dich dataId={data_id}, buyer={buyer[:10]}... (0 gas): {gas_msg}",
+                            dataId=data_id,
+                            buyer=buyer,
+                            estimatedGas=int(estimated_gas),
+                            maxGasLimit=int(max_gas_limit),
+                        )
+                        continue
+
+                    fee_params = build_fee_params(w3, bump_factor=1.0, base_fee_override=latest_base_fee)
+                    fee_ok, fee_msg = validate_fee_params_ceiling(fee_params, max_fee_wei)
+                    if not fee_ok:
+                        mark_pending_order(
+                            pending_orders,
+                            order_key,
+                            data_id,
+                            buyer,
+                            is_pending_escrow,
+                            fee_msg,
+                        )
+                        skipped_count += 1
+                        emit_log(
+                            json_logs,
+                            "warn",
+                            "fee_cap_exceeded",
+                            f"    [!] Tu choi gui giao dich dataId={data_id}, buyer={buyer[:10]}... (0 gas): {fee_msg}",
+                            dataId=data_id,
+                            buyer=buyer,
+                            maxFeeGwei=max_fee_gwei,
+                        )
+                        continue
+
                     # Bidirectional nonce reconciliation against pending pool before signing/sending
                     next_nonce = w3.eth.get_transaction_count(worker_account, "pending")
 
@@ -2095,36 +2736,44 @@ def main():
                         "from": worker_account,
                         "nonce": next_nonce,
                         "gas": gas_limit,
-                        **build_fee_params(w3, bump_factor=1.0),
+                        **fee_params,
                     }
                     tx_dict = tx_fn.build_transaction(tx_params)
 
                     try:
-                        if args.private_key:
-                            signed_tx = w3.eth.account.sign_transaction(tx_dict, private_key=args.private_key)
-                            raw_bytes = getattr(signed_tx, "rawTransaction", None) or getattr(
-                                signed_tx, "raw_transaction", None
-                            )
-                            tx_hash = w3.eth.send_raw_transaction(raw_bytes)
-                        else:
-                            tx_hash = w3.eth.send_transaction(tx_dict)
+                        tx_hash = _send_signed_or_unlocked(w3, tx_dict, resolved_private_key)
                     except Exception as send_err:
                         if "underpriced" in str(send_err).lower() or "fee" in str(send_err).lower():
+                            bumped_fees = build_fee_params(w3, bump_factor=1.25, base_fee_override=latest_base_fee)
+                            bumped_ok, bumped_msg = validate_fee_params_ceiling(bumped_fees, max_fee_wei)
+                            if not bumped_ok:
+                                mark_pending_order(
+                                    pending_orders,
+                                    order_key,
+                                    data_id,
+                                    buyer,
+                                    is_pending_escrow,
+                                    f"retry_{bumped_msg}",
+                                )
+                                skipped_count += 1
+                                emit_log(
+                                    json_logs,
+                                    "warn",
+                                    "retry_fee_cap_exceeded",
+                                    f"    [!] Tu choi tang phi 1.25x cho dataId={data_id}, buyer={buyer[:10]}... (0 gas): {bumped_msg}",
+                                    dataId=data_id,
+                                    buyer=buyer,
+                                    maxFeeGwei=max_fee_gwei,
+                                )
+                                continue
                             bumped_params = {
                                 "from": worker_account,
                                 "nonce": next_nonce,
                                 "gas": gas_limit,
-                                **build_fee_params(w3, bump_factor=1.25),
+                                **bumped_fees,
                             }
                             tx_dict = tx_fn.build_transaction(bumped_params)
-                            if args.private_key:
-                                signed_tx = w3.eth.account.sign_transaction(tx_dict, private_key=args.private_key)
-                                raw_bytes = getattr(signed_tx, "rawTransaction", None) or getattr(
-                                    signed_tx, "raw_transaction", None
-                                )
-                                tx_hash = w3.eth.send_raw_transaction(raw_bytes)
-                            else:
-                                tx_hash = w3.eth.send_transaction(tx_dict)
+                            tx_hash = _send_signed_or_unlocked(w3, tx_dict, resolved_private_key)
                         else:
                             try:
                                 next_nonce = w3.eth.get_transaction_count(worker_account, "pending")
@@ -2132,15 +2781,61 @@ def main():
                                 pass
                             raise
 
+                    # M-10: Persist inFlightTxHash + inFlightNonce + fees to checkpoint IMMEDIATELY before waiting
+                    sent_tx_hex = Web3.to_hex(tx_hash)
+                    record_inflight_tx(
+                        pending_orders,
+                        order_key,
+                        data_id,
+                        buyer,
+                        is_pending_escrow,
+                        sent_tx_hex,
+                        tx_dict,
+                        pubkey_hash,
+                        is_key_rotation,
+                        rbf_attempts=0,
+                        reason="inflight_tx_sent",
+                    )
+                    try:
+                        save_checkpoint(checkpoint_file, checkpoint, saved_block)
+                    except Exception:
+                        pass
+
                     next_nonce += 1
                     try:
-                        receipt = w3.eth.wait_for_transaction_receipt(tx_hash, timeout=120)
-                    except Exception:
+                        receipt = w3.eth.wait_for_transaction_receipt(tx_hash, timeout=receipt_timeout)
+                    except Exception as wait_err:
                         try:
                             next_nonce = w3.eth.get_transaction_count(worker_account, "pending")
                         except Exception:
                             pass
-                        raise
+                        # Keep inFlightTxHash + inFlightNonce persisted for next cycle's same-nonce RBF!
+                        mark_pending_order(
+                            pending_orders,
+                            order_key,
+                            data_id,
+                            buyer,
+                            is_pending_escrow,
+                            f"receipt_timeout_pending_rbf: {wait_err}",
+                            clear_inflight=False,
+                        )
+                        try:
+                            save_checkpoint(checkpoint_file, checkpoint, saved_block)
+                        except Exception:
+                            pass
+                        skipped_count += 1
+                        emit_log(
+                            json_logs,
+                            "warn",
+                            "receipt_timeout_inflight_saved",
+                            f"    [!] Qua han cho bien lai ({receipt_timeout}s) cho dataId={data_id}, buyer={buyer[:10]}... "
+                            f"-> da luu inFlightTxHash={sent_tx_hex} (nonce={tx_dict['nonce']}) de RBF cung nonce!",
+                            dataId=data_id,
+                            buyer=buyer,
+                            txHash=sent_tx_hex,
+                            nonce=int(tx_dict["nonce"]),
+                        )
+                        continue
                     if receipt.status != 1:
                         try:
                             next_nonce = w3.eth.get_transaction_count(worker_account, "pending")
@@ -2149,7 +2844,7 @@ def main():
                         rev_action, rev_reason = classify_mined_revert(
                             tx_fn, worker_account, receipt, gas_limit, error_selector_map
                         )
-                        tx_hex = w3.to_hex(receipt.transactionHash)
+                        tx_hex = Web3.to_hex(receipt.transactionHash)
                         if rev_action == "already_delivered":
                             dispatched_keys[order_key] = {
                                 "dataId": data_id,
@@ -2182,6 +2877,7 @@ def main():
                                 buyer,
                                 is_pending_escrow,
                                 f"mined_revert_transient ({rev_reason or 'race'}): tx={tx_hex}",
+                                clear_inflight=True,
                             )
                             skipped_count += 1
                         emit_log(
@@ -2254,13 +2950,14 @@ def main():
                         )
                     skipped_count += 1
 
+            checkpoint_block = saved_block if interrupted_mid_cycle else latest_block
             emit_log(
                 json_logs,
                 "info",
                 "cycle_summary",
                 f"[+] Tong ket chu ky #{cycle_num}: dispatched={dispatched_count}, quarantined={quarantined_count}, "
                 f"pending={len(pending_orders)}, activeDispatched={len(dispatched_keys)}, skipped={skipped_count}, "
-                f"rateLimited={rotation_rate_limited_count}.",
+                f"rateLimited={rotation_rate_limited_count}, interrupted={interrupted_mid_cycle}.",
                 cycle=cycle_num,
                 dispatched=dispatched_count,
                 quarantined=quarantined_count,
@@ -2268,13 +2965,14 @@ def main():
                 activeDispatched=len(dispatched_keys),
                 skipped=skipped_count,
                 rotationRateLimited=rotation_rate_limited_count,
-                lastBlock=latest_block,
+                interrupted=interrupted_mid_cycle,
+                lastBlock=checkpoint_block,
             )
 
             with metrics_lock:
                 metrics_state["rpcConnected"] = True
                 metrics_state["chainId"] = chain_id
-                metrics_state["lastBlock"] = int(latest_block)
+                metrics_state["lastBlock"] = int(checkpoint_block)
                 metrics_state["cyclesTotal"] += 1
                 metrics_state["dispatchedTotal"] += dispatched_count
                 metrics_state["quarantinedTotal"] += quarantined_count
@@ -2287,7 +2985,7 @@ def main():
 
             try:
                 prune_rotation_history(rotation_history)
-                save_checkpoint(checkpoint_file, checkpoint, latest_block)
+                save_checkpoint(checkpoint_file, checkpoint, checkpoint_block)
             except Exception as cp_err:
                 emit_log(json_logs, "warn", "checkpoint_save_error", f"    [!] Khong the luu checkpoint: {cp_err}", error=str(cp_err))
 

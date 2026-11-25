@@ -148,13 +148,152 @@ const DANGEROUS_DATA_URI_RE = new RegExp(
 const DOM_EVENT_HANDLER_ATTR_RE =
   /\bon(?:abort|activate|afterprint|animation(?:cancel|end|iteration|start)|auxclick|before(?:input|match|print|toggle|unload|xrselect)|begin|blur|cancel|canplay(?:through)?|change|click|close|command|composition(?:end|start|update)|contentvisibilityautostatechange|context(?:lost|menu|restored)|copy|cuechange|cut|dblclick|drag(?:end|enter|exit|leave|over|start)?|drop|durationchange|emptied|end|ended|error|focus(?:in|out)?|formdata|fullscreenchange|fullscreenerror|gotpointercapture|hashchange|input|invalid|key(?:down|press|up)|languagechange|load(?:eddata|edmetadata|end|start)?|lostpointercapture|message(?:error)?|mouse(?:down|enter|leave|move|out|over|up|wheel)|offline|online|page(?:hide|reveal|show|swap)|paste|pause|play(?:ing)?|pointer(?:cancel|down|enter|leave|move|out|over|rawupdate|up)|popstate|progress|ratechange|readystatechange|repeat|reset|resize|scroll(?:end|snapchange|snapchanging)?|search|securitypolicyviolation|seek(?:ed|ing)|select(?:ionchange|start)?|show|slotchange|sort|stalled|storage|submit|suspend|timeupdate|toggle|touch(?:cancel|end|move|start)|transition(?:cancel|end|run|start)|unhandledrejection|unload|volumechange|waiting|webkitanimation(?:end|iteration|start)|webkittransitionend|wheel|zoom)\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]*)/gi;
 
+const DANGEROUS_CONTAINER_TAGS = new Set([
+  "script",
+  "style",
+  "iframe",
+  "object",
+  "embed",
+  "svg",
+  "math",
+  "template",
+  "noscript",
+]);
+// Raw-text elements whose unclosed tail is executable script/CSS rather than plain text
+const RAW_TEXT_DANGEROUS_TAGS = new Set(["script", "style"]);
+
+function isAsciiLetter(code) {
+  return (code >= 65 && code <= 90) || (code >= 97 && code <= 122);
+}
+
+function isTagNameChar(code) {
+  return (
+    isAsciiLetter(code) ||
+    (code >= 48 && code <= 57) ||
+    code === 45 || // '-'
+    code === 58    // ':'
+  );
+}
+
 /**
- * Plaintext-safe XSS & control-character sanitizer for IPFS / GA4GH genomic metadata (L-04).
- * Strips dangerous HTML/SVG/script tags, HTML comments, any tag carrying attributes, inline event handlers,
- * dangerous URI schemes (including WHATWG tab/CR/LF obfuscated `java\tscript:`, `vbscript:`, `data:text/html`),
+ * O(N) quote-aware linear HTML tag & dangerous-container stripper (M-03).
+ * Neutralizes quote-smuggled angle brackets (e.g. <iframe title="<" srcdoc="...">,
+ * <img title="<" src=x onerror=alert(1)>), unclosed EOF tags, unclosed HTML comments,
+ * and unclosed dangerous containers while preserving scientific comparisons (`MAF < 5%`)
+ * and zero-attribute SAFE_INLINE_FORMAT_TAG_RE tags (`<b>`, `<i>`, `<em>`, `<sub>`, `<sup>`).
+ * @param {string} input
+ * @returns {string}
+ */
+function stripHtmlTagsQuoteAware(input) {
+  const n = input.length;
+  let out = "";
+  let i = 0;
+
+  while (i < n) {
+    if (input.charCodeAt(i) !== 60 /* '<' */) {
+      out += input[i++];
+      continue;
+    }
+
+    // Strip HTML comments, including unclosed EOF comments
+    if (input.startsWith("<!--", i)) {
+      const endComment = input.indexOf("-->", i + 4);
+      i = endComment === -1 ? n : endComment + 3;
+      continue;
+    }
+
+    let pos = i + 1;
+    let isClosing = false;
+    if (pos < n && input.charCodeAt(pos) === 47 /* '/' */) {
+      isClosing = true;
+      pos++;
+    }
+
+    // Must begin with an ASCII letter to be an HTML tag; preserves `MAF < 5%`, `x < y`
+    if (pos >= n || !isAsciiLetter(input.charCodeAt(pos))) {
+      out += input[i++];
+      continue;
+    }
+
+    const nameStart = pos;
+    while (pos < n && isTagNameChar(input.charCodeAt(pos))) {
+      pos++;
+    }
+    const tagName = input.slice(nameStart, pos);
+    const tagNameLower = tagName.toLowerCase();
+
+    // Verify valid HTML delimiter after tag name (EOF, '>', '/', or whitespace)
+    if (pos < n) {
+      const nextCh = input[pos];
+      if (nextCh !== ">" && nextCh !== "/" && !/\s/.test(nextCh)) {
+        out += input[i++];
+        continue;
+      }
+    }
+
+    // Scan forward in O(N) tracking single/double quotes so `<` and `>` inside attributes cannot break out
+    let quote = null;
+    let tagEnd = -1;
+    let j = pos;
+    while (j < n) {
+      const ch = input[j];
+      if (quote !== null) {
+        if (ch === quote) quote = null;
+      } else if (ch === '"' || ch === "'") {
+        quote = ch;
+      } else if (ch === ">") {
+        tagEnd = j;
+        break;
+      }
+      j++;
+    }
+
+    // Unclosed tag at EOF (e.g. `<img src=x onerror=...` or `<iframe title="<"`) -> strip to EOF
+    if (tagEnd === -1) {
+      i = n;
+      break;
+    }
+
+    const rawTag = input.slice(i, tagEnd + 1);
+    if (SAFE_INLINE_FORMAT_TAG_RE.test(rawTag)) {
+      out += rawTag;
+      i = tagEnd + 1;
+      continue;
+    }
+
+    // Strip dangerous container tag AND its entire body when closed; for unclosed raw-text
+    // elements (<script>, <style>) strip to EOF so unclosed script/CSS bodies cannot survive,
+    // while unclosed non-raw containers (e.g. `<svg onload=x>ok`) strip the opening tag and
+    // continue scanning subsequent text/nested tags safely.
+    if (!isClosing && DANGEROUS_CONTAINER_TAGS.has(tagNameLower)) {
+      const closeRe = new RegExp(`</${tagNameLower}\\s*>`, "gi");
+      closeRe.lastIndex = tagEnd + 1;
+      const closeMatch = closeRe.exec(input);
+      if (closeMatch) {
+        i = closeMatch.index + closeMatch[0].length;
+      } else if (RAW_TEXT_DANGEROUS_TAGS.has(tagNameLower)) {
+        i = n;
+      } else {
+        i = tagEnd + 1;
+      }
+      continue;
+    }
+
+    // Strip all other HTML tags (including tags with attributes / event handlers / quote-smuggled `<`)
+    i = tagEnd + 1;
+  }
+
+  return out;
+}
+
+/**
+ * Plaintext-safe XSS & control-character sanitizer for IPFS / GA4GH genomic metadata (L-04 / M-03).
+ * Strips dangerous HTML/SVG/script tags (using O(N) quote-aware linear parsing), HTML comments
+ * (closed & unclosed), any tag carrying attributes, inline event handlers, dangerous URI schemes
+ * (including WHATWG tab/CR/LF obfuscated `java\tscript:`, `vbscript:`, `data:text/html`),
  * and ASCII control characters WITHOUT HTML-entity mangling scientific comparisons (`MAF < 5%`, `A & B`) or
  * stripping standard VCF 4.2 symbolic structural alleles (`<DEL>`, `<INS>`, `<DUP>`, `<INV>`,
- * `<CNV>`, `<BND>`) or zero-attribute benign inline formatting tags (`<b>`, `<i>`, `<em>`, `<code>`).
+ * `<CNV>`, `<BND>`, `<NON_REF>`, `<STR>`) or zero-attribute benign inline formatting tags (`<b>`, `<i>`, `<em>`, `<code>`, `<sub>`, `<sup>`).
  * @param {string} untrustedString - Raw metadata string from IPFS or user input
  * @returns {string} - Sanitized metadata string
  */
@@ -175,12 +314,7 @@ export function sanitizeGenomicMetadata(untrustedString) {
   // Fixed-point sanitization neutralizes arbitrarily nested obfuscations (e.g. <scr<script>ipt>, java\tscript:)
   for (let pass = 0; pass < 64; pass++) {
     const prev = s;
-    s = s
-      .replace(/<!--[\s\S]*?-->/g, "")
-      .replace(/<(script|style|iframe|object|embed|svg|math|template)\b[^>]*>[\s\S]*?<\/\1\s*>/gi, "")
-      .replace(/<\/?[a-zA-Z][a-zA-Z0-9-]*(?:[\s/][^<>]*)?>/g, (tag) =>
-        SAFE_INLINE_FORMAT_TAG_RE.test(tag) ? tag : ""
-      )
+    s = stripHtmlTagsQuoteAware(s)
       .replace(DANGEROUS_SCHEME_RE, "")
       .replace(DANGEROUS_DATA_URI_RE, "")
       .replace(DOM_EVENT_HANDLER_ATTR_RE, "");

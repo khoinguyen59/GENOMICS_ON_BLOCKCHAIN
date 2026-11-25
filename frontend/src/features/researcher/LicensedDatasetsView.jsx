@@ -134,12 +134,27 @@ export default function LicensedDatasetsView({
     }
   }, [account, fetchOnChainDatasets]);
 
+  // H-06: Cancelled-guarded sequential async/setTimeout polling so slow RPC (>2.5s) never livelocks or overlaps
   useEffect(() => {
     if (!account || !fetchOnChainDatasets || !hasAwaitingCapsule) return undefined;
-    const timer = setInterval(() => {
-      fetchOnChainDatasets(account);
-    }, 2500);
-    return () => clearInterval(timer);
+    let cancelled = false;
+    let timerId = null;
+    const pollOnce = async () => {
+      if (cancelled) return;
+      try {
+        await fetchOnChainDatasets(account);
+      } catch {
+        // Schedule next tick even after transient RPC errors
+      }
+      if (!cancelled) {
+        timerId = setTimeout(pollOnce, 2500);
+      }
+    };
+    timerId = setTimeout(pollOnce, 2500);
+    return () => {
+      cancelled = true;
+      if (timerId !== null) clearTimeout(timerId);
+    };
   }, [account, fetchOnChainDatasets, hasAwaitingCapsule]);
 
   const handleConfirmEscrow = async (dataId) => {
@@ -663,7 +678,11 @@ export default function LicensedDatasetsView({
                           onClick={() =>
                             onDownload?.(
                               item.decryptedContent,
-                              `${sanitizeFileName(item.geneSymbol || item.gene.split(" ")[0])}${resolveDownloadExtension(item, item.decryptedContent)}`
+                              `${sanitizeFileName(
+                                (typeof item.geneSymbol === "string" && item.geneSymbol) ||
+                                (typeof item.gene === "string" ? item.gene.split(" ")[0] : "") ||
+                                `dataset_${item.dataId}`
+                              )}${resolveDownloadExtension(item, item.decryptedContent)}`
                             )
                           }
                           type="button"

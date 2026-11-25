@@ -45,7 +45,7 @@ async function loadBrowserZkeyBytes() {
   }
   return cachedZkeyBytesPromise;
 }
-import { buildPhenopacket } from "../../../ipfs/phenopacket_builder.js";
+import { buildPhenopacket, pseudonymizeSubjectId } from "../../../ipfs/phenopacket_builder.js";
 import {
   uploadEncryptedRawData,
   uploadEncryptedSummaryReport,
@@ -136,7 +136,7 @@ export function computeBlindTagHex(traitKey, traitValue, datasetSaltHex = "GENOC
 export async function waitForCommitRevealNextBlock(
   provider,
   commitBlock,
-  { timeoutMs = 15000, pollIntervalMs = 400 } = {}
+  { timeoutMs = 90000, pollIntervalMs = 400 } = {}
 ) {
   const targetCommitBlock = Number(commitBlock);
   if (!Number.isInteger(targetCommitBlock) || targetCommitBlock <= 0) {
@@ -250,6 +250,10 @@ export async function publishGenomicDataset({
     );
   }
 
+  // H-04 / INV-01: Strictly pseudonymize subjectId ONCE at entry so ZERO donor PII or raw filename
+  // ever enters PDF report, X-GenoChain-Filename, Pinata filenames, or public Phenopacket JSON.
+  const safeSubjectId = pseudonymizeSubjectId(subjectId, null, { strict: true });
+
   // Step 1: Client-Side WebCrypto Encryption (Chunked Streaming or Standard)
   onStepProgress?.(1);
   let encryptedRaw;
@@ -270,25 +274,37 @@ export async function publishGenomicDataset({
   }
 
   const clinicalPdf = generateClinicalPdfReport({
-    subjectId,
+    subjectId: safeSubjectId,
     disease,
     gene: geneSymbol,
     variant: "Verified Next-Gen Sequencing Variant"
   });
   const cryptoApi = typeof window !== "undefined" && window.crypto ? window.crypto : globalThis.crypto;
   const summaryKeyBytes = new Uint8Array(32);
-  cryptoApi.getRandomValues(summaryKeyBytes);
-  const summaryKeyHex = Array.from(summaryKeyBytes)
-    .map((b) => b.toString(16).padStart(2, "0"))
-    .join("");
-  const encryptedSummary = await encryptGenomicData(clinicalPdf, summaryKeyHex);
+  let summaryKeyHex = "";
+  let encryptedSummary;
+  try {
+    cryptoApi.getRandomValues(summaryKeyBytes);
+    summaryKeyHex = Array.from(summaryKeyBytes)
+      .map((b) => b.toString(16).padStart(2, "0"))
+      .join("");
+  } finally {
+    summaryKeyBytes.fill(0);
+  }
+  try {
+    encryptedSummary = await encryptGenomicData(clinicalPdf, summaryKeyHex);
+  } finally {
+    if (clinicalPdf instanceof Uint8Array) {
+      clinicalPdf.fill(0);
+    }
+  }
 
   // Step 2: IPFS Decentralized Pinning (Fail-Closed SIWE Private IPFS Gateway if configured -> else Pinata -> Local Kubo)
   onStepProgress?.(2);
   const uploadAuthCtx = await resolveGatewayAuthContext({ signer, account });
   const rawUpload = await uploadEncryptedRawData(
     encryptedRaw.payload,
-    `${subjectId}_raw`,
+    `${safeSubjectId}_raw`,
     null,
     uploadAuthCtx
   );
@@ -296,7 +312,7 @@ export async function publishGenomicDataset({
 
   const summaryUpload = await uploadEncryptedSummaryReport(
     encryptedSummary.payload,
-    `${subjectId}_report`,
+    `${safeSubjectId}_report`,
     null,
     uploadAuthCtx
   );
@@ -308,7 +324,7 @@ export async function publishGenomicDataset({
   const resolvedClinicalSig = String(clinicalSignificance || "").trim() || "Physiological Traits";
   const resolvedZygosity = String(zygosity || "").trim() || "0/1 Heterozygous";
   const phenopacket = buildPhenopacket({
-    subjectId,
+    subjectId: safeSubjectId,
     disease,
     clinicalSignificance: resolvedClinicalSig,
     zygosity: resolvedZygosity,
@@ -397,14 +413,79 @@ export async function publishGenomicDataset({
     } catch {}
 
     if (useCommitReveal && typeof registryWithSigner.revealAndRegisterGenomicDataBundle === "function") {
-      const secretSalt = ethers.hexlify(ethers.randomBytes(32));
-      const commitHash = ethers.solidityPackedKeccak256(
-        ["bytes32", "bytes32", "address"],
-        [encryptedRaw.rawDataHash, secretSalt, account]
-      );
-      const commitTx = await registryWithSigner.commitGenomicData(commitHash);
-      const commitRec = await commitTx.wait();
-      await waitForCommitRevealNextBlock(signer.provider, commitRec?.blockNumber);
+      // L-FE-04: Persist commit-reveal secretSalt in sessionStorage keyed by (account, rawDataHash)
+      // so page reload / timeout retries reuse a valid on-chain commitment rather than stranding it.
+      const commitStorageKey = `GENO_COMMIT_REVEAL:${String(account).toLowerCase()}:${String(encryptedRaw.rawDataHash).toLowerCase()}`;
+      const sessionStore = typeof window !== "undefined" ? window.sessionStorage : null;
+      let secretSalt = null;
+      let commitHash = null;
+      let commitBlock = 0;
+
+      if (sessionStore) {
+        try {
+          const savedRaw = sessionStore.getItem(commitStorageKey);
+          if (savedRaw) {
+            const parsed = JSON.parse(savedRaw);
+            if (
+              parsed &&
+              typeof parsed.secretSalt === "string" &&
+              /^0x[0-9a-fA-F]{64}$/.test(parsed.secretSalt) &&
+              typeof parsed.commitHash === "string" &&
+              /^0x[0-9a-fA-F]{64}$/.test(parsed.commitHash)
+            ) {
+              const expectedHash = ethers.solidityPackedKeccak256(
+                ["bytes32", "bytes32", "address"],
+                [encryptedRaw.rawDataHash, parsed.secretSalt, account]
+              );
+              if (expectedHash.toLowerCase() === parsed.commitHash.toLowerCase()) {
+                let onChainCommitBlock = 0;
+                if (typeof registryWithSigner.commitments === "function") {
+                  try {
+                    const blk = await registryWithSigner.commitments(parsed.commitHash);
+                    onChainCommitBlock = Number(blk || 0n);
+                  } catch {
+                    onChainCommitBlock = 0;
+                  }
+                }
+                if (onChainCommitBlock > 0) {
+                  secretSalt = parsed.secretSalt;
+                  commitHash = parsed.commitHash;
+                  commitBlock = onChainCommitBlock;
+                }
+              }
+            }
+          }
+        } catch {}
+      }
+
+      if (!secretSalt || !commitHash || commitBlock <= 0) {
+        secretSalt = ethers.hexlify(ethers.randomBytes(32));
+        commitHash = ethers.solidityPackedKeccak256(
+          ["bytes32", "bytes32", "address"],
+          [encryptedRaw.rawDataHash, secretSalt, account]
+        );
+        if (sessionStore) {
+          try {
+            sessionStore.setItem(
+              commitStorageKey,
+              JSON.stringify({ commitHash, secretSalt, commitBlock: 0 })
+            );
+          } catch {}
+        }
+        const commitTx = await registryWithSigner.commitGenomicData(commitHash);
+        const commitRec = await commitTx.wait();
+        commitBlock = Number(commitRec?.blockNumber || 0);
+        if (sessionStore && commitBlock > 0) {
+          try {
+            sessionStore.setItem(
+              commitStorageKey,
+              JSON.stringify({ commitHash, secretSalt, commitBlock })
+            );
+          } catch {}
+        }
+      }
+
+      await waitForCommitRevealNextBlock(signer.provider, commitBlock);
       tx = await registryWithSigner.revealAndRegisterGenomicDataBundle(
         hashesBundle,
         secretSalt,
@@ -414,6 +495,13 @@ export async function publishGenomicDataset({
         resolvedRoyaltyBps,
         blindTags
       );
+      await tx.wait();
+      if (sessionStore) {
+        try {
+          sessionStore.removeItem(commitStorageKey);
+        } catch {}
+      }
+      return;
     } else if (typeof registryWithSigner.registerGenomicDataBundle === "function") {
       tx = await registryWithSigner.registerGenomicDataBundle(
         hashesBundle,
@@ -800,9 +888,9 @@ async function resolveDatasetKeys({ dataset, account, contracts, researcherKeyPa
     try {
       const recovered = await decryptKeyCapsule(capsuleJson, researcherKeyPair.privateKey);
       if (recovered?.keyHex) {
-        // Persist encrypted buyer capsule locally (zero plaintext) for cross-device Sovereign Vault backup
+        // Persist encrypted buyer capsule locally (zero plaintext) keyed by (account, dataId, rawCid)
         try {
-          await saveBuyerCapsulePersistent(dataset.rawCid, capsuleJson, account);
+          await saveBuyerCapsulePersistent(dataset.rawCid, capsuleJson, account, dataset.dataId);
         } catch {}
         return { keyHex: recovered.keyHex, summaryKeyHex: recovered.summaryKeyHex || null };
       }
@@ -819,7 +907,7 @@ async function resolveDatasetKeys({ dataset, account, contracts, researcherKeyPa
         ? Boolean(await contracts.registry.hasActiveAccess(dataset.dataId, account))
         : false;
       if (hasActive) {
-        const localBuyerCapsule = await loadBuyerCapsulePersistent(dataset.rawCid, account);
+        const localBuyerCapsule = await loadBuyerCapsulePersistent(dataset.rawCid, account, dataset.dataId);
         if (localBuyerCapsule) {
           const recovered = await decryptKeyCapsule(localBuyerCapsule, researcherKeyPair.privateKey);
           if (recovered?.keyHex) {
@@ -865,7 +953,7 @@ async function resolveAesKeyForDataset(params) {
   return keyHex;
 }
 
-export function isBinaryGenomicPayload(bytes) {
+function hasBinaryMagicOrNullBytes(bytes) {
   if (!(bytes instanceof Uint8Array) || bytes.length === 0) return false;
   // GZIP / BGZF (.vcf.gz, .fastq.gz): 0x1f 0x8b
   if (bytes.length >= 2 && bytes[0] === 0x1f && bytes[1] === 0x8b) return true;
@@ -883,17 +971,32 @@ export function isBinaryGenomicPayload(bytes) {
   for (let i = 0; i < checkLen; i++) {
     if (bytes[i] === 0x00) return true;
   }
-  try {
-    new TextDecoder("utf-8", { fatal: true }).decode(bytes);
-    return false;
-  } catch {
-    return true;
+  return false;
+}
+
+export function decodeGenomicPayloadOnce(bytes) {
+  if (!(bytes instanceof Uint8Array) || bytes.length === 0) {
+    return { isBinary: false, text: "" };
   }
+  if (hasBinaryMagicOrNullBytes(bytes)) {
+    return { isBinary: true, bytes };
+  }
+  try {
+    const text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+    return { isBinary: false, text };
+  } catch {
+    return { isBinary: true, bytes };
+  }
+}
+
+export function isBinaryGenomicPayload(bytes) {
+  return decodeGenomicPayloadOnce(bytes).isBinary;
 }
 
 /**
  * In-Memory Decryption: Download Ciphertext -> Verify SHA-256 Hash -> Resolve Capsule -> AES-256-GCM
- * Preserves 100% raw byte fidelity for binary genomic formats (.vcf.gz, .bam, .c4gh) while decoding UTF-8 text formats.
+ * Preserves 100% raw byte fidelity for binary genomic formats (.vcf.gz, .bam, .c4gh) while decoding UTF-8 text formats
+ * in a single pass and zeroing intermediate plaintext buffers in RAM (M-02 / INV-04).
  */
 export async function decryptDatasetPayload({ dataset, account, contracts, signer = null, researcherKeyPair, onProgress }) {
   if (!researcherKeyPair) {
@@ -920,15 +1023,22 @@ export async function decryptDatasetPayload({ dataset, account, contracts, signe
   // 3/4: Resolve RSA-OAEP Key Capsule
   const recoveredAesKey = await resolveAesKeyForDataset({ dataset, account, contracts, researcherKeyPair });
 
-  // 4/4: In-Memory AES-256-GCM Decryption as lossless Uint8Array first
+  // 4/4: In-Memory AES-256-GCM Decryption as lossless Uint8Array first, single-pass UTF-8 decode + scrub
   const rawBytes = await decryptGenomicDataChunked(downloadedBlob, recoveredAesKey, {
     onProgress,
     asString: false
   });
-  if (isBinaryGenomicPayload(rawBytes)) {
+  const decoded = decodeGenomicPayloadOnce(rawBytes);
+  if (decoded.isBinary) {
     return rawBytes;
   }
-  return new TextDecoder("utf-8", { fatal: true }).decode(rawBytes);
+  try {
+    return decoded.text;
+  } finally {
+    if (rawBytes instanceof Uint8Array) {
+      rawBytes.fill(0);
+    }
+  }
 }
 
 /**
@@ -960,9 +1070,16 @@ export async function fetchAllRegistryDataItems(registry, pageSize = 100) {
  * Harvest active on-chain buyer capsules for an account so cross-device Sovereign Key Vault
  * exports capture all purchased datasets even before the researcher clicks "Decrypt" on Device A.
  */
-export async function collectActiveBuyerCapsulesForAccount({ account, contracts, datasets = null }) {
+export async function collectActiveBuyerCapsulesForAccount({
+  account,
+  contracts,
+  datasets = null,
+  researcherKeyPair = null,
+}) {
   if (!account || !contracts?.registry) return [];
   const normAccount = account.toLowerCase();
+  const buyerKeyPair = researcherKeyPair || (await loadPersistentKeyPair(account));
+  if (!buyerKeyPair?.privateKey) return [];
   const collected = [];
   let items = Array.isArray(datasets) ? datasets : null;
   if (!items) {
@@ -1021,10 +1138,13 @@ export async function collectActiveBuyerCapsulesForAccount({ account, contracts,
           } catch {}
         }
         if (capsuleJson && capsuleJson.trim().length > 0) {
+          // H-05 / Bonus #2: Verify capsule unwraps cleanly with active device private key BEFORE persisting/exporting
+          const recovered = await decryptKeyCapsule(capsuleJson, buyerKeyPair.privateKey);
+          if (!recovered?.keyHex) return null;
           try {
-            await saveBuyerCapsulePersistent(rawCid, capsuleJson, account);
+            await saveBuyerCapsulePersistent(rawCid, capsuleJson, account, dataId);
           } catch {}
-          return { rawCid, capsule: capsuleJson };
+          return { dataId, rawCid, capsule: capsuleJson };
         }
       } catch {}
       return null;

@@ -1,17 +1,24 @@
 import { useState, useMemo, useCallback } from "react";
 
+function asFilterSafeString(val) {
+  if (typeof val === "string") return val;
+  if (typeof val === "number" && Number.isFinite(val)) return String(val);
+  if (typeof val === "boolean") return String(val);
+  return "";
+}
+
 export function matchesBloodTypeFilter(dataset, filterBloodType) {
-  if (!filterBloodType || filterBloodType === "All") return true;
-  const targetBlood = String(filterBloodType).trim().toUpperCase();
-  const bg = String(dataset?.bloodGroup || "").trim().toUpperCase();
-  const bt = String(dataset?.bloodType || "").trim().toUpperCase();
+  const targetBlood = asFilterSafeString(filterBloodType).trim().toUpperCase();
+  if (!targetBlood || targetBlood === "ALL") return true;
+  const bg = asFilterSafeString(dataset?.bloodGroup).trim().toUpperCase();
+  const bt = asFilterSafeString(dataset?.bloodType).trim().toUpperCase();
   return (bg.length > 0 && bg === targetBlood) || (bt.length > 0 && bt === targetBlood);
 }
 
 export function localizeZygosity(zyg, lang = "vi") {
-  if (!zyg) return zyg;
+  const str = asFilterSafeString(zyg);
+  if (!str) return "";
   const activeLang = lang === "en" ? "en" : "vi";
-  const str = String(zyg);
   const low = str.toLowerCase();
   if (str.includes("0/1") || str.includes("1/0") || str.includes("0|1") || str.includes("1|0") || low.includes("het")) {
     return activeLang === "en" ? "0/1 (Heterozygous)" : "Dị hợp tử (0/1)";
@@ -57,41 +64,51 @@ export function useGenomicFilters({ datasets = [] } = {}) {
 
   const filteredDatasets = useMemo(() => {
     const normChrom = (c) => {
-      const s = String(c || "").trim().toLowerCase().replace(/^chr/, "");
+      const s = asFilterSafeString(c).trim().toLowerCase().replace(/^chr/, "");
       return s === "mt" ? "m" : s;
     };
-    const list = datasets || [];
+    const lowStr = (v) => asFilterSafeString(v).toLowerCase();
+    const rawStr = (v) => asFilterSafeString(v);
+    const list = Array.isArray(datasets) ? datasets : [];
     const filtered = list.filter((d) => {
-      const q = filterKeyword.toLowerCase().trim();
+      if (!d || typeof d !== "object") return false;
+      const q = lowStr(filterKeyword).trim();
+      const idStr = rawStr(d.dataId);
       const matchesKeyword = !q ||
-        d.disease?.toLowerCase().includes(q) || d.gene?.toLowerCase().includes(q) ||
-        d.geneSymbol?.toLowerCase().includes(q) || d.chromosome?.toLowerCase().includes(q) ||
-        d.rsId?.toLowerCase().includes(q) || d.hpoTerm?.toLowerCase().includes(q) ||
-        d.clinvarId?.toLowerCase().includes(q) ||
-        d.region?.toLowerCase().includes(q) ||
-        d.ancestry?.toLowerCase().includes(q) ||
-        d.titleVi?.toLowerCase().includes(q) ||
-        d.titleEn?.toLowerCase().includes(q) ||
-        d.categoryVi?.toLowerCase().includes(q) ||
-        d.categoryEn?.toLowerCase().includes(q) ||
-        d.format?.toLowerCase().includes(q) ||
-        d.assembly?.toLowerCase().includes(q) ||
-        d.platform?.toLowerCase().includes(q) ||
-        String(d.dataId) === q ||
-        String(d.dataId).includes(q) ||
-        d.bloodGroup?.toLowerCase().includes(q) ||
-        d.bloodType?.toLowerCase().includes(q);
+        lowStr(d.disease).includes(q) || lowStr(d.gene).includes(q) ||
+        lowStr(d.geneSymbol).includes(q) || lowStr(d.chromosome).includes(q) ||
+        lowStr(d.rsId).includes(q) || lowStr(d.hpoTerm).includes(q) ||
+        lowStr(d.clinvarId).includes(q) ||
+        lowStr(d.region).includes(q) ||
+        lowStr(d.ancestry).includes(q) ||
+        lowStr(d.titleVi).includes(q) ||
+        lowStr(d.titleEn).includes(q) ||
+        lowStr(d.categoryVi).includes(q) ||
+        lowStr(d.categoryEn).includes(q) ||
+        lowStr(d.format).includes(q) ||
+        lowStr(d.assembly).includes(q) ||
+        lowStr(d.platform).includes(q) ||
+        idStr === q ||
+        idStr.includes(q) ||
+        lowStr(d.bloodGroup).includes(q) ||
+        lowStr(d.bloodType).includes(q);
 
-      const matchesChrom = filterChromosome === "All" || (d.chromosome && normChrom(d.chromosome) === normChrom(filterChromosome));
-      const matchesGene = filterGene === "All" || (d.geneSymbol && d.geneSymbol.toLowerCase().includes(filterGene.toLowerCase())) || (d.gene && d.gene.toLowerCase().includes(filterGene.toLowerCase()));
-      const matchesSig = filterSignificance === "All" || d.clinicalSignificance === filterSignificance;
-      const matchesCons = filterConsequence === "All" || d.consequence === filterConsequence;
-      const matchesZyg = filterZygosity === "All" || (d.zygosity && d.zygosity.includes(filterZygosity));
-      const matchesRegion = filterRegion === "All" || d.region?.toLowerCase().includes(filterRegion.toLowerCase()) || d.ancestry?.toLowerCase().includes(filterRegion.toLowerCase());
+      const chromStr = rawStr(d.chromosome);
+      const matchesChrom = filterChromosome === "All" || (chromStr && normChrom(chromStr) === normChrom(filterChromosome));
+      const fGeneLow = lowStr(filterGene);
+      const matchesGene = filterGene === "All" || (lowStr(d.geneSymbol).includes(fGeneLow)) || (lowStr(d.gene).includes(fGeneLow));
+      const matchesSig = filterSignificance === "All" || rawStr(d.clinicalSignificance) === filterSignificance;
+      const matchesCons = filterConsequence === "All" || rawStr(d.consequence) === filterConsequence;
+      const matchesZyg = filterZygosity === "All" || rawStr(d.zygosity).includes(rawStr(filterZygosity));
+      const fRegLow = lowStr(filterRegion);
+      const matchesRegion = filterRegion === "All" || lowStr(d.region).includes(fRegLow) || lowStr(d.ancestry).includes(fRegLow);
       const matchesBlood = matchesBloodTypeFilter(d, filterBloodType);
-      const matchesFormat = filterFormat === "All" || (d.format && d.format.toUpperCase().includes(filterFormat.toUpperCase()));
-      const matchesAssembly = filterAssembly === "All" || (d.assembly && d.assembly.toLowerCase().includes(filterAssembly.toLowerCase()));
-      const matchesPlatform = filterPlatform === "All" || (d.platform && d.platform.toLowerCase().includes(filterPlatform.toLowerCase()));
+      const fFmtUp = rawStr(filterFormat).toUpperCase();
+      const matchesFormat = filterFormat === "All" || rawStr(d.format).toUpperCase().includes(fFmtUp);
+      const fAsmLow = lowStr(filterAssembly);
+      const matchesAssembly = filterAssembly === "All" || lowStr(d.assembly).includes(fAsmLow);
+      const fPlatLow = lowStr(filterPlatform);
+      const matchesPlatform = filterPlatform === "All" || lowStr(d.platform).includes(fPlatLow);
       const matchesPriceTier = filterPriceTier === "All" ||
         (filterPriceTier === "Free" && d.price === 0) || (filterPriceTier === "Under100" && d.price <= 100) ||
         (filterPriceTier === "100To200" && d.price > 100 && d.price <= 200) || (filterPriceTier === "Over200" && d.price > 200);

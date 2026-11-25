@@ -7,87 +7,23 @@ import { retrieveFromIpfs, evictLocalIpfsContent, verifySummaryCidIntegrity } fr
 import { PRESET_CATALOG } from "../services/vcfService";
 import { queryFilterChunked, getDeploymentStartBlock } from "../services/datasetService";
 import { sanitizeMetadataTree, executeSerializedTx, runWithConcurrency } from "../utils/asyncResilience";
+import {
+  asSafeString,
+  asArray,
+  asSafeNumber,
+  extractPhenopacketBloodGroup,
+  extractSafePhenopacketFields,
+} from "../utils/phenopacketSafeParser";
 
-const KNOWN_GENE_CHROM = {
-  ALDH2: "chr12",
-  ADH1B: "chr4",
-  ACTN3: "chr11",
-  HERC2: "chr15",
-  OCA2: "chr15",
-  TAS2R38: "chr7",
-  EDAR: "chr2",
-  LCT: "chr2",
-  MCM6: "chr2",
-  CYP1A2: "chr15",
-  ABCC11: "chr16",
-  NA12878: "chr20",
-  CHRM: "chrM",
+export {
+  asSafeString,
+  asArray,
+  asSafeNumber,
+  extractPhenopacketBloodGroup,
+  extractSafePhenopacketFields,
 };
 
-function extractCleanGeneSymbol(seedMatch, preset, rawPhenoGene) {
-  if (seedMatch?.geneSymbol) {
-    return seedMatch.geneSymbol === "KHV_1000G" ? "KHV-WGS" : seedMatch.geneSymbol;
-  }
-  if (preset?.geneSymbol) {
-    return preset.geneSymbol.split(/[\s(/,:]/)[0];
-  }
-  if (rawPhenoGene && typeof rawPhenoGene === "string") {
-    const cleaned = rawPhenoGene.replace(/^var-/i, "").trim();
-    const sym = cleaned.split(/[\s(/,:]/)[0];
-    if (sym) return sym;
-  }
-  return "UNSPECIFIED";
-}
-
-function extractCleanChromosome(seedMatch, ipfsMeta, geneSym, geneInfo, dId, hasPreset) {
-  if (seedMatch?.chromosome) return seedMatch.chromosome;
-  const vd = ipfsMeta?.interpretations?.[0]?.diagnosis?.genomicInterpretations?.[0]?.variantInterpretation?.variationDescriptor;
-  const vcfChrom = vd?.vcfRecord?.chrom || vd?.chromosome;
-  if (vcfChrom && String(vcfChrom).trim() && String(vcfChrom).toUpperCase() !== "UNSPECIFIED") {
-    return String(vcfChrom).trim();
-  }
-  const combined = `${geneSym || ""} ${geneInfo || ""} ${ipfsMeta?.diseases?.[0]?.term?.label || ""} ${vd?.id || ""}`;
-  const chromMatch = combined.match(/\b(chr(?:[1-9]|1[0-9]|2[0-2]|X|Y|M|MT))\b/i);
-  if (chromMatch) {
-    return chromMatch[1].toLowerCase() === "chrmt" ? "chrM" : chromMatch[1].toLowerCase().replace(/^chrm$/i, "chrM");
-  }
-  const upperSym = String(geneSym || "").toUpperCase();
-  if (KNOWN_GENE_CHROM[upperSym]) return KNOWN_GENE_CHROM[upperSym];
-  if (hasPreset) {
-    return dId === 1 ? "chr12" : dId === 2 ? "chr11" : dId === 3 ? "chr12" : dId === 4 ? "chr2" : dId === 5 ? "chr15" : dId === 6 ? "chr16" : dId === 7 ? "chr20" : dId === 8 ? "chr15" : dId === 9 ? "chr7" : "chr2";
-  }
-  return "UNSPECIFIED";
-}
-
-function extractCleanRsId(seedMatch, ipfsMeta, geneInfo, dId, hasPreset) {
-  if (seedMatch?.rsId) return seedMatch.rsId;
-  const vd = ipfsMeta?.interpretations?.[0]?.diagnosis?.genomicInterpretations?.[0]?.variantInterpretation?.variationDescriptor;
-  const rawId = String(vd?.id || "").trim();
-  const vcfId = String(vd?.vcfRecord?.id || "").trim();
-  const rsFromVcf = vcfId.match(/\b(rs\d+)\b/i);
-  if (rsFromVcf) return rsFromVcf[1];
-  const rsFromVar = rawId.match(/\b(rs\d+)\b/i);
-  if (rsFromVar) return rsFromVar[1];
-  const rsFromGene = String(geneInfo || "").match(/\b(rs\d+)\b/i);
-  if (rsFromGene) return rsFromGene[1];
-  if (rawId && !/^var-/i.test(rawId)) return rawId;
-  if (hasPreset) {
-    return dId === 1 ? "rs671" : dId === 2 ? "rs1815739" : dId === 3 ? "rs671" : dId === 4 ? "rs4988235" : dId === 5 ? "rs762551" : dId === 6 ? "rs17822931" : dId === 7 ? "GIAB-NA12878" : dId === 8 ? "rs12913832" : dId === 9 ? "rs713598" : "rs3827760";
-  }
-  return "N/A";
-}
-
 const sanitizeMetaTree = sanitizeMetadataTree;
-
-function extractPhenopacketBloodGroup(ipfsMeta) {
-  if (!ipfsMeta || typeof ipfsMeta !== "object") return "";
-  if (Array.isArray(ipfsMeta.measurements)) {
-    const abo = ipfsMeta.measurements.find((m) => m?.assay?.id === "LOINC:882-1");
-    const label = abo?.value?.ontologyClass?.label || abo?.value?.quantity?.value;
-    if (label && String(label).trim()) return String(label).trim();
-  }
-  return ipfsMeta?.subject?.bloodGroup || ipfsMeta?.bloodType || "";
-}
 
 const PRESET_BY_DATA_ID = {
   1: PRESET_CATALOG.KHV_1000G, 2: PRESET_CATALOG.ACTN3_PERFORMANCE, 3: PRESET_CATALOG.ALDH2_METABOLISM,
@@ -259,163 +195,168 @@ export function useGenomicCatalog({ account, getContracts, lang }) {
         items = await contracts.registry.getAllDataItems();
       }
       const mapped = await runWithConcurrency(items, async (raw) => {
-        const dId = Number(raw.dataId), tId = Number(raw.tokenId), statusNum = Number(raw.status);
+        const dId = asSafeNumber(raw?.dataId, 0);
+        const tId = asSafeNumber(raw?.tokenId, dId);
+        const statusNum = asSafeNumber(raw?.status, 0);
         const statusStr = statusNum === 0 ? "Active" : statusNum === 1 ? "Paused" : "Revoked";
-        const priceWeiStr = raw.price.toString();
-        const priceFormatted = ethers.formatUnits(raw.price, 18);
-        const priceFmt = Number(priceFormatted), durationDay = Number(raw.accessDuration) / 86400;
-        const accessCount = Number(raw.accessCount || 0), dynamicOwner = raw.currentOwner;
-        const seedMatch = seedMetadata?.seeds?.find(
-          (s) =>
-            s.rawDataHash &&
-            String(s.rawDataHash).toLowerCase() === String(raw.rawDataHash || "").toLowerCase() &&
-            s.metadataCid === raw.metadataCid
-        );
-        const p = seedMatch ? (PRESET_BY_DATA_ID[Number(seedMatch.dataId)] || null) : null;
-        let originalCreator = dynamicOwner;
-        let royaltyBps = 1000;
-        let onChainSummaryHash = null;
-        let onChainMetadataHash = null;
-        let reuseCount = 0;
-        let blindTagCount = 0;
-        let reuseFeeGeno = 0;
+        const dynamicOwner = asSafeString(raw?.currentOwner);
         try {
-          const [nftRec, royaltyInfoRes, artifactHashes, rawReuseCnt, rawTagCnt, rawReuseFee] = await Promise.all([
-            contracts.nft.getGenomicRecord(tId).catch(() => null),
-            contracts.nft.royaltyInfo(tId, 10000n).catch(() => null),
-            contracts.registry.getArtifactHashes(dId).catch(() => null),
-            contracts.registry.datasetReuseCount(dId).catch(() => 0n),
-            contracts.registry.datasetBlindTagCount(dId).catch(() => 0n),
-            contracts.registry.quoteReuseFee(dId).catch(() => 0n)
-          ]);
-          if (nftRec?.originalCreator) originalCreator = nftRec.originalCreator;
-          if (royaltyInfoRes && royaltyInfoRes[1] !== undefined) royaltyBps = Number(royaltyInfoRes[1]);
-          if (artifactHashes) {
-            if (artifactHashes[1] && artifactHashes[1] !== ethers.ZeroHash) onChainSummaryHash = artifactHashes[1];
-            if (artifactHashes[2] && artifactHashes[2] !== ethers.ZeroHash) onChainMetadataHash = artifactHashes[2];
-          }
-          reuseCount = Number(rawReuseCnt || 0n);
-          blindTagCount = Number(rawTagCnt || 0n);
-          reuseFeeGeno = Number(ethers.formatUnits(rawReuseFee || 0n, 18));
-        } catch {}
-
-        const resolvedMetadataHash = onChainMetadataHash || seedMatch?.metadataHash || null;
-        const hasAnchorHash = Boolean(resolvedMetadataHash && resolvedMetadataHash !== ethers.ZeroHash);
-        let ipfsMeta = null;
-        let metadataVerificationStatus = hasAnchorHash ? "unverified" : "unanchored";
-        if (raw.metadataCid) {
+          const priceWeiStr = raw.price.toString();
+          const priceFormatted = ethers.formatUnits(raw.price, 18);
+          const priceFmt = asSafeNumber(priceFormatted, 0);
+          const durationDay = asSafeNumber(raw.accessDuration, 0) / 86400;
+          const accessCount = asSafeNumber(raw.accessCount, 0);
+          const seedMatch = seedMetadata?.seeds?.find(
+            (s) =>
+              s.rawDataHash &&
+              asSafeString(s.rawDataHash).toLowerCase() === asSafeString(raw.rawDataHash).toLowerCase() &&
+              s.metadataCid === raw.metadataCid
+          );
+          const p = seedMatch ? (PRESET_BY_DATA_ID[Number(seedMatch.dataId)] || null) : null;
+          let originalCreator = dynamicOwner;
+          let royaltyBps = 1000;
+          let onChainSummaryHash = null;
+          let onChainMetadataHash = null;
+          let reuseCount = 0;
+          let blindTagCount = 0;
+          let reuseFeeGeno = 0;
           try {
-            const bytes = await retrieveFromIpfs(raw.metadataCid, undefined, { fastCatalog: true });
-            if (bytes?.length) {
-              if (hasAnchorHash) {
-                const computedHash = ethers.sha256(bytes);
-                if (computedHash.toLowerCase() !== resolvedMetadataHash.toLowerCase()) {
-                  metadataVerificationStatus = "tampered";
-                  evictLocalIpfsContent(raw.metadataCid);
-                  throw new Error(`Cryptographic tamper detected: Metadata CID ${raw.metadataCid} hash mismatch`);
-                }
-                metadataVerificationStatus = "verified";
-              } else {
-                try {
-                  await verifySummaryCidIntegrity(raw.metadataCid, bytes);
-                } catch (cidErr) {
-                  metadataVerificationStatus = "tampered";
-                  evictLocalIpfsContent(raw.metadataCid);
-                  throw cidErr;
-                }
-                metadataVerificationStatus = "unanchored";
-              }
-              ipfsMeta = sanitizeMetaTree(JSON.parse(new TextDecoder().decode(bytes)));
+            const [nftRec, royaltyInfoRes, artifactHashes, rawReuseCnt, rawTagCnt, rawReuseFee] = await Promise.all([
+              contracts.nft.getGenomicRecord(tId).catch(() => null),
+              contracts.nft.royaltyInfo(tId, 10000n).catch(() => null),
+              contracts.registry.getArtifactHashes(dId).catch(() => null),
+              contracts.registry.datasetReuseCount(dId).catch(() => 0n),
+              contracts.registry.datasetBlindTagCount(dId).catch(() => 0n),
+              contracts.registry.quoteReuseFee(dId).catch(() => 0n)
+            ]);
+            if (nftRec?.originalCreator) originalCreator = asSafeString(nftRec.originalCreator, dynamicOwner);
+            if (royaltyInfoRes && royaltyInfoRes[1] !== undefined) royaltyBps = asSafeNumber(royaltyInfoRes[1], 1000);
+            if (artifactHashes) {
+              if (artifactHashes[1] && artifactHashes[1] !== ethers.ZeroHash) onChainSummaryHash = artifactHashes[1];
+              if (artifactHashes[2] && artifactHashes[2] !== ethers.ZeroHash) onChainMetadataHash = artifactHashes[2];
             }
-          } catch (e) {
-            if (metadataVerificationStatus === "tampered" || !seedMatch) {
-              console.warn(`Failed to fetch or verify IPFS metadata for dataset #${dId}:`, e);
+            reuseCount = asSafeNumber(rawReuseCnt, 0);
+            blindTagCount = asSafeNumber(rawTagCnt, 0);
+            reuseFeeGeno = asSafeNumber(ethers.formatUnits(rawReuseFee || 0n, 18), 0);
+          } catch {}
+
+          const resolvedMetadataHash = onChainMetadataHash || seedMatch?.metadataHash || null;
+          const hasAnchorHash = Boolean(resolvedMetadataHash && resolvedMetadataHash !== ethers.ZeroHash);
+          let ipfsMeta = null;
+          let metadataVerificationStatus = hasAnchorHash ? "unverified" : "unanchored";
+          if (raw.metadataCid) {
+            try {
+              const bytes = await retrieveFromIpfs(raw.metadataCid, undefined, { fastCatalog: true });
+              if (bytes?.length) {
+                if (hasAnchorHash) {
+                  const computedHash = ethers.sha256(bytes);
+                  if (computedHash.toLowerCase() !== resolvedMetadataHash.toLowerCase()) {
+                    metadataVerificationStatus = "tampered";
+                    evictLocalIpfsContent(raw.metadataCid);
+                    throw new Error(`Cryptographic tamper detected: Metadata CID ${raw.metadataCid} hash mismatch`);
+                  }
+                  metadataVerificationStatus = "verified";
+                } else {
+                  try {
+                    await verifySummaryCidIntegrity(raw.metadataCid, bytes);
+                  } catch (cidErr) {
+                    metadataVerificationStatus = "tampered";
+                    evictLocalIpfsContent(raw.metadataCid);
+                    throw cidErr;
+                  }
+                  metadataVerificationStatus = "unanchored";
+                }
+                const parsedRaw = JSON.parse(new TextDecoder().decode(bytes));
+                if (parsedRaw && typeof parsedRaw === "object" && !Array.isArray(parsedRaw)) {
+                  ipfsMeta = sanitizeMetaTree(parsedRaw);
+                } else {
+                  metadataVerificationStatus = "malformed";
+                }
+              }
+            } catch (e) {
+              if (metadataVerificationStatus !== "tampered" && e instanceof SyntaxError) {
+                metadataVerificationStatus = "malformed";
+              }
+              if (metadataVerificationStatus === "tampered" || metadataVerificationStatus === "malformed" || !seedMatch) {
+                console.warn(`Failed to fetch or verify IPFS metadata for dataset #${dId}:`, e);
+              }
             }
           }
+          const metadataTampered = metadataVerificationStatus === "tampered";
+          const extracted = extractSafePhenopacketFields({
+            ipfsMeta,
+            raw,
+            seedMatch,
+            preset: p,
+            dId,
+          });
+          const resolvedSummaryHash = onChainSummaryHash || extracted.extractedSummaryHash;
+          const artifactHashCount = [raw.rawDataHash, resolvedSummaryHash, resolvedMetadataHash]
+            .filter((h) => h && h !== ethers.ZeroHash).length;
+
+          return {
+            dataId: dId, tokenId: tId, owner: dynamicOwner, originalCreator, metadataTampered, metadataVerificationStatus,
+            disease: asSafeString(p?.titleVi) || asSafeString(seedMatch?.disease) || extracted.firstDiseaseLabel || `Molecular Genomic Cohort #${dId}`,
+            titleVi: asSafeString(p?.titleVi) || asSafeString(seedMatch?.disease) || extracted.firstDiseaseLabel || `Mẫu Hệ Gen Phân Tử #${dId}`,
+            titleEn: asSafeString(p?.titleEn) || extracted.firstDiseaseLabel || `Molecular Genomic Cohort #${dId}`,
+            traitVi: asSafeString(p?.traitVi) || asSafeString(seedMatch?.disease) || extracted.firstPhenoLabel || `Đặc Tính Hệ Gen #${dId}`,
+            traitEn: asSafeString(p?.traitEn) || extracted.firstPhenoLabel || `Genomic Trait #${dId}`,
+            category: asSafeString(p?.category) || extracted.sig,
+            categoryVi: asSafeString(p?.categoryVi) || "Mẫu Di Truyền On-Chain",
+            categoryEn: asSafeString(p?.categoryEn) || "On-Chain Cohort",
+            gene: extracted.geneInfo, geneSymbol: extracted.geneSym, chromosome: extracted.chrom, pos: extracted.posVal,
+            rsId: extracted.cleanRsId,
+            clinicalSignificance: extracted.sig, consequence: extracted.cons, zygosity: extracted.zyg, assembly: extracted.refAssembly, format: extracted.dataFormat, platform: extracted.seqPlatform,
+            hpoTerm: asSafeString(p?.variantClass) || asSafeString(seedMatch?.hpoTerm) || extracted.firstPhenoLabel || "SO:0000694 (Genomic Variant)",
+            region: asSafeString(p?.ancestryRegion) || asSafeString(seedMatch?.region) || extracted.hancestroLabel || extracted.subjectAncestry || "On-Chain Verified Cohort",
+            ancestry: asSafeString(seedMatch?.ancestry) || extracted.hancestroLabel || asSafeString(p?.ancestryRegion) || extracted.subjectAncestry || "On-Chain Verified Cohort",
+            clinvarId: asSafeString(seedMatch?.clinvarId) || (extracted.cleanRsId && extracted.cleanRsId !== "N/A" ? `dbSNP:${extracted.cleanRsId}` : "N/A"),
+            bloodGroup: extracted.bloodGrp, bloodType: extracted.bloodGrp,
+            price: priceFmt, priceWei: priceWeiStr, priceFormatted, durationDays: durationDay, accessDurationSec: asSafeNumber(raw.accessDuration, durationDay * 86400), accessCount,
+            accumulatedRoyalty: asSafeNumber(ethers.formatUnits(royaltyWeiByDataId.get(dId) || 0n, 18), 0), royaltyBps, status: statusStr, statusNum,
+            rawCid: asSafeString(raw.rawCiphertextCid), summaryCid: asSafeString(raw.summaryCiphertextCid), metadataCid: asSafeString(raw.metadataCid),
+            rawDataHash: asSafeString(raw.rawDataHash), summaryDataHash: resolvedSummaryHash,
+            metadataHash: resolvedMetadataHash, artifactHashCount,
+            reuseCount, blindTagCount, reuseFeeGeno,
+            rawRegisteredAtSec: asSafeNumber(raw.registeredAt, 0),
+            registeredAt: new Date(asSafeNumber(raw.registeredAt, 0) * 1000).toLocaleDateString()
+          };
+        } catch (itemErr) {
+          // H-02: Isolate per-dataset malformed payload errors so 1 bad dataset NEVER wipes the entire catalog
+          console.warn(`Catalog item #${dId} degraded due to malformed metadata:`, itemErr);
+          const safePriceWei = raw?.price !== undefined && raw?.price !== null ? String(raw.price) : "0";
+          let safePriceFmt = 0;
+          try { safePriceFmt = asSafeNumber(ethers.formatUnits(raw?.price || 0n, 18), 0); } catch {}
+          return {
+            dataId: dId, tokenId: tId, owner: dynamicOwner, originalCreator: dynamicOwner,
+            metadataTampered: false, metadataVerificationStatus: "malformed",
+            disease: `Molecular Genomic Cohort #${dId}`,
+            titleVi: `Mẫu Hệ Gen Phân Tử #${dId}`,
+            titleEn: `Molecular Genomic Cohort #${dId}`,
+            traitVi: `Đặc Tính Hệ Gen #${dId}`,
+            traitEn: `Genomic Trait #${dId}`,
+            category: "Physiological Traits", categoryVi: "Mẫu Di Truyền On-Chain", categoryEn: "On-Chain Cohort",
+            gene: "UNSPECIFIED", geneSymbol: "UNSPECIFIED", chromosome: "UNSPECIFIED", pos: 0,
+            rsId: "N/A",
+            clinicalSignificance: "Physiological Traits", consequence: "missense_variant",
+            zygosity: "0/1 Heterozygous", assembly: "GRCh38", format: "VCF", platform: "Illumina NovaSeq",
+            hpoTerm: "SO:0000694 (Genomic Variant)", region: "On-Chain Verified Cohort",
+            ancestry: "On-Chain Verified Cohort", clinvarId: "N/A",
+            bloodGroup: "N/A", bloodType: "N/A",
+            price: safePriceFmt, priceWei: safePriceWei, priceFormatted: String(safePriceFmt),
+            durationDays: asSafeNumber(raw?.accessDuration, 0) / 86400,
+            accessDurationSec: asSafeNumber(raw?.accessDuration, 0),
+            accessCount: asSafeNumber(raw?.accessCount, 0),
+            accumulatedRoyalty: asSafeNumber(ethers.formatUnits(royaltyWeiByDataId.get(dId) || 0n, 18), 0),
+            royaltyBps: 1000, status: statusStr, statusNum,
+            rawCid: asSafeString(raw?.rawCiphertextCid), summaryCid: asSafeString(raw?.summaryCiphertextCid),
+            metadataCid: asSafeString(raw?.metadataCid), rawDataHash: asSafeString(raw?.rawDataHash),
+            summaryDataHash: null, metadataHash: null, artifactHashCount: raw?.rawDataHash ? 1 : 0,
+            reuseCount: 0, blindTagCount: 0, reuseFeeGeno: 0,
+            rawRegisteredAtSec: asSafeNumber(raw?.registeredAt, 0),
+            registeredAt: new Date(asSafeNumber(raw?.registeredAt, 0) * 1000).toLocaleDateString()
+          };
         }
-        const metadataTampered = metadataVerificationStatus === "tampered";
-        let extractedSummaryHash = seedMatch?.summaryDataHash || null;
-        if (!extractedSummaryHash && ipfsMeta?.files) {
-          const sumFile = ipfsMeta.files.find((f) => f.fileAttributes?.fileFormat === "application/pdf" || (f.uri && f.uri.includes(raw.summaryCiphertextCid)));
-          extractedSummaryHash = sumFile?.fileAttributes?.summaryDataHash || sumFile?.fileAttributes?.rawDataHash || null;
-        }
-        const phenoGene = ipfsMeta?.interpretations?.[0]?.diagnosis?.genomicInterpretations?.[0]?.variantInterpretation?.variationDescriptor?.geneContext?.symbol;
-
-        const resolvedSummaryHash = onChainSummaryHash || extractedSummaryHash;
-        const artifactHashCount = [raw.rawDataHash, resolvedSummaryHash, resolvedMetadataHash]
-          .filter((h) => h && h !== ethers.ZeroHash).length;
-
-        const geneSym = extractCleanGeneSymbol(seedMatch, p, phenoGene);
-        const geneInfo = p?.geneSymbol || seedMatch?.gene || (phenoGene ? `${String(phenoGene).replace(/^var-/i, "")}` : `Target Locus: ${raw.rawCiphertextCid.substring(0, 8)}...`);
-        const chrom = extractCleanChromosome(seedMatch, ipfsMeta, geneSym, geneInfo, dId, Boolean(p));
-        const cleanRsId = extractCleanRsId(seedMatch, ipfsMeta, geneInfo, dId, Boolean(p));
-        const phenoSigRef = ipfsMeta?.metaData?.externalReferences?.find(
-          (r) => r?.id === "GENOCHAIN_CLINICAL_SIGNIFICANCE"
-        )?.description;
-        const sig =
-          seedMatch?.clinicalSignificance ||
-          phenoSigRef ||
-          ipfsMeta?.clinicalSignificance ||
-          (p
-            ? (dId === 1
-                ? "Population Genetics"
-                : [2, 6, 8, 10].includes(dId)
-                  ? "Physical Traits & Performance"
-                  : [3, 4, 9].includes(dId)
-                    ? "Sensory & Metabolism"
-                    : dId === 5
-                      ? "Pharmacogenomics"
-                      : "Reference Benchmark")
-            : "Physiological Traits");
-        const cons = seedMatch?.consequence || (p ? ([4, 5, 8].includes(dId) ? "regulatory_variant" : dId === 2 ? "stop_gained" : dId === 7 ? "synonymous_variant" : "missense_variant") : "missense_variant");
-        const rawPhenoZyg = ipfsMeta?.interpretations?.[0]?.diagnosis?.genomicInterpretations?.[0]?.variantInterpretation?.variationDescriptor?.allelicState?.label;
-        const normalizedPhenoZyg = (() => {
-          const s = String(rawPhenoZyg || "").trim();
-          if (!s || s.toLowerCase() === "unspecified") return "";
-          if (s.includes("0/1") || s.includes("1/1") || s.includes("0/0")) return s;
-          if (s.includes("1/0") || s.includes("0|1") || s.includes("1|0")) return "0/1 Heterozygous";
-          if (s.includes("1|1")) return "1/1 Homozygous Alt";
-          if (s.includes("0|0")) return "0/0 Homozygous Ref";
-          const low = s.toLowerCase();
-          if (low.includes("hetero")) return "0/1 Heterozygous";
-          if (low.includes("homo") && low.includes("ref")) return "0/0 Homozygous Ref";
-          if (low.includes("homo")) return "1/1 Homozygous Alt";
-          return s;
-        })();
-        const zyg = seedMatch?.zygosity || normalizedPhenoZyg || (p ? ([4, 6, 10].includes(dId) ? "1/1 (Homozygous Alt)" : "0/1 (Heterozygous)") : "0/1 Heterozygous");
-        const refAssembly = seedMatch?.assembly || ipfsMeta?.interpretations?.[0]?.diagnosis?.genomicInterpretations?.[0]?.variantInterpretation?.variationDescriptor?.vcfRecord?.genomeAssembly || (p && dId === 7 ? "GRCh37" : chrom === "chrM" ? "rCRS" : "GRCh38");
-        const metaMime = ipfsMeta?.files?.[0]?.fileAttributes?.fileFormat || ipfsMeta?.format || "";
-        const metaMimeLower = String(metaMime).toLowerCase();
-        const dataFormat = seedMatch?.format || (metaMimeLower.includes("fastq") || geneSym === "FASTQ" || geneInfo.includes("FASTQ") ? "FASTQ (Reads)" : metaMimeLower.includes("bam") ? "BAM (Binary)" : metaMimeLower.includes("c4gh") || metaMimeLower.includes("crypt4gh") ? "Crypt4GH" : metaMimeLower.includes("gz") ? "VCF.GZ" : geneSym === "FASTA" || geneInfo.includes("FASTA") || chrom === "chrM" ? "FASTA (Sequence)" : geneSym === "JSON" || geneInfo.includes("Phenopacket") ? "GA4GH JSON" : (metaMime || "VCF"));
-        const seqPlatform = seedMatch?.platform || (p ? (dId === 1 ? "1000 Genomes WGS" : dId === 7 ? "GATK Pipeline" : "Illumina NovaSeq") : geneInfo.includes("SAMtools") ? "SAMtools Panel" : "Illumina NovaSeq");
-
-        const hancestroLabel = ipfsMeta?.phenotypicFeatures?.find((f) => f.type?.id?.startsWith("HANCESTRO"))?.type?.label;
-        const bloodGrp = seedMatch?.bloodGroup || seedMatch?.bloodType || extractPhenopacketBloodGroup(ipfsMeta) || p?.bloodGroup || p?.bloodType || "N/A";
-        return {
-          dataId: dId, tokenId: tId, owner: dynamicOwner, originalCreator, metadataTampered, metadataVerificationStatus,
-          disease: p?.titleVi || seedMatch?.disease || ipfsMeta?.diseases?.[0]?.term?.label || `Molecular Genomic Cohort #${dId}`,
-          titleVi: p?.titleVi || seedMatch?.disease || ipfsMeta?.diseases?.[0]?.term?.label || `Mẫu Hệ Gen Phân Tử #${dId}`,
-          titleEn: p?.titleEn || ipfsMeta?.diseases?.[0]?.term?.label || `Molecular Genomic Cohort #${dId}`,
-          traitVi: p?.traitVi || seedMatch?.disease || ipfsMeta?.phenotypicFeatures?.[0]?.type?.label || `Đặc Tính Hệ Gen #${dId}`,
-          traitEn: p?.traitEn || ipfsMeta?.phenotypicFeatures?.[0]?.type?.label || `Genomic Trait #${dId}`,
-          category: p?.category || sig, categoryVi: p?.categoryVi || "Mẫu Di Truyền On-Chain", categoryEn: p?.categoryEn || "On-Chain Cohort",
-          gene: geneInfo, geneSymbol: geneSym, chromosome: chrom, pos: seedMatch?.pos || ipfsMeta?.interpretations?.[0]?.diagnosis?.genomicInterpretations?.[0]?.variantInterpretation?.variationDescriptor?.vcfRecord?.pos || 0,
-          rsId: cleanRsId,
-          clinicalSignificance: sig, consequence: cons, zygosity: zyg, assembly: refAssembly, format: dataFormat, platform: seqPlatform,
-          hpoTerm: p?.variantClass || seedMatch?.hpoTerm || ipfsMeta?.phenotypicFeatures?.[0]?.type?.label || "SO:0000694 (Genomic Variant)",
-          region: p?.ancestryRegion || seedMatch?.region || hancestroLabel || ipfsMeta?.subject?.ancestry || "On-Chain Verified Cohort",
-          ancestry: seedMatch?.ancestry || hancestroLabel || p?.ancestryRegion || ipfsMeta?.subject?.ancestry || "On-Chain Verified Cohort",
-          clinvarId: seedMatch?.clinvarId || (cleanRsId && cleanRsId !== "N/A" ? `dbSNP:${cleanRsId}` : "N/A"),
-          bloodGroup: bloodGrp, bloodType: bloodGrp,
-          price: priceFmt, priceWei: priceWeiStr, priceFormatted, durationDays: durationDay, accessDurationSec: Number(raw.accessDuration || durationDay * 86400), accessCount,
-          accumulatedRoyalty: Number(ethers.formatUnits(royaltyWeiByDataId.get(dId) || 0n, 18)), royaltyBps, status: statusStr, statusNum,
-          rawCid: raw.rawCiphertextCid, summaryCid: raw.summaryCiphertextCid, metadataCid: raw.metadataCid,
-          rawDataHash: raw.rawDataHash, summaryDataHash: resolvedSummaryHash,
-          metadataHash: resolvedMetadataHash, artifactHashCount,
-          reuseCount, blindTagCount, reuseFeeGeno,
-          rawRegisteredAtSec: Number(raw.registeredAt || 0),
-          registeredAt: new Date(Number(raw.registeredAt) * 1000).toLocaleDateString()
-        };
       }, 6);
       if (fetchSeqRef.current !== mySeq) return;
       setRawDatasets(mapped);

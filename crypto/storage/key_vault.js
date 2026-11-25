@@ -65,9 +65,39 @@ function makeScopedCidKey(rawCid, account) {
   return `${scope}:${rawCid}`;
 }
 
-function makeScopedBuyerKey(rawCid, account) {
+function normalizeVaultDataId(dataId) {
+  if (dataId === null || dataId === undefined) return null;
+  const s = String(dataId).trim();
+  if (!s) return null;
+  if (/^\d+$/.test(s)) {
+    const n = Number(s);
+    if (Number.isSafeInteger(n) && n > 0) return String(n);
+  }
+  return s;
+}
+
+function formatBuyerItemKey(rawCid, dataId = null) {
+  const cleanId = normalizeVaultDataId(dataId);
+  return cleanId ? `id:${cleanId}:${rawCid}` : rawCid;
+}
+
+function parseBuyerItemKey(itemKey) {
+  if (typeof itemKey === "string" && itemKey.startsWith("id:")) {
+    const rest = itemKey.slice(3);
+    const sep = rest.indexOf(":");
+    if (sep > 0) {
+      const idStr = rest.slice(0, sep);
+      const rawCid = rest.slice(sep + 1);
+      const numId = /^\d+$/.test(idStr) ? Number(idStr) : idStr;
+      return { dataId: numId, rawCid };
+    }
+  }
+  return { dataId: null, rawCid: itemKey };
+}
+
+function makeScopedBuyerKey(rawCid, account, dataId = null) {
   const scope = resolveScopeAccount(account);
-  return `${BUYER_SCOPE_PREFIX}${scope}:${rawCid}`;
+  return `${BUYER_SCOPE_PREFIX}${scope}:${formatBuyerItemKey(rawCid, dataId)}`;
 }
 
 function openKeyDatabase() {
@@ -210,7 +240,7 @@ export async function loadOwnerCapsulePersistent(rawCid, account = null) {
   return null;
 }
 
-export async function saveBuyerCapsulePersistent(rawCid, capsule, account = null) {
+export async function saveBuyerCapsulePersistent(rawCid, capsule, account = null, dataId = null) {
   if (!rawCid || !capsule) return false;
   let buyerAccount = account;
   if (!buyerAccount && typeof capsule === "string" && capsule.startsWith("{")) {
@@ -219,13 +249,13 @@ export async function saveBuyerCapsulePersistent(rawCid, capsule, account = null
       if (parsed && typeof parsed.recipient === "string") buyerAccount = parsed.recipient;
     } catch { /* ignore */ }
   }
-  const scopedKey = makeScopedBuyerKey(rawCid, buyerAccount);
+  const scopedKey = makeScopedBuyerKey(rawCid, buyerAccount, dataId);
   const res = await withStore("vault_capsules", "readwrite", (s) => s.put(capsule, scopedKey));
   memCapsuleStore.set(scopedKey, capsule);
   return res !== null ? res : true;
 }
 
-export async function loadBuyerCapsulePersistent(rawCid, account = null) {
+export async function loadBuyerCapsulePersistent(rawCid, account = null, dataId = null) {
   if (!rawCid) return null;
   if (account !== null && account !== undefined && (typeof account !== "string" || account.trim().length === 0)) {
     return null;
@@ -235,12 +265,22 @@ export async function loadBuyerCapsulePersistent(rawCid, account = null) {
       ? account.trim().toLowerCase()
       : activeVaultAccount;
   if (!targetAccount) return null;
-  const scopedKey = `${BUYER_SCOPE_PREFIX}${targetAccount}:${rawCid}`;
-  try {
-    const idb = await withStore("vault_capsules", "readonly", (s) => s.get(scopedKey));
-    if (typeof idb === "string" && idb.length > 0) return idb;
-  } catch (e) { console.warn("IndexedDB buyer capsule read error:", e); }
-  if (memCapsuleStore.has(scopedKey)) return memCapsuleStore.get(scopedKey);
+
+  const cleanId = normalizeVaultDataId(dataId);
+  const candidateKeys = cleanId
+    ? [
+        `${BUYER_SCOPE_PREFIX}${targetAccount}:id:${cleanId}:${rawCid}`,
+        `${BUYER_SCOPE_PREFIX}${targetAccount}:${rawCid}`,
+      ]
+    : [`${BUYER_SCOPE_PREFIX}${targetAccount}:${rawCid}`];
+
+  for (const scopedKey of candidateKeys) {
+    try {
+      const idb = await withStore("vault_capsules", "readonly", (s) => s.get(scopedKey));
+      if (typeof idb === "string" && idb.length > 0) return idb;
+    } catch (e) { console.warn("IndexedDB buyer capsule read error:", e); }
+    if (memCapsuleStore.has(scopedKey)) return memCapsuleStore.get(scopedKey);
+  }
   return null;
 }
 
@@ -254,21 +294,9 @@ export async function getAllBuyerCapsulesPersistent(account = null) {
       : activeVaultAccount;
   if (!targetAccount) return [];
   const scopePrefix = `${BUYER_SCOPE_PREFIX}${targetAccount}:`;
-  const matchesBuyer = (key, capStr) => {
-    if (typeof key !== "string" || !key.startsWith(BUYER_SCOPE_PREFIX)) return false;
-    if (key.startsWith(scopePrefix)) return true;
-    if (typeof capStr === "string" && capStr.startsWith("{")) {
-      try {
-        const parsed = JSON.parse(capStr);
-        if (parsed?.recipient && `${BUYER_SCOPE_PREFIX}${parsed.recipient.toLowerCase()}:` === scopePrefix) return true;
-      } catch { /* ignore */ }
-    }
-    return false;
-  };
-  const stripBuyerScope = (key) => {
-    const withoutPrefix = key.slice(BUYER_SCOPE_PREFIX.length);
-    return withoutPrefix.includes(":") ? withoutPrefix.slice(withoutPrefix.indexOf(":") + 1) : withoutPrefix;
-  };
+  // H-05: Strict key.startsWith(scopePrefix) isolation ONLY (zero foreign-account parsed.recipient fallback!)
+  const matchesBuyer = (key) => typeof key === "string" && key.startsWith(scopePrefix);
+  const stripBuyerScope = (key) => key.slice(scopePrefix.length);
 
   const capsuleMap = new Map();
   const db = await openKeyDatabase();
@@ -282,7 +310,7 @@ export async function getAllBuyerCapsulesPersistent(account = null) {
         req.onsuccess = (e) => {
           const c = e.target.result;
           if (c) {
-            if (matchesBuyer(c.key, c.value)) capsuleMap.set(stripBuyerScope(c.key), c.value);
+            if (matchesBuyer(c.key)) capsuleMap.set(stripBuyerScope(c.key), c.value);
             c.continue();
           } else resolve();
         };
@@ -294,12 +322,15 @@ export async function getAllBuyerCapsulesPersistent(account = null) {
     }
   }
   for (const [k, v] of memCapsuleStore.entries()) {
-    if (matchesBuyer(k, v)) {
-      const bareCid = stripBuyerScope(k);
-      if (!capsuleMap.has(bareCid)) capsuleMap.set(bareCid, v);
+    if (matchesBuyer(k)) {
+      const bareKey = stripBuyerScope(k);
+      if (!capsuleMap.has(bareKey)) capsuleMap.set(bareKey, v);
     }
   }
-  return Array.from(capsuleMap.entries()).map(([rawCid, capsule]) => ({ rawCid, capsule }));
+  return Array.from(capsuleMap.entries()).map(([itemKey, capsule]) => {
+    const { dataId, rawCid } = parseBuyerItemKey(itemKey);
+    return dataId !== null ? { dataId, rawCid, capsule } : { rawCid, capsule };
+  });
 }
 
 export async function getAllOwnerCapsulesPersistent(account = null) {
@@ -311,20 +342,43 @@ export async function getAllOwnerCapsulesPersistent(account = null) {
       ? account.trim().toLowerCase()
       : (activeVaultAccount || "global");
   const scopePrefix = `${targetAccount}:`;
-  const matchesAccount = (key, capStr) => {
-    if (typeof key === "string" && key.startsWith(BUYER_SCOPE_PREFIX)) return false;
-    if (typeof key === "string" && key.startsWith(scopePrefix)) return true;
-    if (targetAccount !== "global" && typeof capStr === "string" && capStr.startsWith("{")) {
-      try {
-        const parsed = JSON.parse(capStr);
-        if (parsed?.owner && `${parsed.owner.toLowerCase()}:` === scopePrefix) return true;
-      } catch { /* ignore */ }
+  // H-05: Exact scopePrefix matches ALWAYS win; fallback ONLY on legacy 'global:' or colon-less keys
+  // (NEVER foreign 0x...: keys, and legacy fallback can NEVER overwrite an exact scopePrefix entry!)
+  const classifyOwnerKey = (key, capStr) => {
+    if (typeof key !== "string" || key.startsWith(BUYER_SCOPE_PREFIX)) return null;
+    if (key.startsWith(scopePrefix)) {
+      return { kind: "exact", bareCid: key.slice(scopePrefix.length) };
     }
-    return false;
+    if (targetAccount !== "global") {
+      const isLegacyGlobal = key.startsWith("global:");
+      const isLegacyUnscoped = !key.includes(":");
+      if ((isLegacyGlobal || isLegacyUnscoped) && typeof capStr === "string" && capStr.startsWith("{")) {
+        try {
+          const parsed = JSON.parse(capStr);
+          if (parsed?.owner && `${parsed.owner.toLowerCase()}:` === scopePrefix) {
+            return {
+              kind: "legacy",
+              bareCid: isLegacyGlobal ? key.slice("global:".length) : key,
+            };
+          }
+        } catch { /* ignore */ }
+      }
+    }
+    return null;
   };
-  const stripScope = (key) => (typeof key === "string" && key.includes(":") ? key.slice(key.indexOf(":") + 1) : key);
 
-  const capsuleMap = new Map();
+  const exactMap = new Map();
+  const legacyMap = new Map();
+  const recordEntry = (key, val) => {
+    const info = classifyOwnerKey(key, val);
+    if (!info || !info.bareCid) return;
+    if (info.kind === "exact") {
+      if (!exactMap.has(info.bareCid)) exactMap.set(info.bareCid, val);
+    } else if (!legacyMap.has(info.bareCid)) {
+      legacyMap.set(info.bareCid, val);
+    }
+  };
+
   const db = await openKeyDatabase();
   if (db) {
     try {
@@ -336,7 +390,7 @@ export async function getAllOwnerCapsulesPersistent(account = null) {
         req.onsuccess = (e) => {
           const c = e.target.result;
           if (c) {
-            if (matchesAccount(c.key, c.value)) capsuleMap.set(stripScope(c.key), c.value);
+            recordEntry(c.key, c.value);
             c.continue();
           } else resolve();
         };
@@ -348,12 +402,13 @@ export async function getAllOwnerCapsulesPersistent(account = null) {
     }
   }
   for (const [k, v] of memCapsuleStore.entries()) {
-    if (matchesAccount(k, v)) {
-      const bareCid = stripScope(k);
-      if (!capsuleMap.has(bareCid)) capsuleMap.set(bareCid, v);
-    }
+    recordEntry(k, v);
   }
-  return Array.from(capsuleMap.entries()).map(([rawCid, capsule]) => ({ rawCid, capsule }));
+  const mergedMap = new Map(exactMap);
+  for (const [cid, val] of legacyMap.entries()) {
+    if (!mergedMap.has(cid)) mergedMap.set(cid, val);
+  }
+  return Array.from(mergedMap.entries()).map(([rawCid, capsule]) => ({ rawCid, capsule }));
 }
 
 async function deriveVaultKey(usage, { signer, account, password, salt, iterations = DEFAULT_PBKDF2_ITERATIONS, domain = null }) {
@@ -369,14 +424,19 @@ async function deriveVaultKey(usage, { signer, account, password, salt, iteratio
     const sig = await signer.signMessage(
       `GENOCHAIN_SOVEREIGN_KEY_VAULT_BACKUP:${account.toLowerCase()}:domain=${domain}:salt=${saltHex}:v2`
     );
-    const baseKey = await cryptoObj.subtle.importKey("raw", new TextEncoder().encode(sig), "PBKDF2", false, ["deriveKey"]);
-    return await cryptoObj.subtle.deriveKey(
-      { name: "PBKDF2", salt, iterations: safeIters, hash: "SHA-256" },
-      baseKey,
-      { name: "AES-GCM", length: 256 },
-      false,
-      [usage]
-    );
+    const sigBytes = new TextEncoder().encode(sig);
+    try {
+      const baseKey = await cryptoObj.subtle.importKey("raw", sigBytes, "PBKDF2", false, ["deriveKey"]);
+      return await cryptoObj.subtle.deriveKey(
+        { name: "PBKDF2", salt, iterations: safeIters, hash: "SHA-256" },
+        baseKey,
+        { name: "AES-GCM", length: 256 },
+        false,
+        [usage]
+      );
+    } finally {
+      sigBytes.fill(0);
+    }
   }
   if (password) {
     const normalizedPassword = String(password).normalize("NFC");
@@ -384,8 +444,13 @@ async function deriveVaultKey(usage, { signer, account, password, salt, iteratio
       Number.isInteger(iterations) && iterations >= LEGACY_PBKDF2_ITERATIONS && iterations <= MAX_PBKDF2_ITERATIONS
         ? iterations
         : DEFAULT_PBKDF2_ITERATIONS;
-    const passKey = await cryptoObj.subtle.importKey("raw", new TextEncoder().encode(normalizedPassword), "PBKDF2", false, ["deriveKey"]);
-    return await cryptoObj.subtle.deriveKey({ name: "PBKDF2", salt, iterations: safeIters, hash: "SHA-256" }, passKey, { name: "AES-GCM", length: 256 }, false, [usage]);
+    const passBytes = new TextEncoder().encode(normalizedPassword);
+    try {
+      const passKey = await cryptoObj.subtle.importKey("raw", passBytes, "PBKDF2", false, ["deriveKey"]);
+      return await cryptoObj.subtle.deriveKey({ name: "PBKDF2", salt, iterations: safeIters, hash: "SHA-256" }, passKey, { name: "AES-GCM", length: 256 }, false, [usage]);
+    } finally {
+      passBytes.fill(0);
+    }
   }
   throw new Error("Signer or password required for secure vault operation.");
 }
@@ -404,7 +469,9 @@ async function buildPortableRecords(normAccount, capsules, explicitKeyPair = nul
           const parsed = typeof item.capsule === "string" ? JSON.parse(item.capsule) : item.capsule;
           if (parsed?.owner && typeof parsed.owner === "string") owner = parsed.owner;
         } catch { /* ignore */ }
+        const cleanId = normalizeVaultDataId(item.dataId);
         portable.push({
+          ...(cleanId ? { dataId: /^\d+$/.test(cleanId) ? Number(cleanId) : cleanId } : {}),
           rawCid: item.rawCid,
           keyHex,
           ...(summaryKeyHex && summaryKeyHex.length === 64 ? { summaryKeyHex } : {}),
@@ -430,7 +497,11 @@ async function restoreCapsuleCollection(
   if (Array.isArray(portableRecords)) {
     for (const rec of portableRecords) {
       if (rec && rec.rawCid && typeof rec.keyHex === "string" && /^[0-9a-fA-F]{64}$/.test(rec.keyHex)) {
-        portableMap.set(rec.rawCid, {
+        const cleanId = normalizeVaultDataId(rec.dataId);
+        const mapKey = formatBuyerItemKey(rec.rawCid, cleanId);
+        portableMap.set(mapKey, {
+          dataId: cleanId ? (/^\d+$/.test(cleanId) ? Number(cleanId) : cleanId) : null,
+          rawCid: rec.rawCid,
           keyHex: rec.keyHex,
           summaryKeyHex: typeof rec.summaryKeyHex === "string" && /^[0-9a-fA-F]{64}$/.test(rec.summaryKeyHex) ? rec.summaryKeyHex : null,
           owner: typeof rec.owner === "string" && rec.owner ? rec.owner : normAccount
@@ -444,8 +515,10 @@ async function restoreCapsuleCollection(
   if (Array.isArray(capsules)) {
     for (const item of capsules) {
       if (!item || !item.rawCid || !item.capsule) continue;
+      const cleanId = normalizeVaultDataId(item.dataId);
+      const itemKey = formatBuyerItemKey(item.rawCid, cleanId);
       let capsuleToStore = item.capsule;
-      const portableRec = portableMap.get(item.rawCid);
+      const portableRec = portableMap.get(itemKey) || portableMap.get(item.rawCid);
       if (activePair && activePair.privateKey && activePair.publicKey && portableRec) {
         let localValid = false;
         try {
@@ -465,14 +538,14 @@ async function restoreCapsuleCollection(
           keyRotated = true;
         }
       }
-      await saveFn(item.rawCid, capsuleToStore, normAccount);
+      await saveFn(item.rawCid, capsuleToStore, normAccount, cleanId);
       restoredCids.push(item.rawCid);
-      seen.add(item.rawCid);
+      seen.add(itemKey);
     }
   }
   if (activePair && activePair.publicKey) {
-    for (const [rawCid, rec] of portableMap.entries()) {
-      if (!seen.has(rawCid)) {
+    for (const [mapKey, rec] of portableMap.entries()) {
+      if (!seen.has(mapKey)) {
         const rewrapped = await packageKeyCapsule(
           rec.keyHex,
           activePair.publicKey,
@@ -480,8 +553,8 @@ async function restoreCapsuleCollection(
           rec.owner || normAccount,
           rec.summaryKeyHex ? { summaryKeyHex: rec.summaryKeyHex } : null
         );
-        await saveFn(rawCid, rewrapped, normAccount);
-        restoredCids.push(rawCid);
+        await saveFn(rec.rawCid, rewrapped, normAccount, rec.dataId);
+        restoredCids.push(rec.rawCid);
         keyRotated = true;
       }
     }
@@ -540,15 +613,26 @@ export async function exportSovereignKeyVault({ signer, account, password = null
   if (!kdfType) throw new Error("Signer or password required for secure vault export.");
   const capsules = await getAllOwnerCapsulesPersistent(normAccount);
   const storedBuyers = await getAllBuyerCapsulesPersistent(normAccount);
-  const buyerMap = new Map(storedBuyers.map((item) => [item.rawCid, item.capsule]));
+  const buyerMap = new Map(
+    storedBuyers.map((item) => [formatBuyerItemKey(item.rawCid, item.dataId), item])
+  );
   if (Array.isArray(extraBuyerCapsules)) {
     for (const item of extraBuyerCapsules) {
-      if (item && item.rawCid && item.capsule && !buyerMap.has(item.rawCid)) {
-        buyerMap.set(item.rawCid, item.capsule);
+      if (item && item.rawCid && item.capsule) {
+        const cleanId = normalizeVaultDataId(item.dataId);
+        const itemKey = formatBuyerItemKey(item.rawCid, cleanId);
+        if (!buyerMap.has(itemKey)) {
+          buyerMap.set(
+            itemKey,
+            cleanId
+              ? { dataId: /^\d+$/.test(cleanId) ? Number(cleanId) : cleanId, rawCid: item.rawCid, capsule: item.capsule }
+              : { rawCid: item.rawCid, capsule: item.capsule }
+          );
+        }
       }
     }
   }
-  const buyerCapsules = Array.from(buyerMap.entries()).map(([rawCid, capsule]) => ({ rawCid, capsule }));
+  const buyerCapsules = Array.from(buyerMap.values());
   const portableRecords = await buildPortableRecords(normAccount, capsules);
   const portableBuyerRecords = await buildPortableRecords(normAccount, buyerCapsules);
   const backupDomain = kdfType === "wallet-signature" ? resolveBackupDomain() : undefined;
@@ -567,16 +651,21 @@ export async function exportSovereignKeyVault({ signer, account, password = null
   }));
   const salt = cryptoObj.getRandomValues(new Uint8Array(16));
   const iterations = kdfType === "pbkdf2" ? DEFAULT_PBKDF2_ITERATIONS : WALLET_BACKUP_PBKDF2_ITERATIONS;
-  const encKey = await deriveVaultKey("encrypt", {
-    signer: kdfType === "wallet-signature" ? signer : null,
-    account: normAccount,
-    password: kdfType === "pbkdf2" ? password : null,
-    salt,
-    iterations,
-    domain: backupDomain || null
-  });
+  let encBuffer;
   const iv = cryptoObj.getRandomValues(new Uint8Array(12));
-  const encBuffer = await cryptoObj.subtle.encrypt({ name: "AES-GCM", iv }, encKey, payloadBytes);
+  try {
+    const encKey = await deriveVaultKey("encrypt", {
+      signer: kdfType === "wallet-signature" ? signer : null,
+      account: normAccount,
+      password: kdfType === "pbkdf2" ? password : null,
+      salt,
+      iterations,
+      domain: backupDomain || null
+    });
+    encBuffer = await cryptoObj.subtle.encrypt({ name: "AES-GCM", iv }, encKey, payloadBytes);
+  } finally {
+    payloadBytes.fill(0);
+  }
   return JSON.stringify({
     format: "GENOCHAIN-ENCRYPTED-KEY-VAULT-v2",
     account: normAccount,
@@ -664,8 +753,15 @@ export async function importSovereignKeyVault({ signer, account, backupData, pas
   } catch {
     throw new Error("Decryption failed: Incorrect password or signature challenge rejected (MAC check failed).");
   }
+  const decView = new Uint8Array(decBuffer);
   let payload;
-  try { payload = JSON.parse(new TextDecoder().decode(decBuffer)); } catch { throw new Error("Corrupted vault payload: Invalid decrypted structure."); }
+  try {
+    payload = JSON.parse(new TextDecoder().decode(decView));
+  } catch {
+    throw new Error("Corrupted vault payload: Invalid decrypted structure.");
+  } finally {
+    decView.fill(0);
+  }
   if (!payload || typeof payload !== "object") {
     throw new Error("Corrupted vault payload: Invalid decrypted structure.");
   }
@@ -702,32 +798,45 @@ export async function savePersistentKeyPair(account, keyPair) {
 }
 export async function loadPersistentKeyPair(account) {
   const norm = account.toLowerCase();
-  activeVaultAccount = norm;
+  // L-FE-01: Read path must NEVER mutate module-global activeVaultAccount
   const res = await withStore("keypairs", "readonly", (s) => s.get(norm));
   if (res && typeof res === "object" && res.publicKey && res.privateKey) return res;
   return memKeyStore.get(norm) || null;
 }
 async function deriveSigAesKeyLegacyV1(signer, account) {
   const sig = await signer.signMessage(`GENOMICS_IDENTITY_KEY_BACKUP:${account.toLowerCase()}:v1`);
-  const hKey = await cryptoObj.subtle.digest("SHA-256", new TextEncoder().encode(sig));
-  return await cryptoObj.subtle.importKey("raw", hKey, { name: "AES-GCM", length: 256 }, false, ["encrypt", "decrypt"]);
+  const sigBytes = new TextEncoder().encode(sig);
+  let hKeyView = null;
+  try {
+    const hKey = await cryptoObj.subtle.digest("SHA-256", sigBytes);
+    hKeyView = new Uint8Array(hKey);
+    return await cryptoObj.subtle.importKey("raw", hKeyView, { name: "AES-GCM", length: 256 }, false, ["encrypt", "decrypt"]);
+  } finally {
+    sigBytes.fill(0);
+    if (hKeyView) hKeyView.fill(0);
+  }
 }
 async function deriveSigAesKeyV2(signer, account, domain, kdfSaltHex) {
   const norm = account.toLowerCase();
   const sig = await signer.signMessage(`GENOMICS_IDENTITY_KEY_BACKUP:${norm}:domain=${domain}:salt=${kdfSaltHex}:v2`);
-  const baseKey = await cryptoObj.subtle.importKey("raw", new TextEncoder().encode(sig), "PBKDF2", false, ["deriveKey"]);
-  return await cryptoObj.subtle.deriveKey(
-    {
-      name: "PBKDF2",
-      salt: fromHex(kdfSaltHex),
-      iterations: WALLET_BACKUP_PBKDF2_ITERATIONS,
-      hash: "SHA-256",
-    },
-    baseKey,
-    { name: "AES-GCM", length: 256 },
-    false,
-    ["encrypt", "decrypt"]
-  );
+  const sigBytes = new TextEncoder().encode(sig);
+  try {
+    const baseKey = await cryptoObj.subtle.importKey("raw", sigBytes, "PBKDF2", false, ["deriveKey"]);
+    return await cryptoObj.subtle.deriveKey(
+      {
+        name: "PBKDF2",
+        salt: fromHex(kdfSaltHex),
+        iterations: WALLET_BACKUP_PBKDF2_ITERATIONS,
+        hash: "SHA-256",
+      },
+      baseKey,
+      { name: "AES-GCM", length: 256 },
+      false,
+      ["encrypt", "decrypt"]
+    );
+  } finally {
+    sigBytes.fill(0);
+  }
 }
 export async function createWalletKeyBackup(signer, account, keyPair, extraBuyerCapsules = []) {
   if (!account) throw new Error("Account is required for wallet key backup.");
@@ -755,35 +864,52 @@ export async function createWalletKeyBackup(signer, account, keyPair, extraBuyer
   const aesKey = await deriveSigAesKeyV2(signer, norm, domain, kdfSaltHex);
   const capsules = await getAllOwnerCapsulesPersistent(norm);
   const storedBuyers = await getAllBuyerCapsulesPersistent(norm);
-  const buyerMap = new Map(storedBuyers.map((item) => [item.rawCid, item.capsule]));
+  const buyerMap = new Map(
+    storedBuyers.map((item) => [formatBuyerItemKey(item.rawCid, item.dataId), item])
+  );
   if (Array.isArray(extraBuyerCapsules)) {
     for (const item of extraBuyerCapsules) {
-      if (item && item.rawCid && item.capsule && !buyerMap.has(item.rawCid)) {
-        buyerMap.set(item.rawCid, item.capsule);
+      if (item && item.rawCid && item.capsule) {
+        const cleanId = normalizeVaultDataId(item.dataId);
+        const itemKey = formatBuyerItemKey(item.rawCid, cleanId);
+        if (!buyerMap.has(itemKey)) {
+          buyerMap.set(
+            itemKey,
+            cleanId
+              ? { dataId: /^\d+$/.test(cleanId) ? Number(cleanId) : cleanId, rawCid: item.rawCid, capsule: item.capsule }
+              : { rawCid: item.rawCid, capsule: item.capsule }
+          );
+        }
       }
     }
   }
-  const buyerCapsules = Array.from(buyerMap.entries()).map(([rawCid, capsule]) => ({ rawCid, capsule }));
+  const buyerCapsules = Array.from(buyerMap.values());
   const portableRecords = await buildPortableRecords(norm, capsules, keyPair);
   const portableBuyerRecords = await buildPortableRecords(norm, buyerCapsules, keyPair);
   const iv = cryptoObj.getRandomValues(new Uint8Array(12));
-  const enc = await cryptoObj.subtle.encrypt(
-    { name: "AES-GCM", iv },
-    aesKey,
-    new TextEncoder().encode(
-      JSON.stringify({
-        pubJwk,
-        privJwk,
-        nonExtractableAnchored,
-        capsules,
-        portableRecords,
-        buyerCapsules,
-        portableBuyerRecords,
-        account: norm,
-        domain
-      })
-    )
+  const backupPlainBytes = new TextEncoder().encode(
+    JSON.stringify({
+      pubJwk,
+      privJwk,
+      nonExtractableAnchored,
+      capsules,
+      portableRecords,
+      buyerCapsules,
+      portableBuyerRecords,
+      account: norm,
+      domain
+    })
   );
+  let enc;
+  try {
+    enc = await cryptoObj.subtle.encrypt(
+      { name: "AES-GCM", iv },
+      aesKey,
+      backupPlainBytes
+    );
+  } finally {
+    backupPlainBytes.fill(0);
+  }
   return JSON.stringify({
     version: "GENO-WALLET-BACKUP-v2",
     account: norm,
@@ -795,7 +921,7 @@ export async function createWalletKeyBackup(signer, account, keyPair, extraBuyer
     createdAt: Date.now()
   }, null, 2);
 }
-export async function restoreWalletKeyBackup(signer, account, backupData) {
+export async function restoreWalletKeyBackup(signer, account, backupData, options = {}) {
   if (typeof account !== "string" || !account.trim()) {
     throw new Error("Corrupted wallet backup envelope.");
   }
@@ -824,8 +950,16 @@ export async function restoreWalletKeyBackup(signer, account, backupData) {
     throw new Error("Corrupted wallet backup envelope.");
   }
   const isV2 = backup.version === "GENO-WALLET-BACKUP-v2";
-  if (!isV2 && (backup.kdfSaltHex !== undefined || backup.domain !== undefined)) {
-    throw new Error("Corrupted wallet backup envelope.");
+  if (!isV2) {
+    // L-FE-02: Reject legacy unsalted/domain-free v1 wallet backups by default unless explicitly opted in
+    if (!options || options.allowLegacyV1 !== true) {
+      throw new Error(
+        "Legacy GENO-WALLET-BACKUP-v1 backups are disabled by default (unsalted/no domain binding). Re-export as v2 or explicitly pass { allowLegacyV1: true }."
+      );
+    }
+    if (backup.kdfSaltHex !== undefined || backup.domain !== undefined) {
+      throw new Error("Corrupted wallet backup envelope.");
+    }
   }
   let aesKey;
   let expectedDomain = null;
@@ -846,11 +980,14 @@ export async function restoreWalletKeyBackup(signer, account, backupData) {
     aesKey = await deriveSigAesKeyLegacyV1(signer, norm);
   }
   const dec = await cryptoObj.subtle.decrypt({ name: "AES-GCM", iv: fromHex(backup.ivHex) }, aesKey, fromHex(backup.ciphertextHex));
+  const decView = new Uint8Array(dec);
   let parsed;
   try {
-    parsed = JSON.parse(new TextDecoder().decode(dec));
+    parsed = JSON.parse(new TextDecoder().decode(decView));
   } catch {
     throw new Error("Corrupted wallet backup payload: Invalid decrypted JSON.");
+  } finally {
+    decView.fill(0);
   }
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
     throw new Error("Corrupted wallet backup payload: Expected decrypted JSON object.");
@@ -884,6 +1021,16 @@ export async function restoreWalletKeyBackup(signer, account, backupData) {
       privateKey = existing.privateKey;
       if (existing.publicKey) {
         publicKey = existing.publicKey;
+        try {
+          const existingPubJwk = await cryptoObj.subtle.exportKey("jwk", existing.publicKey);
+          if (!existingPubJwk?.n || existingPubJwk.n !== pubJwk.n) {
+            keyRotated = true;
+          }
+        } catch {
+          keyRotated = true;
+        }
+      } else {
+        keyRotated = true;
       }
     } else {
       const freshPair = await generateAsymmetricKeyPair(false);

@@ -221,6 +221,7 @@ export async function packageKeyCapsule(
   }
 
   let rawKeyBytes;
+  let ownedRawKey = false;
   if (typeof aesKey === "string") {
     const cleanHex = aesKey.trim().replace(/^0x/i, "");
     if (!/^[0-9a-fA-F]{64}$/.test(cleanHex)) {
@@ -229,32 +230,45 @@ export async function packageKeyCapsule(
     rawKeyBytes = new Uint8Array(
       cleanHex.match(/.{1,2}/g).map((byte) => parseInt(byte, 16))
     );
+    ownedRawKey = true;
   } else if (aesKey instanceof Uint8Array || (aesKey && aesKey.buffer instanceof ArrayBuffer && typeof aesKey.byteLength === "number")) {
     rawKeyBytes = new Uint8Array(aesKey.buffer, aesKey.byteOffset, aesKey.byteLength);
+    ownedRawKey = false;
   } else if (aesKey instanceof ArrayBuffer) {
     rawKeyBytes = new Uint8Array(aesKey);
+    ownedRawKey = false;
   } else if (aesKey && typeof aesKey === "object" && aesKey.type === "secret") {
     const rawBuffer = await cryptoObj.subtle.exportKey("raw", aesKey);
     rawKeyBytes = new Uint8Array(rawBuffer);
+    ownedRawKey = true;
   } else {
     try {
       const rawBuffer = await cryptoObj.subtle.exportKey("raw", aesKey);
       rawKeyBytes = new Uint8Array(rawBuffer);
+      ownedRawKey = true;
     } catch {
       rawKeyBytes = new Uint8Array(aesKey);
+      ownedRawKey = true;
     }
   }
 
-  if (rawKeyBytes.length !== 32) {
-    throw new Error(`Invalid AES key: raw key length must be exactly 32 bytes (256 bits), got ${rawKeyBytes.length}`);
-  }
+  let encryptedKeyBuffer;
+  try {
+    if (rawKeyBytes.length !== 32) {
+      throw new Error(`Invalid AES key: raw key length must be exactly 32 bytes (256 bits), got ${rawKeyBytes.length}`);
+    }
 
-  // Real Asymmetric Encryption of the 32-byte AES key using RSA-OAEP
-  const encryptedKeyBuffer = await cryptoObj.subtle.encrypt(
-    { name: "RSA-OAEP" },
-    pubKey,
-    rawKeyBytes
-  );
+    // Real Asymmetric Encryption of the 32-byte AES key using RSA-OAEP
+    encryptedKeyBuffer = await cryptoObj.subtle.encrypt(
+      { name: "RSA-OAEP" },
+      pubKey,
+      rawKeyBytes
+    );
+  } finally {
+    if (ownedRawKey && rawKeyBytes instanceof Uint8Array) {
+      rawKeyBytes.fill(0);
+    }
+  }
 
   const keyCipherHex = Array.from(new Uint8Array(encryptedKeyBuffer))
     .map((b) => b.toString(16).padStart(2, "0"))
@@ -278,14 +292,18 @@ export async function packageKeyCapsule(
     const summaryKeyBytes = new Uint8Array(
       cleanSummaryHex.match(/.{1,2}/g).map((byte) => parseInt(byte, 16))
     );
-    const encSummaryBuf = await cryptoObj.subtle.encrypt(
-      { name: "RSA-OAEP" },
-      pubKey,
-      summaryKeyBytes
-    );
-    payload.summaryKeyCipher = Array.from(new Uint8Array(encSummaryBuf))
-      .map((b) => b.toString(16).padStart(2, "0"))
-      .join("");
+    try {
+      const encSummaryBuf = await cryptoObj.subtle.encrypt(
+        { name: "RSA-OAEP" },
+        pubKey,
+        summaryKeyBytes
+      );
+      payload.summaryKeyCipher = Array.from(new Uint8Array(encSummaryBuf))
+        .map((b) => b.toString(16).padStart(2, "0"))
+        .join("");
+    } finally {
+      summaryKeyBytes.fill(0);
+    }
   }
 
   return JSON.stringify(payload);
@@ -349,9 +367,15 @@ export async function decryptKeyCapsule(capsuleJson, recipientPrivateKey) {
     cipherBytes
   );
 
-  const keyHex = Array.from(new Uint8Array(decryptedRawBuffer))
-    .map((b) => b.toString(16).padStart(2, "0"))
-    .join("");
+  const decryptedRawView = new Uint8Array(decryptedRawBuffer);
+  let keyHex;
+  try {
+    keyHex = Array.from(decryptedRawView)
+      .map((b) => b.toString(16).padStart(2, "0"))
+      .join("");
+  } finally {
+    decryptedRawView.fill(0);
+  }
 
   let summaryKeyHex = null;
   if (
@@ -380,9 +404,14 @@ export async function decryptKeyCapsule(capsuleJson, recipientPrivateKey) {
       privKey,
       sumCipherBytes
     );
-    summaryKeyHex = Array.from(new Uint8Array(decryptedSummaryBuf))
-      .map((b) => b.toString(16).padStart(2, "0"))
-      .join("");
+    const decryptedSummaryView = new Uint8Array(decryptedSummaryBuf);
+    try {
+      summaryKeyHex = Array.from(decryptedSummaryView)
+        .map((b) => b.toString(16).padStart(2, "0"))
+        .join("");
+    } finally {
+      decryptedSummaryView.fill(0);
+    }
     if (!/^[0-9a-fA-F]{64}$/.test(summaryKeyHex)) {
       throw new Error(
         `Invalid key capsule: decrypted summaryKeyCipher must be 32 bytes (64 hex chars), got ${summaryKeyHex.length / 2} bytes.`
@@ -390,6 +419,6 @@ export async function decryptKeyCapsule(capsuleJson, recipientPrivateKey) {
     }
   }
 
-  const activeKey = await importKeyFromHex(keyHex);
+  const activeKey = await importKeyFromHex(keyHex, { extractable: false, usages: ["decrypt"] });
   return { keyHex, activeKey, summaryKeyHex };
 }

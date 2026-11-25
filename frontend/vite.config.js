@@ -1,9 +1,24 @@
+import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { defineConfig, loadEnv } from "vite";
 import react from "@vitejs/plugin-react";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
+
+function resolveBakedChainId() {
+  try {
+    const addrPath = path.resolve(__dirname, "src/contracts/contractAddresses.json");
+    const parsed = JSON.parse(fs.readFileSync(addrPath, "utf8"));
+    const cid = Number(parsed?.chainId);
+    if (Number.isInteger(cid) && cid > 0) {
+      return String(cid);
+    }
+  } catch {
+    // Ignore missing or unreadable contractAddresses.json during isolated builds
+  }
+  return "";
+}
 
 const ipfsProxyConfig = {
   "/ipfs-rpc": {
@@ -42,7 +57,9 @@ function stripLoopbackCspForNonLocalChains(chainIdRaw) {
 
 export default defineConfig(({ mode }) => {
   const env = loadEnv(mode, process.cwd(), "");
-  const effectiveChainId = process.env.VITE_CHAIN_ID ?? env.VITE_CHAIN_ID ?? "";
+  const envChainId = String(process.env.VITE_CHAIN_ID ?? env.VITE_CHAIN_ID ?? "").trim();
+  // H-03: Fall back to baked contractAddresses.json chainId whenever VITE_CHAIN_ID is unset/empty
+  const effectiveChainId = envChainId !== "" ? envChainId : resolveBakedChainId();
   const trimmedChainId = String(effectiveChainId || "").trim();
   const isNonLocal = trimmedChainId !== "" && trimmedChainId !== "31337";
   return {
@@ -60,7 +77,7 @@ export default defineConfig(({ mode }) => {
       open: false,
       proxy: ipfsProxyConfig,
     },
-    preview: {
+    preview: isNonLocal ? {} : {
       proxy: ipfsProxyConfig,
     },
     build: {

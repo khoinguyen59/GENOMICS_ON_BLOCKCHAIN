@@ -39,6 +39,8 @@ import {
   fetchFromKuboGateway,
   isPrivateIpfsGatewayConfigured,
   isNonLocalConfiguredChain,
+  isLocalRawKuboGateway,
+  isLocalRawKuboRpc,
 } from "./kubo_client.js";
 
 export {
@@ -62,7 +64,8 @@ export {
   getExplicitKuboRpcEndpoint, getExplicitKuboGatewayEndpoint,
   getKuboRpcEndpoint, setKuboRpcEndpoint, getKuboGatewayEndpoint, setKuboGatewayEndpoint,
   buildSiweGatewayHeaders, uploadToPrivateGateway,
-  pinFileToKubo, pinJsonToKubo, fetchFromKuboGateway, isPrivateIpfsGatewayConfigured, isNonLocalConfiguredChain
+  pinFileToKubo, pinJsonToKubo, fetchFromKuboGateway, isPrivateIpfsGatewayConfigured, isNonLocalConfiguredChain,
+  isLocalRawKuboGateway, isLocalRawKuboRpc
 };
 
 // Strictly bounded in-memory LRU storage cache (max 50 entries)

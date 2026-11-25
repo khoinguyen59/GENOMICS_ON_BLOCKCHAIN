@@ -29,7 +29,8 @@ export function parseVcfMetadata(content, filename = "genomic_specimen.vcf") {
         obj?.diseases?.[0]?.term?.label ||
         obj?.phenotypicFeatures?.[0]?.type?.label ||
         "GA4GH Phenopacket Genomic Characterization";
-      const subj = obj?.id || obj?.subject?.id || "SUBJECT_PHENOPACKET";
+      const candidateSubj = typeof obj?.subject?.id === "string" ? obj.subject.id.trim() : "";
+      const subj = /^ANON_[0-9a-f]{32}$/.test(candidateSubj) ? candidateSubj : "SUBJECT_PHENOPACKET";
       return formatResult({
         detectedGene: gene,
         detectedTrait: trait,
@@ -42,14 +43,12 @@ export function parseVcfMetadata(content, filename = "genomic_specimen.vcf") {
 
   // 1. FASTQ RAW HIGH-THROUGHPUT SEQUENCING READS
   if (cleanFilename.endsWith(".fastq") || cleanFilename.endsWith(".fq") || (content.startsWith("@") && content.includes("\n+\n"))) {
-    const firstLine = content.split("\n")[0] || "@READ_001";
-    const readId = firstLine.replace(/^@/, "").split(/\s+/)[0];
     return formatResult({
       detectedGene: "Toàn Bộ Hệ Gen Người (Whole Genome Sequencing Reads)",
       detectedTrait: "Giải Trình Tự Toàn Bộ Hệ Gen Người Đọc Thô 30x (Illumina NovaSeq FASTQ)",
       detectedVariantClass: "SO:0001483 - snv_sequencing_read (Q30 Quality)",
       detectedRegion: "Illumina Sequencing Platform",
-      detectedSubject: `RUN_${readId.substring(0, 14).toUpperCase()}`
+      detectedSubject: "RUN_FASTQ_LOCAL_01"
     });
   }
 
@@ -64,7 +63,7 @@ export function parseVcfMetadata(content, filename = "genomic_specimen.vcf") {
       detectedTrait: isMito ? "Hệ Gen Ty Thể Toàn Vẹn (Human Mitochondrial Genome)" : `Trình Tự Đồng Thuận Nhiễm Sắc Thể ${contigId}`,
       detectedVariantClass: "SO:0000340 - chromosome_contig",
       detectedRegion: "GRCh38 / Ensembl Reference Standard",
-      detectedSubject: `REF_${contigId.toUpperCase()}`
+      detectedSubject: "REF_FASTA_LOCAL_01"
     });
   }
 
@@ -179,15 +178,17 @@ export function parseVcfMetadata(content, filename = "genomic_specimen.vcf") {
   }
 
   // Generic VCF parsing by inspection of #CHROM line and first variant locus
+  // H-04 / INV-01: Never copy raw filename or un-pseudonymized VCF col-10 PII into sampleId
   let firstLocus = "Multi-locus Loci";
-  let sampleId = `DONOR_${cleanFilename.replace(/[^a-z0-9]/g, "_").toUpperCase().substring(0, 14)}`;
+  let sampleId = "SAMPLE_LOCAL_01";
 
   const lines = content.split("\n");
   for (const line of lines) {
     if (line.startsWith("#CHROM")) {
       const parts = line.split("\t");
-      if (parts.length >= 10 && parts[9] && parts[9] !== ".") {
-        sampleId = parts[9].trim();
+      const col10 = parts.length >= 10 && parts[9] ? parts[9].trim() : "";
+      if (/^ANON_[0-9a-f]{32}$/.test(col10)) {
+        sampleId = col10;
       }
     } else if (!line.startsWith("#") && line.trim()) {
       const parts = line.split("\t");

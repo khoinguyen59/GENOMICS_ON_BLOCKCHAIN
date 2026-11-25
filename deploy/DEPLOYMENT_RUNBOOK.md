@@ -94,8 +94,17 @@ docker compose -f deploy/docker-compose.vps.yml ps
 ### 3.4 Optional Custodial Capsule Dispatcher (`--profile custodial-dispatcher`)
 Enable `capsule-dispatcher` ONLY when operating an institutional biobank vault whose AES dataset keys are stored as encrypted envelopes (PBKDF2 v2 or AWS KMS) in a dedicated directory `deploy/secrets/vault/dispatcher_seed_vault.json` (mounted as a directory rather than a single-file bind mount so atomic `mv` updates hot-reload cleanly across Linux inodes without exposing `swarm.key`):
 1. Create `deploy/secrets/vault/dispatcher_seed_vault.json` with `genochain` non-root UID (`10001:10001`) ownership and `0400` permissions (`mkdir -p deploy/secrets/vault && sudo chown -R 10001:10001 deploy/secrets/vault && sudo chmod 0400 deploy/secrets/vault/dispatcher_seed_vault.json`); the daemon hot-reloads automatically whenever `mtime`/`size` changes (zero restart needed).
-2. Set `DISPATCHER_PRIVATE_KEY` (dedicated low-privilege worker EOA) and ensure that worker address is authorized on-chain (`setCapsuleDispatcher` via `GenomicTimelock` or per-dataset `setAuthorizedCapsuleWorker`).
-3. Start the optional profile:
+2. Provision Docker secret files (never expose signing or KMS keys in container `environment:`):
+   ```bash
+   install -m 0400 -o 10001 -g 10001 /dev/null deploy/secrets/dispatcher_private_key.txt
+   install -m 0400 -o 10001 -g 10001 /dev/null deploy/secrets/worker_private_key.txt
+   install -m 0400 -o 10001 -g 10001 /dev/null deploy/secrets/genochain_seed_vault_secret.txt
+   install -m 0400 -o 10001 -g 10001 /dev/null deploy/secrets/aws_secret_access_key.txt
+   # Populate dispatcher_private_key.txt (and genochain_seed_vault_secret.txt or aws_secret_access_key.txt as needed);
+   # empty optional secret files are safely ignored by capsule_dispatcher.py.
+   ```
+   Ensure the worker EOA address is authorized on-chain (`setCapsuleDispatcher` via `GenomicTimelock` or per-dataset `setAuthorizedCapsuleWorker`).
+3. Start the optional profile (Caddy runs non-root UID `10001` via `deploy/Dockerfile.caddy` on `8080/8443` mapped to host `80/443`, and `ipfs-access-gateway` trusts proxy CIDRs via `--trusted-proxy-cidrs`):
    ```bash
    docker compose -f deploy/docker-compose.vps.yml --env-file deploy/.env.production --profile custodial-dispatcher up -d --build
    ```
@@ -123,6 +132,30 @@ Verify zero local-dev artifacts:
 - Hardhat Quick Account Switcher is automatically hidden (`CONFIGURED_CHAIN_ID !== 31337`).
 - Zero `"Hardhat"` or `"31337"` strings appear in Researcher, Donor, or Admin views (EN & VI), and zero `127.0.0.1:8545` / `127.0.0.1:5001` background probes occur.
 - `frontend/public/_headers` is copied automatically into `frontend/dist/_headers` for Cloudflare Pages HTTP clickjacking/MIME protection (`X-Frame-Options: DENY`, `Content-Security-Policy: frame-ancestors 'none'`).
+- **Equivalent Anti-Clickjacking Headers for Nginx / Vercel Static Hosting (`M-05`):**
+  - **Nginx (`server` block):**
+    ```nginx
+    add_header X-Frame-Options "DENY" always;
+    add_header Content-Security-Policy "frame-ancestors 'none'" always;
+    add_header X-Content-Type-Options "nosniff" always;
+    add_header Referrer-Policy "no-referrer" always;
+    ```
+  - **Vercel (`vercel.json` `headers`):**
+    ```json
+    {
+      "headers": [
+        {
+          "source": "/(.*)",
+          "headers": [
+            { "key": "X-Frame-Options", "value": "DENY" },
+            { "key": "Content-Security-Policy", "value": "frame-ancestors 'none'" },
+            { "key": "X-Content-Type-Options", "value": "nosniff" },
+            { "key": "Referrer-Policy", "value": "no-referrer" }
+          ]
+        }
+      ]
+    }
+    ```
 - Deploy `frontend/dist/` via Cloudflare Pages (`wrangler pages deploy frontend/dist --project-name genochain`).
 
 ---

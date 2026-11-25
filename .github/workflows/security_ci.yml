@@ -112,20 +112,36 @@ jobs:
           npm audit --omit=dev
           npm --prefix frontend audit --omit=dev
 
-      - name: Verify Non-Local Chain CSP & First-Party Bundles Strip Loopback Origins
+      - name: Verify Non-Local Chain CSP & First-Party Bundles Strip Loopback Origins (Explicit & Drift Probe)
         run: |
-          VITE_CHAIN_ID=11155111 npm --prefix frontend run build
-          if grep -E "127\.0\.0\.1|localhost" frontend/dist/index.html; then
-            echo "FAIL: Non-local Sepolia CSP leaked loopback origin in index.html!"
-            exit 1
-          fi
-          for f in frontend/dist/assets/*.js; do
-            case "$(basename "$f")" in vendor-*) continue ;; esac
-            if grep -E "http://127\.0\.0\.1|http://localhost|ws://127\.0\.0\.1|ws://localhost" "$f"; then
-              echo "FAIL: Non-local Sepolia JS bundle leaked loopback origin in $f!"
+          check_prod_dist() {
+            if grep -E "127\.0\.0\.1|localhost" frontend/dist/index.html; then
+              echo "FAIL: Non-local CSP leaked loopback origin in index.html!"
               exit 1
             fi
-          done
+            if ! grep -q "default-src 'self';" frontend/dist/index.html; then
+              echo "FAIL: Non-local CSP missing strict default-src 'self'!"
+              exit 1
+            fi
+            grep -q "X-Frame-Options: DENY" frontend/dist/_headers
+            grep -q "frame-ancestors 'none'" frontend/dist/_headers
+            for f in frontend/dist/assets/*.js; do
+              case "$(basename "$f")" in vendor-*) continue ;; esac
+              if grep -E "http://127\.0\.0\.1|http://localhost|ws://127\.0\.0\.1|ws://localhost" "$f"; then
+                echo "FAIL: Non-local JS bundle leaked loopback origin in $f!"
+                exit 1
+              fi
+            done
+          }
+          VITE_CHAIN_ID=11155111 npm --prefix frontend run build
+          check_prod_dist
+          cp frontend/src/contracts/contractAddresses.json /tmp/contractAddresses.sec.backup.json
+          trap 'mv /tmp/contractAddresses.sec.backup.json frontend/src/contracts/contractAddresses.json' EXIT
+          python -c "import json; p='frontend/src/contracts/contractAddresses.json'; d=json.load(open(p)); d['chainId']=11155111; json.dump(d, open(p,'w'), indent=2)"
+          env -u VITE_CHAIN_ID npm --prefix frontend run build
+          check_prod_dist
+          mv /tmp/contractAddresses.sec.backup.json frontend/src/contracts/contractAddresses.json
+          trap - EXIT
 
       - name: Build Production Frontend Assets
         run: npm --prefix frontend run build
@@ -154,8 +170,10 @@ jobs:
           python -m pip install --upgrade pip
           pip install web3==7.16.0 cryptography==46.0.3 eth-account==0.14.0
 
-      - name: Run Shell, Python & Academic Hygiene Verification
+      - name: Run Cross-OS LF, Shell, Python & Academic Hygiene Verification
         run: |
+          test -f .gitattributes
+          python -c "import subprocess, sys; targets = subprocess.check_output(['git', 'ls-files', '*.sh'], text=True).splitlines() + ['assets/readme/genochain_banner.svg']; bad = [p for p in targets if p.strip() and b'\r\n' in open(p, 'rb').read()]; sys.exit(f'FAIL: CRLF found in {bad}') if bad else print(f'Cross-OS LF OK: {len(targets)} files')"
           bash -n deploy/kubo-private-init.sh
           bash -n scripts/audit/swarm_baseline_gate.sh
           python -c "import py_compile, subprocess; files = subprocess.check_output(['git', 'ls-files', '*.py'], text=True).splitlines(); [py_compile.compile(f, doraise=True) for f in files if f.strip()]; print(f'py_compile OK: {len(files)} tracked .py files')"

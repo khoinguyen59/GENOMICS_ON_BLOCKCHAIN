@@ -561,6 +561,17 @@ export default function AdminPortal() {
 
       const totalFundingWei = rewardWei * BigInt(maxClaims);
       const tok = contracts.token.connect(s);
+      // L-FE-03: Check $GENO balance BEFORE submitting ERC-20 approve() so insufficient balance burns 0 gas
+      const currentBalWei = await tok.balanceOf(activeAddr);
+      if (currentBalWei < totalFundingWei) {
+        const haveGeno = ethers.formatUnits(currentBalWei, 18);
+        const needGeno = ethers.formatUnits(totalFundingWei, 18);
+        throw new Error(
+          lang === "vi"
+            ? `Số dư $GENO không đủ để nạp Quỹ Thưởng ZK (hiện có ${haveGeno} $GENO, cần ${needGeno} $GENO). Đã hủy trước khi phê duyệt approve().`
+            : `Insufficient $GENO balance to fund ZK bounty (balance ${haveGeno} $GENO, required ${needGeno} $GENO). Aborted before ERC-20 approve().`
+        );
+      }
       await executeSerializedTx(account || activeAddr, async () => {
         const allowance = await tok.allowance(activeAddr, targetZkAddr);
         if (allowance < totalFundingWei) {

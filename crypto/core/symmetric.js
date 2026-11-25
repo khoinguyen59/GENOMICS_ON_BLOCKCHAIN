@@ -35,17 +35,23 @@ export async function generateSymmetricKey() {
  */
 export async function exportKeyToHex(key) {
   const rawKey = await cryptoObj.subtle.exportKey("raw", key);
-  return Array.from(new Uint8Array(rawKey))
-    .map((b) => b.toString(16).padStart(2, "0"))
-    .join("");
+  const rawView = new Uint8Array(rawKey);
+  try {
+    return Array.from(rawView)
+      .map((b) => b.toString(16).padStart(2, "0"))
+      .join("");
+  } finally {
+    rawView.fill(0);
+  }
 }
 
 /**
  * Import a symmetric CryptoKey from a hexadecimal string
- * @param {string} hexKey 
+ * @param {string} hexKey
+ * @param {boolean|{ extractable?: boolean, usages?: string[] }} [options]
  * @returns {Promise<CryptoKey>}
  */
-export async function importKeyFromHex(hexKey) {
+export async function importKeyFromHex(hexKey, options = {}) {
   if (!hexKey || typeof hexKey !== "string") {
     throw new Error("Invalid hex key: input must be a non-empty string.");
   }
@@ -57,16 +63,30 @@ export async function importKeyFromHex(hexKey) {
   if (!matches) {
     throw new Error("Invalid hex key format.");
   }
+  const extractable =
+    typeof options === "boolean"
+      ? options
+      : options && typeof options === "object" && typeof options.extractable === "boolean"
+        ? options.extractable
+        : true;
+  const usages =
+    options && typeof options === "object" && Array.isArray(options.usages) && options.usages.length > 0
+      ? options.usages
+      : ["encrypt", "decrypt"];
   const bytes = new Uint8Array(
     matches.map((byte) => parseInt(byte, 16))
   );
-  return await cryptoObj.subtle.importKey(
-    "raw",
-    bytes,
-    { name: "AES-GCM", length: 256 },
-    true,
-    ["encrypt", "decrypt"]
-  );
+  try {
+    return await cryptoObj.subtle.importKey(
+      "raw",
+      bytes,
+      { name: "AES-GCM", length: 256 },
+      extractable,
+      usages
+    );
+  } finally {
+    bytes.fill(0);
+  }
 }
 
 function parseIvHex(iv) {
@@ -130,17 +150,19 @@ export function unpackCiphertextPayload(payloadBytes) {
  * @returns {Promise<string>} 0x-prefixed 64-hex character string
  */
 export async function computeDataHash(data) {
-  let bytes;
-  if (typeof data === "string") {
-    bytes = new TextEncoder().encode(data);
-  } else {
-    bytes = data;
+  const owned = typeof data === "string";
+  const bytes = owned ? new TextEncoder().encode(data) : data;
+  try {
+    const digestBuffer = await cryptoObj.subtle.digest("SHA-256", bytes);
+    const hashHex = Array.from(new Uint8Array(digestBuffer))
+      .map((b) => b.toString(16).padStart(2, "0"))
+      .join("");
+    return `0x${hashHex}`;
+  } finally {
+    if (owned && bytes instanceof Uint8Array) {
+      bytes.fill(0);
+    }
   }
-  const digestBuffer = await cryptoObj.subtle.digest("SHA-256", bytes);
-  const hashHex = Array.from(new Uint8Array(digestBuffer))
-    .map((b) => b.toString(16).padStart(2, "0"))
-    .join("");
-  return `0x${hashHex}`;
 }
 
 /**
@@ -174,7 +196,12 @@ export async function consumeKeyInvocationBudget(activeKey, invocations = 1) {
   try {
     keyHex = await exportKeyToHex(activeKey);
     if (keyHex) {
-      keyId = await computeDataHash(new TextEncoder().encode("NIST_800_38D_KEY:" + keyHex));
+      const fpBytes = new TextEncoder().encode("NIST_800_38D_KEY:" + keyHex);
+      try {
+        keyId = await computeDataHash(fpBytes);
+      } finally {
+        fpBytes.fill(0);
+      }
     }
   } catch {
     keyHex = "";
@@ -227,21 +254,24 @@ export async function encryptGenomicData(data, key = null) {
 
   const iv = cryptoObj.getRandomValues(new Uint8Array(12)); // 96-bit CSPRNG IV for AES-GCM
 
-  let encodedData;
-  if (typeof data === "string") {
-    encodedData = new TextEncoder().encode(data);
-  } else {
-    encodedData = data;
-  }
+  const ownedEncoded = typeof data === "string";
+  const encodedData = ownedEncoded ? new TextEncoder().encode(data) : data;
 
-  const encryptedBuffer = await cryptoObj.subtle.encrypt(
-    {
-      name: "AES-GCM",
-      iv: iv,
-    },
-    activeKey,
-    encodedData
-  );
+  let encryptedBuffer;
+  try {
+    encryptedBuffer = await cryptoObj.subtle.encrypt(
+      {
+        name: "AES-GCM",
+        iv: iv,
+      },
+      activeKey,
+      encodedData
+    );
+  } finally {
+    if (ownedEncoded && encodedData instanceof Uint8Array) {
+      encodedData.fill(0);
+    }
+  }
 
   const ciphertext = new Uint8Array(encryptedBuffer);
   // Assemble authenticated ciphertext payload: IV (12) || Ciphertext
@@ -274,7 +304,7 @@ export async function encryptGenomicData(data, key = null) {
 export async function decryptGenomicData(ciphertext, iv, key, asString = true) {
   let activeKey = key;
   if (typeof key === "string") {
-    activeKey = await importKeyFromHex(key);
+    activeKey = await importKeyFromHex(key, { extractable: false, usages: ["decrypt"] });
   }
 
   let activeIv = iv;
@@ -296,7 +326,11 @@ export async function decryptGenomicData(ciphertext, iv, key, asString = true) {
 
   const decryptedBytes = new Uint8Array(decryptedBuffer);
   if (asString) {
-    return new TextDecoder("utf-8", { fatal: true }).decode(decryptedBytes);
+    try {
+      return new TextDecoder("utf-8", { fatal: true }).decode(decryptedBytes);
+    } finally {
+      decryptedBytes.fill(0);
+    }
   }
   return decryptedBytes;
 }

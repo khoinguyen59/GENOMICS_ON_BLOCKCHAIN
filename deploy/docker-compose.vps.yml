@@ -6,17 +6,17 @@
 #     bootstrap/mDNS/Relay/AutoNAT disabled via kubo-private-init.sh, ports 5001/8080 NEVER published).
 #   - ipfs-access-gateway: Immutable non-root container enforcing public Active metadataCid reads, EIP-191 SIWE
 #     + on-chain license checks for private ciphertext, SIWE-authenticated /api/v0/upload, SQLite state persistence,
-#     and ref-counted GDPR Art. 17 pin/rm + repo/gc.
-#   - capsule-dispatcher (opt-in profile: custodial-dispatcher): Immutable non-root worker watching on-chain
-#     orders for custodial vault datasets (sovereign donors deliver capsules directly from their browser vault).
-#   - caddy: Automatic HTTPS TLS termination (Let's Encrypt), reverse-proxies /ipfs/* & /api/v0/upload.
+#     trusted-proxy client-IP resolution, per-wallet/IP DoS isolation, and ref-counted GDPR Art. 17 pin/rm + repo/gc.
+#   - capsule-dispatcher (opt-in profile: custodial-dispatcher): Immutable non-root worker reading signing & vault
+#     secrets exclusively from Docker secrets (/run/secrets/*) rather than process environment variables.
+#   - caddy: Non-root (UID 10001) read-only HTTPS TLS termination on unprivileged 8080/8443 mapped to host 80/443.
 #
 # Usage:
 #   python deploy/generate_swarm_key.py
 #   cp deploy/.env.production.example deploy/.env.production
 #   cp deploy/Caddyfile.example deploy/Caddyfile
 #   docker compose -f deploy/docker-compose.vps.yml --env-file deploy/.env.production up -d --build
-#   # Optional custodial seed/vault dispatcher profile:
+#   # Optional custodial seed/vault dispatcher profile (provision deploy/secrets/*.txt with 0400 perms):
 #   docker compose -f deploy/docker-compose.vps.yml --env-file deploy/.env.production --profile custodial-dispatcher up -d --build
 
 services:
@@ -40,6 +40,7 @@ services:
       - ALL
     security_opt:
       - no-new-privileges:true
+    pids_limit: 512
     mem_limit: 2g
     cpus: "2.0"
     # Ports 5001 (RPC) and 8080 (Gateway) are intentionally NOT published to 0.0.0.0.
@@ -65,6 +66,7 @@ services:
       - no-new-privileges:true
     tmpfs:
       - /tmp:rw,noexec,nosuid,size=64m
+    pids_limit: 512
     mem_limit: 512m
     cpus: "1.0"
     command:
@@ -86,6 +88,8 @@ services:
       - "/var/lib/genochain/gateway_state.sqlite"
       - --upload-policy
       - "${GATEWAY_UPLOAD_POLICY:-onchain-eligible}"
+      - --trusted-proxy-cidrs
+      - "${GATEWAY_TRUSTED_PROXY_CIDRS:-172.16.0.0/12,10.0.0.0/8,192.168.0.0/16}"
     environment:
       - RPC_URL=${RPC_URL}
       - REGISTRY_ADDRESS=${REGISTRY_ADDRESS:-}
@@ -105,6 +109,7 @@ services:
       - GATEWAY_MIN_UPLOAD_WEI=${GATEWAY_MIN_UPLOAD_WEI:-1000000000000000}
       - GATEWAY_MIN_UPLOAD_GENO=${GATEWAY_MIN_UPLOAD_GENO:-1000000000000000000}
       - GATEWAY_ORPHAN_PIN_TTL_SEC=${GATEWAY_ORPHAN_PIN_TTL_SEC:-3600}
+      - GATEWAY_TRUSTED_PROXY_CIDRS=${GATEWAY_TRUSTED_PROXY_CIDRS:-172.16.0.0/12,10.0.0.0/8,192.168.0.0/16}
     ports:
       # Loopback-only binding for host-local Prometheus / Uptime Kuma scraping (never exposed publicly)
       - "127.0.0.1:8090:8090"
@@ -141,6 +146,7 @@ services:
       - no-new-privileges:true
     tmpfs:
       - /tmp:rw,noexec,nosuid,size=64m
+    pids_limit: 128
     mem_limit: 512m
     cpus: "1.0"
     command:
@@ -149,12 +155,18 @@ services:
       - "${DISPATCHER_POLL_INTERVAL:-6}"
       - --rpc-url
       - "${RPC_URL}"
+      - --private-key-file
+      - "/run/secrets/dispatcher_private_key"
       - --vault-file
       - "/run/secrets/vault/dispatcher_seed_vault.json"
       - --checkpoint
       - "/var/lib/genochain/dispatcher_checkpoint.json"
       - --max-rotations-per-hour
       - "${MAX_ROTATIONS_PER_HOUR:-20}"
+      - --max-gas-limit
+      - "${DISPATCHER_MAX_GAS_LIMIT:-3000000}"
+      - --max-fee-gwei
+      - "${DISPATCHER_MAX_FEE_GWEI:-100}"
       - --json-logs
       - --health-host
       - "0.0.0.0"
@@ -164,15 +176,22 @@ services:
       - RPC_URL=${RPC_URL}
       - REGISTRY_ADDRESS=${REGISTRY_ADDRESS:-}
       - DEPLOYED_BLOCK=${DEPLOYED_BLOCK:-}
-      - DISPATCHER_PRIVATE_KEY=${DISPATCHER_PRIVATE_KEY:-${WORKER_PRIVATE_KEY:-}}
-      - WORKER_PRIVATE_KEY=${WORKER_PRIVATE_KEY:-}
+      - DISPATCHER_PRIVATE_KEY_FILE=/run/secrets/dispatcher_private_key
+      - WORKER_PRIVATE_KEY_FILE=/run/secrets/worker_private_key
+      - GENOCHAIN_SEED_VAULT_SECRET_FILE=/run/secrets/genochain_seed_vault_secret
+      - AWS_SECRET_ACCESS_KEY_FILE=/run/secrets/aws_secret_access_key
       - DISPATCHER_POLL_INTERVAL=${DISPATCHER_POLL_INTERVAL:-6}
       - MAX_ROTATIONS_PER_HOUR=${MAX_ROTATIONS_PER_HOUR:-20}
-      - GENOCHAIN_SEED_VAULT_SECRET=${GENOCHAIN_SEED_VAULT_SECRET:-}
+      - DISPATCHER_MAX_GAS_LIMIT=${DISPATCHER_MAX_GAS_LIMIT:-1500000}
+      - DISPATCHER_MAX_FEE_GWEI=${DISPATCHER_MAX_FEE_GWEI:-100}
       - AWS_REGION=${AWS_REGION:-}
       - AWS_KMS_KEY_ID=${AWS_KMS_KEY_ID:-}
       - AWS_ACCESS_KEY_ID=${AWS_ACCESS_KEY_ID:-}
-      - AWS_SECRET_ACCESS_KEY=${AWS_SECRET_ACCESS_KEY:-}
+    secrets:
+      - dispatcher_private_key
+      - worker_private_key
+      - genochain_seed_vault_secret
+      - aws_secret_access_key
     ports:
       # Loopback-only binding for host-local Prometheus scraping (never exposed publicly)
       - "127.0.0.1:8091:8091"
@@ -190,12 +209,19 @@ services:
       retries: 5
 
   caddy:
-    image: caddy:2.8-alpine
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.caddy
+    image: genochain-caddy:local
     container_name: genochain-caddy
     restart: unless-stopped
+    user: "10001:10001"
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=32m
     ports:
-      - "80:80"
-      - "443:443"
+      - "80:8080"
+      - "443:8443"
     environment:
       - GATEWAY_DOMAIN=${GATEWAY_DOMAIN:-ipfs.genochain.example.com}
       - ACME_EMAIL=${ACME_EMAIL:-ops@genochain.example.com}
@@ -211,12 +237,27 @@ services:
       - genochain_egress
     cap_drop:
       - ALL
-    cap_add:
-      - NET_BIND_SERVICE
     security_opt:
       - no-new-privileges:true
+    pids_limit: 128
     mem_limit: 256m
     cpus: "0.5"
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q --spider http://127.0.0.1:2019/config/ || exit 1"]
+      interval: 30s
+      timeout: 5s
+      start_period: 15s
+      retries: 5
+
+secrets:
+  dispatcher_private_key:
+    file: ${DISPATCHER_PRIVATE_KEY_FILE_HOST:-./secrets/dispatcher_private_key.txt}
+  worker_private_key:
+    file: ${WORKER_PRIVATE_KEY_FILE_HOST:-./secrets/worker_private_key.txt}
+  genochain_seed_vault_secret:
+    file: ${GENOCHAIN_SEED_VAULT_SECRET_FILE_HOST:-./secrets/genochain_seed_vault_secret.txt}
+  aws_secret_access_key:
+    file: ${AWS_SECRET_ACCESS_KEY_FILE_HOST:-./secrets/aws_secret_access_key.txt}
 
 networks:
   genochain_private:

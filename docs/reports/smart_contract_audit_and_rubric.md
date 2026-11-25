@@ -117,7 +117,7 @@ flowchart TD
 | **3** | Phí tái sử dụng 5% (`recordStudyReuse`) với giá nhỏ hoặc bị front-run tăng giá | Ép tối thiểu `1 wei` để tránh làm tròn về `0`, kiểm tra `reuseFee <= maxFee` (`PriceExceedsMax`), và khóa `studyCommitments` chống ghi nhận trùng biên lai (`StudyReuseAlreadyRecorded`). | [GenomicsRegistry.sol](../../contracts/GenomicsRegistry.sol#L1317-L1332) |
 | **4** | Faucet `$GENO` bị bot hoặc hợp đồng nhà máy gọi hàng loạt | Chặn địa chỉ có bytecode (`extcodesize == 0`), khóa EIP-1153 1 lần/tx, cooldown 1 giờ 2 chiều (`msg.sender` và `to`), giới hạn theo giờ (`50,000 $GENO`) và cho phép bật chế độ ECDSA voucher (`claimFaucetWithVoucher`). | [GenomicToken.sol](../../contracts/GenomicToken.sol#L163-L249) |
 | **5** | Chủ dữ liệu đặt `royaltyBps` quá cao để chiếm toàn bộ thanh toán | `GenomicNFT` giới hạn cứng `MAX_ROYALTY_BPS = 5000` (50%), và `_settleRoyaltyPayment()` kẹp `royaltyAmount <= totalPrice` chống tràn trừ. | [GenomicsRegistry.sol](../../contracts/GenomicsRegistry.sol#L1353) |
-| **6** | Trọng tài bỏ quên vụ tranh chấp Escrow (hoặc khóa quyền quản trị) | Sau `DISPUTE_ARBITRATION_TIMEOUT = 30 days` kể từ lúc ký quỹ/tranh chấp, người mua được tự động rút lại `100% $GENO` qua `claimDisputeTimeoutRefund()`. | [GenomicsRegistry.sol](../../contracts/GenomicsRegistry.sol#L754-L758) |
+| **6** | Trọng tài bỏ quên vụ tranh chấp Escrow (hoặc khóa quyền quản trị) | Sau `DISPUTE_ARBITRATION_TIMEOUT = 30 days` kể từ thời điểm mở tranh chấp (`escrowDisputedAt[dataId][buyer]`), người mua được tự động rút lại `100% $GENO` qua `claimDisputeTimeoutRefund()`. | [GenomicsRegistry.sol](../../contracts/GenomicsRegistry.sol#L754-L758) |
 | **7** | Dữ liệu đang `Paused` hoặc bị `Revoked` vĩnh viễn | Mọi đường mua mới, giao khóa, đọc khóa, chỉnh giá đều bị chặn đối xứng (`DataNotActive`); `Revoked` khóa cứng chuyển trạng thái ngược lại qua `ConsentPermanentlyRevoked()`. | [RubricAndSecurityAudit.test.js](../../test/RubricAndSecurityAudit.test.js) (Nhóm 1) |
 
 ---
@@ -133,4 +133,4 @@ Tất cả công cụ dưới đây được chạy trực tiếp trên mã ngu�
 | **Slither Static Analysis** | `python scripts/audit/parse_slither.py docs/reports/slither_latest.json` | `0` High, `0` Medium trong toàn bộ `contracts/` sản xuất | **PASS** |
 | **Post-Deploy Verification** | `npx hardhat run scripts/deploy/verify_deployment.js --network localhost` | Kiểm tra node local (`chainId=31337`): `failures=0, warnings=0` | **PASS** |
 | **Rubric & Security Audit Tests** | `npx hardhat test test/RubricAndSecurityAudit.test.js` | `13 passing` (bao phủ trọn Nhóm 1–5) | **PASS** |
-| **Full Hardhat Test Suite** | `npm test` | **`514 passing`** (`501` test gốc + `13` test đối chiếu đề bài) | **PASS** |
+| **Full Hardhat Test Suite** | `npm test` | **`518 passing`** (`34` tệp kiểm thử: `501` gốc + `13` đối chiếu đề bài + `4` kiểm thử adversarial Gates 19–22) | **PASS** |

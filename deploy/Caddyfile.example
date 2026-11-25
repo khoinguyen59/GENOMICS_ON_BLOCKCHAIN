@@ -1,10 +1,21 @@
-# GenoChain Protocol - Caddy TLS Reverse Proxy Configuration
+# GenoChain Protocol - Stock Caddy 2.8 Non-Root TLS Reverse Proxy Configuration
 # Copy to deploy/Caddyfile and replace {$GATEWAY_DOMAIN} / {$ACME_EMAIL} via deploy/.env.production.
 # Note: Compression (gzip/zstd) is intentionally disabled on /ipfs/*, /v1/ipfs/*, and /api/v0/upload
 # because genomic payloads are pre-encrypted AES-256-GCM ciphertexts (incompressible high-entropy bytes).
+# Runs strictly non-root (UID 10001) on unprivileged ports 8080/8443 mapped to host 80/443.
 
 {
 	email {$ACME_EMAIL}
+	http_port 8080
+	https_port 8443
+	servers {
+		timeouts {
+			read_header 10s
+			read_body 300s
+			write 300s
+			idle 60s
+		}
+	}
 }
 
 {$GATEWAY_DOMAIN} {
@@ -25,13 +36,17 @@
 		# Inside handle /metrics, respond executes before reverse_proxy per Caddy directive order
 		respond @public_metrics 403
 		encode gzip zstd
-		reverse_proxy ipfs-access-gateway:8090
+		reverse_proxy ipfs-access-gateway:8090 {
+			header_up X-Real-IP {remote_host}
+		}
 	}
 
-	# Public liveness probe
+	# Public minimal cached liveness probe ({status, rpcConnected, kuboConnected})
 	handle /healthz {
 		encode gzip zstd
-		reverse_proxy ipfs-access-gateway:8090
+		reverse_proxy ipfs-access-gateway:8090 {
+			header_up X-Real-IP {remote_host}
+		}
 	}
 
 	# SIWE-Authenticated Donor Ciphertext & Metadata Upload Proxy (525 MiB matching MAX_UPLOAD_BYTES + GNC2 framing overhead)
@@ -40,6 +55,7 @@
 			max_size 525MiB
 		}
 		reverse_proxy ipfs-access-gateway:8090 {
+			header_up X-Real-IP {remote_host}
 			flush_interval -1
 			transport http {
 				read_timeout 300s
@@ -51,6 +67,7 @@
 	# Public Active Phenopacket Metadata + SIWE-Gated Private Ciphertext Proxy (no gzip on AES-GCM blobs)
 	handle /ipfs/* {
 		reverse_proxy ipfs-access-gateway:8090 {
+			header_up X-Real-IP {remote_host}
 			flush_interval -1
 			transport http {
 				read_timeout 300s
@@ -61,6 +78,7 @@
 
 	handle /v1/ipfs/* {
 		reverse_proxy ipfs-access-gateway:8090 {
+			header_up X-Real-IP {remote_host}
 			flush_interval -1
 			transport http {
 				read_timeout 300s

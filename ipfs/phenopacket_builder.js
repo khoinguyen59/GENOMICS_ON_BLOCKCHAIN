@@ -49,6 +49,32 @@ export function hashPseudoId(rawId, salt = null) {
   return sha256(toUtf8Bytes(`GENOCHAIN_PSEUDO_ID_V2:${effectiveSalt}:${String(rawId)}`)).slice(2, 34);
 }
 
+const STRICT_SAFE_SUBJECT_RE = /^(?:ANON_[0-9a-f]{32}|(?:SEED|COHORT)_[A-Z0-9_-]{4,})$/;
+const LEGACY_PRESET_ANON_RE = /^ANON_[A-Z0-9]{2,12}_[0-9]{2,8}$/;
+
+/**
+ * Pseudonymize a subject identifier into a salted 128-bit ANON_<32hex> identifier unless it is
+ * already a canonical ANON_<32hex> pseudonym or an uppercase SEED_/COHORT_ preset.
+ * Always hashes DONOR_*, SUBJ_*, MRN_*, filenames, and mixed-case names (INV-01 / H-04).
+ * @param {string} subjectId
+ * @param {string|null} [pseudoSalt=null]
+ * @param {{ strict?: boolean }} [options]
+ * @returns {string}
+ */
+export function pseudonymizeSubjectId(subjectId, pseudoSalt = null, options = {}) {
+  const rawSubject = String(subjectId || "ANON_SUBJECT").trim();
+  const strict = Boolean(options?.strict);
+  if (!pseudoSalt) {
+    if (STRICT_SAFE_SUBJECT_RE.test(rawSubject)) {
+      return rawSubject;
+    }
+    if (!strict && LEGACY_PRESET_ANON_RE.test(rawSubject)) {
+      return rawSubject;
+    }
+  }
+  return `ANON_${hashPseudoId(rawSubject, pseudoSalt)}`;
+}
+
 const HANCESTRO_MAP = [
   { match: /viet|kinh|southeast\s*asian/i, id: "HANCESTRO:0021" },
   { match: /east\s*asian|han|japanese|korean/i, id: "HANCESTRO:0009" },
@@ -240,10 +266,7 @@ export function buildPhenopacket({
     /^(O|A|B|AB)[+-]$/i.test(bloodGroup.trim())
       ? bloodGroup.trim().toUpperCase()
       : "";
-  const rawSubject = String(subjectId || "ANON_SUBJECT").trim();
-  const safeSubjectId = /^(ANON_|SEED_|SUBJ_|COHORT_|DONOR_)[a-zA-Z0-9_-]{4,}$/i.test(rawSubject)
-    ? rawSubject.replace(/[^a-zA-Z0-9_-]/g, "_")
-    : `ANON_${hashPseudoId(rawSubject, pseudoSalt)}`;
+  const safeSubjectId = pseudonymizeSubjectId(subjectId, pseudoSalt);
   const files = [];
 
   // Dynamically resolve actual dataset format (e.g. FASTQ, BAM, CRAM, VCF, PHENOPACKET, FASTA)

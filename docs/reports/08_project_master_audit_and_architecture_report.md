@@ -77,28 +77,34 @@ All 5 frontend ABI artifacts (`GenomicTokenABI.json`, `GenomicNFTABI.json`, `Gen
 
 ---
 
-## 5. Complete 18-Gate Empirical Verification Ledger
+## 5. Complete 22-Gate Empirical Verification Ledger
+
+*(22/22 PASS proves baseline + adversarial probe non-regression ONLY; does NOT substitute for cold 6-surface line-by-line auditing.)*
 
 | Gate | Verification Scope | Observed Live Result | Status |
 | :---: | :--- | :--- | :---: |
-| 01 | `npx hardhat test` (33 test files incl. `RemediationRegression.test.js` `R18-01..06r` & `FIX-70c..f`) | `501 passing, 0 failing` | PASS |
-| 02 | `independent_stress_suite.mjs`, `test_diverse_datasets_e2e.mjs`, `test_chunked_fuzz.mjs` & all `23/23` `scripts/audit/*.mjs` | `24/24 PASS`, `14/14 PASS`, `4/4 PASS` & `23/23 PASS` | PASS |
-| 03 | `scripts/audit/check_eip170.py` (all 7 production contracts) | `7/7 PASS` (EIP-170 & EIP-3860) | PASS |
+| 01 | `npx hardhat test` (`34` test files incl. `RubricAndSecurityAudit.test.js` & `RemediationRegression.test.js` `R18-01..07d`, `FIX-70c..f`) | `518 passing, 0 failing` | PASS |
+| 02 | `independent_stress_suite.mjs`, `test_diverse_datasets_e2e.mjs`, `test_chunked_fuzz.mjs`, `round2_adversarial_agent_2.mjs` | `24/24 PASS`, `14/14 PASS`, `4/4 PASS` | PASS |
+| 03 | `scripts/audit/check_eip170.py` (all 7 production contracts — `contracts/` 0-diff) | `7/7 PASS` (EIP-170 & EIP-3860) | PASS |
 | 04 | `npm run lint:sol` (`solhint --max-warnings 0`) | `0 errors, 0 warnings` | PASS |
-| 05 | `slither . --exclude-dependencies` + `parse_slither.py` | `0 High, 0 Medium` | PASS |
+| 05 | `slither . --exclude-dependencies` + `parse_slither.py` | `0 High, 0 Medium` on production `contracts/` | PASS |
 | 06 | `i18n_parity.mjs` & `verify_frontend_dictionaries.mjs` | `702/702 EN/VI`, `0` missing static `t()`, `70` SVG icons | PASS |
-| 07 | `npm ci` + `npm audit --omit=dev` (root & `frontend/`) | `0` vulnerabilities (root `0`, frontend `0`) | PASS |
-| 08 | Hygiene selftest, UI/UX adversarial (`8/8` modals), `py_compile`, `bash -n`, `swarm_baseline_gate.sh` | `3/3`, `15/15`, `18/18 Python`, `2/2 Shell`, `13/13 Swarm Gate` | PASS |
-| 09 | Vite build (`231 modules`) & Sepolia CSP + first-party JS loopback-strip probe | `0` errors, `0` loopback leaks in `index.html` & first-party JS | PASS |
-| 10 | Axe-core WCAG 2.2 AA Offline (`:4173` preview, no EVM, temp `--output`) | `33/33 PASS`, `0` blocking violations, `0px` overflow, `brandFontSize: 19px` | PASS |
-| 11 | Axe-core WCAG 2.2 AA Online (`:4173` + live `:8545` + `:5001`) | `42/42 PASS`, `0` blocking violations (incl. SC 1.4.11 SVG icon-only, `:hover` & non-owner modal), `0px` overflow, `brandFontSize: 19px` | PASS |
-| 12 | Private Kubo `0.32.1` PNET (`LIBP2P_FORCE_PNET=1`, `Routing.Type=none`) | `Peers: 0` | PASS |
-| 13 | CIDv0 & CIDv1 exact parity vs live Kubo `0.32.1` (`11 B`, `256 KiB`, `600 KiB`) | `100% byte-exact match` | PASS |
-| 14 | `REQUIRE_IPFS=1` live deploy + 13 cohorts + V2 ZK VK | `13` cohorts seeded, `40` live recursive Kubo pins (`39` cohort artifacts + `1` empty root dir) | PASS |
-| 15 | `live_chain_audit.py`, `web3_demo.py` & `live_execution_e2e.mjs` on live `:8545` + `:5001` | All exited `0` (`100% PASS`) | PASS |
-| 16 | Live SIWE Gateway (`:8090`) + Dispatcher + Live `BOOST-H01` (`V1`/`V2A`/`V2B`) & `4 MiB` `BOOST-L01` Red-Team Probe | `/healthz` `200`, unauth `401`, SIWE `200`, live `V1`/`V2A`/`V2B` blocked `100%` (`0` pins wiped, `403` `0` Kubo writes), `4096 KiB` bad-nonce clean `401` JSON | PASS |
+| 07 | `npm audit --omit=dev` (root & `frontend/`) | `0` prod vulnerabilities (root `0`, frontend `0`) | PASS |
+| 08 | Hygiene selftest, `verify_evidence_stream_b.py`, UI/UX adversarial, `py_compile`, `bash -n`, `.gitattributes`/0-CRLF (`*.sh`, `genochain_banner.svg`), `docker compose config` (2 profiles) | `3/3`, `30/30`, `15/15`, `18/18 Python`, `2/2 Shell`, `0 CRLF`, Docker Compose PASS | PASS |
+| 09 | Vite build (`233 modules`) with BOTH `VITE_CHAIN_ID=11155111` AND `VITE_CHAIN_ID`-unset build-drift probe (`contractAddresses.json` fallback) | `0` errors, `0` loopback CSP/URL leaks, `default-src 'self';`, `dist/_headers` anti-clickjacking | PASS |
+| 10 | Axe-core WCAG 2.2 AA Offline (`:4173` preview, no EVM, temp `--output`) | `33/33 PASS`, `0` blocking violations, `0px` overflow | PASS |
+| 11 | Axe-core WCAG 2.2 AA Online (`:4173` + live `:8545` + `:5001`) | `42/42 PASS`, `0` blocking violations, `0px` overflow, fresh `docs/reports/ui_ux_axe_report.json` | PASS |
+| 12 | Private Kubo `0.32.1` PNET (`LIBP2P_FORCE_PNET=1`, atomic `swarm.key`, `Routing.Type=none`) | `Peers: 0` | PASS |
+| 13 | CIDv0 & CIDv1 exact parity vs live Kubo `0.32.1` (`test_ipfs_cid.mjs`, `probe_crypto_cid.mjs`) | `100% byte-exact match` | PASS |
+| 14 | `REQUIRE_IPFS=1` live deploy + `npm run verify:deploy` | `13` cohorts seeded, `verify_deployment.js` `failures=0, warnings=0` | PASS |
+| 15 | `live_chain_audit.py` & `web3_demo.py` on live `:8545` + `:5001` | All exited `0` (`100% PASS`) | PASS |
+| 16 | Live SIWE Gateway (`:8090`) & Capsule Dispatcher (`:8091`) | `/healthz` minimal 3 keys `200`, public metadata `200`, unauth `401`, SIWE `200`, dispatcher `/healthz` `200` | PASS |
 | 17 | Live Timelock deploy (`ENABLE_TIMELOCK=1 SKIP_SEEDING=1 DISABLE_FAUCET=1`) + handoff | `4/4` contracts owned by `GenomicTimelock`, `admin=0x0`, `pendingOwner=0x0`, `capsuleDispatcher=0x0`, `faucetEnabled=false` | PASS |
-| 18 | Full-stack Playwright Chromium E2E (`e2e_fullstack_playwright.py`) + teardown | `4/4` flows PASS, `0` console/page errors, `OPEN_PORTS == []` | PASS |
+| 18 | Full-stack Playwright Chromium E2E (`e2e_fullstack_playwright.py`) | `4/4` flows PASS (incl. live `capsule_dispatcher.py` delivery & WASM Groth16), `0` console/page errors | PASS |
+| 19 | Frontend Resilience, Phenopacket Fuzz, Slow-Polling, Quote-Aware Sanitizer, PII & Vault (`R18-07a`) | Zero render crash + `ErrorBoundary`, `maxInFlight=1`, quote-smuggled `<iframe`/`<img` stripped, `0` PII leaks, multi-account/`dataId` isolation & Private Gateway precedence | PASS |
+| 20 | Live Gateway DoS, Per-Wallet Isolation, Spooled-Byte Quota, 80 Stalled POSTs, Deadlines, Cached `/healthz`, `502` Timeout & Atomic Swarm Keygen (`R18-07b`) | Wallet A `429` vs Wallet B `200`, trusted-proxy CIDRs, bad-SHA + abort quota debit, 80 stalled POSTs without `/healthz` stall, `408` header deadline, `502` catalog timeout, symlink rejected | PASS |
+| 21 | Dispatcher RSA/Gas/Fee Ceilings, Receipt-Timeout In-Flight Same-Nonce RBF & `*_FILE` Secrets (`R18-07c`) | Rejects `> 4096-bit` RSA / abnormal `e`, enforces `3.0M` gas cap & `--max-fee-gwei`, same-nonce RBF without `N+1` duplicate, non-blocking health server | PASS |
+| 22 | Client Crypto RAM Scrubbing, Non-Extractable Decrypt Keys, Single-Pass UTF-8, `M-04` Rotation Flag & Teardown (`R18-07d`) | `.fill(0)` in `finally`, caller buffers untouched, decrypt keys non-extractable while encrypt preserves key-budget, `keyRotated: true`, **`OPEN_PORTS == []`** | PASS |
 
 ---
 

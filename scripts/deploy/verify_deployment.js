@@ -3,7 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 
 /**
- * Post-deployment health, wiring, tokenomics, and governance verification script.
+ * Post-deployment health, wiring, tokenomics, ZK verification key, and governance verification script.
  * Reads deployed addresses from `frontend/src/contracts/contractAddresses.json`
  * (or `OUTPUT_CONTRACTS_DIR/contractAddresses.json`) and exits non-zero on failure.
  */
@@ -22,6 +22,11 @@ async function main() {
   const addresses = JSON.parse(fs.readFileSync(addrPath, "utf8"));
   const networkInfo = await ethers.provider.getNetwork();
   const actualChainId = BigInt(networkInfo.chainId);
+  const allowUnconfiguredVk =
+    process.env.ALLOW_UNCONFIGURED_VK === "1" ||
+    process.env.ALLOW_UNCONFIGURED_VK === "true" ||
+    process.env.SKIP_ZK_CEREMONY === "1" ||
+    process.env.SKIP_ZK_CEREMONY === "true";
 
   let failures = 0;
   let warnings = 0;
@@ -77,6 +82,9 @@ async function main() {
     check("GenomicTimelock has on-chain bytecode", timelockCode && timelockCode !== "0x", addresses.GenomicTimelock);
   } else {
     console.log("[INFO] GenomicTimelock not configured in contractAddresses.json (optional on local dev).");
+    if (actualChainId !== 31337n) {
+      warn("Non-local deployment has no GenomicTimelock configured", `chainId=${actualChainId.toString()}`);
+    }
   }
 
   if (failures > 0) {
@@ -90,7 +98,7 @@ async function main() {
   const registry = await ethers.getContractAt("GenomicsRegistry", addresses.GenomicsRegistry);
   const zkVerifier = await ethers.getContractAt("GenomicZkVerifier", addresses.GenomicZkVerifier);
 
-  console.log("\n--- 1. Cross-Contract Wiring ---");
+  console.log("\n--- 1. Cross-Contract Wiring & Delegate Satellites ---");
   const nftRegistry = await nft.registryContract();
   check("GenomicNFT.registryContract() == GenomicsRegistry", sameAddress(nftRegistry, addresses.GenomicsRegistry), nftRegistry);
 
@@ -102,6 +110,28 @@ async function main() {
 
   const regZk = await registry.zkVerifier();
   check("GenomicsRegistry.zkVerifier() == GenomicZkVerifier", sameAddress(regZk, addresses.GenomicZkVerifier), regZk);
+
+  const zkToken = await zkVerifier.paymentToken();
+  check("GenomicZkVerifier.paymentToken() == GenomicToken", sameAddress(zkToken, addresses.GenomicToken), zkToken);
+
+  const [metaStoreAddr, escrowEngineAddr] = await Promise.all([
+    registry.metadataStore(),
+    registry.escrowEngine(),
+  ]);
+  const [metaStoreCode, escrowEngineCode] = await Promise.all([
+    metaStoreAddr !== ethers.ZeroAddress ? ethers.provider.getCode(metaStoreAddr) : Promise.resolve("0x"),
+    escrowEngineAddr !== ethers.ZeroAddress ? ethers.provider.getCode(escrowEngineAddr) : Promise.resolve("0x"),
+  ]);
+  check(
+    "GenomicsRegistry.metadataStore() has non-zero bytecode",
+    metaStoreAddr !== ethers.ZeroAddress && Boolean(metaStoreCode && metaStoreCode !== "0x"),
+    metaStoreAddr
+  );
+  check(
+    "GenomicsRegistry.escrowEngine() has non-zero bytecode",
+    escrowEngineAddr !== ethers.ZeroAddress && Boolean(escrowEngineCode && escrowEngineCode !== "0x"),
+    escrowEngineAddr
+  );
 
   console.log("\n--- 2. Tokenomics & Faucet Policy ($GENO) ---");
   const [totalSupply, maxSupply, faucetEnabled, faucetVoucherRequired] = await Promise.all([
@@ -133,10 +163,16 @@ async function main() {
   for (const [name, contract] of governed) {
     const [ownerAddr, pendingOwnerAddr] = await Promise.all([contract.owner(), contract.pendingOwner()]);
     check(`${name}.owner() is non-zero`, ownerAddr !== ethers.ZeroAddress, ownerAddr);
-    const timelockOwned = addresses.GenomicTimelock && sameAddress(ownerAddr, addresses.GenomicTimelock);
+    const timelockOwned = Boolean(addresses.GenomicTimelock && sameAddress(ownerAddr, addresses.GenomicTimelock));
     console.log(
       `[INFO] ${name} owner=${ownerAddr}${timelockOwned ? " (GenomicTimelock)" : ""}, pendingOwner=${pendingOwnerAddr}`
     );
+    if (actualChainId !== 31337n && !timelockOwned) {
+      warn(
+        `${name} is not yet owned by GenomicTimelock on non-local chain`,
+        `owner=${ownerAddr}, pendingOwner=${pendingOwnerAddr}`
+      );
+    }
   }
 
   const [dispatcher, commitReveal] = await Promise.all([
@@ -145,9 +181,35 @@ async function main() {
   ]);
   console.log(`[INFO] GenomicsRegistry.capsuleDispatcher=${dispatcher}, commitRevealRequired=${commitReveal}`);
 
-  console.log("\n--- 4. Dataset & ZK State Sanity ---");
-  const [dataCount, vkEpoch] = await Promise.all([registry.dataCount(), zkVerifier.vkEpoch()]);
-  console.log(`[INFO] GenomicsRegistry.dataCount=${dataCount.toString()}, GenomicZkVerifier.vkEpoch=${vkEpoch.toString()}`);
+  console.log("\n--- 4. Dataset & ZK Verification Key (Groth16 V2) Sanity ---");
+  const [dataCount, vkEpoch, ic2, ic3, requireLabAttestation] = await Promise.all([
+    registry.dataCount(),
+    zkVerifier.vkEpoch(),
+    zkVerifier.ic2(),
+    zkVerifier.ic3(),
+    zkVerifier.requireLabAttestation(),
+  ]);
+  console.log(
+    `[INFO] GenomicsRegistry.dataCount=${dataCount.toString()}, GenomicZkVerifier.vkEpoch=${vkEpoch.toString()}, requireLabAttestation=${requireLabAttestation}`
+  );
+  if (actualChainId !== 31337n && !requireLabAttestation) {
+    warn("GenomicZkVerifier.requireLabAttestation is disabled on non-local chain", `chainId=${actualChainId.toString()}`);
+  }
+  if (!allowUnconfiguredVk) {
+    check(
+      "GenomicZkVerifier.vkEpoch() > 0 (Groth16 VK configured)",
+      vkEpoch > 0n,
+      `vkEpoch=${vkEpoch.toString()}`
+    );
+    check(
+      "GenomicZkVerifier V2 3-input Groth16 IC points configured (ic2.x != 0 && ic3.x != 0)",
+      BigInt(ic2.x ?? ic2[0] ?? 0n) !== 0n && BigInt(ic3.x ?? ic3[0] ?? 0n) !== 0n,
+      `ic2.x=${(ic2.x ?? ic2[0] ?? 0n).toString().slice(0, 12)}..., ic3.x=${(ic3.x ?? ic3[0] ?? 0n).toString().slice(0, 12)}...`
+    );
+  } else {
+    console.log("[INFO] Skipping Groth16 VK enforcement because ALLOW_UNCONFIGURED_VK=1 / SKIP_ZK_CEREMONY=1.");
+  }
+
   if (dataCount > 0n) {
     const firstRecord = await registry.getGenomicData(1n);
     check(

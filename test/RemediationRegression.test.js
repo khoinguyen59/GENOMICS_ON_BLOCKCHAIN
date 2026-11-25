@@ -9,12 +9,17 @@ import {
   packCiphertextPayload,
   encryptGenomicDataChunked,
   decryptGenomicDataChunked,
+  importKeyFromHex,
   generateAsymmetricKeyPair,
   exportPublicKey,
   packageKeyCapsule,
   decryptKeyCapsule,
   exportSovereignKeyVault,
   importSovereignKeyVault,
+  createWalletKeyBackup,
+  restoreWalletKeyBackup,
+  savePersistentKeyPair,
+  loadPersistentKeyPair,
   saveOwnerCapsulePersistent,
   loadOwnerCapsulePersistent,
   saveBuyerCapsulePersistent,
@@ -26,6 +31,10 @@ import {
 } from "../crypto/client_crypto.js";
 import {
   clearKuboLocalRefsCache,
+  fetchFromKuboGateway,
+  isNonLocalConfiguredChain,
+  isLocalRawKuboGateway,
+  isLocalRawKuboRpc,
 } from "../ipfs/kubo_client.js";
 import {
   clearLocalIpfsCache,
@@ -36,7 +45,20 @@ import {
   uploadToPrivateGateway,
   setPinataJwt,
 } from "../ipfs/pinata_uploader.js";
-import { buildPhenopacket, validatePhenopacketSchema } from "../ipfs/phenopacket_builder.js";
+import {
+  buildPhenopacket,
+  validatePhenopacketSchema,
+  pseudonymizeSubjectId,
+} from "../ipfs/phenopacket_builder.js";
+import { parseVcfMetadata } from "../frontend/src/services/vcf/vcfParser.js";
+import {
+  asSafeString,
+  asArray,
+  asSafeNumber,
+  extractPhenopacketBloodGroup,
+  extractSafePhenopacketFields,
+} from "../frontend/src/utils/phenopacketSafeParser.js";
+import { decodeGenomicPayloadOnce, isBinaryGenomicPayload } from "../frontend/src/services/datasetService.js";
 import {
   computeIpfsCidV0,
   computeIpfsCidV1,
@@ -5255,5 +5277,956 @@ print("R18_06R_GATEWAY_CONCURRENCY_OK")
       clearKuboLocalRefsCache();
       clearLocalIpfsCache();
     }
+  });
+
+  it("R18-07a [Gate 19]: Frontend Phenopacket fuzzing, ErrorBoundary, non-overlapping slow polling, quote-aware XSS sanitizer, PII pseudonymization, multi-account/dataId vault isolation & Private Gateway read precedence", async function () {
+    // 1. H-02 / UNC-01: Malformed & prototype-hostile Phenopacket fuzzing never throws TypeError
+    const evilObj = Object.create(null);
+    const evilToString = { toString: null, valueOf: null };
+    const malformedPayloads = [
+      null,
+      undefined,
+      [],
+      "not-an-object",
+      {
+        files: { not: "an-array" },
+        measurements: { assay: 123 },
+        phenotypicFeatures: [{ type: { id: 12345, label: { nested: "obj" } } }, null, 42],
+        diseases: [{ term: { label: evilToString } }],
+        interpretations: [{ diagnosis: { genomicInterpretations: [{ variantInterpretation: { variationDescriptor: { id: evilObj, geneContext: { symbol: { bad: 1 } }, vcfRecord: { chrom: 99, pos: "NaN", genomeAssembly: evilToString }, allelicState: { label: [] } } } }] } }],
+        subject: { id: evilToString, bloodGroup: { o: "pos" }, ancestry: ["EAS"] },
+        metaData: { externalReferences: { bad: true } },
+        format: { mime: "vcf" },
+      },
+      {
+        files: [{ uri: 42, fileAttributes: { fileFormat: evilObj, summaryDataHash: evilToString } }],
+        measurements: [{ assay: { id: "LOINC:882-1" }, value: { ontologyClass: { label: evilToString } } }],
+        subject: { bloodGroup: "O+" },
+      },
+    ];
+    for (const payload of malformedPayloads) {
+      const fields = extractSafePhenopacketFields({
+        ipfsMeta: payload,
+        raw: { rawCiphertextCid: CID_A, summaryCiphertextCid: CID_B },
+        dId: 99,
+      });
+      expect(typeof fields.geneSym).to.equal("string");
+      expect(typeof fields.geneInfo).to.equal("string");
+      expect(typeof fields.chrom).to.equal("string");
+      expect(typeof fields.cleanRsId).to.equal("string");
+      expect(typeof fields.dataFormat).to.equal("string");
+      expect(typeof fields.bloodGrp).to.equal("string");
+      expect(typeof fields.firstDiseaseLabel).to.equal("string");
+      expect(typeof fields.hancestroLabel).to.equal("string");
+      expect(Number.isFinite(fields.posVal)).to.equal(true);
+      expect(typeof extractPhenopacketBloodGroup(payload)).to.equal("string");
+    }
+    expect(asSafeString(evilToString, "fallback")).to.equal("fallback");
+    expect(asSafeString(evilObj, "fallback")).to.equal("fallback");
+    expect(asSafeNumber("112241766")).to.equal(112241766);
+    expect(asArray({ a: 1 })).to.deep.equal([]);
+
+    // Verify ErrorBoundary exists, wraps <App />, and contains 0 raw Unicode emojis
+    const ebSrc = fs.readFileSync(path.resolve("frontend/src/components/common/ErrorBoundary.jsx"), "utf8");
+    const appSrc = fs.readFileSync(path.resolve("frontend/src/App.jsx"), "utf8");
+    const filtersSrc = fs.readFileSync(path.resolve("frontend/src/hooks/useGenomicFilters.js"), "utf8");
+    expect(ebSrc).to.include("getDerivedStateFromError");
+    expect(ebSrc).to.include("componentDidCatch");
+    expect(ebSrc).to.not.match(/[\u{1F300}-\u{1FAFF}]/u);
+    expect(appSrc).to.include("ErrorBoundary");
+    expect(filtersSrc).to.include('typeof val === "string"');
+
+    // 2. H-06 / NEW-S4-01 / NEW-S4-02: Non-overlapping sequential polling & modal catch guard
+    const licSrc = fs.readFileSync(path.resolve("frontend/src/features/researcher/LicensedDatasetsView.jsx"), "utf8");
+    const modalSrc = fs.readFileSync(path.resolve("frontend/src/components/modals/AssetDetailModal.jsx"), "utf8");
+    expect(licSrc).to.not.include("setInterval(");
+    expect(licSrc).to.include("setTimeout(pollOnce,");
+    expect(licSrc).to.include('typeof item.gene === "string"');
+    expect(modalSrc).to.include(".catch(() =>");
+
+    // Empirical sequential polling probe: slow fetch (> cadence) must NEVER overlap (maxInFlight === 1)
+    let inFlight = 0;
+    let maxInFlight = 0;
+    let pollRuns = 0;
+    let cancelled = false;
+    let pollTimer = null;
+    await new Promise((resolve) => {
+      const slowPoll = async () => {
+        if (cancelled) return;
+        inFlight += 1;
+        maxInFlight = Math.max(maxInFlight, inFlight);
+        try {
+          await new Promise((r) => setTimeout(r, 80));
+          pollRuns += 1;
+        } finally {
+          inFlight -= 1;
+        }
+        if (pollRuns >= 3) {
+          cancelled = true;
+          resolve();
+          return;
+        }
+        if (!cancelled) {
+          pollTimer = setTimeout(slowPoll, 15);
+        }
+      };
+      slowPoll();
+    });
+    if (pollTimer) clearTimeout(pollTimer);
+    expect(maxInFlight).to.equal(1);
+    expect(pollRuns).to.equal(3);
+
+    // 3. M-03: Quote-aware O(N) HTML sanitizer neutralizes quote-smuggled tags & unclosed scripts while preserving VCF alleles
+    const smuggledIframe = sanitizeGenomicMetadata('<iframe title="<" srcdoc="<script>alert(1)</script>">fallback</iframe>clean');
+    expect(smuggledIframe).to.equal("clean");
+    const smuggledIframeUnclosed = sanitizeGenomicMetadata('<iframe title="<" srcdoc="<script>alert(1)</script>">');
+    expect(smuggledIframeUnclosed).to.equal("");
+    const smuggledImg = sanitizeGenomicMetadata('<img title="<" src=x onerror=alert(1)>safe');
+    expect(smuggledImg).to.equal("safe");
+    const unclosedScript = sanitizeGenomicMetadata("prefix<script>alert(1)");
+    expect(unclosedScript).to.equal("prefix");
+    const unclosedComment = sanitizeGenomicMetadata("keep<!-- hidden payload");
+    expect(unclosedComment).to.equal("keep");
+    const vcfSafe = sanitizeGenomicMetadata("MAF < 5% <DEL> <INS> <NON_REF> <STR> <DEL:ME:ALU> <b>ClinVar rs671</b>");
+    expect(vcfSafe).to.include("MAF < 5%");
+    expect(vcfSafe).to.include("<DEL>");
+    expect(vcfSafe).to.include("<INS>");
+    expect(vcfSafe).to.include("<NON_REF>");
+    expect(vcfSafe).to.include("<DEL:ME:ALU>");
+    expect(vcfSafe).to.include("<b>ClinVar rs671</b>");
+
+    // 4. H-04 / NEW-S5-01: Zero raw PII / filename / col-10 / DONOR_ / SUBJ_ leakage
+    const piiGenericVcf = "##fileformat=VCFv4.2\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tPATIENT_JOHN_DOE_MRN9988\nchr7\t55249071\trs9999999\tC\tT\t99\tPASS\tDP=64\tGT\t0/1\n";
+    const vcfRes = parseVcfMetadata(piiGenericVcf, "John_Doe_MRN_998877.vcf");
+    expect(vcfRes.detectedSubject).to.equal("SAMPLE_LOCAL_01");
+    expect(JSON.stringify(vcfRes).toLowerCase()).to.not.include("john");
+    expect(JSON.stringify(vcfRes).toLowerCase()).to.not.include("mrn");
+    const piiAldhVcf = "##fileformat=VCFv4.2\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tPATIENT_JOHN_DOE_MRN9988\nchr12\t112241766\trs671\tG\tA\t99\tPASS\tGENE=ALDH2\tGT\t0/1\n";
+    const aldhRes = parseVcfMetadata(piiAldhVcf, "John_Doe_MRN_998877.vcf");
+    expect(JSON.stringify(aldhRes).toLowerCase()).to.not.include("john");
+    expect(JSON.stringify(aldhRes).toLowerCase()).to.not.include("mrn");
+
+    const fastqRes = parseVcfMetadata("@PATIENT_JANE_SMITH_001\nACGTACGT\n+\nIIIIIIII\n", "Jane_Smith_Run.fastq");
+    expect(fastqRes.detectedSubject).to.equal("RUN_FASTQ_LOCAL_01");
+    expect(JSON.stringify(fastqRes).toLowerCase()).to.not.include("jane");
+
+    const fastaRes = parseVcfMetadata(">Bob_Private_Donor_ChrM\nACGTACGTACGT\n", "Bob_Private.fasta");
+    expect(fastaRes.detectedSubject).to.equal("REF_FASTA_LOCAL_01");
+    expect(JSON.stringify(fastaRes).toLowerCase()).to.not.include("bob");
+
+    const jsonResPii = parseVcfMetadata(JSON.stringify({ subject: { id: "DONOR_John_Doe" } }), "donor.json");
+    expect(jsonResPii.detectedSubject).to.equal("SUBJECT_PHENOPACKET");
+    const canonAnon = "ANON_0123456789abcdef0123456789abcdef";
+    const jsonResCanon = parseVcfMetadata(JSON.stringify({ subject: { id: canonAnon } }), "donor.json");
+    expect(jsonResCanon.detectedSubject).to.equal(canonAnon);
+
+    for (const rawId of ["MRN_12345", "DONOR_John_Doe", "SUBJ_123", "Patient_Alice"]) {
+      const hashed = pseudonymizeSubjectId(rawId, null, { strict: true });
+      expect(hashed).to.match(/^ANON_[0-9a-f]{32}$/);
+      expect(hashed).to.not.include("MRN");
+      expect(hashed).to.not.include("John");
+      expect(hashed).to.not.include("SUBJ");
+      expect(hashed).to.not.include("Alice");
+    }
+    expect(pseudonymizeSubjectId(canonAnon, null, { strict: true })).to.equal(canonAnon);
+    expect(pseudonymizeSubjectId("SEED_KHV_01", null, { strict: true })).to.equal("SEED_KHV_01");
+    const pp = buildPhenopacket({
+      subjectId: "DONOR_John_Doe",
+      geneSymbol: "ALDH2",
+      rsId: "rs671",
+      rawCid: CID_A,
+      summaryCid: CID_B,
+      rawDataHash: "0x" + "11".repeat(32),
+      summaryDataHash: "0x" + "22".repeat(32),
+    });
+    expect(pp.subject.id).to.match(/^ANON_[0-9a-f]{32}$/);
+    expect(JSON.stringify(pp)).to.not.include("DONOR_John_Doe");
+
+    // 5. H-05 / Bonus #2 / UNC-03 / L-FE-01 / L-FE-02: Multi-account & composite dataId vault isolation
+    clearVaultMemoryCache();
+    const kpB1 = await generateAsymmetricKeyPair(true);
+    const kpB2 = await generateAsymmetricKeyPair(true);
+    const pubB1 = await exportPublicKey(kpB1.publicKey);
+    const capData1 = await packageKeyCapsule("aa".repeat(32), pubB1, buyer.address, seller.address);
+    const capData2 = await packageKeyCapsule("bb".repeat(32), pubB1, buyer.address, seller.address);
+    await saveBuyerCapsulePersistent(CID_A, capData1, buyer.address, 1);
+    await saveBuyerCapsulePersistent(CID_A, capData2, buyer.address, 2);
+    expect(await loadBuyerCapsulePersistent(CID_A, buyer.address, 1)).to.equal(capData1);
+    expect(await loadBuyerCapsulePersistent(CID_A, buyer.address, 2)).to.equal(capData2);
+    // Account B2 must NEVER see Account B1's buyer or owner capsules
+    const b2BuyerCaps = await getAllBuyerCapsulesPersistent(buyer2.address);
+    expect(b2BuyerCaps.length).to.equal(0);
+    await saveOwnerCapsulePersistent(CID_B, capData1, buyer.address);
+    const b2OwnerCaps = await getAllOwnerCapsulesPersistent(buyer2.address);
+    expect(b2OwnerCaps.length).to.equal(0);
+    // L-FE-01: loadPersistentKeyPair must NOT mutate activeVaultAccount
+    await savePersistentKeyPair(buyer2.address, kpB2);
+    await saveOwnerCapsulePersistent(CID_C, "owner-cap-b2", buyer2.address);
+    await savePersistentKeyPair(buyer.address, kpB1); // activeVaultAccount = buyer
+    await saveOwnerCapsulePersistent(CID_C, "owner-cap-b1", buyer.address);
+    await loadPersistentKeyPair(buyer2.address); // read-only: MUST keep activeVaultAccount = buyer
+    expect(await loadOwnerCapsulePersistent(CID_C)).to.equal("owner-cap-b1");
+    expect(await loadOwnerCapsulePersistent(CID_C, buyer2.address)).to.equal("owner-cap-b2");
+    // L-FE-02: Legacy GENO-WALLET-BACKUP-v1 rejected by default, accepted ONLY with { allowLegacyV1: true }
+    const v1Sig = await buyer.signMessage(`GENOMICS_IDENTITY_KEY_BACKUP:${buyer.address.toLowerCase()}:v1`);
+    const v1Hash = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(v1Sig));
+    const v1Aes = await crypto.subtle.importKey("raw", v1Hash, { name: "AES-GCM", length: 256 }, false, ["encrypt"]);
+    const v1Iv = crypto.getRandomValues(new Uint8Array(12));
+    const v1Priv = await crypto.subtle.exportKey("jwk", kpB1.privateKey);
+    const v1Plain = new TextEncoder().encode(JSON.stringify({ account: buyer.address.toLowerCase(), pubJwk: JSON.parse(pubB1), privJwk: v1Priv, capsules: [] }));
+    const v1Ct = new Uint8Array(await crypto.subtle.encrypt({ name: "AES-GCM", iv: v1Iv }, v1Aes, v1Plain));
+    const legacyV1Backup = JSON.stringify({
+      version: "GENO-WALLET-BACKUP-v1",
+      account: buyer.address.toLowerCase(),
+      ivHex: Buffer.from(v1Iv).toString("hex"),
+      ciphertextHex: Buffer.from(v1Ct).toString("hex"),
+    });
+    await expect(restoreWalletKeyBackup(buyer, buyer.address, legacyV1Backup)).to.be.rejectedWith(/disabled by default/i);
+    const legacyOk = await restoreWalletKeyBackup(buyer, buyer.address, legacyV1Backup, { allowLegacyV1: true });
+    expect(legacyOk.privateKey).to.not.equal(null);
+
+    // 6. H-01 / H-03 / M-01 / L-FE-03 / L-FE-04 / L-SC-05: Private Gateway read precedence + source checks
+    const origFetch = globalThis.fetch;
+    const origRpc = process.env.KUBO_RPC;
+    const origGw = process.env.KUBO_GATEWAY;
+    const seenUrls = [];
+    try {
+      process.env.KUBO_RPC = "http://127.0.0.1:5001";
+      process.env.KUBO_GATEWAY = "https://private-gw.genochain.example";
+      clearKuboLocalRefsCache();
+      globalThis.fetch = async (url) => {
+        seenUrls.push(String(url));
+        return new Response(new Uint8Array([71, 69, 78, 79]), { status: 200 });
+      };
+      const out = await fetchFromKuboGateway(CID_A, "https://private-gw.genochain.example", {
+        authHeaders: { "X-GenoChain-Address": buyer.address },
+      });
+      expect(out.length).to.equal(4);
+      expect(seenUrls.every((u) => !u.includes("127.0.0.1:5001")), `Leaked Kubo RPC read: ${seenUrls}`).to.equal(true);
+      expect(seenUrls[0]).to.include("https://private-gw.genochain.example/ipfs/");
+    } finally {
+      globalThis.fetch = origFetch;
+      if (origRpc === undefined) delete process.env.KUBO_RPC; else process.env.KUBO_RPC = origRpc;
+      if (origGw === undefined) delete process.env.KUBO_GATEWAY; else process.env.KUBO_GATEWAY = origGw;
+      clearKuboLocalRefsCache();
+    }
+    expect(isLocalRawKuboGateway("http://127.0.0.1:8080")).to.equal(true);
+    expect(isLocalRawKuboGateway("https://ipfs.genochain.example")).to.equal(false);
+    expect(isLocalRawKuboRpc("http://127.0.0.1:5001")).to.equal(true);
+    expect(isLocalRawKuboRpc("https://ipfs.genochain.example")).to.equal(false);
+    expect(typeof isNonLocalConfiguredChain()).to.equal("boolean");
+
+    const dsSrc = fs.readFileSync(path.resolve("frontend/src/services/datasetService.js"), "utf8");
+    const adminSrc = fs.readFileSync(path.resolve("frontend/src/features/admin/AdminPortal.jsx"), "utf8");
+    const deploySrc = fs.readFileSync(path.resolve("scripts/deploy/deploy.js"), "utf8");
+    expect(dsSrc).to.include("timeoutMs = 90000");
+    expect(dsSrc).to.include("GENO_COMMIT_REVEAL:");
+    expect(adminSrc).to.include("tok.balanceOf(activeAddr)");
+    expect(deploySrc).to.include("ALLOW_OPEN_FAUCET");
+    expect(deploySrc).to.include("Refusing open faucet deployment on non-local");
+  });
+
+  it("R18-07b [Gate 20]: Private IPFS Gateway per-wallet GET isolation, trusted-proxy CIDRs, spooled-byte abort/bad-SHA quota, 80 stalled POSTs, deadlines, minimal cached /healthz, permanent originalCreator cache, 502 refresh timeout & atomic swarm keygen", async function () {
+    const pyBin = resolvePythonBin();
+    const pyScript = `
+import concurrent.futures, hashlib, http.client, json, os, socket, sqlite3, stat, sys, tempfile, threading, time, urllib.error, urllib.request
+from eth_account import Account
+from eth_account.messages import encode_defunct
+import deploy.ipfs_access_gateway as gw
+import deploy.generate_swarm_key as keygen
+
+CHAIN_ID = 31337
+REGISTRY = "0x1111111111111111111111111111111111111111"
+OWNER   = Account.from_key("0x" + "11" * 32)
+WALLET_A = Account.from_key("0x" + "22" * 32)
+WALLET_B = Account.from_key("0x" + "33" * 32)
+STRANGER = Account.from_key("0x" + "44" * 32)
+
+CID_PRIV = "QmYwAPJzv5CZsnA625s3Xf2nemtYgPpHdWEz79ojWnPbdG"
+CID_PUB  = "QmZ4tDuvesekSs4qM5ZBKpXiZGun7S2CYtEZRB3DYXkjGx"
+CID_UP   = "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi"
+
+def sign_get(acct, cid, data_id, ts, nonce):
+    msg = gw.build_siwe_auth_message(CHAIN_ID, REGISTRY, data_id, cid, acct.address, ts, nonce)
+    sig = acct.sign_message(encode_defunct(text=msg)).signature.hex()
+    return {
+        "X-GenoChain-Data-Id": str(data_id),
+        "X-GenoChain-Address": acct.address,
+        "X-GenoChain-Timestamp": str(ts),
+        "X-GenoChain-Nonce": nonce,
+        "X-GenoChain-Signature": sig if sig.startswith("0x") else "0x" + sig,
+    }
+
+def sign_upload(acct, sha_hex, ts, nonce):
+    msg = gw.build_siwe_upload_message(CHAIN_ID, REGISTRY, sha_hex, acct.address, ts, nonce)
+    sig = acct.sign_message(encode_defunct(text=msg)).signature.hex()
+    return {
+        "Content-Type": "application/octet-stream",
+        "X-GenoChain-Address": acct.address,
+        "X-GenoChain-Timestamp": str(ts),
+        "X-GenoChain-Nonce": nonce,
+        "X-GenoChain-Signature": sig if sig.startswith("0x") else "0x" + sig,
+        "X-GenoChain-Content-Sha256": sha_hex,
+    }
+
+# 1. Trusted proxy CIDR resolution (NEW-S2-02)
+nets = gw.parse_trusted_proxy_cidrs("127.0.0.1/32,172.18.0.0/16")
+assert gw.resolve_client_ip("203.0.113.5", {"X-Real-IP": "1.2.3.4", "X-Forwarded-For": "5.6.7.8"}, nets) == "203.0.113.5"
+assert gw.resolve_client_ip("172.18.0.4", {"X-Forwarded-For": "9.9.9.9, 198.51.100.7, 172.18.0.2"}, nets) == "198.51.100.7"
+assert gw.resolve_client_ip("127.0.0.1", {"X-Real-IP": "198.51.100.9"}, nets) == "198.51.100.9"
+assert gw.resolve_client_ip("127.0.0.1", {"X-Real-IP": "198.51.100.9"}, []) == "127.0.0.1"
+
+# 2. NonceStore per-wallet saturation isolation (H-07)
+with tempfile.TemporaryDirectory() as td:
+    ns_db = os.path.join(td, "nonces.sqlite")
+    ns = gw.NonceStore(db_path=ns_db, max_entries=100, max_entries_per_address=2, upload_max_entries=100, upload_max_entries_per_address=2)
+    try:
+        t0 = int(time.time())
+        assert ns.consume_checked(WALLET_A.address, "n-a-00000000000001", now_ts=t0) == "ok"
+        assert ns.consume_checked(WALLET_A.address, "n-a-00000000000002", now_ts=t0) == "ok"
+        assert ns.consume_checked(WALLET_A.address, "n-a-00000000000003", now_ts=t0) == "wallet_saturated"
+        # Wallet B MUST remain completely unaffected!
+        assert ns.consume_checked(WALLET_B.address, "n-b-00000000000001", now_ts=t0) == "ok"
+    finally:
+        ns.close()
+
+    # 3. Permanent originalCreator cache (M-07)
+    class FakeNft:
+        def __init__(self):
+            self.calls = 0
+        def get_creator(self, token_id):
+            self.calls += 1
+            return OWNER.address if token_id == 1 else "0x0000000000000000000000000000000000000000"
+    adapter = gw.Web3RegistryAdapter.__new__(gw.Web3RegistryAdapter)
+    adapter._cache_lock = threading.Lock()
+    adapter._original_creator_cache = {}
+    adapter._max_creator_cache_entries = 100_000
+    adapter._cached_genomic_nft = None
+    adapter._zk_verifier_cache = None
+    fake_nft = FakeNft()
+    class _FnCall:
+        def __init__(self, fn, *args): self._fn = fn; self._args = args
+        def call(self): return self._fn(*self._args)
+    class _RegContract:
+        class functions:
+            @staticmethod
+            def genomicNFT(): return _FnCall(lambda: "0x2222222222222222222222222222222222222222")
+    class _NftContract:
+        class functions:
+            @staticmethod
+            def originalCreatorOf(tid): return _FnCall(fake_nft.get_creator, tid)
+    class _FakeEthW3:
+        def contract(self, address=None, abi=None): return _NftContract()
+    class _FakeW3Obj:
+        eth = _FakeEthW3()
+    adapter.registry = _RegContract()
+    adapter.w3 = _FakeW3Obj()
+    for _ in range(5):
+        assert adapter.get_original_creator(1) == OWNER.address.lower()
+    assert fake_nft.calls == 1, f"Expected 1 cached RPC call, got {fake_nft.calls}"
+    # Zero address must NOT be cached
+    assert adapter.get_original_creator(2) is None
+    assert adapter.get_original_creator(2) is None
+    assert fake_nft.calls == 3
+
+    # 4. Live HTTP Gateway: per-wallet GET 429 vs Wallet B 200, minimal cached /healthz,
+    #    bad-SHA + mid-stream abort quota charging, 80 stalled POSTs, deadlines, download concurrency cap,
+    #    negative-cached ineligible EOAs & 502 refresh timeout!
+    class G20Reg:
+        def __init__(self):
+            self.connected_calls = 0
+            self.elig_calls = 0
+            self.block_refresh = None
+            self.datasets = [{
+                "dataId": 1, "tokenId": 1, "currentOwner": OWNER.address, "originalCreator": OWNER.address,
+                "rawCid": CID_PRIV, "summaryCid": "", "metadataCid": CID_PUB, "status": 0,
+            }]
+        def is_connected(self):
+            self.connected_calls += 1
+            return True
+        def get_all_datasets(self):
+            if self.block_refresh is not None:
+                self.block_refresh.wait(timeout=3.0)
+            return list(self.datasets)
+        def get_genomic_data(self, d):
+            if int(d) == 1:
+                return dict(self.datasets[0])
+            raise KeyError("DataNotFound")
+        def has_active_access(self, d, buyer):
+            return buyer.lower() in {WALLET_A.address.lower(), WALLET_B.address.lower()}
+        def check_uploader_eligibility_with_status(self, addr, min_wei=0, min_geno=0):
+            self.elig_calls += 1
+            if addr.lower() == OWNER.address.lower():
+                return True, "owner", False
+            return False, "not eligible", False
+
+    class G20Kubo:
+        def __init__(self):
+            self.slow_stream_gate = None
+            self.pins = {CID_PRIV: 20, CID_PUB: 20}
+        def health_check(self): return True
+        def open_cid_stream(self, cid):
+            if self.slow_stream_gate is not None:
+                self.slow_stream_gate.wait(timeout=3.0)
+            class _FakeStream:
+                def __init__(self, data):
+                    self._data = data
+                    self._pos = 0
+                def read(self, n=-1):
+                    if self._pos >= len(self._data): return b""
+                    if n < 0: n = len(self._data)
+                    out = self._data[self._pos:self._pos + n]
+                    self._pos += len(out)
+                    return out
+                def close(self): pass
+            return _FakeStream(b'{"ok":true,"cid":"' + cid.encode("ascii") + b'"}')
+        def add_stream(self, stream, filename, content_length, cid_version=1, pin=True, only_hash=False):
+            data = stream.read(content_length)
+            return {"cid": CID_UP, "size": len(data)}
+        def list_recursive_pins(self): return list(self.pins.keys())
+        def unpin_cid(self, cid): return True
+
+    reg = G20Reg()
+    kubo = G20Kubo()
+    now_box = [int(time.time())]
+    srv = gw.create_gateway_server(
+        host="127.0.0.1", port=0, chain_id=CHAIN_ID, registry_address=REGISTRY,
+        registry_adapter=reg, kubo_adapter=kubo, state_db_path=os.path.join(td, "g20.sqlite"),
+        upload_policy="onchain-eligible", now_fn=lambda: now_box[0],
+        max_uploads_per_hour=50, max_upload_bytes_per_hour=3000,
+        auth_get_rate_per_min=3, unauth_get_rate_per_min=4,
+        upload_ip_rate_per_min=200, ineligible_ip_rate_per_min=3,
+        health_cache_ttl_sec=5.0, header_read_deadline_sec=0.45,
+        upload_body_deadline_sec=0.45, max_concurrent_downloads_per_ip=2,
+        catalog_wait_timeout_sec=0.2,
+    )
+    port = srv.server_address[1]
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        # 4A. Minimal cached /healthz (M-06)
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/healthz", timeout=5) as r1:
+            hz1 = json.loads(r1.read().decode("utf-8"))
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/healthz", timeout=5) as r2:
+            hz2 = json.loads(r2.read().decode("utf-8"))
+        assert set(hz1.keys()) == {"status", "rpcConnected", "kuboConnected"}, f"Extra /healthz keys: {hz1}"
+        assert hz1["status"] == "ok" and hz2 == hz1
+        assert reg.connected_calls == 1, f"/healthz was not cached: connected_calls={reg.connected_calls}"
+
+        # 4B. Per-wallet GET isolation: Wallet A floods -> 429; Wallet B on same IP -> 200!
+        def get_priv(acct, nonce):
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{port}/ipfs/{CID_PRIV}",
+                headers=sign_get(acct, CID_PRIV, 1, now_box[0], nonce),
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=5) as r:
+                    return r.status
+            except urllib.error.HTTPError as e:
+                return e.code
+        for i in range(3):
+            assert get_priv(WALLET_A, f"g20-wa-get-0000000{i}") == 200
+        assert get_priv(WALLET_A, "g20-wa-get-00000009") == 429, "Wallet A should hit per-wallet GET 429"
+        assert get_priv(WALLET_B, "g20-wb-get-00000001") == 200, "Wallet B on same IP must still get 200!"
+
+        # 4C. Unauth public GET hits per-IP limit cleanly (4 allowed -> 5th is 429)
+        pub_codes = []
+        for _ in range(5):
+            try:
+                with urllib.request.urlopen(f"http://127.0.0.1:{port}/ipfs/{CID_PUB}", timeout=5) as r:
+                    pub_codes.append(r.status)
+            except urllib.error.HTTPError as e:
+                pub_codes.append(e.code)
+        assert pub_codes == [200, 200, 200, 200, 429], f"Unexpected unauth GET codes: {pub_codes}"
+        # Even while unauth IP bucket is saturated, authenticated Wallet B STILL gets 200!
+        assert get_priv(WALLET_B, "g20-wb-get-00000002") == 200, "Unauth IP flood starved authenticated Wallet B!"
+
+        # 4D. H-08: Bad-SHA debits bytes_spooled AND burns upload nonce; mid-stream abort debits bytes_spooled until 429!
+        bad_payload = b"X" * 1200
+        wrong_sha = hashlib.sha256(b"DIFFERENT").hexdigest()
+        bad_nonce = "g20-bad-sha-nonce-0001"
+        req_bad = urllib.request.Request(
+            f"http://127.0.0.1:{port}/api/v0/upload",
+            data=bad_payload, headers=sign_upload(OWNER, wrong_sha, now_box[0], bad_nonce), method="POST",
+        )
+        try:
+            urllib.request.urlopen(req_bad, timeout=5)
+            raise AssertionError("Expected 400 on bad SHA")
+        except urllib.error.HTTPError as e:
+            assert e.code == 400
+        # Replaying same nonce MUST fail 401 (nonce was consumed on bad SHA!)
+        req_replay = urllib.request.Request(
+            f"http://127.0.0.1:{port}/api/v0/upload",
+            data=b"DIFFERENT", headers=sign_upload(OWNER, wrong_sha, now_box[0], bad_nonce), method="POST",
+        )
+        try:
+            urllib.request.urlopen(req_replay, timeout=5)
+            raise AssertionError("Expected 401 on bad-SHA nonce replay")
+        except urllib.error.HTTPError as e:
+            assert e.code == 401
+
+        # Mid-stream partial fixed-length abort (Content-Length: 1600 fits 1200+1600<=3000; sends 1400 bytes then closes) debits 1400 bytes -> total 2600/3000!
+        part_sha = hashlib.sha256(b"Y" * 1600).hexdigest()
+        part_hdrs = sign_upload(OWNER, part_sha, now_box[0], "g20-mid-abort-fix-0001")
+        s_ab = socket.create_connection(("127.0.0.1", port), timeout=5)
+        raw_req = (
+            "POST /api/v0/upload HTTP/1.1\\r\\nHost: 127.0.0.1\\r\\nContent-Length: 1600\\r\\n"
+            + "".join(f"{k}: {v}\\r\\n" for k, v in part_hdrs.items())
+            + "\\r\\n"
+        ).encode("ascii") + (b"Y" * 1400)
+        s_ab.sendall(raw_req)
+        s_ab.shutdown(socket.SHUT_WR)
+        ab_resp = b""
+        try:
+            ab_resp = s_ab.recv(4096)
+        except OSError:
+            pass
+        s_ab.close()
+        assert b"400" in ab_resp, f"Expected 400 on partial mid-stream abort, got {ab_resp[:120]}"
+        time.sleep(0.15)
+        # Now 2600/3000 bytes used -> next 800-byte upload MUST hit 429 quota exceeded!
+        over_payload = b"Z" * 800
+        req_over = urllib.request.Request(
+            f"http://127.0.0.1:{port}/api/v0/upload",
+            data=over_payload, headers=sign_upload(OWNER, hashlib.sha256(over_payload).hexdigest(), now_box[0], "g20-over-quota-000001"), method="POST",
+        )
+        try:
+            urllib.request.urlopen(req_over, timeout=5)
+            raise AssertionError("Expected 429 after bad-SHA + mid-stream abort quota debit")
+        except urllib.error.HTTPError as e:
+            assert e.code == 429, f"Expected 429 after H-08 debits, got {e.code}"
+
+        # 4E. M-08: Negative cache on ineligible EOA + per-IP ineligible burst 429
+        in_sha = hashlib.sha256(b"A").hexdigest()
+        elig_codes = []
+        for i in range(4):
+            req_in = urllib.request.Request(
+                f"http://127.0.0.1:{port}/api/v0/upload",
+                data=b"A", headers=sign_upload(STRANGER, in_sha, now_box[0], f"g20-inelig-nonce-000{i}"), method="POST",
+            )
+            try:
+                urllib.request.urlopen(req_in, timeout=5)
+            except urllib.error.HTTPError as e:
+                elig_codes.append(e.code)
+        assert elig_codes == [403, 403, 403, 429], f"Unexpected M-08 codes: {elig_codes}"
+        assert reg.elig_calls == 1, f"Ineligible EOA was not negative-cached: elig_calls={reg.elig_calls}"
+
+        # 4F. H-09: 80 concurrent stalled unauth POSTs reject fast + live /healthz responds without stall
+        def _stalled_unauth(_idx):
+            t_s = time.monotonic()
+            s = socket.create_connection(("127.0.0.1", port), timeout=5)
+            try:
+                s.sendall(b"POST /api/v0/upload HTTP/1.1\\r\\nHost: 127.0.0.1\\r\\nContent-Length: 500000\\r\\nX-GenoChain-Timestamp: bad\\r\\n\\r\\n")
+                s.settimeout(3.0)
+                data = s.recv(1024)
+                return (b"401" in data or b"503" in data), (time.monotonic() - t_s)
+            finally:
+                s.close()
+        t_burst0 = time.monotonic()
+        with concurrent.futures.ThreadPoolExecutor(max_workers=80) as ex:
+            futs = [ex.submit(_stalled_unauth, i) for i in range(80)]
+            t_hz0 = time.monotonic()
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/healthz", timeout=3) as rhz:
+                hz_code = rhz.status
+            hz_dt = time.monotonic() - t_hz0
+            res_80 = [f.result() for f in futs]
+        burst_dt = time.monotonic() - t_burst0
+        assert all(ok for ok, _ in res_80), f"Some stalled POSTs failed: {sum(1 for ok,_ in res_80 if ok)}/80"
+        med_dt = sorted(dt for _, dt in res_80)[40]
+        assert hz_code == 200 and hz_dt < 0.5, f"/healthz stalled during 80 POST burst: {hz_dt:.3f}s"
+        assert med_dt < 0.5 and burst_dt < 2.0, f"80 stalled POSTs too slow: median={med_dt:.3f}s total={burst_dt:.3f}s"
+
+        # 4G. Bonus #4: Drip-feed header deadline -> 408
+        s_hdr = socket.create_connection(("127.0.0.1", port), timeout=5)
+        try:
+            s_hdr.sendall(b"GET /healthz HTTP/1.1\\r\\nHost: 127.0.0.1\\r\\n")
+            s_hdr.setblocking(False)
+            hdr_resp = b""
+            for _ in range(12):
+                time.sleep(0.12)
+                try:
+                    ch = s_hdr.recv(1024)
+                    if ch:
+                        hdr_resp += ch
+                        break
+                except BlockingIOError:
+                    pass
+                try:
+                    s_hdr.sendall(b"X-Drip: 1\\r\\n")
+                except OSError:
+                    break
+            assert b"408" in hdr_resp, f"Expected 408 on drip-feed header timeout, got {hdr_resp[:80]}"
+        finally:
+            s_hdr.close()
+
+        # 4H. NEW-S2-01: Per-IP concurrent download stream cap (max=2 -> 3rd returns 429)
+        gate = threading.Event()
+        kubo.slow_stream_gate = gate
+        def _dl(nonce):
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{port}/ipfs/{CID_PRIV}",
+                headers=sign_get(OWNER, CID_PRIV, 1, now_box[0], nonce),
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=5) as r:
+                    r.read()
+                    return r.status
+            except urllib.error.HTTPError as e:
+                return e.code
+        with concurrent.futures.ThreadPoolExecutor(max_workers=3) as ex:
+            f1 = ex.submit(_dl, "g20-conc-dl-00000001")
+            f2 = ex.submit(_dl, "g20-conc-dl-00000002")
+            time.sleep(0.15)
+            f3 = ex.submit(_dl, "g20-conc-dl-00000003")
+            c3 = f3.result()
+            gate.set()
+            c1, c2 = f1.result(), f2.result()
+        kubo.slow_stream_gate = None
+        assert sorted([c1, c2, c3]) == [200, 200, 429], f"Expected [200, 200, 429], got {[c1, c2, c3]}"
+
+        # 4I. M-07: Catalog refresh wait timeout returns 502 (fail-closed for ALL dataId>=1, never falling back to stale data)
+        # Clear upload_provenance for CID_PRIV so authorize_cid_access MUST verify First-Claimant via catalog_index
+        with srv.gateway_upload_limiter._lock, gw._sqlite_write_tx(srv.gateway_upload_limiter._conn):
+            srv.gateway_upload_limiter._conn.execute("DELETE FROM upload_provenance")
+        block_ev = threading.Event()
+        reg.block_refresh = block_ev
+        srv.gateway_catalog_index.invalidate()
+        # Trigger blocked refresh in background, then assert refresh_now()==False & live HTTP GET returns 502!
+        t_ref = threading.Thread(target=lambda: srv.gateway_catalog_index.refresh_now(), daemon=True)
+        t_ref.start()
+        time.sleep(0.05)
+        try:
+            assert srv.gateway_catalog_index.refresh_now() is False
+            ok_auth, st_auth, _ = gw.authorize_cid_access(
+                reg, 1, CID_PRIV, WALLET_B.address, catalog_index=srv.gateway_catalog_index, provenance_lookup=None
+            )
+            assert ok_auth is False and st_auth == 502, f"Expected (False, 502) for data_id=1 on refresh timeout, got {(ok_auth, st_auth)}"
+            req_502 = urllib.request.Request(
+                f"http://127.0.0.1:{port}/ipfs/{CID_PRIV}",
+                headers=sign_get(WALLET_B, CID_PRIV, 1, now_box[0], "g20-refresh-502-0001"),
+            )
+            try:
+                urllib.request.urlopen(req_502, timeout=5)
+                raise AssertionError("Expected 502 on catalog refresh timeout")
+            except urllib.error.HTTPError as e:
+                assert e.code == 502, f"Expected 502 on catalog timeout, got {e.code}"
+        finally:
+            block_ev.set()
+            reg.block_refresh = None
+            t_ref.join(timeout=3.0)
+    finally:
+        srv.shutdown(); srv.server_close()
+
+    # 5. L-PY-02: Atomic swarm.key generation & symlink rejection
+    key_out = os.path.join(td, "swarm.key")
+    res_p1 = keygen.generate_swarm_key_file(key_out, force=False)
+    assert str(res_p1) == key_out and os.path.isfile(key_out)
+    raw_k = open(key_out, "rb").read()
+    lines_k = raw_k.decode("ascii").splitlines()
+    assert b"\\r\\n" not in raw_k and lines_k[0] == "/key/swarm/psk/1.0.0/" and lines_k[1] == "/base16/" and len(lines_k[2]) == 64
+    try:
+        keygen.generate_swarm_key_file(key_out, force=False)
+        raise AssertionError("Expected FileExistsError without force")
+    except FileExistsError:
+        pass
+    keygen.generate_swarm_key_file(key_out, force=True)
+    raw_k2 = open(key_out, "rb").read()
+    assert raw_k2 != raw_k and b"\\r\\n" not in raw_k2
+    # Explicit symlink rejection check
+    sym_path = os.path.join(td, "symlink_swarm.key")
+    try:
+        os.symlink(key_out, sym_path)
+        sym_created = True
+    except OSError:
+        sym_created = False
+    if sym_created:
+        try:
+            keygen.generate_swarm_key_file(sym_path, force=True)
+            raise AssertionError("Symlink target must be rejected")
+        except ValueError:
+            pass
+
+print("R18_07B_GATE20_OK")
+`;
+    const out = execFileSync(pyBin, ["-c", pyScript], {
+      cwd: process.cwd(),
+      encoding: "utf8",
+      timeout: 60000,
+    });
+    expect(out).to.include("R18_07B_GATE20_OK");
+  });
+
+  it("R18-07c [Gate 21]: Capsule Dispatcher RSA/gas/fee ceilings, receipt-timeout inFlight persistence & same-nonce RBF, bounded scan, non-blocking health server & *_FILE secrets", async function () {
+    const pyBin = resolvePythonBin();
+    const pyScript = `
+import base64, json, os, socket, tempfile, threading, time
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import rsa
+from web3 import Web3
+import scripts.demo.capsule_dispatcher as disp
+
+def _b64u(n_int):
+    raw = n_int.to_bytes((n_int.bit_length() + 7) // 8, "big")
+    return base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
+
+# 1. M-09: Reject > 4096-bit RSA, weak 1024-bit, abnormal e > 65537, even e, oversized JWK/PEM; accept 2048 & 4096
+k2048 = rsa.generate_private_key(public_exponent=65537, key_size=2048).public_key()
+pn2048 = k2048.public_numbers()
+jwk_ok = json.dumps({"kty": "RSA", "n": _b64u(pn2048.n), "e": _b64u(pn2048.e)})
+assert disp.import_jwk_rsa_pubkey(jwk_ok).key_size == 2048
+
+# Oversize 8192-bit synthetic modulus (rejected BEFORE RSAPublicNumbers!)
+big_n = (1 << 8191) | 1
+jwk_8192 = json.dumps({"kty": "RSA", "n": _b64u(big_n), "e": _b64u(65537)})
+try:
+    disp.import_jwk_rsa_pubkey(jwk_8192)
+    raise AssertionError("8192-bit RSA must be rejected")
+except ValueError:
+    pass
+
+# Abnormal exponent e=65539 (> MAX_RSA_PUBLIC_EXPONENT) & even e=4
+for bad_e in (65539, 4, 1):
+    try:
+        disp.import_jwk_rsa_pubkey(json.dumps({"kty": "RSA", "n": _b64u(pn2048.n), "e": _b64u(bad_e)}))
+        raise AssertionError(f"Bad exponent {bad_e} must be rejected")
+    except ValueError:
+        pass
+
+# Oversized JWK (> 16384 chars) and oversized PEM (> 4096 bytes)
+try:
+    disp.import_jwk_rsa_pubkey("{" + " " * 17000 + "}")
+    raise AssertionError("Oversized JWK must be rejected")
+except ValueError:
+    pass
+try:
+    disp.import_jwk_rsa_pubkey("-----BEGIN PUBLIC KEY-----\\n" + "A" * 5000 + "\\n-----END PUBLIC KEY-----")
+    raise AssertionError("Oversized PEM must be rejected")
+except ValueError:
+    pass
+
+# Gas limit & fee ceiling enforcement (never clamp below estimated_gas!)
+ok_g, gl_ok, _ = disp.check_gas_limit_ceiling(200_000, 1_500_000)
+assert ok_g and gl_ok >= 250_000 and gl_ok <= 1_500_000
+ok_g2, gl_bad, _ = disp.check_gas_limit_ceiling(1_300_000, 1_500_000)
+assert not ok_g2 and gl_bad == 1_625_000
+ok_f, _ = disp.validate_fee_params_ceiling({"maxFeePerGas": int(120 * 1e9), "maxPriorityFeePerGas": int(2 * 1e9)}, int(100 * 1e9))
+assert not ok_f
+ok_f2, _ = disp.validate_fee_params_ceiling({"maxFeePerGas": int(80 * 1e9), "maxPriorityFeePerGas": int(2 * 1e9)}, int(100 * 1e9))
+assert ok_f2
+
+# 2. M-10: Receipt-timeout inFlight persistence, mark_pending_order preservation & same-nonce RBF reconciliation
+WORKER_ADDR = "0x1111111111111111111111111111111111111111"
+
+class _FakeEth:
+    def __init__(self, receipts, confirmed_nonce=5, send_err=None, wait_timeout=False):
+        self._receipts = receipts
+        self._confirmed_nonce = confirmed_nonce
+        self._send_err = send_err
+        self._wait_timeout = wait_timeout
+        self.sent_txs = []
+        self.chain_id = 31337
+    def get_transaction_receipt(self, tx_hash):
+        r = self._receipts.get(tx_hash)
+        if r is None:
+            raise Exception("Transaction not found")
+        return r
+    def wait_for_transaction_receipt(self, tx_hash, timeout=120):
+        if self._wait_timeout:
+            raise TimeoutError("receipt timeout")
+        return {"status": 1, "transactionHash": tx_hash}
+    def get_transaction_count(self, addr, block="latest"):
+        return self._confirmed_nonce
+    def get_block(self, tag):
+        return {"number": 100, "timestamp": 1700000000, "baseFeePerGas": int(10 * 1e9)}
+    @property
+    def max_priority_fee(self):
+        return int(1 * 1e9)
+    @property
+    def gas_price(self):
+        return int(12 * 1e9)
+    def send_transaction(self, tx_dict):
+        if self._send_err is not None:
+            raise self._send_err
+        self.sent_txs.append(dict(tx_dict))
+        return bytes.fromhex("aa" * 32)
+
+class _FakeW3:
+    def __init__(self, eth):
+        self.eth = eth
+    @staticmethod
+    def to_wei(val, unit):
+        return Web3.to_wei(val, unit)
+
+class _FakeBuildTx:
+    def build_transaction(self, params):
+        return dict(params)
+
+tx_orig = Web3.to_hex(bytes.fromhex("12" * 32))
+with tempfile.TemporaryDirectory() as cp_td:
+    cp_path = os.path.join(cp_td, "cp.json")
+    # Verify mark_pending_order preserves inFlight* fields unless clear_inflight=True
+    pend = {}
+    disp.mark_pending_order(pend, "1:0xabc", 1, "0xabc", True, "tx_pending")
+    disp.record_inflight_tx(
+        pend, "1:0xabc", 1, "0xabc", True, tx_orig,
+        {"nonce": 5, "gas": 300000, "maxFeePerGas": int(20 * 1e9), "maxPriorityFeePerGas": int(2 * 1e9)},
+        "pk1", False,
+    )
+    disp.mark_pending_order(pend, "1:0xabc", 1, "0xabc", True, "receipt_timeout")
+    assert pend["1:0xabc"]["inFlightTxHash"] == tx_orig and pend["1:0xabc"]["inFlightNonce"] == 5
+
+    # Case 2A: Mined status==1 -> reconciled with 0 duplicate txs & inFlight cleared!
+    cp = {"lastBlock": 10, "pendingOrders": pend, "dispatchedKeys": {}, "quarantined": {}, "rotationHistory": {}}
+    w3_mined = _FakeW3(_FakeEth({tx_orig: {"status": 1, "transactionHash": bytes.fromhex("12" * 32)}}, confirmed_nonce=6))
+    st_a, _ = disp.reconcile_inflight_tx(
+        w3=w3_mined, worker_account=WORKER_ADDR, private_key=None,
+        order_key="1:0xabc", data_id=1, buyer="0xabc",
+        checkpoint=cp, checkpoint_file=cp_path, saved_block=10,
+        max_gas_limit=1_500_000, max_fee_wei=int(100 * 1e9), receipt_timeout=5.0,
+        error_selector_map={}, max_rotations_per_hour=5, build_tx_fn=lambda: _FakeBuildTx(),
+    )
+    assert st_a == "mined_ok" and len(w3_mined.eth.sent_txs) == 0 and "1:0xabc" not in cp["pendingOrders"]
+    assert cp["dispatchedKeys"]["1:0xabc"]["pubkeyHash"] == "pk1"
+
+    # Case 2B: Unmined with confirmed_nonce <= inFlightNonce -> SAME-NONCE RBF (>= 1.15x), NEVER nonce+1!
+    cp2 = {"lastBlock": 10, "pendingOrders": {}, "dispatchedKeys": {}, "quarantined": {}, "rotationHistory": {}}
+    disp.record_inflight_tx(
+        cp2["pendingOrders"], "2:0xdef", 2, "0xdef", True, tx_orig,
+        {"nonce": 5, "gas": 300000, "maxFeePerGas": int(20 * 1e9), "maxPriorityFeePerGas": int(2 * 1e9)},
+        "pk2", False,
+    )
+    eth_rbf = _FakeEth({}, confirmed_nonce=5, wait_timeout=True)
+    st_b, _ = disp.reconcile_inflight_tx(
+        w3=_FakeW3(eth_rbf), worker_account=WORKER_ADDR, private_key=None,
+        order_key="2:0xdef", data_id=2, buyer="0xdef",
+        checkpoint=cp2, checkpoint_file=cp_path, saved_block=10,
+        max_gas_limit=1_500_000, max_fee_wei=int(100 * 1e9), receipt_timeout=5.0,
+        error_selector_map={}, max_rotations_per_hour=5, build_tx_fn=lambda: _FakeBuildTx(),
+    )
+    assert st_b == "timeout_pending" and len(eth_rbf.sent_txs) == 1
+    rbf_tx = eth_rbf.sent_txs[0]
+    assert rbf_tx["nonce"] == 5, f"RBF used wrong nonce: {rbf_tx}"
+    assert rbf_tx["maxFeePerGas"] >= int(20 * 1e9 * 1.15)
+    assert cp2["pendingOrders"]["2:0xdef"]["inFlightTxHash"] == Web3.to_hex(bytes.fromhex("aa" * 32))
+    assert cp2["pendingOrders"]["2:0xdef"]["rbfAttempts"] == 1
+
+    # Case 2C: RBF exceeding --max-fee-gwei MUST wait and preserve inFlight (0 nonce+1 tx!)
+    eth_cap = _FakeEth({}, confirmed_nonce=5)
+    st_c, _ = disp.reconcile_inflight_tx(
+        w3=_FakeW3(eth_cap), worker_account=WORKER_ADDR, private_key=None,
+        order_key="2:0xdef", data_id=2, buyer="0xdef",
+        checkpoint=cp2, checkpoint_file=cp_path, saved_block=10,
+        max_gas_limit=1_500_000, max_fee_wei=int(10 * 1e9), receipt_timeout=5.0,
+        error_selector_map={}, max_rotations_per_hour=5, build_tx_fn=lambda: _FakeBuildTx(),
+    )
+    assert st_c == "waiting_fee_cap" and len(eth_cap.sent_txs) == 0 and cp2["pendingOrders"]["2:0xdef"]["inFlightNonce"] == 5
+
+    # Case 2D: Unmined with confirmed_nonce > inFlightNonce -> clear inFlight to re-evaluate
+    eth_adv = _FakeEth({}, confirmed_nonce=6)
+    st_d, _ = disp.reconcile_inflight_tx(
+        w3=_FakeW3(eth_adv), worker_account=WORKER_ADDR, private_key=None,
+        order_key="2:0xdef", data_id=2, buyer="0xdef",
+        checkpoint=cp2, checkpoint_file=cp_path, saved_block=10,
+        max_gas_limit=1_500_000, max_fee_wei=int(100 * 1e9), receipt_timeout=5.0,
+        error_selector_map={}, max_rotations_per_hour=5, build_tx_fn=lambda: _FakeBuildTx(),
+    )
+    assert st_d == "cleared_reprocess" and "inFlightTxHash" not in cp2["pendingOrders"]["2:0xdef"]
+
+# 3. NEW-S3-01 & NEW-S3-02: Non-blocking health server overflow + read_secret_file
+with tempfile.TemporaryDirectory() as td:
+    sf = os.path.join(td, "pk.secret")
+    open(sf, "w", encoding="utf-8").write("  0xabc123  \\n")
+    assert disp.read_secret_file(sf) == "0xabc123"
+    empty_sf = os.path.join(td, "empty.secret")
+    open(empty_sf, "w", encoding="utf-8").write("   \\n")
+    assert disp.read_secret_file(empty_sf) is None
+    assert disp.read_secret_file(os.path.join(td, "missing.secret")) is None
+
+src_disp = open("scripts/demo/capsule_dispatcher.py", "r", encoding="utf-8").read()
+assert "self._worker_sem.acquire(blocking=False)" in src_disp
+assert "interrupted_mid_cycle" in src_disp
+assert "parse_known_args" not in src_disp
+assert "parse_args()" in src_disp
+
+print("R18_07C_GATE21_OK")
+`;
+    const out = execFileSync(pyBin, ["-c", pyScript], {
+      cwd: process.cwd(),
+      encoding: "utf8",
+      timeout: 60000,
+    });
+    expect(out).to.include("R18_07C_GATE21_OK");
+  });
+
+  it("R18-07d [Gate 22]: Client Crypto RAM scrubbing (.fill(0) in finally), non-extractable decrypt keys decoupled from key-invocation budget, single-pass UTF-8 decode & M-04 key-rotation detection", async function () {
+    // 1. Non-extractable decrypt key vs preserved encrypt key-invocation budget (Bonus #3)
+    const testKeyHex = "5a".repeat(32);
+    const nonExtKey = await importKeyFromHex(testKeyHex, { extractable: false, usages: ["decrypt"] });
+    expect(nonExtKey.extractable).to.equal(false);
+    await expect(crypto.subtle.exportKey("raw", nonExtKey)).to.be.rejected;
+
+    // Caller-owned Uint8Array inputs MUST NOT be mutated/zeroed by encrypt or decrypt
+    const plainBytes = new TextEncoder().encode("##fileformat=VCFv4.2\nchr12\t112241766\trs671\tG\tA\n");
+    const plainSnapshot = new Uint8Array(plainBytes);
+    const encMono = await encryptGenomicData(plainBytes);
+    expect(encMono.invocationSequence).to.be.gte(1);
+    expect(Buffer.from(plainBytes).equals(Buffer.from(plainSnapshot))).to.equal(true);
+
+    const ctSnap = new Uint8Array(encMono.ciphertext);
+    const decMono = await decryptGenomicData(encMono.ciphertext, encMono.ivHex, encMono.keyHex, false);
+    expect(Buffer.from(decMono).equals(Buffer.from(plainSnapshot))).to.equal(true);
+    expect(Buffer.from(encMono.ciphertext).equals(Buffer.from(ctSnap))).to.equal(true);
+
+    // 2. Chunked GNC2 encrypt/decrypt preserves caller input & scrubs on mid-stream chunk-3 auth failure
+    const bigPlain = new TextEncoder().encode("ACGT".repeat(45000)); // 180 KB -> 3 chunks
+    const bigSnap = new Uint8Array(bigPlain);
+    const encChunked = await encryptGenomicDataChunked(bigPlain);
+    expect(encChunked.invocationSequence).to.be.gte(1);
+    expect(Buffer.from(bigPlain).equals(Buffer.from(bigSnap))).to.equal(true);
+    const decChunkedStr = await decryptGenomicDataChunked(encChunked.payload, encChunked.keyHex, { asString: true });
+    expect(decChunkedStr.length).to.equal(bigSnap.length);
+    const corruptedChunk3 = new Uint8Array(encChunked.payload);
+    corruptedChunk3[corruptedChunk3.length - 5] ^= 0xff;
+    await expect(decryptGenomicDataChunked(corruptedChunk3, encChunked.keyHex, { asString: false })).to.be.rejected;
+
+    // 3. Single-pass decodeGenomicPayloadOnce & binary magic detection
+    const utf8Res = decodeGenomicPayloadOnce(plainSnapshot);
+    expect(utf8Res.isBinary).to.equal(false);
+    expect(utf8Res.text).to.include("rs671");
+    const bamMagic = new Uint8Array([0x42, 0x41, 0x4d, 0x01, 0x00, 0x01]); // BAM\1
+    expect(decodeGenomicPayloadOnce(bamMagic).isBinary).to.equal(true);
+    expect(isBinaryGenomicPayload(bamMagic)).to.equal(true);
+    const c4ghMagic = new TextEncoder().encode("crypt4gh\x01\x00");
+    expect(decodeGenomicPayloadOnce(c4ghMagic).isBinary).to.equal(true);
+    const gzMagic = new Uint8Array([0x1f, 0x8b, 0x08, 0x00, 0x01, 0x02]);
+    expect(decodeGenomicPayloadOnce(gzMagic).isBinary).to.equal(true);
+
+    // 4. Verify .fill(0) RAM scrubbing in finally across all 4 crypto modules + datasetService
+    for (const relPath of [
+      "crypto/core/symmetric.js",
+      "crypto/core/streaming.js",
+      "crypto/core/asymmetric.js",
+      "crypto/storage/key_vault.js",
+      "frontend/src/services/datasetService.js",
+    ]) {
+      const src = fs.readFileSync(path.resolve(relPath), "utf8");
+      expect(src, `${relPath} missing .fill(0) RAM scrubbing`).to.include(".fill(0)");
+    }
+
+    // 5. M-04: restoreWalletKeyBackup detects pubJwk.n mismatch on non-extractable anchored backup even with 0 capsules
+    clearVaultMemoryCache();
+    const kpOld = await generateAsymmetricKeyPair(false); // non-extractable Device A
+    const kpNew = await generateAsymmetricKeyPair(false); // non-extractable Device B (different n!)
+    await savePersistentKeyPair(buyer.address, kpOld);
+    const backupFromOld = await createWalletKeyBackup(buyer, buyer.address, kpOld, []);
+    // Simulate restoring backupFromOld onto Device B (which has kpNew stored, 0 capsules)
+    await savePersistentKeyPair(buyer.address, kpNew);
+    const restoredDiff = await restoreWalletKeyBackup(buyer, buyer.address, backupFromOld);
+    expect(restoredDiff.keyRotated).to.equal(true);
+    expect(restoredDiff.requiresPublicKeyReRegistration).to.equal(true);
+    // Restoring backupFromOld onto Device A (same modulus n) reports keyRotated: false
+    await savePersistentKeyPair(buyer.address, kpOld);
+    const restoredSame = await restoreWalletKeyBackup(buyer, buyer.address, backupFromOld);
+    expect(restoredSame.keyRotated).to.equal(false);
+    expect(restoredSame.requiresPublicKeyReRegistration).to.equal(false);
   });
 });

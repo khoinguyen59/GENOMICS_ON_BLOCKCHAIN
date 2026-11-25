@@ -370,32 +370,36 @@ TIMELOCK_LOCAL_FAST_FORWARD=1 npx hardhat run scripts/deploy/timelock_accept_own
 
 Xem chi tiết kiến trúc tường lửa, TLS Caddy, SQLite WAL cho `NonceStore`/`GdprErasureReconciler` và AWS KMS tùy chọn tại [`deploy/DEPLOYMENT_RUNBOOK.md`](deploy/DEPLOYMENT_RUNBOOK.md).
 
-### 9.3. Bảng Kết Quả Kiểm Chứng Thực Nghiệm 18 Cổng (Live Empirical Verification)
+### 9.3. Bảng Kết Quả Kiểm Chứng Thực Nghiệm 22 Cổng (Live Empirical Verification)
 
 Mọi chỉ số dưới đây được đo trực tiếp trên mã nguồn hiện hành bằng lệnh thực tế (không dùng mock, không bỏ qua kiểm tra mật mã):
 
 | Cổng | Hạng Mục Kiểm Chứng | Lệnh Thực Thi | Kết Quả Thực Nghiệm |
 | :---: | :--- | :--- | :--- |
-| **01** | Toàn bộ bộ kiểm thử Hardhat Mocha | `npx hardhat test` | **501 passing / 0 failing** (`33` tệp test) |
+| **01** | Toàn bộ bộ kiểm thử Hardhat Mocha | `npx hardhat test` | **518 passing / 0 failing** (`34` tệp test, gồm `R18-07a..d` Gates 19–22) |
 | **02** | Stress đối kháng & Đa định dạng sinh học | `independent_stress_suite.mjs` & `test_diverse_datasets_e2e.mjs` | **24/24 PASS** & **14/14 PASS** |
 | **03** | Trần bytecode EIP-170 & EIP-3860 | `python scripts/audit/check_eip170.py` | **7/7 hợp đồng PASS** (`GenomicsRegistry` `21,543 B <= 24,576 B`) |
 | **04** | Phân tích tĩnh chuẩn phong cách Solhint | `npm run lint:sol` (`--max-warnings 0`) | **0 errors / 0 warnings** |
 | **05** | Phân tích bảo mật tĩnh Slither | `slither . --exclude-dependencies` + `parse_slither.py` | **0 High / 0 Medium** trên `contracts/` |
 | **06** | Đối xứng song ngữ i18n & từ điển icon | `i18n_parity.mjs` & `verify_frontend_dictionaries.mjs` | **702/702 khóa EN/VI**, `0` khóa thiếu, `70` SVG icons |
 | **07** | Chuỗi cung ứng phụ thuộc (`npm ci` & `audit`) | `npm ci` & `npm audit --omit=dev` (root & `frontend/`) | **0 lỗ hổng** (root `0`, frontend `0`) |
-| **08** | Liêm chính, UI/UX đối kháng & cú pháp | `academic_hygiene_toolkit.py`, `ui_ux_adversarial_suite.mjs`, `py_compile`, `bash -n`, `swarm_baseline_gate.sh` | **3/3**, **15/15**, **18/18 Python**, **2/2 Shell**, **13/13 Gate** PASS |
-| **09** | Bản dựng Vite & CSP loại bỏ loopback | `VITE_CHAIN_ID=11155111 npm --prefix frontend run build` | **231 modules**, **0** rò rỉ `127.0.0.1`/`localhost` trong `index.html` & gói JS nội bộ |
+| **08** | Liêm chính, UI/UX đối kháng, LF & VPS Docker | `academic_hygiene_toolkit.py`, `verify_evidence_stream_b.py`, `ui_ux_adversarial_suite.mjs`, `py_compile`, `bash -n`, `.gitattributes`/0-CRLF & `docker compose config` | **3/3**, **30/30**, **15/15**, **18/18 Python**, **2/2 Shell**, **0 CRLF** (`.sh`/`.svg`), **Docker Compose 2 profiles PASS** |
+| **09** | Bản dựng Vite, CSP & Probe trôi `VITE_CHAIN_ID` | `npm --prefix frontend run build` với `VITE_CHAIN_ID=11155111` VÀ khi bỏ trống `VITE_CHAIN_ID` (đọc từ `contractAddresses.json`) | **233 modules**, **0** rò rỉ loopback trong `index.html` & JS nội bộ, `default-src 'self'`, `dist/_headers` chống clickjacking |
 | **10** | Trợ năng WCAG 2.2 AA (Offline Preview) | `audit_ui_ux_axe.py --base-url http://127.0.0.1:4173 --output %TEMP%\ui_ux_axe_offline.json` | **33/33 kịch bản PASS**, `0` vi phạm, `0px` overflow, `:focus-visible`/`<html lang>`/`.os2-search-clear >= 24px` |
 | **11** | Trợ năng WCAG 2.2 AA (Online Live EVM+Kubo) | `audit_ui_ux_axe.py --base-url http://127.0.0.1:4173` | **42/42 kịch bản PASS**, `0` vi phạm, `0px` overflow, SC 1.4.11 SVG icon-only + `:hover` + non-owner modal + `:focus-visible`/`<html lang>`/`.os2-search-clear >= 24px` |
 | **12** | Cách ly Private Kubo `0.32.1` PNET | `LIBP2P_FORCE_PNET=1 ipfs swarm peers` | **Peers: 0** (cách ly hoàn toàn mạng công cộng) |
-| **13** | Khớp byte CIDv0/CIDv1 với Kubo `0.32.1` | `test_ipfs_cid.mjs` + kiểm chứng `11 B`/`256 KiB`/`600 KiB` | **100% byte-exact parity** (CIDv0 & CIDv1) |
-| **14** | Triển khai sống `REQUIRE_IPFS=1` | `REQUIRE_IPFS=1 hardhat run scripts/deploy/deploy.js` | **13 cohort**, **40 recursive pins** (`39` tạo phẩm cohort + `1` thư mục gốc rỗng) trên Kubo |
+| **13** | Khớp byte CIDv0/CIDv1 với Kubo `0.32.1` | `test_ipfs_cid.mjs` & `probe_crypto_cid.mjs` | **100% byte-exact parity** (CIDv0 & CIDv1) |
+| **14** | Triển khai sống `REQUIRE_IPFS=1` & Verify | `REQUIRE_IPFS=1 hardhat run scripts/deploy/deploy.js` + `npm run verify:deploy` | **13 cohort**, **40 recursive pins**, `verify_deployment.js` `failures=0, warnings=0` |
 | **15** | Kiểm toán nút sống & Demo Web3.py | `live_chain_audit.py` & `web3_demo.py` | **PASS 100%** (EVM + Kubo + 3-hash + Blind Tags + Reuse) |
-| **16** | Cổng SIWE IPFS Gateway & Watch Dispatcher | `ipfs_access_gateway.py` (`:8090`) & `capsule_dispatcher.py` (`:8091`) | `/healthz`/`/metrics` `200`, unauth `401`, SIWE `200`, replay `401`, unlicensed `403`, auto-dispatch capsule |
-| **17** | Bàn giao quản trị `GenomicTimelock` | `ENABLE_TIMELOCK=1 SKIP_SEEDING=1 DISABLE_FAUCET=1` + `timelock_accept_ownership.js` | **4/4 hợp đồng** thuộc `GenomicTimelock`, `admin=0x0`, `faucetEnabled=false` |
-| **18** | Kiểm thử E2E Chromium toàn ngăn xếp | `e2e_fullstack_playwright.py` (4 luồng trực tiếp) | **4/4 luồng PASS** (WASM Groth16 + F5 IndexedDB decrypt + wallet switch isolation), **0 console/page errors**, `OPEN_PORTS == []` |
+| **16** | Cổng SIWE IPFS Gateway & Watch Dispatcher | `ipfs_access_gateway.py` (`:8090`) & `capsule_dispatcher.py` (`:8091`) | `/healthz` tối giản 3 khóa `200`, public `200`, unauth `401`, SIWE `200`, dispatcher `/healthz` `200` |
+| **17** | Bàn giao quản trị `GenomicTimelock` | `ENABLE_TIMELOCK=1 SKIP_SEEDING=1 DISABLE_FAUCET=1` + `timelock_accept_ownership.js` | **4/4 hợp đồng** thuộc `GenomicTimelock`, `admin=0x0`, `capsuleDispatcher=0x0`, `faucetEnabled=false` |
+| **18** | Kiểm thử E2E Chromium toàn ngăn xếp | `e2e_fullstack_playwright.py` (4 luồng trực tiếp) | **4/4 luồng PASS** (WASM Groth16 + live dispatcher + F5 IndexedDB decrypt + wallet switch isolation), **0 console/page errors** |
+| **19** | Fuzzing JSON Frontend, Slow-Polling, XSS, PII & Vault | `R18-07a` (`test/RemediationRegression.test.js`) | `extractSafePhenopacketFields` chống crash + `ErrorBoundary`, polling nối tiếp `maxInFlight=1`, quote-aware sanitizer, `0` rò rỉ PII/filename, tách bạch tài khoản/`dataId` & ưu tiên Private Gateway |
+| **20** | Chống DoS Gateway, Spooled-Byte Quota & Timeout 502 | `R18-07b` (`test/RemediationRegression.test.js`) | Tách bạch GET theo ví (`429` vs `200`), `--trusted-proxy-cidrs`, trừ quota khi sai SHA/ngắt sớm, 80 POST treo không nghẽn `/healthz`, deadline header/body `408`, `/healthz` cache 3 khóa, `502` khi timeout catalog, atomic `swarm.key` |
+| **21** | Trần RSA/Gas Dispatcher & Same-Nonce RBF | `R18-07c` (`test/RemediationRegression.test.js`) | Từ chối RSA >4096-bit/`e` bất thường (0 gas), trần gas `3.0M` & `--max-fee-gwei`, lưu `inFlightTxHash`+`inFlightNonce` và RBF cùng nonce, `*_FILE` secrets |
+| **22** | Xóa RAM WebCrypto, Tách Key-Budget & Dọn Cổng | `R18-07d` (`test/RemediationRegression.test.js`) + socket check | `.fill(0)` trong `finally`, giải mã phi trích xuất độc lập key-budget, decode UTF-8 một lượt, phát hiện `keyRotated: true`, **`OPEN_PORTS == []`** |
 
-> **Minh Bạch Học Thuật về Sự Cố Mất Dữ Liệu Cục Bộ (2026-11-23 07:29 AM):** Một sự cố xóa dữ liệu hồ sơ cục bộ trước khi đẩy lên remote đã làm mất vĩnh viễn các commit cục bộ chưa đẩy (`cf07788..f7fb398c`), một số báo cáo nghiên cứu/tệp lịch sử cũ trong thư mục `docs/` bị bỏ qua bởi `.gitignore` và các bản ghi MP4 cũ trong `recordings/`. Toàn bộ mã nguồn khôi phục, giao diện Solidity/JS bị thiếu, artifact Groth16 mới và 18 cổng kiểm chứng thực nghiệm ở bảng trên đã được tái dựng và xác thực trực tiếp lại từ đầu mà không ngụy tạo hay trích dẫn các tệp đã mất.
+> **Minh Bạch Học Thuật về Sự Cố Mất Dữ Liệu Cục Bộ (2026-11-23 07:29 AM):** Một sự cố xóa dữ liệu hồ sơ cục bộ trước khi đẩy lên remote đã làm mất vĩnh viễn các commit cục bộ chưa đẩy (`cf07788..f7fb398c`), một số báo cáo nghiên cứu/tệp lịch sử cũ trong thư mục `docs/` bị bỏ qua bởi `.gitignore` và các bản ghi MP4 cũ trong `recordings/`. Toàn bộ mã nguồn khôi phục, giao diện Solidity/JS bị thiếu, artifact Groth16 mới và 22 cổng kiểm chứng thực nghiệm ở bảng trên đã được tái dựng và xác thực trực tiếp lại từ đầu mà không ngụy tạo hay trích dẫn các tệp đã mất. *(Lưu ý: 22/22 cổng PASS chứng minh baseline + probe không hồi quy, không thay thế kiểm toán đọc mã lạnh độc lập 6 bề mặt.)*
 
 ---
 

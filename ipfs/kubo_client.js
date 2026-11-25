@@ -3,6 +3,8 @@
  * @description Local IPFS Kubo Daemon RPC Client (http://127.0.0.1:5001).
  */
 
+import contractAddresses from "../frontend/src/contracts/contractAddresses.json" with { type: "json" };
+
 const COMPILE_TIME_NON_LOCAL =
   typeof __GENOCHAIN_NON_LOCAL_CHAIN__ !== "undefined" && __GENOCHAIN_NON_LOCAL_CHAIN__;
 const DEFAULT_KUBO_RPC = COMPILE_TIME_NON_LOCAL ? "" : "http://127.0.0.1:5001";
@@ -66,16 +68,16 @@ export function normalizeKuboEndpoint(raw, fallback = null) {
  * @returns {boolean}
  */
 export function isNonLocalConfiguredChain() {
-  if (typeof __GENOCHAIN_NON_LOCAL_CHAIN__ !== "undefined" && Boolean(__GENOCHAIN_NON_LOCAL_CHAIN__)) {
-    return true;
+  if (typeof __GENOCHAIN_NON_LOCAL_CHAIN__ !== "undefined") {
+    return Boolean(__GENOCHAIN_NON_LOCAL_CHAIN__);
   }
   try {
     if (typeof import.meta !== "undefined" && import.meta.env?.VITE_CHAIN_ID !== undefined) {
       const raw = String(import.meta.env.VITE_CHAIN_ID).trim();
       if (raw !== "") {
         const parsed = Number(raw);
-        if (Number.isInteger(parsed) && parsed > 0 && parsed !== 31337) {
-          return true;
+        if (Number.isInteger(parsed) && parsed > 0) {
+          return parsed !== 31337;
         }
       }
     }
@@ -84,10 +86,14 @@ export function isNonLocalConfiguredChain() {
     const raw = String(process.env.VITE_CHAIN_ID).trim();
     if (raw !== "") {
       const parsed = Number(raw);
-      if (Number.isInteger(parsed) && parsed > 0 && parsed !== 31337) {
-        return true;
+      if (Number.isInteger(parsed) && parsed > 0) {
+        return parsed !== 31337;
       }
     }
+  }
+  const bakedChainId = Number(contractAddresses?.chainId);
+  if (Number.isInteger(bakedChainId) && bakedChainId > 0) {
+    return bakedChainId !== 31337;
   }
   return false;
 }
@@ -97,7 +103,7 @@ function isLoopbackHostname(hostname) {
   return h === "127.0.0.1" || h === "localhost" || h === "[::1]" || h === "::1";
 }
 
-function isLocalRawKuboGateway(url) {
+export function isLocalRawKuboGateway(url) {
   if (url === "/ipfs-gw") return true;
   try {
     const parsed = new URL(url);
@@ -112,7 +118,7 @@ function isLocalRawKuboGateway(url) {
   }
 }
 
-function isLocalRawKuboRpc(url) {
+export function isLocalRawKuboRpc(url) {
   if (url === "/ipfs-rpc") return true;
   try {
     const parsed = new URL(url);
@@ -920,8 +926,8 @@ export async function fetchFromKuboGateway(cid, customGateway = null, options = 
   const isPrivateGatewayConfigured = Boolean(explicitGw && !isLocalRawKuboGateway(explicitGw));
   const isBrowser = typeof window !== "undefined";
 
-  // Step 1: Local Kubo RPC fast path (skipped when targeting a remote Private IPFS Gateway without explicit RPC)
-  const shouldProbeKuboRpc = Boolean(kuboRpc && (explicitRpc || !isPrivateGatewayConfigured));
+  // Step 1: Local Kubo RPC fast path (strictly skipped whenever a Private IPFS Gateway is configured — H-01)
+  const shouldProbeKuboRpc = Boolean(kuboRpc && !isPrivateGatewayConfigured);
   if (shouldProbeKuboRpc) {
     const isLocalRpc = isLocalRawKuboRpc(kuboRpc);
 

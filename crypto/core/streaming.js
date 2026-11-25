@@ -85,101 +85,123 @@ export async function encryptGenomicDataChunked(data, options = {}) {
     typeof data.arrayBuffer === "function";
 
   let rawBytes = null;
+  let ownedRawBytes = false;
   let totalBytes = 0;
 
   if (isBlobOrFile) {
     totalBytes = data.size;
   } else if (typeof data === "string") {
     rawBytes = new TextEncoder().encode(data);
+    ownedRawBytes = true;
     totalBytes = rawBytes.length;
   } else if (data instanceof Uint8Array) {
     rawBytes = data;
+    ownedRawBytes = false;
     totalBytes = rawBytes.length;
   } else if (data instanceof ArrayBuffer) {
     rawBytes = new Uint8Array(data);
+    ownedRawBytes = false;
     totalBytes = rawBytes.length;
   } else if (data && typeof data.arrayBuffer === "function") {
     rawBytes = new Uint8Array(await data.arrayBuffer());
+    ownedRawBytes = true;
     totalBytes = rawBytes.length;
   } else if (data && (typeof data.length === "number" || typeof data.byteLength === "number")) {
     rawBytes = new Uint8Array(data);
+    ownedRawBytes = true;
     totalBytes = rawBytes.length;
   } else {
     rawBytes = new Uint8Array(0);
+    ownedRawBytes = true;
     totalBytes = 0;
   }
 
-  if (totalBytes > MAX_ALLOWED_PLAIN_BYTES) {
-    throw new Error("Plaintext size exceeds maximum allowed safe limit");
-  }
-
-  const chunkCount = Math.ceil(totalBytes / chunkSize) || 1;
-  if (chunkCount > MAX_CHUNK_COUNT) {
-    throw new Error(`Chunk count (${chunkCount}) exceeds maximum allowed safe limit (${MAX_CHUNK_COUNT})`);
-  }
-  const {
-    invocationSequence,
-    nonceBudgetRemaining,
-    keyHex,
-  } = await consumeKeyInvocationBudget(activeKey, chunkCount);
-
-  // Header: MAGIC (4) "GNC2" + ChunkSize (4) + ChunkCount (4) + TotalPlaintextSize (8) = 20 bytes
-  const headerSize = 20;
-  const totalCiphertextSize = totalBytes + chunkCount * 32;
-  const fullPayload = new Uint8Array(headerSize + totalCiphertextSize);
-  const view = new DataView(fullPayload.buffer, fullPayload.byteOffset, fullPayload.byteLength);
-
-  // 'GNC2' = 0x47, 0x4E, 0x43, 0x32 (binds magic, chunkSize, chunkIndex, chunkCount, totalBytes, isFinal in AAD)
-  fullPayload.set([0x47, 0x4E, 0x43, 0x32], 0);
-  view.setUint32(4, chunkSize, false);
-  view.setUint32(8, chunkCount, false);
-  view.setBigUint64(12, BigInt(totalBytes), false);
-
-  let offset = headerSize;
-  for (let i = 0; i < chunkCount; i++) {
-    const start = i * chunkSize;
-    const end = Math.min(start + chunkSize, totalBytes);
-    let slice;
-    if (isBlobOrFile) {
-      const sliceBlob = data.slice(start, end);
-      const sliceBuf = await sliceBlob.arrayBuffer();
-      slice = new Uint8Array(sliceBuf);
-    } else {
-      slice = rawBytes.subarray(start, end);
+  try {
+    if (totalBytes > MAX_ALLOWED_PLAIN_BYTES) {
+      throw new Error("Plaintext size exceeds maximum allowed safe limit");
     }
 
-    const chunkIv = cryptoObj.getRandomValues(new Uint8Array(12));
-    const additionalData = buildChunkAadV2(chunkSize, i, chunkCount, totalBytes);
-    const encBuf = await cryptoObj.subtle.encrypt(
-      { name: "AES-GCM", iv: chunkIv, additionalData },
+    const chunkCount = Math.ceil(totalBytes / chunkSize) || 1;
+    if (chunkCount > MAX_CHUNK_COUNT) {
+      throw new Error(`Chunk count (${chunkCount}) exceeds maximum allowed safe limit (${MAX_CHUNK_COUNT})`);
+    }
+    const {
+      invocationSequence,
+      nonceBudgetRemaining,
+      keyHex,
+    } = await consumeKeyInvocationBudget(activeKey, chunkCount);
+
+    // Header: MAGIC (4) "GNC2" + ChunkSize (4) + ChunkCount (4) + TotalPlaintextSize (8) = 20 bytes
+    const headerSize = 20;
+    const totalCiphertextSize = totalBytes + chunkCount * 32;
+    const fullPayload = new Uint8Array(headerSize + totalCiphertextSize);
+    const view = new DataView(fullPayload.buffer, fullPayload.byteOffset, fullPayload.byteLength);
+
+    // 'GNC2' = 0x47, 0x4E, 0x43, 0x32 (binds magic, chunkSize, chunkIndex, chunkCount, totalBytes, isFinal in AAD)
+    fullPayload.set([0x47, 0x4E, 0x43, 0x32], 0);
+    view.setUint32(4, chunkSize, false);
+    view.setUint32(8, chunkCount, false);
+    view.setBigUint64(12, BigInt(totalBytes), false);
+
+    let offset = headerSize;
+    for (let i = 0; i < chunkCount; i++) {
+      const start = i * chunkSize;
+      const end = Math.min(start + chunkSize, totalBytes);
+      let slice;
+      let ownedSlice = false;
+      if (isBlobOrFile) {
+        const sliceBlob = data.slice(start, end);
+        const sliceBuf = await sliceBlob.arrayBuffer();
+        slice = new Uint8Array(sliceBuf);
+        ownedSlice = true;
+      } else {
+        slice = rawBytes.subarray(start, end);
+      }
+
+      const chunkIv = cryptoObj.getRandomValues(new Uint8Array(12));
+      const additionalData = buildChunkAadV2(chunkSize, i, chunkCount, totalBytes);
+      let encBuf;
+      try {
+        encBuf = await cryptoObj.subtle.encrypt(
+          { name: "AES-GCM", iv: chunkIv, additionalData },
+          activeKey,
+          slice
+        );
+      } finally {
+        if (ownedSlice && slice instanceof Uint8Array) {
+          slice.fill(0);
+        }
+      }
+      const chunkCipher = new Uint8Array(encBuf);
+      const packedChunkLen = 12 + chunkCipher.length;
+
+      view.setUint32(offset, packedChunkLen, false);
+      offset += 4;
+      fullPayload.set(chunkIv, offset);
+      offset += 12;
+      fullPayload.set(chunkCipher, offset);
+      offset += chunkCipher.length;
+
+      onProgress((i + 1) / chunkCount, end, totalBytes);
+    }
+
+    const rawDataHash = await computeDataHash(fullPayload);
+
+    return {
+      payload: fullPayload,
+      rawDataHash,
+      keyHex,
       activeKey,
-      slice
-    );
-    const chunkCipher = new Uint8Array(encBuf);
-    const packedChunkLen = 12 + chunkCipher.length;
-
-    view.setUint32(offset, packedChunkLen, false);
-    offset += 4;
-    fullPayload.set(chunkIv, offset);
-    offset += 12;
-    fullPayload.set(chunkCipher, offset);
-    offset += chunkCipher.length;
-
-    onProgress((i + 1) / chunkCount, end, totalBytes);
+      chunkCount,
+      totalPlaintextSize: totalBytes,
+      invocationSequence,
+      nonceBudgetRemaining,
+    };
+  } finally {
+    if (ownedRawBytes && rawBytes instanceof Uint8Array) {
+      rawBytes.fill(0);
+    }
   }
-
-  const rawDataHash = await computeDataHash(fullPayload);
-
-  return {
-    payload: fullPayload,
-    rawDataHash,
-    keyHex,
-    activeKey,
-    chunkCount,
-    totalPlaintextSize: totalBytes,
-    invocationSequence,
-    nonceBudgetRemaining,
-  };
 }
 
 /**
@@ -199,7 +221,7 @@ export async function decryptGenomicDataChunked(payloadBytes, key, options = {})
 
   let activeKey = key;
   if (typeof key === "string") {
-    activeKey = await importKeyFromHex(key);
+    activeKey = await importKeyFromHex(key, { extractable: false, usages: ["decrypt"] });
   }
 
   if (!payloadBytes) {
@@ -253,54 +275,68 @@ export async function decryptGenomicDataChunked(payloadBytes, key, options = {})
   const resultBytes = new Uint8Array(totalPlaintextSize);
   let readOffset = 20;
   let writeOffset = 0;
+  let succeeded = false;
 
-  for (let i = 0; i < chunkCount; i++) {
-    if (readOffset + 4 > bytes.length) {
-      throw new Error("Corrupted chunked payload: unexpected end of buffer reading chunk length");
-    }
-    const chunkLen = view.getUint32(readOffset, false);
-    if (chunkLen < 28 || readOffset + 4 + chunkLen > bytes.length) {
-      throw new Error("Corrupted chunked payload: unexpected end of buffer or invalid chunk length");
-    }
-    readOffset += 4;
-    const chunkIv = bytes.subarray(readOffset, readOffset + 12);
-    const chunkCiphertext = bytes.subarray(readOffset + 12, readOffset + chunkLen);
-    readOffset += chunkLen;
+  try {
+    for (let i = 0; i < chunkCount; i++) {
+      if (readOffset + 4 > bytes.length) {
+        throw new Error("Corrupted chunked payload: unexpected end of buffer reading chunk length");
+      }
+      const chunkLen = view.getUint32(readOffset, false);
+      if (chunkLen < 28 || readOffset + 4 + chunkLen > bytes.length) {
+        throw new Error("Corrupted chunked payload: unexpected end of buffer or invalid chunk length");
+      }
+      readOffset += 4;
+      const chunkIv = bytes.subarray(readOffset, readOffset + 12);
+      const chunkCiphertext = bytes.subarray(readOffset + 12, readOffset + chunkLen);
+      readOffset += chunkLen;
 
-    const additionalData = isGnc2
-      ? buildChunkAadV2(chunkSize, i, chunkCount, totalPlaintextSize)
-      : buildChunkAadV1(i, chunkCount, totalPlaintextSize);
-    const decBuf = await cryptoObj.subtle.decrypt(
-      { name: "AES-GCM", iv: chunkIv, additionalData },
-      activeKey,
-      chunkCiphertext
-    );
-    const plainChunk = new Uint8Array(decBuf);
-    if (writeOffset + plainChunk.length > resultBytes.length) {
+      const additionalData = isGnc2
+        ? buildChunkAadV2(chunkSize, i, chunkCount, totalPlaintextSize)
+        : buildChunkAadV1(i, chunkCount, totalPlaintextSize);
+      const decBuf = await cryptoObj.subtle.decrypt(
+        { name: "AES-GCM", iv: chunkIv, additionalData },
+        activeKey,
+        chunkCiphertext
+      );
+      const plainChunk = new Uint8Array(decBuf);
+      try {
+        if (writeOffset + plainChunk.length > resultBytes.length) {
+          throw new Error(
+            `Corrupted chunked payload: decrypted chunk exceeds declared plaintextSize (${writeOffset + plainChunk.length} > ${resultBytes.length})`
+          );
+        }
+        resultBytes.set(plainChunk, writeOffset);
+        writeOffset += plainChunk.length;
+      } finally {
+        plainChunk.fill(0);
+      }
+
+      onProgress((i + 1) / chunkCount, writeOffset, totalPlaintextSize);
+    }
+
+    if (readOffset !== bytes.length) {
       throw new Error(
-        `Corrupted chunked payload: decrypted chunk exceeds declared plaintextSize (${writeOffset + plainChunk.length} > ${resultBytes.length})`
+        `Corrupted chunked payload: unexpected trailing bytes (${bytes.length - readOffset} unauthenticated bytes)`
       );
     }
-    resultBytes.set(plainChunk, writeOffset);
-    writeOffset += plainChunk.length;
 
-    onProgress((i + 1) / chunkCount, writeOffset, totalPlaintextSize);
-  }
+    if (writeOffset !== totalPlaintextSize) {
+      throw new Error(
+        `Corrupted chunked payload: decrypted size (${writeOffset}) does not match header plaintextSize (${totalPlaintextSize})`
+      );
+    }
 
-  if (readOffset !== bytes.length) {
-    throw new Error(
-      `Corrupted chunked payload: unexpected trailing bytes (${bytes.length - readOffset} unauthenticated bytes)`
-    );
+    if (asString) {
+      const decoded = new TextDecoder("utf-8", { fatal: true }).decode(resultBytes);
+      succeeded = true;
+      return decoded;
+    }
+    succeeded = true;
+    return resultBytes;
+  } finally {
+    if (!succeeded || asString) {
+      resultBytes.fill(0);
+    }
   }
-
-  if (writeOffset !== totalPlaintextSize) {
-    throw new Error(
-      `Corrupted chunked payload: decrypted size (${writeOffset}) does not match header plaintextSize (${totalPlaintextSize})`
-    );
-  }
-
-  if (asString) {
-    return new TextDecoder("utf-8", { fatal: true }).decode(resultBytes);
-  }
-  return resultBytes;
 }

@@ -49,13 +49,17 @@ export function hashPseudoId(rawId, salt = null) {
   return sha256(toUtf8Bytes(`GENOCHAIN_PSEUDO_ID_V2:${effectiveSalt}:${String(rawId)}`)).slice(2, 34);
 }
 
-const STRICT_SAFE_SUBJECT_RE = /^(?:ANON_[0-9a-f]{32}|(?:SEED|COHORT)_[A-Z0-9_-]{4,})$/;
+// R2-M4 / INV-01: Exempt ONLY deterministic hex-hashed IDs (blocking pure-numeric CCCD/SSN/MRN strings)
+// and canonical 1000G / numeric SEED_COHORT codes; ALWAYS hash arbitrary user-typed COHORT_*/SEED_*/DONOR_* strings!
+const STRICT_SAFE_SUBJECT_RE =
+  /^(?:(?:ANON|DONOR)_(?!\d+$)[a-fA-F0-9]{12,64}|SAMPLE_1000G_[A-Z0-9]{3,10}|SEED_COHORT_\d{2,4})$/;
 const LEGACY_PRESET_ANON_RE = /^ANON_[A-Z0-9]{2,12}_[0-9]{2,8}$/;
 
 /**
  * Pseudonymize a subject identifier into a salted 128-bit ANON_<32hex> identifier unless it is
- * already a canonical ANON_<32hex> pseudonym or an uppercase SEED_/COHORT_ preset.
- * Always hashes DONOR_*, SUBJ_*, MRN_*, filenames, and mixed-case names (INV-01 / H-04).
+ * already a canonical hex-hashed ANON_/DONOR_ pseudonym or a canonical 1000G / numeric SEED_COHORT code.
+ * Defaults to strict=true (fail-closed): ALWAYS hashes freeform COHORT_*, SEED_*, DONOR_*, SUBJ_*, MRN_*,
+ * pure-numeric IDs, filenames, and names (INV-01 / H-04 / R2-M4).
  * @param {string} subjectId
  * @param {string|null} [pseudoSalt=null]
  * @param {{ strict?: boolean }} [options]
@@ -63,7 +67,7 @@ const LEGACY_PRESET_ANON_RE = /^ANON_[A-Z0-9]{2,12}_[0-9]{2,8}$/;
  */
 export function pseudonymizeSubjectId(subjectId, pseudoSalt = null, options = {}) {
   const rawSubject = String(subjectId || "ANON_SUBJECT").trim();
-  const strict = Boolean(options?.strict);
+  const strict = options?.strict !== false;
   if (!pseudoSalt) {
     if (STRICT_SAFE_SUBJECT_RE.test(rawSubject)) {
       return rawSubject;
@@ -233,6 +237,7 @@ function resolveBloodGroupSnomedCurie(bloodGroup) {
 export function buildPhenopacket({
   subjectId,
   pseudoSalt = null,
+  strict = true,
   disease,
   diseaseCurie = "SO:0000694",
   clinicalSignificance = "",
@@ -266,7 +271,7 @@ export function buildPhenopacket({
     /^(O|A|B|AB)[+-]$/i.test(bloodGroup.trim())
       ? bloodGroup.trim().toUpperCase()
       : "";
-  const safeSubjectId = pseudonymizeSubjectId(subjectId, pseudoSalt);
+  const safeSubjectId = pseudonymizeSubjectId(subjectId, pseudoSalt, { strict });
   const files = [];
 
   // Dynamically resolve actual dataset format (e.g. FASTQ, BAM, CRAM, VCF, PHENOPACKET, FASTA)

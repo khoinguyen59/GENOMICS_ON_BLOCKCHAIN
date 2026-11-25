@@ -671,8 +671,13 @@ describe("Genomics on Blockchain System (Production Hardened & Adversarial)", fu
 
     it("Adversarial: Should fail-fast and throw hard error if IPFS pinning cannot reach Pinata or Kubo", async function () {
       let threw = false;
+      // R2-L1: Isolate offline IPFS failure assertion from any live local Kubo :5001 daemon
+      const prevFetch = globalThis.fetch;
+      globalThis.fetch = async () => {
+        throw new Error("ECONNREFUSED (isolated offline IPFS test)");
+      };
       try {
-        // Pass fake non-existent JWT and invalid port
+        // Pass fake non-existent JWT with isolated unreachable network fetch
         await uploadEncryptedRawData(
           new Uint8Array([1, 2, 3]),
           "test.enc",
@@ -681,6 +686,8 @@ describe("Genomics on Blockchain System (Production Hardened & Adversarial)", fu
       } catch (err) {
         threw = true;
         expect(err.message).to.include("Lỗi kết nối IPFS");
+      } finally {
+        globalThis.fetch = prevFetch;
       }
       expect(threw).to.be.true;
     });

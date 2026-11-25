@@ -27,7 +27,12 @@
 		-Server
 	}
 
-	# Block public access to Prometheus /metrics (loopback only by default; optionally set METRICS_SCRAPER_CIDR to an explicit scraper IP/CIDR)
+	# Block public access to Prometheus /metrics (loopback only by default).
+	# Note: {$METRICS_SCRAPER_CIDR:127.0.0.1/32} expands as a SINGLE CIDR token in Caddy's remote_ip matcher.
+	# For multiple scraper CIDRs, list each CIDR space-separated directly in deploy/Caddyfile.
+	# When Caddy runs on a Docker bridge network, host-local scrapers arrive from the Docker bridge gateway IP
+	# rather than 127.0.0.1; set METRICS_SCRAPER_CIDR to that explicit scraper/VPN CIDR or scrape
+	# http://ipfs-access-gateway:8090/metrics directly over the internal Docker network.
 	@public_metrics {
 		path /metrics
 		not remote_ip 127.0.0.1/32 ::1/128 {$METRICS_SCRAPER_CIDR:127.0.0.1/32}

@@ -137,15 +137,87 @@ export function computeRegistrationCommitKey(commitHash, account) {
   return ethers.solidityPackedKeccak256(["bytes32", "address"], [commitHash, account]);
 }
 
+const BYTES32_HEX_RE = /^0x[0-9a-fA-F]{64}$/;
+
+/**
+ * Compute a deterministic local SHA-256 fingerprint of raw plaintext upload input BEFORE
+ * Step 1 encryption so UI commit-reveal retry/reload resolves the exact pending commitment
+ * in sessionStorage without ever storing plaintext DNA or raw AES keys in sessionStorage.
+ * @param {Blob|File|null|undefined} rawFileBlob
+ * @param {string|Uint8Array|ArrayBuffer|null|undefined} rawFileText
+ * @returns {Promise<string>} 0x-prefixed 64-hex SHA-256 fingerprint
+ */
+export async function computePlaintextFingerprint(rawFileBlob, rawFileText) {
+  const SLICE_BYTES = 4 * 1024 * 1024; // 4 MiB bounded slice for large Blobs
+  if (
+    rawFileBlob &&
+    typeof rawFileBlob.arrayBuffer === "function" &&
+    typeof rawFileBlob.size === "number"
+  ) {
+    if (rawFileBlob.size <= 32 * 1024 * 1024 || typeof rawFileBlob.slice !== "function") {
+      const buf = new Uint8Array(await rawFileBlob.arrayBuffer());
+      try {
+        return await computeDataHash(buf);
+      } finally {
+        buf.fill(0);
+      }
+    }
+    const sliceHashes = [];
+    for (let offset = 0; offset < rawFileBlob.size; offset += SLICE_BYTES) {
+      const chunkBuf = new Uint8Array(await rawFileBlob.slice(offset, offset + SLICE_BYTES).arrayBuffer());
+      try {
+        sliceHashes.push(await computeDataHash(chunkBuf));
+      } finally {
+        chunkBuf.fill(0);
+      }
+    }
+    const manifestBytes = new TextEncoder().encode(
+      `GENOCHAIN_BLOB_FP_V1:${rawFileBlob.size}:${sliceHashes.join(",")}`
+    );
+    try {
+      return await computeDataHash(manifestBytes);
+    } finally {
+      manifestBytes.fill(0);
+    }
+  }
+  if (rawFileText instanceof Uint8Array) {
+    return await computeDataHash(rawFileText);
+  }
+  if (rawFileText instanceof ArrayBuffer) {
+    return await computeDataHash(new Uint8Array(rawFileText));
+  }
+  const encoded = new TextEncoder().encode(typeof rawFileText === "string" ? rawFileText : "");
+  try {
+    return await computeDataHash(encoded);
+  } finally {
+    encoded.fill(0);
+  }
+}
+
 export async function lookupReusableRegistrationCommitment(
   registry,
   account,
-  rawDataHash,
+  keyHashOrFingerprint,
   sessionStore = typeof window !== "undefined" ? window.sessionStorage : null
 ) {
-  const commitStorageKey = `GENO_COMMIT_REVEAL:${String(account).toLowerCase()}:${String(rawDataHash).toLowerCase()}`;
+  const commitStorageKey = `GENO_COMMIT_REVEAL:${String(account).toLowerCase()}:${String(keyHashOrFingerprint).toLowerCase()}`;
+  const emptyResult = {
+    commitStorageKey,
+    secretSalt: null,
+    commitHash: null,
+    commitBlock: 0,
+    rawDataHash: null,
+    summaryHash: null,
+    metadataHash: null,
+    rawCid: null,
+    summaryCid: null,
+    metadataCid: null,
+    tokenURI: null,
+    blindTags: [],
+    hasFullBundle: false,
+  };
   if (!sessionStore) {
-    return { commitStorageKey, secretSalt: null, commitHash: null, commitBlock: 0 };
+    return emptyResult;
   }
   try {
     const savedRaw = sessionStore.getItem(commitStorageKey);
@@ -154,38 +226,85 @@ export async function lookupReusableRegistrationCommitment(
       if (
         parsed &&
         typeof parsed.secretSalt === "string" &&
-        /^0x[0-9a-fA-F]{64}$/.test(parsed.secretSalt) &&
+        BYTES32_HEX_RE.test(parsed.secretSalt) &&
         typeof parsed.commitHash === "string" &&
-        /^0x[0-9a-fA-F]{64}$/.test(parsed.commitHash)
+        BYTES32_HEX_RE.test(parsed.commitHash)
       ) {
-        const expectedHash = ethers.solidityPackedKeccak256(
-          ["bytes32", "bytes32", "address"],
-          [rawDataHash, parsed.secretSalt, account]
-        );
-        if (expectedHash.toLowerCase() === parsed.commitHash.toLowerCase()) {
-          let onChainCommitBlock = 0;
-          if (registry && typeof registry.registrationCommitments === "function") {
-            try {
-              const commitKey = computeRegistrationCommitKey(parsed.commitHash, account);
-              const blk = await registry.registrationCommitments(commitKey);
-              onChainCommitBlock = Number(blk || 0n);
-            } catch {
-              onChainCommitBlock = 0;
+        const effectiveRawDataHash =
+          typeof parsed.rawDataHash === "string" && BYTES32_HEX_RE.test(parsed.rawDataHash)
+            ? parsed.rawDataHash
+            : keyHashOrFingerprint;
+        if (typeof effectiveRawDataHash === "string" && BYTES32_HEX_RE.test(effectiveRawDataHash)) {
+          const expectedHash = ethers.solidityPackedKeccak256(
+            ["bytes32", "bytes32", "address"],
+            [effectiveRawDataHash, parsed.secretSalt, account]
+          );
+          if (expectedHash.toLowerCase() === parsed.commitHash.toLowerCase()) {
+            let onChainCommitBlock = 0;
+            if (registry && typeof registry.registrationCommitments === "function") {
+              try {
+                const commitKey = computeRegistrationCommitKey(parsed.commitHash, account);
+                const blk = await registry.registrationCommitments(commitKey);
+                onChainCommitBlock = Number(blk || 0n);
+              } catch {
+                onChainCommitBlock = 0;
+              }
             }
-          }
-          if (onChainCommitBlock > 0) {
-            return {
-              commitStorageKey,
-              secretSalt: parsed.secretSalt,
-              commitHash: parsed.commitHash,
-              commitBlock: onChainCommitBlock,
-            };
+            if (onChainCommitBlock > 0) {
+              const summaryHash =
+                typeof parsed.summaryHash === "string" && BYTES32_HEX_RE.test(parsed.summaryHash)
+                  ? parsed.summaryHash
+                  : null;
+              const metadataHash =
+                typeof parsed.metadataHash === "string" && BYTES32_HEX_RE.test(parsed.metadataHash)
+                  ? parsed.metadataHash
+                  : null;
+              const rawCid = typeof parsed.rawCid === "string" && parsed.rawCid.trim() ? parsed.rawCid.trim() : null;
+              const summaryCid =
+                typeof parsed.summaryCid === "string" && parsed.summaryCid.trim() ? parsed.summaryCid.trim() : null;
+              const metadataCid =
+                typeof parsed.metadataCid === "string" && parsed.metadataCid.trim() ? parsed.metadataCid.trim() : null;
+              const tokenURI =
+                typeof parsed.tokenURI === "string" && parsed.tokenURI.trim()
+                  ? parsed.tokenURI.trim()
+                  : metadataCid
+                    ? `ipfs://${metadataCid}`
+                    : null;
+              const blindTags = Array.isArray(parsed.blindTags)
+                ? parsed.blindTags.filter((t) => typeof t === "string" && BYTES32_HEX_RE.test(t)).slice(0, 16)
+                : [];
+              const hasFullBundle = Boolean(
+                parsed.rawDataHash &&
+                  BYTES32_HEX_RE.test(parsed.rawDataHash) &&
+                  summaryHash &&
+                  metadataHash &&
+                  rawCid &&
+                  summaryCid &&
+                  metadataCid &&
+                  tokenURI
+              );
+              return {
+                commitStorageKey,
+                secretSalt: parsed.secretSalt,
+                commitHash: parsed.commitHash,
+                commitBlock: onChainCommitBlock,
+                rawDataHash: effectiveRawDataHash,
+                summaryHash,
+                metadataHash,
+                rawCid,
+                summaryCid,
+                metadataCid,
+                tokenURI,
+                blindTags,
+                hasFullBundle,
+              };
+            }
           }
         }
       }
     }
   } catch {}
-  return { commitStorageKey, secretSalt: null, commitHash: null, commitBlock: 0 };
+  return emptyResult;
 }
 
 export async function waitForCommitRevealNextBlock(
@@ -262,6 +381,8 @@ export async function publishGenomicDataset({
   blindTraits = null,
   account,
   signer,
+  registryAddress = null,
+  sessionStore = typeof window !== "undefined" ? window.sessionStorage : null,
   onStepProgress,
   onChunkProgress
 }) {
@@ -305,7 +426,112 @@ export async function publishGenomicDataset({
     );
   }
 
-  // H-04 / INV-01: Strictly pseudonymize subjectId ONCE at entry so ZERO donor PII or raw filename
+  const targetRegistryAddress = registryAddress || contractAddresses.GenomicsRegistry;
+  const durationSeconds = parsedDurationDays * 86400;
+  const resolvedRoyaltyBps = parsedRoyaltyBps; // Configurable 5%-10% EIP-2981
+
+  // Defensive string coercion for UI metadata inputs (R2-M4)
+  const safeDiseaseStr = typeof disease === "string" ? disease.trim() : "";
+  const safeGeneStr = typeof geneSymbol === "string" ? geneSymbol.trim() : "";
+  const safeHpoStr = typeof hpoCode === "string" ? hpoCode.trim() : "";
+  const safeAncestryStr = typeof ancestryRegion === "string" ? ancestryRegion.trim() : "";
+
+  // Build deduplicated blinded trait tags across all 6 canonical keys (up to MAX_BLIND_TAGS_PER_DATASET = 16)
+  const cleanGeneSym = safeGeneStr.split(/[\s(/,:]/)[0];
+  const rsIdMatch =
+    safeGeneStr.match(/\b(rs\d+)\b/i) ||
+    safeHpoStr.match(/\b(rs\d+)\b/i) ||
+    (typeof rawFileText === "string" ? rawFileText.match(/\b(rs\d+)\b/i) : null);
+  const cleanHpo = safeHpoStr ? safeHpoStr.split(/\s*-\s*/)[0].trim() : "";
+  const rawTraits = [
+    ["gene", cleanGeneSym],
+    ["gene", safeGeneStr],
+    ["disease", safeDiseaseStr],
+    ["trait", safeDiseaseStr],
+    ...(clinicalSignificance ? [["trait", clinicalSignificance]] : []),
+    ["hpo", cleanHpo],
+    ["ancestry", safeAncestryStr],
+    ["rsid", rsIdMatch ? rsIdMatch[1] : ""],
+    ...(Array.isArray(blindTraits) ? blindTraits.map((item) => [item?.key, item?.value]) : [])
+  ];
+  const blindTagSet = new Set();
+  for (const [k, v] of rawTraits) {
+    if (k && v && String(v).trim().length > 0 && blindTagSet.size < 16) {
+      blindTagSet.add(computeBlindTagHex(k, v, blindTagSalt));
+    }
+  }
+  const blindTags = Array.from(blindTagSet);
+
+  // R2-M2 / L-FE-04: Compute deterministic plaintextFingerprint BEFORE Step 1 encryption so UI retry/reload
+  // resumes an already-mined commit-reveal session WITHOUT re-encrypting or re-uploading 3 IPFS artifacts,
+  // while storing ZERO plaintext DNA and ZERO raw AES secret keys in sessionStorage!
+  const plaintextFingerprint = await computePlaintextFingerprint(rawFileBlob, rawFileText);
+  const commitStorageKey = `GENO_COMMIT_REVEAL:${String(account).toLowerCase()}:${plaintextFingerprint.toLowerCase()}`;
+  const registryWithSigner = new ethers.Contract(
+    targetRegistryAddress,
+    GenomicsRegistryABI,
+    signer
+  );
+  let useCommitReveal = false;
+  try {
+    if (typeof registryWithSigner.commitRevealRequired === "function") {
+      useCommitReveal = Boolean(await registryWithSigner.commitRevealRequired());
+    }
+  } catch {}
+
+  if (
+    useCommitReveal &&
+    sessionStore &&
+    typeof registryWithSigner.revealAndRegisterGenomicDataBundle === "function"
+  ) {
+    const resumed = await lookupReusableRegistrationCommitment(
+      registryWithSigner,
+      account,
+      plaintextFingerprint,
+      sessionStore
+    );
+    if (resumed.hasFullBundle && resumed.commitBlock > 0) {
+      const persistedOwnerCapsule = await loadOwnerCapsulePersistent(resumed.rawCid, account);
+      if (persistedOwnerCapsule) {
+        onStepProgress?.(3);
+        const resumedHashesBundle = [resumed.rawDataHash, resumed.summaryHash, resumed.metadataHash];
+        const resumedCidsBundle = [resumed.rawCid, resumed.summaryCid, resumed.metadataCid, resumed.tokenURI];
+        const resumedBlindTags = resumed.blindTags.length > 0 ? resumed.blindTags : blindTags;
+        await executeSerializedTx(account, async () => {
+          await waitForCommitRevealNextBlock(signer.provider, resumed.commitBlock);
+          const revealTx = await registryWithSigner.revealAndRegisterGenomicDataBundle(
+            resumedHashesBundle,
+            resumed.secretSalt,
+            resumedCidsBundle,
+            priceWei,
+            durationSeconds,
+            resolvedRoyaltyBps,
+            resumedBlindTags
+          );
+          await revealTx.wait();
+          try {
+            sessionStore.removeItem(resumed.commitStorageKey);
+          } catch {}
+        });
+        return {
+          rawDataHash: resumed.rawDataHash,
+          summaryDataHash: resumed.summaryHash,
+          metadataHash: resumed.metadataHash,
+          rawCid: resumed.rawCid,
+          summaryCid: resumed.summaryCid,
+          metadataCid: resumed.metadataCid,
+          blindTagsCount: resumedBlindTags.length,
+          resumed: true,
+        };
+      }
+      // IndexedDB owner capsule missing: clear stale sessionStorage record and fall through cleanly to fresh mint
+      try {
+        sessionStore.removeItem(resumed.commitStorageKey);
+      } catch {}
+    }
+  }
+
+  // H-04 / R2-M4 / INV-01: Strictly pseudonymize subjectId ONCE at entry so ZERO donor PII or raw filename
   // ever enters PDF report, X-GenoChain-Filename, Pinata filenames, or public Phenopacket JSON.
   const safeSubjectId = pseudonymizeSubjectId(subjectId, null, { strict: true });
 
@@ -330,8 +556,8 @@ export async function publishGenomicDataset({
 
   const clinicalPdf = generateClinicalPdfReport({
     subjectId: safeSubjectId,
-    disease,
-    gene: geneSymbol,
+    disease: safeDiseaseStr,
+    gene: safeGeneStr,
     variant: "Verified Next-Gen Sequencing Variant"
   });
   const cryptoApi = typeof window !== "undefined" && window.crypto ? window.crypto : globalThis.crypto;
@@ -356,7 +582,11 @@ export async function publishGenomicDataset({
 
   // Step 2: IPFS Decentralized Pinning (Fail-Closed SIWE Private IPFS Gateway if configured -> else Pinata -> Local Kubo)
   onStepProgress?.(2);
-  const uploadAuthCtx = await resolveGatewayAuthContext({ signer, account });
+  const uploadAuthCtx = await resolveGatewayAuthContext({
+    signer,
+    account,
+    contracts: { registry: { target: targetRegistryAddress } },
+  });
   const rawUpload = await uploadEncryptedRawData(
     encryptedRaw.payload,
     `${safeSubjectId}_raw`,
@@ -375,21 +605,21 @@ export async function publishGenomicDataset({
 
   const actualFileSize = fileSize || (rawFileBlob ? rawFileBlob.size : (encryptedRaw.totalPlaintextSize || (typeof rawFileText === "string" ? new TextEncoder().encode(rawFileText).length : 0)));
 
-  const hpoParts = String(hpoCode || "").split(/\s*-\s*/);
+  const hpoParts = safeHpoStr.split(/\s*-\s*/);
   const resolvedClinicalSig = String(clinicalSignificance || "").trim() || "Physiological Traits";
   const resolvedZygosity = String(zygosity || "").trim() || "0/1 Heterozygous";
   const phenopacket = buildPhenopacket({
     subjectId: safeSubjectId,
-    disease,
+    disease: safeDiseaseStr,
     clinicalSignificance: resolvedClinicalSig,
     zygosity: resolvedZygosity,
-    phenotypes: [{ id: (hpoParts[0] || "SO:0000694").trim(), label: (hpoParts[1] || disease || "Genomic Variant").trim() }],
-    variants: [{ gene: geneSymbol, hgvs: "[REDACTED_PROTECTED_UNDER_ENCRYPTED_PAYLOAD]", zygosity: resolvedZygosity }],
+    phenotypes: [{ id: (hpoParts[0] || "SO:0000694").trim(), label: (hpoParts[1] || safeDiseaseStr || "Genomic Variant").trim() }],
+    variants: [{ gene: safeGeneStr, hgvs: "[REDACTED_PROTECTED_UNDER_ENCRYPTED_PAYLOAD]", zygosity: resolvedZygosity }],
     rawDataHash: encryptedRaw.rawDataHash,
     rawCid: rawCid,
     summaryCid: summaryCid,
     summaryDataHash: encryptedSummary.rawDataHash,
-    ancestry: ancestryRegion,
+    ancestry: safeAncestryStr,
     bloodGroup: bloodGroup && bloodGroup !== "N/A" ? bloodGroup : "",
     fileFormat: fileFormat || format || "VCF",
     format: format || fileFormat || "VCF",
@@ -400,35 +630,7 @@ export async function publishGenomicDataset({
   const phenopacketBytes = new TextEncoder().encode(JSON.stringify(phenopacket, null, 2));
   const metadataHash = await computeDataHash(phenopacketBytes);
 
-  // Build deduplicated blinded trait tags across all 6 canonical keys (up to MAX_BLIND_TAGS_PER_DATASET = 16)
-  const cleanGeneSym = String(geneSymbol || "")
-    .trim()
-    .split(/[\s(/,:]/)[0];
-  const rsIdMatch =
-    String(geneSymbol || "").match(/\b(rs\d+)\b/i) ||
-    String(hpoCode || "").match(/\b(rs\d+)\b/i) ||
-    (typeof rawFileText === "string" ? rawFileText.match(/\b(rs\d+)\b/i) : null);
-  const cleanHpo = hpoCode ? hpoCode.split(/\s*-\s*/)[0].trim() : "";
-  const rawTraits = [
-    ["gene", cleanGeneSym],
-    ["gene", geneSymbol],
-    ["disease", disease],
-    ["trait", disease],
-    ...(clinicalSignificance ? [["trait", clinicalSignificance]] : []),
-    ["hpo", cleanHpo],
-    ["ancestry", ancestryRegion],
-    ["rsid", rsIdMatch ? rsIdMatch[1] : ""],
-    ...(Array.isArray(blindTraits) ? blindTraits.map((item) => [item?.key, item?.value]) : [])
-  ];
-  const blindTagSet = new Set();
-  for (const [k, v] of rawTraits) {
-    if (k && v && String(v).trim().length > 0 && blindTagSet.size < 16) {
-      blindTagSet.add(computeBlindTagHex(k, v, blindTagSalt));
-    }
-  }
-  const blindTags = Array.from(blindTagSet);
-
-  // Fail-closed creator key persistence BEFORE on-chain mint (prevents permanent AES key loss)
+  // Fail-closed creator key persistence BEFORE on-chain mint / commitGenomicData (prevents permanent AES key loss)
   try {
     const ownerPubJwk = await exportPublicKey(ownerKeyPair.publicKey);
     const ownerCapsule = await packageKeyCapsule(
@@ -447,63 +649,48 @@ export async function publishGenomicDataset({
 
   // Step 3: Smart Contract Bundle Mint (supports both direct and Commit-Reveal mode)
   onStepProgress?.(3);
-  const durationSeconds = parsedDurationDays * 86400;
-  const resolvedRoyaltyBps = parsedRoyaltyBps; // Configurable 5%-10% EIP-2981
+  const tokenURI = `ipfs://${metadataCid}`;
   const hashesBundle = [encryptedRaw.rawDataHash, encryptedSummary.rawDataHash, metadataHash];
-  const cidsBundle = [rawCid, summaryCid, metadataCid, `ipfs://${metadataCid}`];
+  const cidsBundle = [rawCid, summaryCid, metadataCid, tokenURI];
 
   await executeSerializedTx(account, async () => {
-    const registryWithSigner = new ethers.Contract(
-      contractAddresses.GenomicsRegistry,
-      GenomicsRegistryABI,
-      signer
-    );
-
     let tx;
-    let useCommitReveal = false;
-    try {
-      if (typeof registryWithSigner.commitRevealRequired === "function") {
-        useCommitReveal = Boolean(await registryWithSigner.commitRevealRequired());
-      }
-    } catch {}
-
     if (useCommitReveal && typeof registryWithSigner.revealAndRegisterGenomicDataBundle === "function") {
-      // L-FE-04: Persist commit-reveal secretSalt in sessionStorage keyed by (account, rawDataHash)
-      // and verify against GenomicsRegistry.registrationCommitments(keccak256(abi.encodePacked(commitHash, account))).
-      const sessionStore = typeof window !== "undefined" ? window.sessionStorage : null;
-      let { commitStorageKey, secretSalt, commitHash, commitBlock } =
-        await lookupReusableRegistrationCommitment(
-          registryWithSigner,
-          account,
-          encryptedRaw.rawDataHash,
-          sessionStore
-        );
-
-      if (!secretSalt || !commitHash || commitBlock <= 0) {
-        secretSalt = ethers.hexlify(ethers.randomBytes(32));
-        commitHash = ethers.solidityPackedKeccak256(
-          ["bytes32", "bytes32", "address"],
-          [encryptedRaw.rawDataHash, secretSalt, account]
-        );
-        if (sessionStore) {
-          try {
-            sessionStore.setItem(
-              commitStorageKey,
-              JSON.stringify({ commitHash, secretSalt, commitBlock: 0 })
-            );
-          } catch {}
-        }
-        const commitTx = await registryWithSigner.commitGenomicData(commitHash);
-        const commitRec = await commitTx.wait();
-        commitBlock = Number(commitRec?.blockNumber || 0);
-        if (sessionStore && commitBlock > 0) {
-          try {
-            sessionStore.setItem(
-              commitStorageKey,
-              JSON.stringify({ commitHash, secretSalt, commitBlock })
-            );
-          } catch {}
-        }
+      // R2-M2 / L-FE-04: Persist ONLY public/on-chain commit-reveal metadata (ZERO plaintext DNA, ZERO AES keys!)
+      // keyed by (account, plaintextFingerprint) so retries resume directly at reveal with 0 duplicate uploads/commits.
+      const secretSalt = ethers.hexlify(ethers.randomBytes(32));
+      const commitHash = ethers.solidityPackedKeccak256(
+        ["bytes32", "bytes32", "address"],
+        [encryptedRaw.rawDataHash, secretSalt, account]
+      );
+      const pendingCommitPayload = {
+        rawDataHash: encryptedRaw.rawDataHash,
+        summaryHash: encryptedSummary.rawDataHash,
+        metadataHash,
+        rawCid,
+        summaryCid,
+        metadataCid,
+        tokenURI,
+        secretSalt,
+        commitHash,
+        commitBlock: 0,
+        blindTags,
+      };
+      if (sessionStore) {
+        try {
+          sessionStore.setItem(commitStorageKey, JSON.stringify(pendingCommitPayload));
+        } catch {}
+      }
+      const commitTx = await registryWithSigner.commitGenomicData(commitHash);
+      const commitRec = await commitTx.wait();
+      const commitBlock = Number(commitRec?.blockNumber || 0);
+      if (sessionStore && commitBlock > 0) {
+        try {
+          sessionStore.setItem(
+            commitStorageKey,
+            JSON.stringify({ ...pendingCommitPayload, commitBlock })
+          );
+        } catch {}
       }
 
       await waitForCommitRevealNextBlock(signer.provider, commitBlock);
@@ -538,7 +725,7 @@ export async function publishGenomicDataset({
         rawCid,
         summaryCid,
         metadataCid,
-        `ipfs://${metadataCid}`,
+        tokenURI,
         priceWei,
         durationSeconds,
         resolvedRoyaltyBps
@@ -554,7 +741,8 @@ export async function publishGenomicDataset({
     rawCid,
     summaryCid,
     metadataCid,
-    blindTagsCount: blindTags.length
+    blindTagsCount: blindTags.length,
+    resumed: false,
   };
 }
 

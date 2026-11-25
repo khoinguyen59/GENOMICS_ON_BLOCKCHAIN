@@ -199,6 +199,8 @@ export default function AssetDetailModal({ onPurchase }) {
     selectedAssetModal.metadataVerificationStatus ||
     (selectedAssetModal.metadataTampered ? "tampered" : "unverified");
   const isMetadataTampered = verificationStatus === "tampered" || Boolean(selectedAssetModal.metadataTampered);
+  const isMetadataMalformed = verificationStatus === "malformed";
+  const isMetadataBlocked = isMetadataTampered || isMetadataMalformed;
 
   return (
     <div className="terminal-modal-backdrop" onClick={() => setSelectedAssetModal(null)}>
@@ -391,7 +393,13 @@ export default function AssetDetailModal({ onPurchase }) {
               ) : (
                 <span
                   data-verification-badge={verificationStatus}
-                  title={verificationStatus === "unanchored" ? t("evmMetadataUnanchoredBadge") : t("evmMetadataUnverifiedBadge")}
+                  title={
+                    verificationStatus === "malformed"
+                      ? t("evmMetadataMalformedBadge")
+                      : verificationStatus === "unanchored"
+                        ? t("evmMetadataUnanchoredBadge")
+                        : t("evmMetadataUnverifiedBadge")
+                  }
                   style={{ display: "inline-flex", alignItems: "center" }}
                 >
                   <AlertTriangleIcon size={13} color="var(--accent-amber)" />
@@ -560,12 +568,24 @@ export default function AssetDetailModal({ onPurchase }) {
                   <button
                     className="btn-terminal btn-terminal-primary btn-opensea-large"
                     onClick={() => onPurchase?.(selectedAssetModal, { useEscrow, disputeWindowDays: 1 })}
-                    disabled={selectedAssetModal.status !== "Active" || isMetadataTampered}
-                    title={isMetadataTampered ? t("evmMetadataTamperWarn") : undefined}
+                    disabled={selectedAssetModal.status !== "Active" || isMetadataBlocked}
+                    title={
+                      isMetadataTampered
+                        ? t("evmMetadataTamperWarn")
+                        : isMetadataMalformed
+                          ? t("evmMetadataMalformedBadge")
+                          : undefined
+                    }
                     type="button"
                   >
                     <SealedCipherIcon size={16} />
-                    <span>{isMetadataTampered ? t("btnMetadataTampered") : t("btnExecutePurchase")}</span>
+                    <span>
+                      {isMetadataTampered
+                        ? t("btnMetadataTampered")
+                        : isMetadataMalformed
+                          ? t("btnMetadataMalformed")
+                          : t("btnExecutePurchase")}
+                    </span>
                   </button>
                 )}
               </div>
@@ -582,19 +602,25 @@ export default function AssetDetailModal({ onPurchase }) {
                   data-verification-status={verificationStatus}
                   data-tampered={String(isMetadataTampered)}
                   style={
-                    verificationStatus === "tampered"
+                    verificationStatus === "verified"
                       ? {
                           fontSize: "10.5px",
-                          color: "var(--accent-rose-text)",
-                          background: "var(--accent-rose-subtle)",
-                          border: "1px solid var(--accent-rose)",
-                          borderRadius: "4px",
-                          padding: "2px 6px",
+                          color: "var(--accent-emerald-text)",
                           fontFamily: "var(--font-mono)",
                           fontWeight: 700
                         }
-                      : verificationStatus === "unverified" || verificationStatus === "unanchored"
+                      : verificationStatus === "tampered"
                         ? {
+                            fontSize: "10.5px",
+                            color: "var(--accent-rose-text)",
+                            background: "var(--accent-rose-subtle)",
+                            border: "1px solid var(--accent-rose)",
+                            borderRadius: "4px",
+                            padding: "2px 6px",
+                            fontFamily: "var(--font-mono)",
+                            fontWeight: 700
+                          }
+                        : {
                             fontSize: "10.5px",
                             color: "var(--accent-amber-text)",
                             background: "var(--accent-amber-subtle)",
@@ -604,21 +630,17 @@ export default function AssetDetailModal({ onPurchase }) {
                             fontFamily: "var(--font-mono)",
                             fontWeight: 700
                           }
-                        : {
-                            fontSize: "10.5px",
-                            color: "var(--accent-emerald-text)",
-                            fontFamily: "var(--font-mono)",
-                            fontWeight: 700
-                          }
                   }
                 >
-                  {verificationStatus === "tampered"
-                    ? t("evmMetadataTamperWarn")
-                    : verificationStatus === "unanchored"
-                      ? t("evmMetadataUnanchoredBadge")
-                      : verificationStatus === "unverified"
-                        ? t("evmMetadataUnverifiedBadge")
-                        : (t("evmSha256Match") || "✓ EVM SHA-256 MATCH")}
+                  {verificationStatus === "verified"
+                    ? (t("evmSha256Match") || "✓ EVM SHA-256 MATCH")
+                    : verificationStatus === "tampered"
+                      ? t("evmMetadataTamperWarn")
+                      : verificationStatus === "malformed"
+                        ? t("evmMetadataMalformedBadge")
+                        : verificationStatus === "unanchored"
+                          ? t("evmMetadataUnanchoredBadge")
+                          : t("evmMetadataUnverifiedBadge")}
                 </span>
               </div>
               <div className="opensea-hash-row">

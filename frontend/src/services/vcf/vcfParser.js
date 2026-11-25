@@ -17,19 +17,23 @@ export function parseVcfMetadata(content, filename = "genomic_specimen.vcf") {
     detectedHpo: res.detectedVariantClass
   });
 
+  const safeStr = (val) => (typeof val === "string" && val.trim().length > 0 ? val.trim() : "");
+
   // 0. GA4GH PHENOPACKET JSON
   if (cleanFilename.endsWith(".json") || content.trim().startsWith("{")) {
     try {
       const obj = JSON.parse(content);
       const gene =
-        obj?.interpretations?.[0]?.diagnosis?.genomicInterpretations?.[0]?.variantInterpretation?.variationDescriptor?.geneContext?.symbol ||
-        obj?.genes?.[0] ||
+        safeStr(
+          obj?.interpretations?.[0]?.diagnosis?.genomicInterpretations?.[0]?.variantInterpretation?.variationDescriptor?.geneContext?.symbol
+        ) ||
+        safeStr(obj?.genes?.[0]) ||
         "GA4GH Target Gene";
       const trait =
-        obj?.diseases?.[0]?.term?.label ||
-        obj?.phenotypicFeatures?.[0]?.type?.label ||
+        safeStr(obj?.diseases?.[0]?.term?.label) ||
+        safeStr(obj?.phenotypicFeatures?.[0]?.type?.label) ||
         "GA4GH Phenopacket Genomic Characterization";
-      const candidateSubj = typeof obj?.subject?.id === "string" ? obj.subject.id.trim() : "";
+      const candidateSubj = safeStr(obj?.subject?.id);
       const subj = /^ANON_[0-9a-f]{32}$/.test(candidateSubj) ? candidateSubj : "SUBJECT_PHENOPACKET";
       return formatResult({
         detectedGene: gene,
@@ -58,8 +62,8 @@ export function parseVcfMetadata(content, filename = "genomic_specimen.vcf") {
     const header = firstLine.replace(/^>/, "").trim();
     const rawContigToken = header.split(/\s+/)[0] || "";
     const isMito = /(?:^|\b)(?:chrm|chr_?mt|mitochon|nc_012920)/i.test(header);
-    // H-04 / INV-01: Allow ONLY canonical GRCh38/RefSeq contig identifiers in public metadata (blocks >Donor_Name_MRN PII leaks)
-    const safeContigId = /^(?:chr(?:[1-9]|1\d|2[0-2]|X|Y|M|MT)|NC_\d+\.\d+|NT_\d+\.\d+|NW_\d+\.\d+|CONTIG_[A-Z0-9_-]{1,12}|c\d{1,3})$/i.test(
+    // H-04 / R2-M4 / INV-01: Allow ONLY canonical GRCh38/RefSeq/numeric contig identifiers (blocks >CONTIG_JOHN_DOE & >Donor_Name_MRN PII leaks)
+    const safeContigId = /^(?:chr(?:[1-9]|1\d|2[0-2]|X|Y|M|MT)|NC_\d+\.\d+|NT_\d+\.\d+|NW_\d+\.\d+|CONTIG_\d{1,10}|c\d{1,3})$/i.test(
       rawContigToken
     )
       ? rawContigToken
@@ -184,8 +188,11 @@ export function parseVcfMetadata(content, filename = "genomic_specimen.vcf") {
   }
 
   // Generic VCF parsing by inspection of #CHROM line and first variant locus
-  // H-04 / INV-01: Never copy raw filename or un-pseudonymized VCF col-10 PII into sampleId
-  let firstLocus = "Multi-locus Loci";
+  // H-04 / R2-M4 / INV-01: Never copy raw filename, un-pseudonymized VCF col-10 PII, raw REF>ALT nucleotide alleles,
+  // or arbitrary freeform CHROM/ID into public metadata fields.
+  const CANONICAL_CHROM_RE = /^(?:chr)?(?:[1-9]|1\d|2[0-2]|X|Y|M|MT)$/i;
+  const CANONICAL_RSID_RE = /^rs\d{1,12}$/i;
+  let firstLocus = "Custom VCF Callset";
   let sampleId = "SAMPLE_LOCAL_01";
 
   const lines = content.split("\n");
@@ -199,12 +206,23 @@ export function parseVcfMetadata(content, filename = "genomic_specimen.vcf") {
     } else if (!line.startsWith("#") && line.trim()) {
       const parts = line.split("\t");
       if (parts.length >= 5) {
-        const chrom = parts[0];
-        const pos = parts[1];
-        const varId = parts[2] !== "." ? parts[2] : "";
-        const ref = parts[3];
-        const alt = parts[4];
-        firstLocus = `${chrom}:${pos} ${ref}>${alt} ${varId ? `(${varId})` : ""}`.trim();
+        const rawChrom = String(parts[0] || "").trim();
+        const rawVarId = String(parts[2] || "").trim();
+        const safeChrom = CANONICAL_CHROM_RE.test(rawChrom)
+          ? (rawChrom.toLowerCase().startsWith("chr")
+              ? `chr${rawChrom.slice(3).toUpperCase()}`
+              : `chr${rawChrom.toUpperCase()}`)
+          : "";
+        const safeRsId = CANONICAL_RSID_RE.test(rawVarId) ? rawVarId.toLowerCase() : "";
+        if (safeChrom && safeRsId) {
+          firstLocus = `${safeChrom} (${safeRsId})`;
+        } else if (safeChrom) {
+          firstLocus = safeChrom;
+        } else if (safeRsId) {
+          firstLocus = safeRsId;
+        } else {
+          firstLocus = "Custom VCF Callset";
+        }
         break;
       }
     }

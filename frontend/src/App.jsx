@@ -256,6 +256,10 @@ function AppContent() {
       showToast(t("purchaseBlockedTamperedErr"), "error");
       return;
     }
+    if (dataset?.metadataVerificationStatus === "malformed") {
+      showToast(t("purchaseBlockedMalformedErr"), "error");
+      return;
+    }
     try {
       const { useEscrow = true, disputeWindowDays = 1 } = options;
       if (useEscrow) {

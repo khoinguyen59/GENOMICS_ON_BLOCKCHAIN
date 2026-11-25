@@ -1,6 +1,7 @@
 import { expect } from "chai";
 import hre from "hardhat";
 import fs from "node:fs";
+import http from "node:http";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
 import {
@@ -44,6 +45,8 @@ import {
   uploadPhenopacketMetadata,
   uploadToPrivateGateway,
   setPinataJwt,
+  setKuboRpcEndpoint,
+  setKuboGatewayEndpoint,
 } from "../ipfs/pinata_uploader.js";
 import {
   buildPhenopacket,
@@ -63,6 +66,8 @@ import {
   isBinaryGenomicPayload,
   lookupReusableRegistrationCommitment,
   computeRegistrationCommitKey,
+  computePlaintextFingerprint,
+  publishGenomicDataset,
 } from "../frontend/src/services/datasetService.js";
 import {
   computeIpfsCidV0,
@@ -5473,7 +5478,14 @@ print("R18_06R_GATEWAY_CONCURRENCY_OK")
       expect(hashed).to.not.include("Alice");
     }
     expect(pseudonymizeSubjectId(canonAnon, null, { strict: true })).to.equal(canonAnon);
-    expect(pseudonymizeSubjectId("SEED_KHV_01", null, { strict: true })).to.equal("SEED_KHV_01");
+    // Stricter R2-M4 / INV-01 invariant: only canonical SEED_COHORT_\d{2,4} and SAMPLE_1000G_[A-Z0-9]{3,10}
+    // (plus non-numeric hex ANON_/DONOR_) are exempted; freeform SEED_*/COHORT_* and pure-digit IDs are hashed!
+    expect(pseudonymizeSubjectId("SEED_COHORT_01", null, { strict: true })).to.equal("SEED_COHORT_01");
+    expect(pseudonymizeSubjectId("SAMPLE_1000G_KHV01", null, { strict: true })).to.equal("SAMPLE_1000G_KHV01");
+    expect(pseudonymizeSubjectId("SEED_KHV_01", null, { strict: true })).to.match(/^ANON_[0-9a-f]{32}$/);
+    expect(pseudonymizeSubjectId("COHORT_JOHN_DOE_MRN123", null, { strict: true })).to.match(/^ANON_[0-9a-f]{32}$/);
+    expect(pseudonymizeSubjectId("SEED_NGUYEN_VAN_A", null, { strict: true })).to.match(/^ANON_[0-9a-f]{32}$/);
+    expect(pseudonymizeSubjectId("DONOR_079203012345", null, { strict: true })).to.match(/^ANON_[0-9a-f]{32}$/);
     const pp = buildPhenopacket({
       subjectId: "DONOR_John_Doe",
       geneSymbol: "ALDH2",
@@ -6444,5 +6456,985 @@ print("R18_07C_GATE21_OK")
     const restoredSame = await restoreWalletKeyBackup(buyer, buyer.address, backupFromOld);
     expect(restoredSame.keyRotated).to.equal(false);
     expect(restoredSame.requiresPublicKeyReRegistration).to.equal(false);
+  });
+
+  // =========================================================================
+  // R18-08a [Round 2 P0 — Gateway R2-H1, R2-H2, R2-H3, R2-H4 & R2-L2]
+  // =========================================================================
+  it("R18-08a [Round 2 P0]: Gateway blocks concurrent same-nonce spool-then-replay refund (R2-H1), stalled chunked upload worker starvation + 0-byte 408 debit/nonce burn (R2-H2), pre-ecrecover CPU flood on POST/GET (R2-H3), throwaway-EOA RPC flood + LRU eviction bypass (R2-H4) & R2-L2", async function () {
+    this.timeout(60000);
+    const pyR2Gw = `
+import concurrent.futures
+import hashlib
+import json
+import os
+import socket
+import sys
+import tempfile
+import threading
+import time
+import urllib.error
+import urllib.request
+from eth_account import Account
+from eth_account.messages import encode_defunct
+
+sys.path.insert(0, os.path.abspath("deploy"))
+import ipfs_access_gateway as gw
+
+CHAIN_ID = 31337
+REGISTRY = "0x5FbDB2315678afecb367f032d93F642f64180aa3"
+OWNER = Account.create()
+WALLET_A = Account.create()
+WALLET_B = Account.create()
+STRANGER = Account.create()
+CID_PRIV = "QmYwAPJzv5CZsnA625s3Xf2nemtYgPpHdWEz79ojWnPbdG"
+CID_PUB = "QmZ4tDuvesekSs4qM5ZBKpXiZGun7S2CYtEZRB3DYXkjGx"
+CID_UP_1 = "QmW2WQi7j6c7UgJTarActp7tDNikE4B2qXtFCfLPdsgaTQ"
+CID_UP_2 = "QmPZ9qBzzyAtRaQQQUZr6xHS6wVfETRR249s63UME18znJ"
+
+def sign_get(acct, cid, data_id, ts, nonce, bad_sig=False):
+    msg = gw.build_siwe_auth_message(CHAIN_ID, REGISTRY, data_id, cid, acct.address, ts, nonce)
+    sig = "0x" + ("11" * 64) + "1b" if bad_sig else Account.sign_message(encode_defunct(text=msg), acct.key).signature.hex()
+    return {
+        "X-GenoChain-Data-Id": str(data_id),
+        "X-GenoChain-Address": acct.address,
+        "X-GenoChain-Timestamp": str(ts),
+        "X-GenoChain-Nonce": nonce,
+        "X-GenoChain-Signature": sig,
+    }
+
+def sign_upload(acct, sha_hex, ts, nonce, bad_sig=False):
+    msg = gw.build_siwe_upload_message(CHAIN_ID, REGISTRY, sha_hex, acct.address, ts, nonce)
+    sig = "0x" + ("22" * 64) + "1b" if bad_sig else Account.sign_message(encode_defunct(text=msg), acct.key).signature.hex()
+    return {
+        "Content-Type": "application/octet-stream",
+        "X-GenoChain-Address": acct.address,
+        "X-GenoChain-Timestamp": str(ts),
+        "X-GenoChain-Nonce": nonce,
+        "X-GenoChain-Signature": sig,
+        "X-GenoChain-Content-Sha256": sha_hex,
+    }
+
+class R2Reg:
+    def __init__(self):
+        self.rpc_auth_calls = 0
+        self.elig_had_rpc_err = False
+        self.fail_catalog = False
+        self.health_gate = None
+        self.datasets = [{
+            "dataId": 1, "tokenId": 1, "currentOwner": OWNER.address, "originalCreator": OWNER.address,
+            "rawCid": CID_PRIV, "summaryCid": "", "metadataCid": CID_PUB, "status": 0,
+        }]
+    def is_connected(self):
+        if self.health_gate is not None:
+            self.health_gate.wait(timeout=3.0)
+        return True
+    def get_all_datasets(self):
+        if self.fail_catalog:
+            raise RuntimeError("catalog RPC offline")
+        return list(self.datasets)
+    def get_genomic_data(self, d):
+        self.rpc_auth_calls += 1
+        if int(d) == 1:
+            return dict(self.datasets[0])
+        raise KeyError("DataNotFound")
+    def has_active_access(self, d, buyer):
+        self.rpc_auth_calls += 1
+        return buyer.lower() in {WALLET_A.address.lower(), WALLET_B.address.lower()}
+    def check_uploader_eligibility_with_status(self, addr, min_wei=0, min_geno=0):
+        if self.elig_had_rpc_err:
+            return False, "transient rpc fault", True
+        if addr.lower() in {OWNER.address.lower(), WALLET_A.address.lower()}:
+            return True, "eligible", False
+        return False, "not eligible", False
+
+class R2Kubo:
+    def __init__(self):
+        self.counter = 0
+        self.pins = {CID_PRIV: 20, CID_PUB: 20}
+    def health_check(self): return True
+    def cat_cid(self, cid): return b'{"ok":true}'
+    def add_stream(self, stream, filename, content_length, cid_version=1, pin=True, only_hash=False):
+        data = stream.read(content_length)
+        cid = CID_UP_1 if hashlib.sha256(data).digest()[0] % 2 == 0 else CID_UP_2
+        return {"cid": cid, "size": len(data)}
+    def list_recursive_pins(self): return list(self.pins.keys())
+    def unpin_cid(self, cid): return True
+
+with tempfile.TemporaryDirectory() as td:
+    # ------------------------------------------------------------------
+    # TEST 1: R2-H1 Concurrent Same-Nonce Spool-Then-Replay & Post-Spool Quota Debit
+    # ------------------------------------------------------------------
+    reg1 = R2Reg()
+    kubo1 = R2Kubo()
+    now1 = [int(time.time())]
+    srv1 = gw.create_gateway_server(
+        host="127.0.0.1", port=0, chain_id=CHAIN_ID, registry_address=REGISTRY,
+        registry_adapter=reg1, kubo_adapter=kubo1, state_db_path=os.path.join(td, "r2h1.sqlite"),
+        upload_policy="onchain-eligible", now_fn=lambda: now1[0],
+        max_uploads_per_hour=5, max_upload_bytes_per_hour=2500,
+        upload_ip_rate_per_min=200, upload_idle_timeout_sec=2.0, upload_body_deadline_sec=5.0,
+    )
+    p1 = srv1.server_address[1]
+    threading.Thread(target=srv1.serve_forever, daemon=True).start()
+    try:
+        body1 = b"A" * 1000
+        sha1 = hashlib.sha256(body1).hexdigest()
+        shared_nonce = "r2h1-concurrent-nonce-01"
+        hdrs1 = sign_upload(OWNER, sha1, now1[0], shared_nonce)
+
+        # Open Request #1, send headers + half body so it is actively spooling with shared_nonce in flight
+        s_hold = socket.create_connection(("127.0.0.1", p1), timeout=5)
+        try:
+            s_hold.sendall(
+                (
+                    f"POST /api/v0/upload HTTP/1.1\\r\\nHost: 127.0.0.1\\r\\nContent-Length: {len(body1)}\\r\\n"
+                    + "".join(f"{k}: {v}\\r\\n" for k, v in hdrs1.items())
+                    + "\\r\\n"
+                ).encode("ascii") + body1[:300]
+            )
+            time.sleep(0.12)
+            # Concurrent Request #2 with SAME (OWNER, shared_nonce) MUST immediately reject 401 before spooling!
+            t_dup0 = time.monotonic()
+            req_dup = urllib.request.Request(
+                f"http://127.0.0.1:{p1}/api/v0/upload", data=body1, headers=hdrs1, method="POST"
+            )
+            try:
+                urllib.request.urlopen(req_dup, timeout=5)
+                raise AssertionError("Concurrent duplicate nonce should have been rejected with 401")
+            except urllib.error.HTTPError as e:
+                assert e.code == 401, f"Expected 401 on concurrent in-flight nonce, got {e.code}"
+                assert (time.monotonic() - t_dup0) < 0.5
+            # Finish Request #1 cleanly -> MUST succeed 200 (1000/2500 bytes used)
+            s_hold.sendall(body1[300:])
+            s_hold.settimeout(5.0)
+            resp_hold = s_hold.recv(4096)
+            assert b"200" in resp_hold, f"Expected 200 on first request after concurrent dup rejected, got {resp_hold[:100]}"
+        finally:
+            s_hold.close()
+
+        # Second-order R2-H1 check: transient 502 releases inflight_nonces cleanly so sequential retry succeeds 200!
+        reg1.fail_catalog = True
+        srv1.gateway_catalog_index.invalidate()
+        retry_body = b"B" * 400
+        retry_sha = hashlib.sha256(retry_body).hexdigest()
+        retry_nonce = "r2h1-502-release-nonce01"
+        req_502 = urllib.request.Request(
+            f"http://127.0.0.1:{p1}/api/v0/upload",
+            data=retry_body, headers=sign_upload(OWNER, retry_sha, now1[0], retry_nonce), method="POST",
+        )
+        try:
+            urllib.request.urlopen(req_502, timeout=5)
+            raise AssertionError("Expected 502 on catalog outage")
+        except urllib.error.HTTPError as e:
+            assert e.code == 502
+        reg1.fail_catalog = False
+        srv1.gateway_catalog_index.invalidate()
+        with urllib.request.urlopen(req_502, timeout=5) as r_ok:
+            assert r_ok.status == 200, f"inflight_nonces leaked after 502! got {r_ok.status}"
+        # Now 1400/2500 bytes used.
+
+        # Post-spool rejection debit on claim_status == 503 (simulated active rollback guard on CID_UP_1/2):
+        # Spooled 900 bytes -> 503 MUST still debit 900 bytes (total 2300/2500 -> next 400B hits 429!)
+        b_503 = b"C" * 900
+        sha_503 = hashlib.sha256(b_503).hexdigest()
+        target_cid = CID_UP_1 if hashlib.sha256(b_503).digest()[0] % 2 == 0 else CID_UP_2
+        target_mh = gw.extract_canonical_multihash(target_cid)
+        limiter1 = srv1.gateway_upload_limiter
+        with limiter1._lock:
+            limiter1._inflight_mh_claims[target_mh] = (OWNER.address.lower(), {"fake-rb-tok"})
+            limiter1._rollback_guards["fake-rb-tok"] = (target_mh, "")
+        try:
+            req_rb = urllib.request.Request(
+                f"http://127.0.0.1:{p1}/api/v0/upload",
+                data=b_503, headers=sign_upload(OWNER, sha_503, now1[0], "r2h1-claim-503-debit-01"), method="POST",
+            )
+            try:
+                urllib.request.urlopen(req_rb, timeout=5)
+                raise AssertionError("Expected 503 on rollback guard contention")
+            except urllib.error.HTTPError as e:
+                assert e.code == 503, f"Expected 503, got {e.code}"
+        finally:
+            with limiter1._lock:
+                limiter1._rollback_guards.pop("fake-rb-tok", None)
+                limiter1._inflight_mh_claims.pop(target_mh, None)
+        # 1400 + 900 = 2300/2500 debited -> next 400B upload MUST return 429!
+        b_over = b"D" * 400
+        req_over = urllib.request.Request(
+            f"http://127.0.0.1:{p1}/api/v0/upload",
+            data=b_over, headers=sign_upload(OWNER, hashlib.sha256(b_over).hexdigest(), now1[0], "r2h1-over-after-503-01"), method="POST",
+        )
+        try:
+            urllib.request.urlopen(req_over, timeout=5)
+            raise AssertionError("Expected 429 proving 503 post-spool bytes were debited")
+        except urllib.error.HTTPError as e:
+            assert e.code == 429, f"Expected 429 after 503 debit, got {e.code}"
+    finally:
+        srv1.shutdown()
+        srv1.server_close()
+
+    # ------------------------------------------------------------------
+    # TEST 2: R2-H2 1-Wallet Stalled Chunked Upload Worker-Pool Starvation + Idle Timeout + 0-Byte 408 Debit/Nonce Burn
+    # ------------------------------------------------------------------
+    reg2 = R2Reg()
+    kubo2 = R2Kubo()
+    now2 = [int(time.time())]
+    srv2 = gw.create_gateway_server(
+        host="127.0.0.1", port=0, chain_id=CHAIN_ID, registry_address=REGISTRY,
+        registry_adapter=reg2, kubo_adapter=kubo2, state_db_path=os.path.join(td, "r2h2.sqlite"),
+        upload_policy="onchain-eligible", now_fn=lambda: now2[0],
+        max_workers=10, max_concurrent_uploads_per_wallet=4, max_concurrent_uploads_per_ip=6,
+        max_uploads_per_hour=4, max_upload_bytes_per_hour=100_000,
+        upload_ip_rate_per_min=200, upload_idle_timeout_sec=0.35, upload_body_deadline_sec=30.0,
+    )
+    p2 = srv2.server_address[1]
+    threading.Thread(target=srv2.serve_forever, daemon=True).start()
+    try:
+        sha_z = hashlib.sha256(b"X").hexdigest()
+        stalled_socks = []
+        stalled_nonces = [f"r2h2-stalled-ch-00000{i}" for i in range(4)]
+        t_st0 = time.monotonic()
+        for n in stalled_nonces:
+            s = socket.create_connection(("127.0.0.1", p2), timeout=5)
+            hdrs = sign_upload(OWNER, sha_z, now2[0], n)
+            s.sendall(
+                (
+                    "POST /api/v0/upload HTTP/1.1\\r\\nHost: 127.0.0.1\\r\\nTransfer-Encoding: chunked\\r\\n"
+                    + "".join(f"{k}: {v}\\r\\n" for k, v in hdrs.items())
+                    + "\\r\\n"
+                ).encode("ascii")
+            )
+            stalled_socks.append(s)
+        time.sleep(0.08)
+
+        # 5th..7th concurrent uploads from OWNER MUST reject 429 immediately (<150ms, 0ms drain!)
+        for j in range(3):
+            t_cap0 = time.monotonic()
+            s5 = socket.create_connection(("127.0.0.1", p2), timeout=5)
+            try:
+                hdrs5 = sign_upload(OWNER, sha_z, now2[0], f"r2h2-overflow-cap-000{j}")
+                s5.sendall(
+                    (
+                        "POST /api/v0/upload HTTP/1.1\\r\\nHost: 127.0.0.1\\r\\nTransfer-Encoding: chunked\\r\\n"
+                        + "".join(f"{k}: {v}\\r\\n" for k, v in hdrs5.items())
+                        + "\\r\\n"
+                    ).encode("ascii")
+                )
+                s5.settimeout(2.0)
+                r5 = s5.recv(1024)
+                dt5 = time.monotonic() - t_cap0
+                assert b"429" in r5 and dt5 < 0.25, f"Expected fast 429 on upload concurrency cap, got dt={dt5:.3f}s resp={r5[:80]}"
+            finally:
+                s5.close()
+
+        # Meanwhile /healthz AND authorized /ipfs/<cid> MUST respond 200 fast (ZERO global 503 blackout!)
+        t_hz0 = time.monotonic()
+        with urllib.request.urlopen(f"http://127.0.0.1:{p2}/healthz", timeout=2) as rhz:
+            assert rhz.status == 200 and (time.monotonic() - t_hz0) < 0.25
+        req_dl_live = urllib.request.Request(
+            f"http://127.0.0.1:{p2}/ipfs/{CID_PRIV}",
+            headers=sign_get(WALLET_A, CID_PRIV, 1, now2[0], "r2h2-live-dl-nonce-001"),
+        )
+        with urllib.request.urlopen(req_dl_live, timeout=2) as rdl:
+            assert rdl.status == 200
+
+        # Wait for all 4 0-byte stalled chunked uploads to hit idle timeout 408 (~0.35s, NOT 30s!)
+        for s in stalled_socks:
+            try:
+                s.settimeout(2.0)
+                resp_st = s.recv(1024)
+                assert b"408" in resp_st, f"Expected 408 idle timeout on 0-byte chunked stall, got {resp_st[:80]}"
+            finally:
+                s.close()
+        total_idle_dt = time.monotonic() - t_st0
+        assert total_idle_dt < 2.5, f"0-byte chunked stall did not enforce tight idle timeout: {total_idle_dt:.2f}s"
+
+        # Verify ALL 4 nonces were burned on 0-byte 408 timeout!
+        for n in stalled_nonces:
+            assert srv2.gateway_nonce_store.is_used(OWNER.address, n, now_ts=now2[0], namespace="upload"), (
+                f"0-byte 408 timeout failed to burn upload nonce {n}"
+            )
+        # Verify ALL 4 upload count slots were debited (max_uploads_per_hour=4 -> 5th upload from OWNER hits 429!)
+        req_5th = urllib.request.Request(
+            f"http://127.0.0.1:{p2}/api/v0/upload",
+            data=b"X", headers=sign_upload(OWNER, sha_z, now2[0], "r2h2-after-4-408s-001"), method="POST",
+        )
+        try:
+            urllib.request.urlopen(req_5th, timeout=3)
+            raise AssertionError("Expected 429 proving 0-byte 408 timeouts debited upload count quota!")
+        except urllib.error.HTTPError as e:
+            assert e.code == 429, f"Expected 429 after 4x 0-byte 408 debits, got {e.code}"
+
+        # Second-order check: active upload slots were cleanly released so WALLET_A can run a 3-artifact parallel mint!
+        def _mint_art(idx):
+            b = f"artifact-{idx}".encode("ascii")
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{p2}/api/v0/upload",
+                data=b, headers=sign_upload(WALLET_A, hashlib.sha256(b).hexdigest(), now2[0], f"r2h2-parallel-3art-00{idx}"), method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=5) as r:
+                return r.status
+        with concurrent.futures.ThreadPoolExecutor(max_workers=3) as ex:
+            art_codes = list(ex.map(_mint_art, range(3)))
+        assert art_codes == [200, 200, 200], f"Legitimate 3-artifact parallel mint blocked: {art_codes}"
+    finally:
+        srv2.shutdown()
+        srv2.server_close()
+
+    # ------------------------------------------------------------------
+    # TEST 3: R2-H3 Pre-Rate-Limit Unauthenticated ecrecover CPU/GIL DoS on POST & GET
+    # ------------------------------------------------------------------
+    ec_calls = [0]
+    orig_recover = gw.Account.recover_message
+    def _counted_recover(*args, **kwargs):
+        ec_calls[0] += 1
+        return orig_recover(*args, **kwargs)
+    gw.Account.recover_message = _counted_recover
+    try:
+        # 3A. POST bad-sig flood (bad_auth_rate_per_min=5 -> 5x 401, 10x 429, EXACTLY 5 ecrecover calls!)
+        reg3 = R2Reg()
+        kubo3 = R2Kubo()
+        now3 = [int(time.time())]
+        srv3 = gw.create_gateway_server(
+            host="127.0.0.1", port=0, chain_id=CHAIN_ID, registry_address=REGISTRY,
+            registry_adapter=reg3, kubo_adapter=kubo3, state_db_path=os.path.join(td, "r2h3_post.sqlite"),
+            upload_policy="onchain-eligible", now_fn=lambda: now3[0],
+            bad_auth_rate_per_min=5, unauth_get_rate_per_min=20,
+        )
+        p3 = srv3.server_address[1]
+        threading.Thread(target=srv3.serve_forever, daemon=True).start()
+        try:
+            ec_calls[0] = 0
+            post_codes = []
+            sha_b = hashlib.sha256(b"Z").hexdigest()
+            for i in range(15):
+                req_bs = urllib.request.Request(
+                    f"http://127.0.0.1:{p3}/api/v0/upload",
+                    data=b"Z", headers=sign_upload(OWNER, sha_b, now3[0], f"r2h3-post-badsig-00{i:02d}", bad_sig=True), method="POST",
+                )
+                try:
+                    urllib.request.urlopen(req_bs, timeout=5)
+                except urllib.error.HTTPError as e:
+                    post_codes.append(e.code)
+            assert post_codes == ([401] * 5 + [429] * 10), f"Unexpected POST bad-sig codes: {post_codes}"
+            assert ec_calls[0] == 5, f"POST ecrecover burned on 429s! ec_calls={ec_calls[0]}"
+
+            # 80 concurrent stalled missing-header POSTs MUST STILL return 80/80 401 in <250ms median with 0 ecrecover!
+            ec_before_80 = ec_calls[0]
+            def _missing_hdr_post(_i):
+                t0 = time.monotonic()
+                s = socket.create_connection(("127.0.0.1", p3), timeout=5)
+                try:
+                    s.sendall(b"POST /api/v0/upload HTTP/1.1\\r\\nHost: 127.0.0.1\\r\\nContent-Length: 500000\\r\\n\\r\\n")
+                    s.settimeout(3.0)
+                    d = s.recv(1024)
+                    return (b"401" in d), (time.monotonic() - t0)
+                finally:
+                    s.close()
+            with concurrent.futures.ThreadPoolExecutor(max_workers=80) as ex:
+                res80 = list(ex.map(_missing_hdr_post, range(80)))
+            assert all(ok for ok, _ in res80), f"Missing-header 80 POSTs had non-401: {sum(1 for ok,_ in res80 if ok)}/80"
+            assert sorted(dt for _, dt in res80)[40] < 0.25, "80 stalled missing-header POSTs too slow"
+            assert ec_calls[0] == ec_before_80, f"Missing-header POSTs invoked ecrecover: {ec_calls[0] - ec_before_80}"
+        finally:
+            srv3.shutdown()
+            srv3.server_close()
+
+        # 3B. GET bad-sig flood (bad_auth_rate_per_min=5 -> 5x 401, 15x 429, EXACTLY 5 ecrecover calls!)
+        srv3g = gw.create_gateway_server(
+            host="127.0.0.1", port=0, chain_id=CHAIN_ID, registry_address=REGISTRY,
+            registry_adapter=R2Reg(), kubo_adapter=R2Kubo(), state_db_path=os.path.join(td, "r2h3_get.sqlite"),
+            upload_policy="onchain-eligible", now_fn=lambda: now3[0],
+            bad_auth_rate_per_min=5, unauth_get_rate_per_min=30,
+        )
+        p3g = srv3g.server_address[1]
+        threading.Thread(target=srv3g.serve_forever, daemon=True).start()
+        try:
+            ec_calls[0] = 0
+            get_codes = []
+            for i in range(20):
+                req_gb = urllib.request.Request(
+                    f"http://127.0.0.1:{p3g}/ipfs/{CID_PRIV}",
+                    headers=sign_get(OWNER, CID_PRIV, 1, now3[0], f"r2h3-get-badsig-000{i:02d}", bad_sig=True),
+                )
+                try:
+                    urllib.request.urlopen(req_gb, timeout=5)
+                except urllib.error.HTTPError as e:
+                    get_codes.append(e.code)
+            assert get_codes == ([401] * 5 + [429] * 15), f"Unexpected GET bad-sig codes: {get_codes}"
+            assert ec_calls[0] == 5, f"GET ecrecover burned on 429s! ec_calls={ec_calls[0]}"
+        finally:
+            srv3g.shutdown()
+            srv3g.server_close()
+    finally:
+        gw.Account.recover_message = orig_recover
+
+    # ------------------------------------------------------------------
+    # TEST 4: R2-H4 Throwaway-EOA Signed-GET RPC Flood & auth_get_wallet_limiter LRU Eviction Bypass
+    # ------------------------------------------------------------------
+    reg4 = R2Reg()
+    kubo4 = R2Kubo()
+    now4 = [int(time.time())]
+    srv4 = gw.create_gateway_server(
+        host="127.0.0.1", port=0, chain_id=CHAIN_ID, registry_address=REGISTRY,
+        registry_adapter=reg4, kubo_adapter=kubo4, state_db_path=os.path.join(td, "r2h4.sqlite"),
+        upload_policy="onchain-eligible", now_fn=lambda: now4[0],
+        trusted_proxy_cidrs="127.0.0.1/32",
+        auth_get_rate_per_min=2, auth_get_wallet_max_keys=16, denied_get_ip_rate_per_min=5,
+    )
+    p4 = srv4.server_address[1]
+    threading.Thread(target=srv4.serve_forever, daemon=True).start()
+    try:
+        # Legitimate authorized WALLET_A consumes its 2/min quota -> 3rd gets 429
+        def _signed_get(acct, nonce, xff="203.0.113.10"):
+            hdrs = sign_get(acct, CID_PRIV, 1, now4[0], nonce)
+            hdrs["X-Forwarded-For"] = xff
+            req = urllib.request.Request(f"http://127.0.0.1:{p4}/ipfs/{CID_PRIV}", headers=hdrs)
+            try:
+                with urllib.request.urlopen(req, timeout=5) as r:
+                    return r.status
+            except urllib.error.HTTPError as e:
+                return e.code
+        assert _signed_get(WALLET_A, "r2h4-wa-ok-000000001") == 200
+        assert _signed_get(WALLET_A, "r2h4-wa-ok-000000002") == 200
+        assert _signed_get(WALLET_A, "r2h4-wa-429-00000003") == 429
+
+        # 4A. Single-IP 25 throwaway EOAs: first 5 -> 403, remaining 20 -> 429 with ZERO extra EVM RPCs!
+        rpc_before = reg4.rpc_auth_calls
+        throw_codes = []
+        for i in range(25):
+            eoa = Account.create()
+            throw_codes.append(_signed_get(eoa, f"r2h4-throw-1ip-000{i:02d}", xff="198.51.100.77"))
+        rpc_delta = reg4.rpc_auth_calls - rpc_before
+        assert throw_codes == ([403] * 5 + [429] * 20), f"Unexpected throwaway codes: {throw_codes}"
+        assert rpc_delta == 10, f"Expected exactly 5*2=10 RPC calls (0 post-429), got {rpc_delta}"
+
+        # 4B. Multi-IP 25 throwaway EOAs (exceeding auth_get_wallet_max_keys=16) MUST NEVER evict WALLET_A!
+        for i in range(25):
+            eoa = Account.create()
+            st = _signed_get(eoa, f"r2h4-throw-mip-000{i:02d}", xff=f"198.51.101.{i + 1}")
+            assert st == 403, f"Expected 403 for fresh IP throwaway EOA, got {st}"
+        assert len(srv4.gateway_auth_get_wallet_limiter._buckets) == 1, (
+            f"Unauthorized throwaway EOAs polluted auth_get_wallet_limiter: {len(srv4.gateway_auth_get_wallet_limiter._buckets)}"
+        )
+        assert _signed_get(WALLET_A, "r2h4-wa-still-429-04") == 429, "WALLET_A was evicted from auth_get_wallet_limiter!"
+
+        # ------------------------------------------------------------------
+        # TEST 5: R2-L2 (502 on eligibility RPC error, 503 on hung stale /healthz, GDPR reconciler RPC catch)
+        # ------------------------------------------------------------------
+        reg4.elig_had_rpc_err = True
+        sha_el = hashlib.sha256(b"E").hexdigest()
+        for i in range(4):
+            req_e = urllib.request.Request(
+                f"http://127.0.0.1:{p4}/api/v0/upload",
+                data=b"E", headers=sign_upload(STRANGER, sha_el, now4[0], f"r2l2-elig-502-00000{i}"), method="POST",
+            )
+            try:
+                urllib.request.urlopen(req_e, timeout=5)
+                raise AssertionError("Expected 502 on eligibility had_rpc_error=True")
+            except urllib.error.HTTPError as e:
+                assert e.code == 502, f"Expected 502 (not 403/429) on eligibility RPC error, got {e.code}"
+        reg4.elig_had_rpc_err = False
+    finally:
+        srv4.shutdown()
+        srv4.server_close()
+
+    # R2-L2b: Warm /healthz refresh hang past TTL returns 503 (not stale 200)
+    reg5 = R2Reg()
+    srv5 = gw.create_gateway_server(
+        host="127.0.0.1", port=0, chain_id=CHAIN_ID, registry_address=REGISTRY,
+        registry_adapter=reg5, kubo_adapter=R2Kubo(), state_db_path=os.path.join(td, "r2l2_hz.sqlite"),
+        health_cache_ttl_sec=0.15, health_wait_timeout_sec=0.15,
+    )
+    p5 = srv5.server_address[1]
+    threading.Thread(target=srv5.serve_forever, daemon=True).start()
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{p5}/healthz", timeout=3) as rh1:
+            assert rh1.status == 200
+        time.sleep(0.22)  # expire health cache TTL
+        hang_gate = threading.Event()
+        reg5.health_gate = hang_gate
+        def _leader_hz():
+            try:
+                urllib.request.urlopen(f"http://127.0.0.1:{p5}/healthz", timeout=5).read()
+            except Exception:
+                pass
+        t_lead = threading.Thread(target=_leader_hz, daemon=True)
+        t_lead.start()
+        time.sleep(0.05)
+        try:
+            urllib.request.urlopen(f"http://127.0.0.1:{p5}/healthz", timeout=3)
+            raise AssertionError("Expected 503 when stale warm /healthz refresh hangs past wait timeout")
+        except urllib.error.HTTPError as e:
+            assert e.code == 503, f"Expected 503 on hung stale /healthz, got {e.code}"
+        finally:
+            hang_gate.set()
+            t_lead.join(timeout=2.0)
+    finally:
+        srv5.shutdown()
+        srv5.server_close()
+
+    # R2-L2c: GdprErasureReconciler catches per-dataset get_genomic_data RPC error -> still runs orphan GC & keeps last_block!
+    class _GdprErrReg:
+        def get_block_number(self): return 50
+        def get_status_updated_events(self, f, t): return [{"dataId": 99, "newStatus": 2}]
+        def get_genomic_data(self, d): raise RuntimeError("RPC getGenomicData transient timeout")
+        def get_all_datasets(self): return []
+    class _GdprTrackKubo:
+        def __init__(self):
+            self.gc_calls = 0
+            self.unpinned = []
+        def unpin_cid(self, c):
+            self.unpinned.append(c)
+            return True
+        def run_gc(self):
+            self.gc_calls += 1
+            return True
+    tk = _GdprTrackKubo()
+    rec = gw.GdprErasureReconciler(_GdprErrReg(), tk, start_block=10, db_path=os.path.join(td, "r2l2_gdpr.sqlite"), orphan_pin_ttl_sec=1)
+    try:
+        # Insert an expired orphan upload so reconcile_orphan_uploads() & run_gc() prove they still run!
+        with rec._lock, gw._sqlite_write_tx(rec._conn):
+            rec._conn.execute(
+                "INSERT INTO pending_uploads(cid, multihash, uploader, size_bytes, uploaded_at, sha256) VALUES(?, ?, ?, ?, ?, ?)",
+                (CID_UP_1, gw.extract_canonical_multihash(CID_UP_1), OWNER.address.lower(), 123, 1, ""),
+            )
+        res_rec = rec.reconcile_once()
+        assert res_rec["reconcileIncomplete"] is True, f"Expected reconcileIncomplete=True: {res_rec}"
+        assert rec.last_block == 10, f"last_block should NOT advance on RPC error: {rec.last_block}"
+        assert CID_UP_1 in res_rec["orphanUnpinnedCids"] and tk.gc_calls == 1, f"Orphan GC skipped on RPC error: {res_rec}"
+    finally:
+        rec.close()
+
+print("R18_08A_OK")
+`;
+    const out = execFileSync(resolvePythonBin(), ["-c", pyR2Gw], { encoding: "utf8", timeout: 55000 });
+    expect(out).to.include("R18_08A_OK");
+  });
+
+  // =========================================================================
+  // R18-08b [Round 2 P1 — Dispatcher R2-M1 & R2-L3]
+  // =========================================================================
+  it("R18-08b [Round 2 P1]: Dispatcher re-estimates RBF gas on 2048->4096 rotation, cancels stuck nonce cleanly on CapsuleAlreadyDelivered without reverting storeTransformedCapsule, preserves old H1 on mined revert & computes dynamic 503 Content-Length", async function () {
+    this.timeout(30000);
+    const pyR2Disp = `
+import os
+import sys
+import tempfile
+from web3 import Web3
+
+sys.path.insert(0, os.path.abspath("scripts/demo"))
+import capsule_dispatcher as disp
+
+WORKER = "0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266"
+TX1 = Web3.to_hex(bytes.fromhex("11" * 32))
+
+class _FakeEth:
+    def __init__(self, receipts=None, confirmed_nonce=5, wait_timeout=False, wait_status=1):
+        self._receipts = receipts or {}
+        self._confirmed_nonce = confirmed_nonce
+        self._wait_timeout = wait_timeout
+        self._wait_status = wait_status
+        self.sent_txs = []
+        self.chain_id = 31337
+    def get_transaction_receipt(self, tx_hash):
+        r = self._receipts.get(tx_hash)
+        if r is None:
+            raise Exception("Transaction not found")
+        return r
+    def wait_for_transaction_receipt(self, tx_hash, timeout=120):
+        if self._wait_timeout:
+            raise TimeoutError("receipt timeout")
+        return {"status": self._wait_status, "transactionHash": tx_hash}
+    def get_transaction_count(self, addr, block="latest"):
+        return self._confirmed_nonce
+    def get_block(self, tag):
+        return {"number": 100, "timestamp": 1700000000, "baseFeePerGas": int(10 * 1e9)}
+    @property
+    def max_priority_fee(self): return int(1 * 1e9)
+    @property
+    def gas_price(self): return int(12 * 1e9)
+    def send_transaction(self, tx_dict):
+        self.sent_txs.append(dict(tx_dict))
+        return bytes.fromhex("bb" * 32)
+
+class _FakeW3:
+    def __init__(self, eth): self.eth = eth
+    @staticmethod
+    def to_wei(v, u): return Web3.to_wei(v, u)
+
+class _EstTxFn:
+    def __init__(self, est_gas=None, est_err=None, call_err=None):
+        self._est_gas = est_gas
+        self._est_err = est_err
+        self._call_err = call_err
+        self.est_calls = 0
+    def estimate_gas(self, params):
+        self.est_calls += 1
+        if self._est_err is not None:
+            raise self._est_err
+        return self._est_gas
+    def call(self, params, block_identifier="latest"):
+        if self._call_err is not None:
+            raise self._call_err
+        return None
+    def build_transaction(self, params):
+        return {**params, "data": "0xdeadbeef"}
+
+with tempfile.TemporaryDirectory() as td:
+    cp_file = os.path.join(td, "cp.json")
+
+    # 1. R2-M1a: 2048 -> 4096-bit key rotation RBF MUST re-estimate gas (stale 1.6M -> fresh 2,687,500)
+    cp1 = {"lastBlock": 10, "pendingOrders": {}, "dispatchedKeys": {}, "quarantined": {}, "rotationHistory": {}}
+    disp.record_inflight_tx(
+        cp1["pendingOrders"], "1:0xabc", 1, "0xabc", True, TX1,
+        {"nonce": 5, "gas": 1_600_000, "maxFeePerGas": int(20 * 1e9), "maxPriorityFeePerGas": int(2 * 1e9)},
+        "H1_2048", False,
+    )
+    eth1 = _FakeEth({}, confirmed_nonce=5, wait_timeout=True)
+    rot_fn = _EstTxFn(est_gas=2_150_000)
+    st1, _ = disp.reconcile_inflight_tx(
+        w3=_FakeW3(eth1), worker_account=WORKER, private_key=None,
+        order_key="1:0xabc", data_id=1, buyer="0xabc",
+        checkpoint=cp1, checkpoint_file=cp_file, saved_block=10,
+        max_gas_limit=3_000_000, max_fee_wei=int(100 * 1e9), receipt_timeout=5.0,
+        error_selector_map={}, max_rotations_per_hour=5, build_tx_fn=lambda: (rot_fn, "H2_4096"),
+    )
+    assert st1 == "timeout_pending" and rot_fn.est_calls == 1 and len(eth1.sent_txs) == 1
+    assert eth1.sent_txs[0]["gas"] == int(2_150_000 * 1.25), f"Stale inFlightGasLimit used: {eth1.sent_txs[0]['gas']}"
+    assert cp1["pendingOrders"]["1:0xabc"]["inFlightPubkeyHash"] == "H2_4096"
+
+    # 2. R2-M1b: estimate_gas() reverts with CapsuleAlreadyDelivered -> 21,000-gas 0-value self-transfer cancel!
+    cp2 = {"lastBlock": 10, "pendingOrders": {}, "dispatchedKeys": {}, "quarantined": {}, "rotationHistory": {}}
+    disp.record_inflight_tx(
+        cp2["pendingOrders"], "2:0xdef", 2, "0xdef", True, TX1,
+        {"nonce": 8, "gas": 1_600_000, "maxFeePerGas": int(20 * 1e9), "maxPriorityFeePerGas": int(2 * 1e9)},
+        "H1_OLD", False,
+    )
+    eth2 = _FakeEth({}, confirmed_nonce=8, wait_timeout=False)
+    delivered_fn = _EstTxFn(est_err=Exception("execution reverted: custom error CapsuleAlreadyDelivered()"))
+    st2, pl2 = disp.reconcile_inflight_tx(
+        w3=_FakeW3(eth2), worker_account=WORKER, private_key=None,
+        order_key="2:0xdef", data_id=2, buyer="0xdef",
+        checkpoint=cp2, checkpoint_file=cp_file, saved_block=10,
+        max_gas_limit=3_000_000, max_fee_wei=int(100 * 1e9), receipt_timeout=5.0,
+        error_selector_map={}, max_rotations_per_hour=5, build_tx_fn=lambda: (delivered_fn, "H2_NEW"),
+    )
+    assert st2 == "rbf_cancelled_terminal", f"Expected rbf_cancelled_terminal, got {st2} {pl2}"
+    assert pl2 == ("already_delivered", "CapsuleAlreadyDelivered", "H1_OLD"), f"Unexpected cancel payload: {pl2}"
+    assert len(eth2.sent_txs) == 1 and eth2.sent_txs[0]["gas"] == 21_000 and eth2.sent_txs[0]["to"] == WORKER and eth2.sent_txs[0]["value"] == 0
+
+    # 2b. Second-order: cancel TX timeout -> subsequent cycle mines cancel TX -> MUST return rbf_cancelled_terminal (NEVER mined_ok!)
+    cp2b = {"lastBlock": 10, "pendingOrders": {}, "dispatchedKeys": {}, "quarantined": {}, "rotationHistory": {}}
+    disp.record_inflight_tx(
+        cp2b["pendingOrders"], "2b:0xdef", 2, "0xdef", True, TX1,
+        {"nonce": 9, "gas": 1_600_000, "maxFeePerGas": int(20 * 1e9), "maxPriorityFeePerGas": int(2 * 1e9)},
+        "H1_BAD", False,
+    )
+    eth2b_to = _FakeEth({}, confirmed_nonce=9, wait_timeout=True)
+    bad_cap_fn = _EstTxFn(est_err=Exception("execution reverted: custom error InvalidCapsuleFormat()"))
+    st2b_1, c_hex = disp.reconcile_inflight_tx(
+        w3=_FakeW3(eth2b_to), worker_account=WORKER, private_key=None,
+        order_key="2b:0xdef", data_id=2, buyer="0xdef",
+        checkpoint=cp2b, checkpoint_file=cp_file, saved_block=10,
+        max_gas_limit=3_000_000, max_fee_wei=int(100 * 1e9), receipt_timeout=5.0,
+        error_selector_map={}, max_rotations_per_hour=5, build_tx_fn=lambda: (bad_cap_fn, "H2_BAD"),
+    )
+    assert st2b_1 == "timeout_pending" and cp2b["pendingOrders"]["2b:0xdef"]["inFlightCancelAction"] == "quarantine"
+    eth2b_mined = _FakeEth({c_hex: {"status": 1, "transactionHash": bytes.fromhex("bb" * 32)}}, confirmed_nonce=10)
+    st2b_2, pl2b_2 = disp.reconcile_inflight_tx(
+        w3=_FakeW3(eth2b_mined), worker_account=WORKER, private_key=None,
+        order_key="2b:0xdef", data_id=2, buyer="0xdef",
+        checkpoint=cp2b, checkpoint_file=cp_file, saved_block=10,
+        max_gas_limit=3_000_000, max_fee_wei=int(100 * 1e9), receipt_timeout=5.0,
+        error_selector_map={}, max_rotations_per_hour=5, build_tx_fn=lambda: (bad_cap_fn, "H2_BAD"),
+    )
+    assert st2b_2 == "rbf_cancelled_terminal" and pl2b_2[0] == "quarantine", f"Cancel TX misinterpreted: {st2b_2} {pl2b_2}"
+    assert "2b:0xdef" not in cp2b["dispatchedKeys"]
+
+    # 3. R2-M1c: Mined revert (status==0) of TX #1 (H1) while buyer rotated to H2 MUST return H1 (NEVER H2!)
+    cp3 = {"lastBlock": 10, "pendingOrders": {}, "dispatchedKeys": {}, "quarantined": {}, "rotationHistory": {}}
+    disp.record_inflight_tx(
+        cp3["pendingOrders"], "3:0x999", 3, "0x999", True, TX1,
+        {"nonce": 12, "gas": 1_500_000, "maxFeePerGas": int(20 * 1e9), "maxPriorityFeePerGas": int(2 * 1e9)},
+        "H1_OLD_BAD", False,
+    )
+    eth3 = _FakeEth({TX1: {"status": 0, "gasUsed": 120000, "blockNumber": 100, "transactionHash": bytes.fromhex("11" * 32)}}, confirmed_nonce=13)
+    sim_fn = _EstTxFn(call_err=Exception("execution reverted: custom error InvalidCapsuleFormat()"))
+    st3, pl3 = disp.reconcile_inflight_tx(
+        w3=_FakeW3(eth3), worker_account=WORKER, private_key=None,
+        order_key="3:0x999", data_id=3, buyer="0x999",
+        checkpoint=cp3, checkpoint_file=cp_file, saved_block=10,
+        max_gas_limit=3_000_000, max_fee_wei=int(100 * 1e9), receipt_timeout=5.0,
+        error_selector_map={}, max_rotations_per_hour=5, build_tx_fn=lambda: (sim_fn, "H2_NEW_VALID"),
+    )
+    assert st3 == "mined_revert" and len(pl3) == 4
+    assert pl3[1] == "quarantine" and pl3[3] == "H1_OLD_BAD", f"Mined revert clobbered rotated key H2! got {pl3}"
+
+    # 4. R2-L3: Verify dynamic Content-Length (no hardcoded 43) and no nonlocal saved_inflight_pubkey_hash
+    src = open("scripts/demo/capsule_dispatcher.py", "r", encoding="utf-8").read()
+    assert "nonlocal saved_inflight_pubkey_hash" not in src
+    assert "Content-Length: 43" not in src
+    assert "Content-Length: {len(body_503)}" in src
+
+print("R18_08B_OK")
+`;
+    const out = execFileSync(resolvePythonBin(), ["-c", pyR2Disp], { encoding: "utf8", timeout: 25000 });
+    expect(out).to.include("R18_08B_OK");
+  });
+
+  // =========================================================================
+  // R18-08c [Round 2 P1 — End-to-End Commit-Reveal UI Retry Resume R2-M2]
+  // =========================================================================
+  it("R18-08c [Round 2 P1]: publishGenomicDataset resumes commit-reveal cleanly on UI retry (commitCalls===1, uploadCalls===3, revealCalls===1, 0 AES keys/plaintext in sessionStorage)", async function () {
+    this.timeout(30000);
+    await (await registry.connect(owner).setCommitRevealRequired(true)).wait();
+
+    // Start local HTTP mock Kubo RPC server returning canonical CIDv0 hashes & counting uploads
+    let uploadCalls = 0;
+    const pinnedBlobs = new Map();
+    const kuboServer = http.createServer(async (req, res) => {
+      if (req.url && req.url.startsWith("/api/v0/add")) {
+        const chunks = [];
+        for await (const ch of req) chunks.push(ch);
+        const bodyBuf = Buffer.concat(chunks);
+        uploadCalls += 1;
+        const cid = await computeIpfsCidV0(new Uint8Array(bodyBuf));
+        pinnedBlobs.set(cid, bodyBuf);
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ Name: "file", Hash: cid, Size: String(bodyBuf.length) }));
+        return;
+      }
+      res.writeHead(404);
+      res.end("not found");
+    });
+    await new Promise((resolve) => kuboServer.listen(0, "127.0.0.1", resolve));
+    const kuboPort = kuboServer.address().port;
+
+    clearVaultMemoryCache();
+    const ownerKp = await generateAsymmetricKeyPair(false);
+    await savePersistentKeyPair(seller.address, ownerKp);
+
+    const memSession = new Map();
+    const fakeSessionStore = {
+      getItem: (k) => (memSession.has(k) ? memSession.get(k) : null),
+      setItem: (k, v) => memSession.set(k, String(v)),
+      removeItem: (k) => memSession.delete(k),
+    };
+
+    let commitCalls = 0;
+    let revealCalls = 0;
+    let failRevealOnce = true;
+    const regIface = registry.interface;
+    const proxiedSeller = new Proxy(seller, {
+      get(target, prop, receiver) {
+        if (prop === "sendTransaction") {
+          return async (txReq) => {
+            try {
+              const parsed = regIface.parseTransaction({ data: txReq.data });
+              if (parsed?.name === "commitGenomicData") commitCalls += 1;
+              if (parsed?.name === "revealAndRegisterGenomicDataBundle") {
+                if (failRevealOnce) {
+                  failRevealOnce = false;
+                  throw new Error("Simulated post-commit reveal failure (MetaMask/RPC timeout)");
+                }
+                revealCalls += 1;
+              }
+            } catch (parseErr) {
+              if (String(parseErr?.message || "").includes("Simulated post-commit")) throw parseErr;
+            }
+            return target.sendTransaction(txReq);
+          };
+        }
+        const val = Reflect.get(target, prop, target);
+        return typeof val === "function" ? val.bind(target) : val;
+      },
+    });
+
+    const sampleVcf =
+      "##fileformat=VCFv4.2\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tSAMPLE1\nchr12\t112241766\trs671\tG\tA\t99\tPASS\tGENE=ALDH2\tGT\t0/1\n";
+    const regAddr = await registry.getAddress();
+
+    const prevKuboRpc = process.env.KUBO_RPC;
+    const prevIpfsRpc = process.env.IPFS_RPC;
+    setPinataJwt("");
+    setKuboGatewayEndpoint("");
+    process.env.KUBO_RPC = `http://127.0.0.1:${kuboPort}`;
+    delete process.env.IPFS_RPC;
+    try {
+      // Attempt #1: Encrypts, uploads 3 artifacts, persists owner capsule, mines commitGenomicData, then fails on reveal!
+      let threwOnReveal = false;
+      let caughtErrMsg = "";
+      try {
+        await publishGenomicDataset({
+          rawFileText: sampleVcf,
+          subjectId: "DONOR_RETRY_TEST",
+          disease: "ALDH2 Trait",
+          geneSymbol: "ALDH2",
+          hpoCode: "SO:0001583 - Missense",
+          ancestryRegion: "East Asian",
+          priceGeno: "50",
+          durationDays: 30,
+          royaltyBps: 1000,
+          account: seller.address,
+          signer: proxiedSeller,
+          registryAddress: regAddr,
+          sessionStore: fakeSessionStore,
+        });
+      } catch (err) {
+        caughtErrMsg = String(err?.message || err);
+        threwOnReveal = caughtErrMsg.includes("Simulated post-commit");
+      }
+      expect(threwOnReveal, `Unexpected Attempt #1 error: ${caughtErrMsg}`).to.equal(true);
+      expect(commitCalls).to.equal(1);
+      expect(uploadCalls).to.equal(3);
+      expect(revealCalls).to.equal(0);
+
+      // Verify sessionStorage key is deterministic plaintextFingerprint and holds ZERO AES keys or plaintext DNA!
+      const expectedFp = await computePlaintextFingerprint(null, sampleVcf);
+      const expectedKey = `GENO_COMMIT_REVEAL:${seller.address.toLowerCase()}:${expectedFp.toLowerCase()}`;
+      expect(memSession.has(expectedKey)).to.equal(true);
+      const storedStr = memSession.get(expectedKey);
+      expect(storedStr).to.not.include("keyHex");
+      expect(storedStr).to.not.include("summaryKeyHex");
+      expect(storedStr).to.not.include("##fileformat=VCFv4.2");
+      expect(storedStr).to.not.include("112241766");
+      const storedObj = JSON.parse(storedStr);
+      expect(storedObj.commitBlock).to.be.greaterThan(0);
+      expect(await loadOwnerCapsulePersistent(storedObj.rawCid, seller.address)).to.be.a("string");
+
+      // Attempt #2 on EXACT SAME plaintext VCF: MUST short-circuit Steps 1 & 2 (uploadCalls===3, commitCalls===1) and reveal cleanly!
+      const res2 = await publishGenomicDataset({
+        rawFileText: sampleVcf,
+        subjectId: "DONOR_RETRY_TEST",
+        disease: "ALDH2 Trait",
+        geneSymbol: "ALDH2",
+        hpoCode: "SO:0001583 - Missense",
+        ancestryRegion: "East Asian",
+        priceGeno: "50",
+        durationDays: 30,
+        royaltyBps: 1000,
+        account: seller.address,
+        signer: proxiedSeller,
+        registryAddress: regAddr,
+        sessionStore: fakeSessionStore,
+      });
+      expect(res2.resumed).to.equal(true);
+      expect(uploadCalls).to.equal(3); // NOT 6!
+      expect(commitCalls).to.equal(1); // NOT 2!
+      expect(revealCalls).to.equal(1);
+      expect((await registry.getAllDataItems()).length).to.equal(1);
+      expect(memSession.has(expectedKey)).to.equal(false); // Cleaned up after reveal!
+      const ds = await registry.getGenomicData(1);
+      expect(ds.rawCiphertextCid).to.equal(storedObj.rawCid);
+      // Owner can decrypt their IndexedDB capsule cleanly, and NEITHER actual AES key ever touched sessionStorage!
+      const persistedCap = await loadOwnerCapsulePersistent(ds.rawCiphertextCid, seller.address);
+      const decryptedCap = await decryptKeyCapsule(persistedCap, ownerKp.privateKey);
+      const rawAesKeyHex = typeof decryptedCap === "string" ? decryptedCap : decryptedCap.keyHex;
+      expect(rawAesKeyHex).to.match(/^[0-9a-f]{64}$/i);
+      expect(decryptedCap.summaryKeyHex).to.match(/^[0-9a-f]{64}$/i);
+      expect(storedStr.toLowerCase()).to.not.include(rawAesKeyHex.toLowerCase());
+      expect(storedStr.toLowerCase()).to.not.include(decryptedCap.summaryKeyHex.toLowerCase());
+    } finally {
+      if (prevKuboRpc === undefined) delete process.env.KUBO_RPC;
+      else process.env.KUBO_RPC = prevKuboRpc;
+      if (prevIpfsRpc === undefined) delete process.env.IPFS_RPC;
+      else process.env.IPFS_RPC = prevIpfsRpc;
+      setKuboRpcEndpoint("");
+      setKuboGatewayEndpoint("");
+      await new Promise((resolve) => kuboServer.close(resolve));
+    }
+  });
+
+  // =========================================================================
+  // R18-08d [Round 2 P1/P2 — R2-M3, R2-M4, R2-L4 & R2-L5]
+  // =========================================================================
+  it("R18-08d [Round 2 P1/P2]: Verifies R2-M3 malformed modal fail-closed, R2-M4 zero raw REF>ALT/CONTIG_PII/non-string JSON & strict buildPhenopacket default, R2-L4 vite fail-closed & Web3Context reset, and R2-L5 deploy/CI hygiene", async function () {
+    // 1. R2-M4: Generic VCF fallback strips raw REF>ALT alleles, POS & freeform CHROM/ID
+    const piiGenericVcf =
+      "##fileformat=VCFv4.2\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tPATIENT_ALICE\n" +
+      "PATIENT_JOHN_DOE_MRN123\t999888\tSECRET_VAR_999\tACGTACGT\tTGCATGCA\t99\tPASS\t.\tGT\t0/1\n";
+    const genRes1 = parseVcfMetadata(piiGenericVcf, "custom_donor.vcf");
+    expect(genRes1.detectedGene).to.equal("Đa Alen Hệ Gen (Custom VCF Callset)");
+    expect(JSON.stringify(genRes1)).to.not.include("ACGT");
+    expect(JSON.stringify(genRes1)).to.not.include("JOHN_DOE");
+    expect(JSON.stringify(genRes1)).to.not.include("SECRET_VAR");
+    expect(JSON.stringify(genRes1)).to.not.include("999888");
+
+    const canonGenericVcf =
+      "##fileformat=VCFv4.2\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS1\n" +
+      "chr12\t111803962\trs123456\tG\tA\t99\tPASS\t.\tGT\t0/1\n";
+    const genRes2 = parseVcfMetadata(canonGenericVcf, "canon.vcf");
+    expect(genRes2.detectedGene).to.equal("Đa Alen Hệ Gen (chr12 (rs123456))");
+    expect(genRes2.detectedGene).to.not.include("G>A");
+    expect(genRes2.detectedGene).to.not.include("111803962");
+
+    // 2. R2-M4: FASTA CONTIG_ allowlist rejects >CONTIG_JOHN_DOE, allows >CONTIG_0042
+    const fastaBad = parseVcfMetadata(">CONTIG_JOHN_DOE\nACGTACGT\n", "bad.fasta");
+    expect(fastaBad.detectedGene).to.include("CONTIG_LOCAL_01");
+    expect(JSON.stringify(fastaBad)).to.not.include("JOHN_DOE");
+    const fastaOk = parseVcfMetadata(">CONTIG_0042\nACGTACGT\n", "ok.fasta");
+    expect(fastaOk.detectedGene).to.include("CONTIG_0042");
+
+    // 3. R2-M4: Non-string JSON Phenopacket fields never corrupt React state
+    const badJsonPp = JSON.stringify({
+      diseases: [{ term: { label: { evil: "obj" } } }],
+      phenotypicFeatures: [{ type: { label: ["BAD_ARR"] } }],
+      genes: [{ nested: true }],
+      subject: { id: 12345 },
+    });
+    const badJsonRes = parseVcfMetadata(badJsonPp, "evil.json");
+    expect(typeof badJsonRes.detectedGene).to.equal("string");
+    expect(typeof badJsonRes.detectedTrait).to.equal("string");
+    expect(typeof badJsonRes.detectedDisease).to.equal("string");
+    expect(typeof badJsonRes.detectedSubject).to.equal("string");
+    expect(badJsonRes.detectedGene).to.equal("GA4GH Target Gene");
+    expect(badJsonRes.detectedTrait).to.equal("GA4GH Phenopacket Genomic Characterization");
+    expect(badJsonRes.detectedSubject).to.equal("SUBJECT_PHENOPACKET");
+
+    // 4. R2-M4: buildPhenopacket() defaults to { strict: true } & hashes freeform COHORT_*/SEED_*/numeric DONOR_*
+    for (const unsafeId of ["COHORT_JOHN_DOE_MRN123", "SEED_NGUYEN_VAN_A", "DONOR_079203012345", "ANON_KHV_8821"]) {
+      const ppStrict = buildPhenopacket({ subjectId: unsafeId, disease: "Benign Trait" });
+      expect(ppStrict.subject.id, `${unsafeId} leaked unhashed in buildPhenopacket()`).to.match(/^ANON_[0-9a-f]{32}$/);
+      expect(JSON.stringify(ppStrict)).to.not.include(unsafeId);
+    }
+    const ppSeed = buildPhenopacket({ subjectId: "SEED_COHORT_01", disease: "Benign Trait" });
+    expect(ppSeed.subject.id).to.equal("SEED_COHORT_01");
+    const pp1000g = buildPhenopacket({ subjectId: "SAMPLE_1000G_KHV01", disease: "Benign Trait" });
+    expect(pp1000g.subject.id).to.equal("SAMPLE_1000G_KHV01");
+
+    // 5. R2-M3: AssetDetailModal fail-closed on malformed metadata + App.jsx blocks malformed purchase + EN/VI parity
+    const modalSrc = fs.readFileSync(path.resolve("frontend/src/components/modals/AssetDetailModal.jsx"), "utf8");
+    const appSrc = fs.readFileSync(path.resolve("frontend/src/App.jsx"), "utf8");
+    expect(modalSrc).to.include('verificationStatus === "verified"');
+    expect(modalSrc).to.include('verificationStatus === "malformed"');
+    expect(modalSrc).to.include('t("evmMetadataMalformedBadge")');
+    expect(modalSrc).to.include('t("btnMetadataMalformed")');
+    expect(appSrc).to.include('dataset?.metadataVerificationStatus === "malformed"');
+    expect(appSrc).to.include('t("purchaseBlockedMalformedErr")');
+    expect(enLocale.evmMetadataMalformedBadge).to.be.a("string");
+    expect(viLocale.evmMetadataMalformedBadge).to.be.a("string");
+    expect(enLocale.btnMetadataMalformed).to.be.a("string");
+    expect(viLocale.btnMetadataMalformed).to.be.a("string");
+    expect(enLocale.purchaseBlockedMalformedErr).to.be.a("string");
+    expect(viLocale.purchaseBlockedMalformedErr).to.be.a("string");
+
+    // 6. R2-L4: vite.config.js fail-closed when unset+missing & Web3Context balance reset + healthCheckInFlight
+    const viteSrc = fs.readFileSync(path.resolve("frontend/vite.config.js"), "utf8");
+    const web3Src = fs.readFileSync(path.resolve("frontend/src/context/Web3Context.jsx"), "utf8");
+    expect(viteSrc).to.include("normalizePositiveChainId");
+    expect(viteSrc).to.include('const isNonLocal = effectiveChainId !== "31337";');
+    expect(web3Src).to.include("let healthCheckInFlight = false;");
+    expect(web3Src).to.include("if (healthCheckInFlight) return;");
+
+    // 7. R2-L5: deploy runbook, docker-compose, Caddyfile & security_ci Python setup
+    const runbookSrc = fs.readFileSync(path.resolve("deploy/DEPLOYMENT_RUNBOOK.md"), "utf8");
+    const composeSrc = fs.readFileSync(path.resolve("deploy/docker-compose.vps.yml"), "utf8");
+    const caddySrc = fs.readFileSync(path.resolve("deploy/Caddyfile.example"), "utf8");
+    const secCiSrc = fs.readFileSync(path.resolve(".github/workflows/security_ci.yml"), "utf8");
+    expect(runbookSrc).to.include("deploy/secrets/aws_secret_access_key.txt");
+    expect(composeSrc).to.include("10001:10001");
+    expect(caddySrc).to.include("SINGLE CIDR token");
+    expect(secCiSrc).to.include("Setup Python 3.12 (for VITE_CHAIN_ID-unset build-drift probe)");
   });
 });

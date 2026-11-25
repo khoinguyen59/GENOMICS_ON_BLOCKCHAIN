@@ -6,16 +6,20 @@ import react from "@vitejs/plugin-react";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
+function normalizePositiveChainId(rawValue) {
+  const trimmed = String(rawValue ?? "").trim();
+  if (!/^\d+$/.test(trimmed)) return "";
+  const cid = Number(trimmed);
+  return Number.isSafeInteger(cid) && cid > 0 ? String(cid) : "";
+}
+
 function resolveBakedChainId() {
   try {
     const addrPath = path.resolve(__dirname, "src/contracts/contractAddresses.json");
     const parsed = JSON.parse(fs.readFileSync(addrPath, "utf8"));
-    const cid = Number(parsed?.chainId);
-    if (Number.isInteger(cid) && cid > 0) {
-      return String(cid);
-    }
+    return normalizePositiveChainId(parsed?.chainId);
   } catch {
-    // Ignore missing or unreadable contractAddresses.json during isolated builds
+    // Missing/unreadable contractAddresses.json must fail closed (isNonLocal = true)
   }
   return "";
 }
@@ -33,9 +37,12 @@ const ipfsProxyConfig = {
   },
 };
 
-function stripLoopbackCspForNonLocalChains(chainIdRaw) {
-  const trimmed = String(chainIdRaw || "").trim();
-  const isNonLocal = trimmed !== "" && trimmed !== "31337";
+function stripLoopbackCspForNonLocalChains(chainIdOrFlag) {
+  // R2-L4: Fail closed (strip loopback CSP origins) whenever chainId is non-31337 OR unknown/missing!
+  const isNonLocal =
+    typeof chainIdOrFlag === "boolean"
+      ? chainIdOrFlag
+      : normalizePositiveChainId(chainIdOrFlag) !== "31337";
   return {
     name: "genochain-prod-csp-hardening",
     transformIndexHtml(html) {
@@ -57,16 +64,16 @@ function stripLoopbackCspForNonLocalChains(chainIdRaw) {
 
 export default defineConfig(({ mode }) => {
   const env = loadEnv(mode, process.cwd(), "");
-  const envChainId = String(process.env.VITE_CHAIN_ID || env.VITE_CHAIN_ID || "").trim();
-  // H-03: Fall back to baked contractAddresses.json chainId whenever VITE_CHAIN_ID is unset/empty
+  const envChainId = normalizePositiveChainId(process.env.VITE_CHAIN_ID || env.VITE_CHAIN_ID || "");
+  // H-03 / R2-L4: Normalize positive VITE_CHAIN_ID consistently with Web3Context.jsx; fall back to
+  // baked contractAddresses.json when unset/invalid; FAIL CLOSED (isNonLocal = true) if BOTH are missing!
   const effectiveChainId = envChainId !== "" ? envChainId : resolveBakedChainId();
-  const trimmedChainId = String(effectiveChainId || "").trim();
-  const isNonLocal = trimmedChainId !== "" && trimmedChainId !== "31337";
+  const isNonLocal = effectiveChainId !== "31337";
   return {
     define: {
       __GENOCHAIN_NON_LOCAL_CHAIN__: JSON.stringify(isNonLocal),
     },
-    plugins: [react(), stripLoopbackCspForNonLocalChains(effectiveChainId)],
+    plugins: [react(), stripLoopbackCspForNonLocalChains(isNonLocal)],
     resolve: {
       alias: {
         ethers: path.resolve(__dirname, "node_modules/ethers"),

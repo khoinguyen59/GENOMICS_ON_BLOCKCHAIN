@@ -318,7 +318,7 @@ Mỗi bộ dữ liệu sinh siêu dữ liệu **GA4GH Phenopackets v2** nghiêm 
 │   ├── zk/                     # build_groth16_artifacts.mjs (lễ thiết lập Phase 1/2 snarkjs không trapdoor)
 │   ├── demo/                   # capsule_dispatcher.py (--watch, --vault-file, --json-logs, --health-port, SIGTERM, AWS KMS tùy chọn), web3_demo.py, zk_ceremony_helper.mjs, zk_prover_cli.mjs
 │   └── audit/                  # check_eip170.py, parse_slither.py, i18n_parity.mjs, audit_ui_ux_axe.py, e2e_fullstack_playwright.py & đối kháng
-├── test/                       # Bộ kiểm thử hợp đồng, mật mã, OWASP 2026, Groth16 & hồi quy bảo mật (33 tệp, 500 tests)
+├── test/                       # Bộ kiểm thử hợp đồng, mật mã, OWASP 2026, Groth16 & hồi quy bảo mật (34 tệp, 522 tests)
 ├── .github/workflows/          # Quy trình CI ci.yml (push/PR) & security_ci.yml (định kỳ hàng tuần, ghim phiên bản Python)
 ├── hardhat.config.js           # Cấu hình Solidity 0.8.24 Cancun + viaIR + mạng localhost / sepolia / baseSepolia / base theo biến môi trường
 └── package.json                # Khai báo phụ thuộc và npm scripts gốc
@@ -376,12 +376,12 @@ Mọi chỉ số dưới đây được đo trực tiếp trên mã nguồn hi�
 
 | Cổng | Hạng Mục Kiểm Chứng | Lệnh Thực Thi | Kết Quả Thực Nghiệm |
 | :---: | :--- | :--- | :--- |
-| **01** | Toàn bộ bộ kiểm thử Hardhat Mocha | `npx hardhat test` | **518 passing / 0 failing** (`34` tệp test, gồm `R18-07a..d` Gates 19–22) |
+| **01** | Toàn bộ bộ kiểm thử Hardhat Mocha | `npx hardhat test` | **522 passing / 0 failing** (`34` tệp test, gồm `R18-07a..d` Gates 19–22 & `R18-08a..d` Round 2) |
 | **02** | Stress đối kháng & Đa định dạng sinh học | `independent_stress_suite.mjs` & `test_diverse_datasets_e2e.mjs` | **24/24 PASS** & **14/14 PASS** |
 | **03** | Trần bytecode EIP-170 & EIP-3860 | `python scripts/audit/check_eip170.py` | **7/7 hợp đồng PASS** (`GenomicsRegistry` `21,543 B <= 24,576 B`) |
 | **04** | Phân tích tĩnh chuẩn phong cách Solhint | `npm run lint:sol` (`--max-warnings 0`) | **0 errors / 0 warnings** |
 | **05** | Phân tích bảo mật tĩnh Slither | `slither . --exclude-dependencies` + `parse_slither.py` | **0 High / 0 Medium** trên `contracts/` |
-| **06** | Đối xứng song ngữ i18n & từ điển icon | `i18n_parity.mjs` & `verify_frontend_dictionaries.mjs` | **702/702 khóa EN/VI**, `0` khóa thiếu, `70` SVG icons |
+| **06** | Đối xứng song ngữ i18n & từ điển icon | `i18n_parity.mjs` & `verify_frontend_dictionaries.mjs` | **705/705 khóa EN/VI**, `0` khóa thiếu, `70` SVG icons |
 | **07** | Chuỗi cung ứng phụ thuộc (`npm ci` & `audit`) | `npm ci` & `npm audit --omit=dev` (root & `frontend/`) | **0 lỗ hổng** (root `0`, frontend `0`) |
 | **08** | Liêm chính, UI/UX đối kháng, LF & VPS Docker | `academic_hygiene_toolkit.py`, `verify_evidence_stream_b.py`, `ui_ux_adversarial_suite.mjs`, `py_compile`, `bash -n`, `.gitattributes`/0-CRLF & `docker compose config` | **3/3**, **30/30**, **15/15**, **18/18 Python**, **2/2 Shell**, **0 CRLF** (`.sh`/`.svg`), **Docker Compose 2 profiles PASS** |
 | **09** | Bản dựng Vite, CSP & Probe trôi `VITE_CHAIN_ID` | `npm --prefix frontend run build` với `VITE_CHAIN_ID=11155111` VÀ khi bỏ trống `VITE_CHAIN_ID` (đọc từ `contractAddresses.json`) | **233 modules**, **0** rò rỉ loopback trong `index.html` & JS nội bộ, `default-src 'self'`, `dist/_headers` chống clickjacking |

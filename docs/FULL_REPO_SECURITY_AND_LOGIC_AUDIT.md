@@ -9,14 +9,16 @@
 
 ---
 
-## 1. Bảng Tổng Hợp Kết Quả Rà Soát
+## 1. Bảng Tổng Hợp Kết Quả Rà Soát & Trạng Thái Khắc Phục (Round 1 + Round 2)
 
-| Tầng Hệ Thống | Critical | High | Medium | Low / Info | Đánh Giá Chung |
+> **Cập nhật trạng thái (2026-11-25, Round 2 Remediation):** Toàn bộ 9 phát hiện mức High (`H-01..H-09`), 10 phát hiện mức Medium (`M-01..M-10`), các phát hiện hậu kiểm lạnh Round 1 (`R2-H1..H4`, `R2-M1..M4`, `R2-L1..L6`) đã được khắc phục trên mã nguồn sống (giữ `contracts/` & `circuits/` `0-diff` kể từ `a5111c9`) và kiểm chứng hồi quy thực nghiệm (`522/522` Mocha, `22/22` cổng; đang chờ kiểm toán đọc mã lạnh độc lập 3 hệ thống Round 2). Bảng bên dưới lưu giữ số liệu phát hiện gốc tại thời điểm kiểm toán ban đầu cùng trạng thái xử lý hiện hành:
+
+| Tầng Hệ Thống | Critical | High (Gốc) | Medium (Gốc) | Low / Info (Gốc) | Trạng Thái Khắc Phục (Round 1 + Round 2) |
 | :--- | :---: | :---: | :---: | :---: | :--- |
-| **Smart Contracts (`contracts/`) & ZK (`circuits/`)** | 0 | 0 | 0 | 5 | **Rất vững** — 0 lỗi rút tiền/Reentrancy/ZK; chỉ có các tình huống biên thiết kế (edge cases). |
-| **Python Gateway, Dispatcher & Hạ tầng (`deploy/`, `scripts/demo/`)** | 0 | 3 | 5 | 5 | **Chặn tốt auth/SSRF/GDPR**, nhưng có **3 lỗ hổng DoS/vượt giới hạn tốc độ mức High** và **2 rủi ro đốt gas/nonce ở Dispatcher**. |
-| **Frontend, Crypto & IPFS Client (`frontend/`, `crypto/`, `ipfs/`)** | 0 | 6 | 5 | 4 | **Không có lỗ hổng XSS trực tiếp**, nhưng có **6 lỗi logic/bảo mật mức High** (bypass Private Gateway khi lưu modal, crash toàn sàn từ metadata, rò rỉ `subjectId` gốc, livelock polling...). |
-| **TỔNG CỘNG** | **0** | **9** | **10** | **14** | Cần ưu tiên xử lý các mục **High** nếu triển khai thực tế; phần Smart Contract đã rất an toàn cho đồ án. |
+| **Smart Contracts (`contracts/`) & ZK (`circuits/`)** | 0 | 0 | 0 | 5 | **Giữ nguyên `0-diff`** (`0 Critical / 0 High / 0 Medium` xác nhận lạnh 3/3 hệ thống). |
+| **Python Gateway, Dispatcher & Hạ tầng (`deploy/`, `scripts/demo/`)** | 0 | 3 | 5 | 5 | **Đã vá Round 1 + Round 2** (`H-07..09`, `M-06..10`, `R2-H1..H4` anti-replay/upload-cap/idle-timeout/pre-ecrecover/throwaway-EOA, `R2-M1` RBF gas/cancel, `R2-L2..L3`, `R2-L5`; kiểm chứng trong `R18-07b..c` & `R18-08a..b`). |
+| **Frontend, Crypto & IPFS Client (`frontend/`, `crypto/`, `ipfs/`)** | 0 | 6 | 5 | 4 | **Đã vá Round 1 + Round 2** (`H-01..06`, `M-01..05`, `R2-M2` commit-reveal resume bằng `plaintextFingerprint`, `R2-M3` khóa hiển thị/mua metadata `malformed`, `R2-M4` chặn rò rỉ `REF>ALT`/FASTA/Phenopacket strict mặc định, `R2-L4` fail-closed Vite & `Web3Context`; kiểm chứng trong `R18-07a,d` & `R18-08c..d`). |
+| **TỔNG CỘNG (Baseline Gốc -> Hiện Hành)** | **0** | **9 -> Đã vá** | **10 -> Đã vá** | **14 -> Đã vá** | `522/522` Mocha & `22/22` cổng PASS; đang chờ xác nhận đọc mã lạnh 3 hệ thống Round 2. |
 
 ---
 

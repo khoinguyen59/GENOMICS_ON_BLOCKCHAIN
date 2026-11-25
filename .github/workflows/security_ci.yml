@@ -102,6 +102,11 @@ jobs:
           node-version: "22.15.0"
           cache: "npm"
 
+      - name: Setup Python 3.12 (for VITE_CHAIN_ID-unset build-drift probe)
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
       - name: Install Root & Frontend Dependencies
         run: |
           npm ci

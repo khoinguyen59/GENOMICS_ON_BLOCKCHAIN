@@ -90,12 +90,17 @@ DEFAULT_MAX_NONCES_PER_ADDRESS = 1000
 DEFAULT_UPLOAD_MAX_NONCES_PER_ADDRESS = 500
 DEFAULT_UNAUTH_GET_RATE_PER_MIN = 300
 DEFAULT_AUTH_GET_RATE_PER_MIN = 120
+DEFAULT_BAD_AUTH_RATE_PER_MIN = 30
+DEFAULT_DENIED_GET_IP_RATE_PER_MIN = 30
 DEFAULT_UPLOAD_IP_RATE_PER_MIN = 60
 DEFAULT_INELIGIBLE_IP_RATE_PER_MIN = 15
 DEFAULT_HEADER_READ_DEADLINE_SEC = 10.0
 DEFAULT_UPLOAD_BODY_DEADLINE_SEC = 300.0
+DEFAULT_UPLOAD_IDLE_TIMEOUT_SEC = 15.0
 DEFAULT_DOWNLOAD_STREAM_DEADLINE_SEC = 300.0
 DEFAULT_MAX_CONCURRENT_DOWNLOADS_PER_IP = 16
+DEFAULT_MAX_CONCURRENT_UPLOADS_PER_WALLET = 4
+DEFAULT_MAX_CONCURRENT_UPLOADS_PER_IP = 8
 DEFAULT_HEALTH_CACHE_TTL_SEC = 5.0
 DEFAULT_CATALOG_WAIT_TIMEOUT_SEC = 15.0
 DEFAULT_INELIGIBLE_CACHE_TTL_SEC = 30.0
@@ -542,16 +547,18 @@ class _DeadlineRFile:
     and partial upload bytes are returned immediately for H-08 bytes_spooled accounting.
     """
 
-    def __init__(self, rfile, sock, deadline_mono: float | None = None):
+    def __init__(self, rfile, sock, deadline_mono: float | None = None, max_idle_sec: float | None = None):
         self._rfile = rfile
         self._sock = sock
         self._deadline: float | None = float(deadline_mono) if deadline_mono is not None else None
+        self._max_idle_sec: float | None = float(max_idle_sec) if max_idle_sec is not None else None
         self._buf = bytearray()
         self._eof = False
         self.bytes_read = 0
 
-    def set_deadline(self, deadline_mono: float | None) -> None:
+    def set_deadline(self, deadline_mono: float | None, max_idle_sec: float | None = None) -> None:
         self._deadline = float(deadline_mono) if deadline_mono is not None else None
+        self._max_idle_sec = float(max_idle_sec) if max_idle_sec is not None else None
 
     def drain_buffered(self, max_bytes: int) -> int:
         if max_bytes <= 0 or not self._buf:
@@ -561,14 +568,19 @@ class _DeadlineRFile:
         return take
 
     def _apply_timeout(self) -> None:
-        if self._deadline is None:
+        if self._deadline is None and self._max_idle_sec is None:
             return
-        remaining = self._deadline - time.monotonic()
-        if remaining <= 0.0:
-            raise TimeoutError("HTTP read deadline exceeded.")
+        cap_sec = self._max_idle_sec if self._max_idle_sec is not None else 30.0
+        if self._deadline is not None:
+            remaining = self._deadline - time.monotonic()
+            if remaining <= 0.0:
+                raise TimeoutError("HTTP read deadline exceeded.")
+            eff_timeout = min(cap_sec, max(0.02, remaining))
+        else:
+            eff_timeout = max(0.02, cap_sec)
         if self._sock is not None and hasattr(self._sock, "settimeout"):
             try:
-                self._sock.settimeout(min(30.0, max(0.02, remaining)))
+                self._sock.settimeout(eff_timeout)
             except OSError:
                 pass
 
@@ -664,14 +676,15 @@ def _read_chunked_upload_body(
     on_chunk_quota=None,
     *,
     deadline_mono: float | None = None,
+    idle_timeout_sec: float | None = None,
     sock=None,
 ) -> tuple[int, int | None, str | None]:
     """
     Decode bounded HTTP/1.1 Transfer-Encoding: chunked request body directly into spool+hasher.
     Validates strict hex chunk size (`^[0-9A-Fa-f]{1,16}$`), enforces max_bytes, optional
-    incremental quota callback, AND true per-recv monotonic wall-clock deadline BEFORE reading
-    each packet so oversized/over-quota/slow-drip streams abort immediately and debit every
-    spooled byte (H-08 / H-09).
+    incremental quota callback, per-recv idle timeout, AND true per-recv monotonic wall-clock
+    deadline BEFORE reading each packet so oversized/over-quota/stalled/slow-drip streams abort
+    immediately and debit every spooled byte (H-08 / H-09 / R2-H2).
     Returns (total_bytes, error_status_or_None, error_message_or_None).
     """
     total = 0
@@ -679,17 +692,24 @@ def _read_chunked_upload_body(
     has_timeout_api = bool(sock is not None and hasattr(sock, "gettimeout") and hasattr(sock, "settimeout"))
     has_deadline_api = hasattr(rfile, "set_deadline")
     prev_rfile_deadline = getattr(rfile, "_deadline", None) if has_deadline_api else None
+    prev_rfile_idle = getattr(rfile, "_max_idle_sec", None) if has_deadline_api else None
+    eff_idle = max(0.05, float(idle_timeout_sec)) if idle_timeout_sec is not None else 30.0
     read1_fn = getattr(rfile, "read1", rfile.read)
 
     def _check_deadline() -> bool:
         if deadline_mono is None:
+            if has_timeout_api and idle_timeout_sec is not None:
+                try:
+                    sock.settimeout(eff_idle)
+                except OSError:
+                    pass
             return True
         remaining_sec = deadline_mono - time.monotonic()
         if remaining_sec <= 0.0:
             return False
         if has_timeout_api:
             try:
-                sock.settimeout(min(30.0, max(0.05, remaining_sec)))
+                sock.settimeout(min(eff_idle, max(0.02, remaining_sec)))
             except OSError:
                 pass
         return True
@@ -700,8 +720,8 @@ def _read_chunked_upload_body(
                 prev_timeout = sock.gettimeout()
             except OSError:
                 has_timeout_api = False
-        if has_deadline_api and deadline_mono is not None:
-            rfile.set_deadline(deadline_mono)
+        if has_deadline_api and (deadline_mono is not None or idle_timeout_sec is not None):
+            rfile.set_deadline(deadline_mono, max_idle_sec=eff_idle)
 
         while True:
             if not _check_deadline():
@@ -787,7 +807,7 @@ def _read_chunked_upload_body(
         return total, None, None
     finally:
         if has_deadline_api:
-            rfile.set_deadline(prev_rfile_deadline)
+            rfile.set_deadline(prev_rfile_deadline, max_idle_sec=prev_rfile_idle)
         if has_timeout_api and sock is not None:
             try:
                 sock.settimeout(prev_timeout)
@@ -5002,7 +5022,11 @@ class GdprErasureReconciler:
         for data_id in revoked_ids:
             if data_id in self.erased_data_ids:
                 continue
-            item = self.registry_adapter.get_genomic_data(data_id)
+            try:
+                item = self.registry_adapter.get_genomic_data(data_id)
+            except Exception:
+                reconcile_incomplete = True
+                continue
             if int(item.get("status", -1)) != 2:
                 continue
             # L3-F2 / Swarm L3-F01: Invalidate stale catalog cache IMMEDIATELY upon detecting a revoked
@@ -5449,15 +5473,23 @@ def create_gateway_server(
     trusted_proxy_cidrs: str | list[str] | tuple[str, ...] | None = "",
     unauth_get_rate_per_min: int = DEFAULT_UNAUTH_GET_RATE_PER_MIN,
     auth_get_rate_per_min: int = DEFAULT_AUTH_GET_RATE_PER_MIN,
+    bad_auth_rate_per_min: int = DEFAULT_BAD_AUTH_RATE_PER_MIN,
+    denied_get_ip_rate_per_min: int = DEFAULT_DENIED_GET_IP_RATE_PER_MIN,
     upload_ip_rate_per_min: int = DEFAULT_UPLOAD_IP_RATE_PER_MIN,
     ineligible_ip_rate_per_min: int = DEFAULT_INELIGIBLE_IP_RATE_PER_MIN,
     header_read_deadline_sec: float = DEFAULT_HEADER_READ_DEADLINE_SEC,
     upload_body_deadline_sec: float = DEFAULT_UPLOAD_BODY_DEADLINE_SEC,
+    upload_idle_timeout_sec: float = DEFAULT_UPLOAD_IDLE_TIMEOUT_SEC,
     download_stream_deadline_sec: float = DEFAULT_DOWNLOAD_STREAM_DEADLINE_SEC,
     max_concurrent_downloads_per_ip: int = DEFAULT_MAX_CONCURRENT_DOWNLOADS_PER_IP,
+    max_concurrent_uploads_per_wallet: int = DEFAULT_MAX_CONCURRENT_UPLOADS_PER_WALLET,
+    max_concurrent_uploads_per_ip: int = DEFAULT_MAX_CONCURRENT_UPLOADS_PER_IP,
+    max_concurrent_uploads_global: int | None = None,
     health_cache_ttl_sec: float = DEFAULT_HEALTH_CACHE_TTL_SEC,
+    health_wait_timeout_sec: float = 5.0,
     catalog_wait_timeout_sec: float = DEFAULT_CATALOG_WAIT_TIMEOUT_SEC,
     ineligible_cache_ttl_sec: float = DEFAULT_INELIGIBLE_CACHE_TTL_SEC,
+    auth_get_wallet_max_keys: int = 10_000,
 ):
     """Create a BoundedThreadingHTTPServer serving /ipfs/<cid>, /api/v0/upload, /healthz, and /metrics."""
     eff_policy = str(upload_policy or DEFAULT_UPLOAD_POLICY).strip().lower()
@@ -5473,9 +5505,19 @@ def create_gateway_server(
     trusted_networks = parse_trusted_proxy_cidrs(trusted_proxy_cidrs)
     eff_header_deadline = max(0.1, float(header_read_deadline_sec))
     eff_upload_body_deadline = max(0.1, float(upload_body_deadline_sec))
+    eff_upload_idle_timeout = max(0.05, float(upload_idle_timeout_sec))
     eff_download_stream_deadline = max(0.1, float(download_stream_deadline_sec))
     eff_max_dl_per_ip = max(1, int(max_concurrent_downloads_per_ip))
+    eff_max_up_per_wallet = max(1, int(max_concurrent_uploads_per_wallet))
+    eff_max_up_per_ip = max(1, int(max_concurrent_uploads_per_ip))
+    if max_concurrent_uploads_global is not None and int(max_concurrent_uploads_global) > 0:
+        eff_max_up_global = max(1, int(max_concurrent_uploads_global))
+    else:
+        eff_max_up_global = max(4, int(max_workers) // 2)
+        if int(max_workers) <= eff_max_up_global:
+            eff_max_up_global = max(1, int(max_workers) // 2)
     eff_health_cache_ttl = max(0.0, float(health_cache_ttl_sec))
+    eff_health_wait_timeout = max(0.05, float(health_wait_timeout_sec))
     eff_ineligible_ttl = max(0.5, float(ineligible_cache_ttl_sec))
 
     effective_db = state_db_path if state_db_path != ":memory:" else (
@@ -5487,9 +5529,21 @@ def create_gateway_server(
     allowed_cors_origins = [o.strip() for o in str(cors_origin or "").split(",") if o.strip()]
 
     unauth_get_ip_limiter = SlidingWindowRateLimiter(unauth_get_rate_per_min, 60.0, max_keys=10_000)
-    auth_get_wallet_limiter = SlidingWindowRateLimiter(auth_get_rate_per_min, 60.0, max_keys=10_000)
+    auth_get_wallet_limiter = SlidingWindowRateLimiter(
+        auth_get_rate_per_min, 60.0, max_keys=max(16, int(auth_get_wallet_max_keys))
+    )
+    bad_auth_ip_limiter = SlidingWindowRateLimiter(bad_auth_rate_per_min, 60.0, max_keys=10_000)
+    denied_get_ip_limiter = SlidingWindowRateLimiter(denied_get_ip_rate_per_min, 60.0, max_keys=10_000)
     upload_ip_limiter = SlidingWindowRateLimiter(upload_ip_rate_per_min, 60.0, max_keys=10_000)
     ineligible_ip_limiter = SlidingWindowRateLimiter(ineligible_ip_rate_per_min, 60.0, max_keys=10_000)
+
+    inflight_nonces_lock = threading.Lock()
+    inflight_nonces: set[tuple[str, str, str]] = set()
+
+    active_uploads_lock = threading.Lock()
+    active_uploads_state = {"global": 0}
+    active_uploads_by_wallet: dict[str, int] = {}
+    active_uploads_by_ip: dict[str, int] = {}
 
     ineligible_lock = threading.Lock()
     ineligible_cache: OrderedDict[str, tuple[float, str]] = OrderedDict()
@@ -5570,9 +5624,12 @@ def create_gateway_server(
                 health_state["event"] = wait_ev
                 leader = True
         if not leader:
-            signaled = wait_ev.wait(timeout=5.0)
+            signaled = wait_ev.wait(timeout=eff_health_wait_timeout)
             with health_lock:
-                if not signaled and health_state["mono"] == 0.0:
+                if not signaled and (
+                    health_state["mono"] == 0.0
+                    or (time.monotonic() - health_state["mono"]) >= eff_health_cache_ttl
+                ):
                     return False, False
                 return bool(health_state["rpc_ok"]), bool(health_state["kubo_ok"])
         rpc_ok = False
@@ -5648,14 +5705,16 @@ def create_gateway_server(
                 ineligible_cache.pop(addr_l, None)
             return True, 200, reason_el
 
+        if had_rpc_error:
+            return False, 502, reason_el or "On-chain upload eligibility RPC check encountered a transient error."
+
         ineligible_ip_limiter.record(client_ip)
         # ONLY negative-cache clean ineligible outcomes (0 RPC exceptions) so transient RPC faults never poison cache
-        if not had_rpc_error:
-            with ineligible_lock:
-                if len(ineligible_cache) >= DEFAULT_INELIGIBLE_CACHE_MAX_ENTRIES:
-                    ineligible_cache.popitem(last=False)
-                ineligible_cache[addr_l] = (time.monotonic(), reason_el)
-                ineligible_cache.move_to_end(addr_l)
+        with ineligible_lock:
+            if len(ineligible_cache) >= DEFAULT_INELIGIBLE_CACHE_MAX_ENTRIES:
+                ineligible_cache.popitem(last=False)
+            ineligible_cache[addr_l] = (time.monotonic(), reason_el)
+            ineligible_cache.move_to_end(addr_l)
         return False, 403, reason_el
 
     class _GatewayHandler(BaseHTTPRequestHandler):
@@ -6138,6 +6197,23 @@ def create_gateway_server(
                 )
                 return
 
+            if not sig:
+                with metrics_lock:
+                    metrics["requestsDenied"] += 1
+                self._send_json(401, {"error": "Missing X-GenoChain-Signature."}, early_abort_post=True)
+                return
+
+            # R2-H3: Enforce per-IP failed-signature rate limit STRICTLY BEFORE pure-Python ecrecover!
+            if bad_auth_ip_limiter.is_exceeded(client_ip):
+                with metrics_lock:
+                    metrics["requestsDenied"] += 1
+                self._send_json(
+                    429,
+                    {"error": "Too many failed authentication attempts from this IP; retry shortly."},
+                    early_abort_post=True,
+                )
+                return
+
             now_val = int(clock())
             ok_sig, sig_reason, recovered_addr, norm_sha = verify_siwe_upload_request(
                 chain_id=chain_id,
@@ -6152,10 +6228,50 @@ def create_gateway_server(
                 consume_nonce=False,
             )
             if not ok_sig or not recovered_addr or not norm_sha:
+                bad_auth_ip_limiter.record(client_ip)
                 with metrics_lock:
                     metrics["requestsDenied"] += 1
                 self._send_json(401, {"error": sig_reason}, early_abort_post=True)
                 return
+
+            # R2-H1: Atomic in-flight nonce reservation immediately after SIWE verification so two concurrent
+            # uploads sharing (addr, nonce) NEVER both enter spooling (released unconditionally in finally).
+            nonce_flight_key = ("upload", recovered_addr.lower(), nonce)
+            with inflight_nonces_lock:
+                if nonce_flight_key in inflight_nonces:
+                    with metrics_lock:
+                        metrics["requestsDenied"] += 1
+                    self._send_json(
+                        401,
+                        {"error": "Upload nonce is already in flight (concurrent replay rejected)."},
+                        early_abort_post=True,
+                    )
+                    return
+                inflight_nonces.add(nonce_flight_key)
+
+            try:
+                self._handle_authenticated_post_upload(
+                    client_ip=client_ip,
+                    recovered_addr=recovered_addr,
+                    norm_sha=norm_sha,
+                    nonce=nonce,
+                    filename=filename,
+                    now_val=now_val,
+                )
+            finally:
+                with inflight_nonces_lock:
+                    inflight_nonces.discard(nonce_flight_key)
+
+        def _handle_authenticated_post_upload(
+            self,
+            *,
+            client_ip: str,
+            recovered_addr: str,
+            norm_sha: str,
+            nonce: str,
+            filename: str,
+            now_val: int,
+        ):
 
             # Per-IP POST /api/v0/upload burst cap (applied after local SIWE check so bad-sig/unauth returns 401)
             if not upload_ip_limiter.allow(client_ip):
@@ -6251,11 +6367,76 @@ def create_gateway_server(
                     )
                     return
 
+            # R2-H2: Enforce active-upload concurrency caps (per-wallet, per-IP, global) strictly BEFORE
+            # touching SQLite quota reservations or body spooling so 1 wallet / 1 IP can NEVER starve
+            # worker threads or cause global 503 blackouts (always released in finally).
+            wallet_key_l = recovered_addr.lower()
+            with active_uploads_lock:
+                cur_w_up = active_uploads_by_wallet.get(wallet_key_l, 0)
+                cur_ip_up = active_uploads_by_ip.get(client_ip, 0)
+                cur_glob_up = active_uploads_state["global"]
+                if cur_w_up >= eff_max_up_per_wallet:
+                    cap_err = "Too many concurrent uploads for this wallet; retry shortly."
+                elif cur_ip_up >= eff_max_up_per_ip:
+                    cap_err = "Too many concurrent uploads from this IP; retry shortly."
+                elif cur_glob_up >= eff_max_up_global:
+                    cap_err = "Server upload concurrency limit reached; retry shortly."
+                else:
+                    cap_err = ""
+                    active_uploads_by_wallet[wallet_key_l] = cur_w_up + 1
+                    active_uploads_by_ip[client_ip] = cur_ip_up + 1
+                    active_uploads_state["global"] = cur_glob_up + 1
+            if cap_err:
+                # 0ms non-blocking kernel drain on concurrency-cap 429 so stalled attackers cannot burn 0.5s active drain!
+                self._post_eligible_for_active_drain = False
+                with metrics_lock:
+                    metrics["requestsDenied"] += 1
+                self._send_json(429, {"error": cap_err}, early_abort_post=True)
+                return
+
+            try:
+                self._handle_reserved_post_upload(
+                    client_ip=client_ip,
+                    recovered_addr=recovered_addr,
+                    norm_sha=norm_sha,
+                    nonce=nonce,
+                    filename=filename,
+                    now_val=now_val,
+                    is_chunked=is_chunked,
+                    content_length=content_length,
+                )
+            finally:
+                with active_uploads_lock:
+                    active_uploads_state["global"] = max(0, active_uploads_state["global"] - 1)
+                    rem_w_up = active_uploads_by_wallet.get(wallet_key_l, 1) - 1
+                    if rem_w_up <= 0:
+                        active_uploads_by_wallet.pop(wallet_key_l, None)
+                    else:
+                        active_uploads_by_wallet[wallet_key_l] = rem_w_up
+                    rem_ip_up = active_uploads_by_ip.get(client_ip, 1) - 1
+                    if rem_ip_up <= 0:
+                        active_uploads_by_ip.pop(client_ip, None)
+                    else:
+                        active_uploads_by_ip[client_ip] = rem_ip_up
+
+        def _handle_reserved_post_upload(
+            self,
+            *,
+            client_ip: str,
+            recovered_addr: str,
+            norm_sha: str,
+            nonce: str,
+            filename: str,
+            now_val: int,
+            is_chunked: bool,
+            content_length: int | None,
+        ):
             # Atomically reserve upload slot + estimated bytes BEFORE spooling or consuming nonce
             allowed_quota, quota_reason, res_token = upload_limiter.reserve(
                 recovered_addr, content_length or 0, now_val
             )
             if not allowed_quota or not res_token:
+                self._post_eligible_for_active_drain = False
                 with metrics_lock:
                     metrics["requestsDenied"] += 1
                 self._send_json(429, {"error": quota_reason}, early_abort_post=True)
@@ -6317,20 +6498,30 @@ def create_gateway_server(
                             res_token, chunk_sz, now_val
                         ),
                         deadline_mono=upload_body_deadline,
+                        idle_timeout_sec=eff_upload_idle_timeout,
                         sock=getattr(self, "connection", None),
                     )
                     bytes_spooled = actual_len
                     if chunk_err_status is not None:
-                        if bytes_spooled > 0:
-                            _debit_aborted_spool(bytes_spooled)
                         if chunk_err_status == 408:
                             self._post_unread_cl = None
+                            self._post_eligible_for_active_drain = False
+                            # R2-H2: ALWAYS debit quota (even at 0 spooled bytes) AND consume upload nonce on 408 timeout!
+                            timeout_now = max(now_val, int(clock()))
+                            _debit_aborted_spool(max(1, bytes_spooled))
+                            try:
+                                nonces.consume_checked(recovered_addr, nonce, now_ts=timeout_now, namespace="upload")
+                            except Exception:
+                                pass
+                        elif bytes_spooled > 0:
+                            _debit_aborted_spool(bytes_spooled)
                         with metrics_lock:
                             metrics["requestsDenied"] += 1
                         self._send_json(chunk_err_status, {"error": chunk_err_msg}, early_abort_post=True)
                         return
                     ok_final_q, final_q_msg = upload_limiter.verify_streamed_quota(res_token, now_val)
                     if not ok_final_q:
+                        self._post_eligible_for_active_drain = False
                         if bytes_spooled > 0:
                             _debit_aborted_spool(bytes_spooled)
                         with metrics_lock:
@@ -6345,6 +6536,7 @@ def create_gateway_server(
                     has_timeout_api = bool(sock is not None and hasattr(sock, "gettimeout") and hasattr(sock, "settimeout"))
                     has_deadline_api = hasattr(self.rfile, "set_deadline")
                     prev_rfile_deadline = getattr(self.rfile, "_deadline", None) if has_deadline_api else None
+                    prev_rfile_idle = getattr(self.rfile, "_max_idle_sec", None) if has_deadline_api else None
                     read1_fn = getattr(self.rfile, "read1", self.rfile.read)
                     prev_timeout = None
                     if has_timeout_api:
@@ -6353,14 +6545,19 @@ def create_gateway_server(
                         except OSError:
                             has_timeout_api = False
                     if has_deadline_api:
-                        self.rfile.set_deadline(upload_body_deadline)
+                        self.rfile.set_deadline(upload_body_deadline, max_idle_sec=eff_upload_idle_timeout)
                     try:
                         while remaining > 0:
                             time_left = upload_body_deadline - time.monotonic()
                             if time_left <= 0.0:
                                 self._post_unread_cl = None
-                                if bytes_spooled > 0:
-                                    _debit_aborted_spool(bytes_spooled)
+                                self._post_eligible_for_active_drain = False
+                                timeout_now = max(now_val, int(clock()))
+                                _debit_aborted_spool(max(1, bytes_spooled))
+                                try:
+                                    nonces.consume_checked(recovered_addr, nonce, now_ts=timeout_now, namespace="upload")
+                                except Exception:
+                                    pass
                                 with metrics_lock:
                                     metrics["requestsDenied"] += 1
                                 self._send_json(
@@ -6371,15 +6568,20 @@ def create_gateway_server(
                                 return
                             if has_timeout_api:
                                 try:
-                                    sock.settimeout(min(30.0, max(0.05, time_left)))
+                                    sock.settimeout(min(eff_upload_idle_timeout, max(0.02, time_left)))
                                 except OSError:
                                     pass
                             try:
                                 chunk = read1_fn(min(STREAM_CHUNK_BYTES, remaining))
                             except (TimeoutError, socket.timeout):
                                 self._post_unread_cl = None
-                                if bytes_spooled > 0:
-                                    _debit_aborted_spool(bytes_spooled)
+                                self._post_eligible_for_active_drain = False
+                                timeout_now = max(now_val, int(clock()))
+                                _debit_aborted_spool(max(1, bytes_spooled))
+                                try:
+                                    nonces.consume_checked(recovered_addr, nonce, now_ts=timeout_now, namespace="upload")
+                                except Exception:
+                                    pass
                                 with metrics_lock:
                                     metrics["requestsDenied"] += 1
                                 self._send_json(
@@ -6419,7 +6621,7 @@ def create_gateway_server(
                             self._post_unread_cl = remaining
                     finally:
                         if has_deadline_api:
-                            self.rfile.set_deadline(prev_rfile_deadline)
+                            self.rfile.set_deadline(prev_rfile_deadline, max_idle_sec=prev_rfile_idle)
                         if has_timeout_api and sock is not None:
                             try:
                                 sock.settimeout(prev_timeout)
@@ -6546,18 +6748,8 @@ def create_gateway_server(
                                 upload_limiter.mark_gc_pending()
                             except Exception:
                                 pass
-                        if claim_status == 403:
-                            try:
-                                upload_limiter.commit(
-                                    res_token,
-                                    content_length,
-                                    max(now_val, int(clock())),
-                                    cid=None,
-                                    multihash=None,
-                                )
-                                committed = True
-                            except Exception:
-                                pass
+                        # R2-H1: Always debit spooled bytes & upload count on ANY provenance rejection (403, 503 rollback contention, etc.)
+                        _debit_aborted_spool(max(1, bytes_spooled))
                         with metrics_lock:
                             metrics["requestsDenied"] += 1
                         self._send_json(claim_status, {"error": claim_err})
@@ -6577,9 +6769,12 @@ def create_gateway_server(
                         ):
                             _rollback_kubo_block(pre_res["cid"])
                     finally:
+                        # R2-H1: Debit spooled bytes & upload slot BEFORE releasing reservation (never refund post-spool!)
+                        _debit_aborted_spool(max(1, bytes_spooled))
                         _drain_and_rollback_deferred()
                         upload_limiter.release_rollback_guard(res_token)
-                        upload_limiter.release(res_token)
+                        if not committed:
+                            upload_limiter.release(res_token)
                     with metrics_lock:
                         metrics["requestsDenied"] += 1
                     err_sat = (
@@ -6598,9 +6793,12 @@ def create_gateway_server(
                         ):
                             _rollback_kubo_block(pre_res["cid"])
                     finally:
+                        # R2-H1: Debit spooled bytes & upload slot BEFORE releasing reservation (blocks spool-then-replay refund bypass!)
+                        _debit_aborted_spool(max(1, bytes_spooled))
                         _drain_and_rollback_deferred()
                         upload_limiter.release_rollback_guard(res_token)
-                        upload_limiter.release(res_token)
+                        if not committed:
+                            upload_limiter.release(res_token)
                     with metrics_lock:
                         metrics["requestsDenied"] += 1
                     self._send_json(401, {"error": "Nonce already used (replay rejected)."})
@@ -6824,6 +7022,26 @@ def create_gateway_server(
                 self._send_json(401, {"error": "Invalid X-GenoChain-Data-Id (must be positive uint256)."})
                 return
 
+            if not sig:
+                if not unauth_get_ip_limiter.allow(client_ip):
+                    with metrics_lock:
+                        metrics["requestsDenied"] += 1
+                    self._send_json(429, {"error": "Unauthenticated download rate limit exceeded; retry shortly."})
+                    return
+                with metrics_lock:
+                    metrics["requestsDenied"] += 1
+                self._send_json(401, {"error": "Missing X-GenoChain-Signature."})
+                return
+
+            # R2-H3: Enforce per-IP failed-signature rate limit STRICTLY BEFORE pure-Python ecrecover!
+            # Keep decoupled from unauth_get_ip_limiter so an unauth public GET flood + 1 typo/replay
+            # behind shared NAT NEVER locks out legitimate signed GETs (preserves H-07 isolation).
+            if bad_auth_ip_limiter.is_exceeded(client_ip):
+                with metrics_lock:
+                    metrics["requestsDenied"] += 1
+                self._send_json(429, {"error": "Too many failed authentication attempts from this IP; retry shortly."})
+                return
+
             now_val = int(clock())
             # 1. Verify cryptographic SIWE signature & check replay WITHOUT consuming nonce yet
             ok_sig, sig_reason, recovered_addr = verify_siwe_request(
@@ -6840,63 +7058,90 @@ def create_gateway_server(
                 consume_nonce=False,
             )
             if not ok_sig or not recovered_addr:
-                if not unauth_get_ip_limiter.allow(client_ip):
-                    with metrics_lock:
-                        metrics["requestsDenied"] += 1
-                    self._send_json(429, {"error": "Unauthenticated download rate limit exceeded; retry shortly."})
-                    return
+                bad_auth_ip_limiter.record(client_ip)
                 with metrics_lock:
                     metrics["requestsDenied"] += 1
                 self._send_json(401, {"error": sig_reason})
                 return
 
-            # 2. H-07: Per-wallet GET limiter strictly AFTER cryptographic SIWE recovery and BEFORE on-chain RPCs.
-            #    Never burns a shared IP bucket against other wallets behind the same NAT/proxy!
-            if not auth_get_wallet_limiter.allow(recovered_addr.lower()):
-                with metrics_lock:
-                    metrics["requestsDenied"] += 1
-                self._send_json(429, {"error": "Per-wallet download rate limit exceeded; retry shortly."})
-                return
+            # R2-H1: Atomic in-flight download nonce reservation (released unconditionally in finally)
+            dl_nonce_flight_key = ("download", recovered_addr.lower(), nonce)
+            with inflight_nonces_lock:
+                if dl_nonce_flight_key in inflight_nonces:
+                    with metrics_lock:
+                        metrics["requestsDenied"] += 1
+                    self._send_json(401, {"error": "Download nonce is already in flight (concurrent replay rejected)."})
+                    return
+                inflight_nonces.add(dl_nonce_flight_key)
 
-            # 3. Enforce on-chain dataset Active status, canonical multihash membership, Upload Provenance / First-Claimant Ownership, and owner/license BEFORE touching NonceStore
-            allowed, status_code, auth_reason = authorize_cid_access(
-                registry_adapter,
-                data_id,
-                cid,
-                recovered_addr,
-                catalog_index=catalog_index,
-                provenance_lookup=upload_limiter.get_upload_provenance,
-            )
-            if not allowed:
-                with metrics_lock:
-                    metrics["requestsDenied"] += 1
-                self._send_json(status_code, {"error": auth_reason})
-                return
+            try:
+                # 2. R2-H4 / H-07: Strictly READ-ONLY per-wallet rate-limit pre-check BEFORE RPCs so throwaway
+                #    unauthorized EOAs NEVER insert into auth_get_wallet_limiter._buckets or trigger LRU eviction!
+                wallet_l = recovered_addr.lower()
+                if auth_get_wallet_limiter.is_exceeded(wallet_l):
+                    with metrics_lock:
+                        metrics["requestsDenied"] += 1
+                    self._send_json(429, {"error": "Per-wallet download rate limit exceeded; retry shortly."})
+                    return
 
-            # 4. Atomically record 'download' nonce ONLY for verified + authorized requests (fail-closed 429 on saturation)
-            dl_consume_status = nonces.consume_checked(recovered_addr, nonce, now_ts=now_val, namespace="download")
-            if dl_consume_status in ("saturated", "wallet_saturated"):
-                with metrics_lock:
-                    metrics["requestsDenied"] += 1
-                err_sat = (
-                    "Per-wallet download nonce ceiling reached; retry shortly."
-                    if dl_consume_status == "wallet_saturated"
-                    else "Download nonce bucket saturated; retry shortly."
+                # 3. R2-H4: Per-IP denied-signed-GET burst cap strictly BEFORE on-chain EVM RPCs!
+                if denied_get_ip_limiter.is_exceeded(client_ip):
+                    with metrics_lock:
+                        metrics["requestsDenied"] += 1
+                    self._send_json(429, {"error": "Too many unauthorized download attempts from this IP; retry shortly."})
+                    return
+
+                # 4. Enforce on-chain dataset Active status, canonical multihash membership, Upload Provenance / First-Claimant Ownership, and owner/license BEFORE touching NonceStore or auth_get_wallet_limiter
+                allowed, status_code, auth_reason = authorize_cid_access(
+                    registry_adapter,
+                    data_id,
+                    cid,
+                    recovered_addr,
+                    catalog_index=catalog_index,
+                    provenance_lookup=upload_limiter.get_upload_provenance,
                 )
-                self._send_json(429, {"error": err_sat})
-                return
-            if dl_consume_status != "ok":
-                with metrics_lock:
-                    metrics["requestsDenied"] += 1
-                self._send_json(401, {"error": "Nonce already used (replay rejected)."})
-                return
+                if not allowed:
+                    if status_code in (403, 404):
+                        denied_get_ip_limiter.record(client_ip)
+                    with metrics_lock:
+                        metrics["requestsDenied"] += 1
+                    self._send_json(status_code, {"error": auth_reason})
+                    return
 
-            self._stream_cid_response(
-                cid,
-                content_type="application/octet-stream",
-                verified_data_id=data_id,
-                access_role=auth_reason,
-            )
+                # 5. R2-H4: Record into auth_get_wallet_limiter STRICTLY AFTER authorize_cid_access() succeeds!
+                if not auth_get_wallet_limiter.allow(wallet_l):
+                    with metrics_lock:
+                        metrics["requestsDenied"] += 1
+                    self._send_json(429, {"error": "Per-wallet download rate limit exceeded; retry shortly."})
+                    return
+
+                # 6. Atomically record 'download' nonce ONLY for verified + authorized requests (fail-closed 429 on saturation)
+                dl_consume_status = nonces.consume_checked(recovered_addr, nonce, now_ts=now_val, namespace="download")
+                if dl_consume_status in ("saturated", "wallet_saturated"):
+                    with metrics_lock:
+                        metrics["requestsDenied"] += 1
+                    err_sat = (
+                        "Per-wallet download nonce ceiling reached; retry shortly."
+                        if dl_consume_status == "wallet_saturated"
+                        else "Download nonce bucket saturated; retry shortly."
+                    )
+                    self._send_json(429, {"error": err_sat})
+                    return
+                if dl_consume_status != "ok":
+                    with metrics_lock:
+                        metrics["requestsDenied"] += 1
+                    self._send_json(401, {"error": "Nonce already used (replay rejected)."})
+                    return
+
+                self._stream_cid_response(
+                    cid,
+                    content_type="application/octet-stream",
+                    verified_data_id=data_id,
+                    access_role=auth_reason,
+                )
+            finally:
+                with inflight_nonces_lock:
+                    inflight_nonces.discard(dl_nonce_flight_key)
 
     server = BoundedThreadingHTTPServer(
         (host, int(port)),
@@ -6910,6 +7155,7 @@ def create_gateway_server(
     server.gateway_catalog_index = catalog_index  # type: ignore[attr-defined]
     server.gateway_nonce_store = nonces  # type: ignore[attr-defined]
     server.gateway_upload_limiter = upload_limiter  # type: ignore[attr-defined]
+    server.gateway_auth_get_wallet_limiter = auth_get_wallet_limiter  # type: ignore[attr-defined]
     return server
 
 
@@ -7007,6 +7253,18 @@ def main():
         help=f"Per-wallet authenticated GET rate limit per minute (default: {DEFAULT_AUTH_GET_RATE_PER_MIN})",
     )
     parser.add_argument(
+        "--bad-auth-rate-per-min",
+        type=int,
+        default=int(os.getenv("GATEWAY_BAD_AUTH_RATE_PER_MIN", str(DEFAULT_BAD_AUTH_RATE_PER_MIN))),
+        help=f"Per-IP failed SIWE signature rate limit per minute before ecrecover (default: {DEFAULT_BAD_AUTH_RATE_PER_MIN})",
+    )
+    parser.add_argument(
+        "--denied-get-ip-rate-per-min",
+        type=int,
+        default=int(os.getenv("GATEWAY_DENIED_GET_IP_RATE_PER_MIN", str(DEFAULT_DENIED_GET_IP_RATE_PER_MIN))),
+        help=f"Per-IP denied signed GET rate limit per minute before EVM RPCs (default: {DEFAULT_DENIED_GET_IP_RATE_PER_MIN})",
+    )
+    parser.add_argument(
         "--upload-ip-rate-per-min",
         type=int,
         default=int(os.getenv("GATEWAY_UPLOAD_IP_RATE_PER_MIN", str(DEFAULT_UPLOAD_IP_RATE_PER_MIN))),
@@ -7031,6 +7289,12 @@ def main():
         help=f"Total monotonic deadline (s) for reading POST /api/v0/upload body (default: {DEFAULT_UPLOAD_BODY_DEADLINE_SEC})",
     )
     parser.add_argument(
+        "--upload-idle-timeout-sec",
+        type=float,
+        default=float(os.getenv("GATEWAY_UPLOAD_IDLE_TIMEOUT_SEC", str(DEFAULT_UPLOAD_IDLE_TIMEOUT_SEC))),
+        help=f"Per-recv idle / first-byte timeout (s) for POST /api/v0/upload body (default: {DEFAULT_UPLOAD_IDLE_TIMEOUT_SEC})",
+    )
+    parser.add_argument(
         "--download-stream-deadline-sec",
         type=float,
         default=float(os.getenv("GATEWAY_DOWNLOAD_STREAM_DEADLINE_SEC", str(DEFAULT_DOWNLOAD_STREAM_DEADLINE_SEC))),
@@ -7041,6 +7305,24 @@ def main():
         type=int,
         default=int(os.getenv("GATEWAY_MAX_CONCURRENT_DOWNLOADS_PER_IP", str(DEFAULT_MAX_CONCURRENT_DOWNLOADS_PER_IP))),
         help=f"Maximum concurrent active download streams per client IP (default: {DEFAULT_MAX_CONCURRENT_DOWNLOADS_PER_IP})",
+    )
+    parser.add_argument(
+        "--max-concurrent-uploads-per-wallet",
+        type=int,
+        default=int(os.getenv("GATEWAY_MAX_CONCURRENT_UPLOADS_PER_WALLET", str(DEFAULT_MAX_CONCURRENT_UPLOADS_PER_WALLET))),
+        help=f"Maximum concurrent active uploads per wallet address (default: {DEFAULT_MAX_CONCURRENT_UPLOADS_PER_WALLET})",
+    )
+    parser.add_argument(
+        "--max-concurrent-uploads-per-ip",
+        type=int,
+        default=int(os.getenv("GATEWAY_MAX_CONCURRENT_UPLOADS_PER_IP", str(DEFAULT_MAX_CONCURRENT_UPLOADS_PER_IP))),
+        help=f"Maximum concurrent active uploads per client IP (default: {DEFAULT_MAX_CONCURRENT_UPLOADS_PER_IP})",
+    )
+    parser.add_argument(
+        "--max-concurrent-uploads-global",
+        type=int,
+        default=int(os.getenv("GATEWAY_MAX_CONCURRENT_UPLOADS_GLOBAL", "0")),
+        help="Maximum concurrent active uploads globally (0 = auto max(4, max_workers // 2))",
     )
     parser.add_argument(
         "--health-cache-ttl-sec",
@@ -7124,12 +7406,20 @@ def main():
         trusted_proxy_cidrs=args.trusted_proxy_cidrs,
         unauth_get_rate_per_min=args.unauth_get_rate_per_min,
         auth_get_rate_per_min=args.auth_get_rate_per_min,
+        bad_auth_rate_per_min=args.bad_auth_rate_per_min,
+        denied_get_ip_rate_per_min=args.denied_get_ip_rate_per_min,
         upload_ip_rate_per_min=args.upload_ip_rate_per_min,
         ineligible_ip_rate_per_min=args.ineligible_ip_rate_per_min,
         header_read_deadline_sec=args.header_read_deadline_sec,
         upload_body_deadline_sec=args.upload_body_deadline_sec,
+        upload_idle_timeout_sec=args.upload_idle_timeout_sec,
         download_stream_deadline_sec=args.download_stream_deadline_sec,
         max_concurrent_downloads_per_ip=args.max_concurrent_downloads_per_ip,
+        max_concurrent_uploads_per_wallet=args.max_concurrent_uploads_per_wallet,
+        max_concurrent_uploads_per_ip=args.max_concurrent_uploads_per_ip,
+        max_concurrent_uploads_global=(
+            args.max_concurrent_uploads_global if args.max_concurrent_uploads_global > 0 else None
+        ),
         health_cache_ttl_sec=args.health_cache_ttl_sec,
         catalog_wait_timeout_sec=args.catalog_wait_timeout_sec,
     )

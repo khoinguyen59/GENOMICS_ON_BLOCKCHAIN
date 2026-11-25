@@ -239,7 +239,13 @@ export default function OpenSeaSpotlightShowcase({ onPurchase }) {
     return (
       <span
         data-verification-badge={ds?.metadataVerificationStatus || "unverified"}
-        title={ds?.metadataVerificationStatus === "unanchored" ? t("evmMetadataUnanchoredBadge") : t("evmMetadataUnverifiedBadge")}
+        title={
+          ds?.metadataVerificationStatus === "malformed"
+            ? t("evmMetadataMalformedBadge")
+            : ds?.metadataVerificationStatus === "unanchored"
+              ? t("evmMetadataUnanchoredBadge")
+              : t("evmMetadataUnverifiedBadge")
+        }
         style={{ display: "inline-flex", alignItems: "center" }}
       >
         <AlertTriangleIcon size={size} color="var(--accent-amber)" />

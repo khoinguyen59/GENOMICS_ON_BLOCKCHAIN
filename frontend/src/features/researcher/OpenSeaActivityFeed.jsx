@@ -698,7 +698,13 @@ export default function OpenSeaActivityFeed() {
                             ) : (
                               <span
                                 data-verification-badge={dataset.metadataVerificationStatus || "unverified"}
-                                title={dataset.metadataVerificationStatus === "unanchored" ? t("evmMetadataUnanchoredBadge") : t("evmMetadataUnverifiedBadge")}
+                                title={
+                                  dataset.metadataVerificationStatus === "malformed"
+                                    ? t("evmMetadataMalformedBadge")
+                                    : dataset.metadataVerificationStatus === "unanchored"
+                                      ? t("evmMetadataUnanchoredBadge")
+                                      : t("evmMetadataUnverifiedBadge")
+                                }
                                 style={{ display: "inline-flex", alignItems: "center" }}
                               >
                                 <AlertTriangleIcon size={12} color="var(--accent-amber)" />

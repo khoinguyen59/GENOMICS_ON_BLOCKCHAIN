@@ -4,7 +4,7 @@
 > **Course:** IS355 — Blockchain Technology (Faculty of Information Systems, UIT — VNU-HCM)  
 > **Instructor:** MSc. Ha Le Hoai Trung (`ThS. Hà Lê Hoài Trung`)  
 > **Student:** Nguyen Trong Khoi (`Nguyễn Trọng Khôi`, Student ID: `23520783`)  
-> **Verification Date:** 2026-11-24  
+> **Verification Date:** 2026-11-25  
 > **Integrity Standard:** 100% live empirical measurements on current workspace state (zero mockups, zero fabricated artifacts)
 
 ---
@@ -16,7 +16,7 @@ On **2026-11-23 at 07:29 AM**, a local user-profile wipe incident caused irrever
 2. Uncommitted/gitignored historical reports (`docs/research/01..07`, `docs/reports/03..06`, `docs/reports/Rubik.xlsx`).
 3. Legacy binary recordings (`recordings/*.mp4`, `recordings/raw_sessions/*.webp`) and the prior 72-image screenshot archive under `docs/evidence/`.
 
-No lost file has been fabricated or linked as if it still existed. Instead, all missing source interfaces, runtime hooks, ZK ceremony helpers, Groth16 proving artifacts, regression tests, documentation, and fresh live screenshots were reconstructed cleanly from source and empirically re-verified end-to-end across all **18 verification gates**.
+No lost file has been fabricated or linked as if it still existed. Instead, all missing source interfaces, runtime hooks, ZK ceremony helpers, Groth16 proving artifacts, regression tests, documentation, and fresh live screenshots were reconstructed cleanly from source and empirically re-verified end-to-end across all **22 verification gates**.
 
 ---
 
@@ -83,15 +83,15 @@ All 5 frontend ABI artifacts (`GenomicTokenABI.json`, `GenomicNFTABI.json`, `Gen
 
 | Gate | Verification Scope | Observed Live Result | Status |
 | :---: | :--- | :--- | :---: |
-| 01 | `npx hardhat test` (`34` test files incl. `RubricAndSecurityAudit.test.js` & `RemediationRegression.test.js` `R18-01..07d`, `FIX-70c..f`) | `518 passing, 0 failing` | PASS |
-| 02 | `independent_stress_suite.mjs`, `test_diverse_datasets_e2e.mjs`, `test_chunked_fuzz.mjs`, `round2_adversarial_agent_2.mjs` | `24/24 PASS`, `14/14 PASS`, `4/4 PASS` | PASS |
+| 01 | `npx hardhat test` (`34` test files incl. `RubricAndSecurityAudit.test.js` & `RemediationRegression.test.js` `R18-01..08d`, `FIX-70c..f`) | `522 passing, 0 failing` | PASS |
+| 02 | `independent_stress_suite.mjs`, `test_diverse_datasets_e2e.mjs`, `test_chunked_fuzz.mjs` | `24/24 PASS`, `14/14 PASS`, `4/4 PASS` | PASS |
 | 03 | `scripts/audit/check_eip170.py` (all 7 production contracts — `contracts/` 0-diff) | `7/7 PASS` (EIP-170 & EIP-3860) | PASS |
 | 04 | `npm run lint:sol` (`solhint --max-warnings 0`) | `0 errors, 0 warnings` | PASS |
 | 05 | `slither . --exclude-dependencies` + `parse_slither.py` | `0 High, 0 Medium` on production `contracts/` | PASS |
-| 06 | `i18n_parity.mjs` & `verify_frontend_dictionaries.mjs` | `702/702 EN/VI`, `0` missing static `t()`, `70` SVG icons | PASS |
+| 06 | `i18n_parity.mjs` & `verify_frontend_dictionaries.mjs` | `705/705 EN/VI`, `0` missing static `t()`, `70` SVG icons | PASS |
 | 07 | `npm audit --omit=dev` (root & `frontend/`) | `0` prod vulnerabilities (root `0`, frontend `0`) | PASS |
 | 08 | Hygiene selftest, `verify_evidence_stream_b.py`, UI/UX adversarial, `py_compile`, `bash -n`, `.gitattributes`/0-CRLF (`*.sh`, `genochain_banner.svg`), `docker compose config` (2 profiles) | `3/3`, `30/30`, `15/15`, `18/18 Python`, `2/2 Shell`, `0 CRLF`, Docker Compose PASS | PASS |
-| 09 | Vite build (`233 modules`) with BOTH `VITE_CHAIN_ID=11155111` AND `VITE_CHAIN_ID`-unset build-drift probe (`contractAddresses.json` fallback) | `0` errors, `0` loopback CSP/URL leaks, `default-src 'self';`, `dist/_headers` anti-clickjacking | PASS |
+| 09 | Vite build (`233 modules`) with `VITE_CHAIN_ID=11155111`, `VITE_CHAIN_ID` unset (`contractAddresses.json` fallback), invalid `VITE_CHAIN_ID=0`, AND unset+missing fail-closed probe | `0` errors, `0` loopback CSP/URL leaks across all 4 modes, `default-src 'self';`, `dist/_headers` anti-clickjacking | PASS |
 | 10 | Axe-core WCAG 2.2 AA Offline (`:4173` preview, no EVM, temp `--output`) | `33/33 PASS`, `0` blocking violations, `0px` overflow | PASS |
 | 11 | Axe-core WCAG 2.2 AA Online (`:4173` + live `:8545` + `:5001`) | `42/42 PASS`, `0` blocking violations, `0px` overflow, fresh `docs/reports/ui_ux_axe_report.json` | PASS |
 | 12 | Private Kubo `0.32.1` PNET (`LIBP2P_FORCE_PNET=1`, atomic `swarm.key`, `Routing.Type=none`) | `Peers: 0` | PASS |

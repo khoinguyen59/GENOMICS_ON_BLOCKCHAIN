@@ -31,8 +31,12 @@ const Web3Context = createContext(null);
 // Configurable EVM RPC & Chain ID (L-10 network portability; defaults to Local Hardhat 31337 / 1337)
 export const CONFIGURED_CHAIN_ID = (() => {
   const raw = typeof import.meta !== "undefined" ? import.meta.env?.VITE_CHAIN_ID : undefined;
-  const parsed = raw !== undefined && String(raw).trim() !== "" ? Number(raw) : Number(contractAddresses.chainId || 31337);
-  return Number.isInteger(parsed) && parsed > 0 ? parsed : 31337;
+  const trimmed = raw !== undefined ? String(raw).trim() : "";
+  const envParsed = /^\d+$/.test(trimmed) ? Number(trimmed) : NaN;
+  if (Number.isSafeInteger(envParsed) && envParsed > 0) return envParsed;
+  const bakedParsed = Number(contractAddresses?.chainId);
+  if (Number.isSafeInteger(bakedParsed) && bakedParsed > 0) return bakedParsed;
+  return 31337;
 })();
 const COMPILE_TIME_NON_LOCAL =
   typeof __GENOCHAIN_NON_LOCAL_CHAIN__ !== "undefined" && __GENOCHAIN_NON_LOCAL_CHAIN__;
@@ -357,10 +361,11 @@ export function Web3Provider({ children }) {
     // Update ref synchronously BEFORE any await so in-flight EIP-1193 handlers abort immediately
     localAccountIndexRef.current = targetIdx;
     setLocalAccountIndex(targetIdx);
-    // M-01: Clear prior wallet keypair state BEFORE async getSigner() when switching accounts
+    // M-01 / R2-L4: Clear prior wallet keypair & balance state BEFORE async getSigner() when switching accounts
     if (accountRef.current && prevIdx !== targetIdx) {
       setResearcherKeyPair(null);
       setIsPubKeyRegisteredOnChain(false);
+      setGenoBalance(0);
     }
     try {
       const jsonRpc = LOCAL_RPC_PROVIDER;
@@ -476,12 +481,13 @@ export function Web3Provider({ children }) {
         if (connectionEpochRef.current !== myEpoch) return null;
         if (accounts.length > 0) {
           const userAddr = accounts[0];
-          // M-01: Clear prior wallet keypair state strictly AFTER MetaMask returns and BEFORE async getSigner()
+          // M-01 / R2-L4: Clear prior wallet keypair & balance state strictly AFTER MetaMask returns and BEFORE async getSigner()
           if (accountRef.current && accountRef.current.toLowerCase() !== userAddr.toLowerCase()) {
             clearVaultMemoryCache();
             clearLocalIpfsCache();
             setResearcherKeyPair(null);
             setIsPubKeyRegisteredOnChain(false);
+            setGenoBalance(0);
           }
           const s = await p.getSigner();
           if (connectionEpochRef.current !== myEpoch) return null;
@@ -820,17 +826,22 @@ export function Web3Provider({ children }) {
     refreshFaucetPolicy();
 
     let alive = true;
+    let healthCheckInFlight = false;
     const checkRpcHealth = async () => {
+      if (healthCheckInFlight) return;
       const activeProv = providerRef.current || LOCAL_RPC_PROVIDER;
       if (!activeProv) {
         if (alive) setRpcOnline(true);
         return;
       }
+      healthCheckInFlight = true;
       try {
         await activeProv.getBlockNumber();
         if (alive) setRpcOnline(true);
       } catch {
         if (alive) setRpcOnline(false);
+      } finally {
+        healthCheckInFlight = false;
       }
     };
     checkRpcHealth();
@@ -874,13 +885,14 @@ export function Web3Provider({ children }) {
         manualDisconnectRef.current = false;
         clearVaultMemoryCache();
         clearLocalIpfsCache();
-        // Immediately clear prior account signer/contracts/keypair BEFORE any await so Account A can never bleed into Account B
+        // Immediately clear prior account signer/contracts/keypair/balance BEFORE any await so Account A can never bleed into Account B
         signerRef.current = null;
         contractsRef.current = null;
         setSigner(null);
         setContracts(null);
         setResearcherKeyPair(null);
         setIsPubKeyRegisteredOnChain(false);
+        setGenoBalance(0);
 
         let onLocal = false;
         try {

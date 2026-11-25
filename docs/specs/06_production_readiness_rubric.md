@@ -2,7 +2,7 @@
 
 > **Mã Tài Liệu:** `SPEC-PRODUCTION-READINESS-06`  
 > **Phạm Vi Đánh Giá:** Đánh giá độc lập song song với Thang A Học Thuật ([`01_project_rubric.md`](01_project_rubric.md), `/40`) theo chuẩn doanh nghiệp Web3 / DeSci 6 bề mặt (`S1–S6`: Smart Contract + ZK + Gateway + Dispatcher + Frontend/Build/CSP + Client Crypto/PII + VPS Infra/Cross-OS).  
-> **Điều Kiện Dừng Nghiệm Thu:** **CẢ HAI** thang điểm (sau khi áp dụng **Trần Điểm Cứng** và **Khóa Phủ Lạnh 6 Bề Mặt**) phải đồng thời đạt **`>= 39.00 / 40.00`** dưới đồng thuận độc lập 3 hệ thống (**Swarm**, **Teamwork**, **Boost**).
+> **Điều Kiện Dừng Nghiệm Thu:** **CẢ HAI** thang điểm trên thang **`40.00` thuần túy** (khấu trừ ước tính linh hoạt theo mức độ nghiêm trọng thực tế của từng lỗi kèm **Khóa Phủ Lạnh 6 Bề Mặt**) phải đồng thời đạt **`>= 39.00 / 40.00`** dưới đồng thuận độc lập 3 hệ thống (**Swarm**, **Teamwork**, **Boost**).
 
 ---
 
@@ -57,32 +57,21 @@
 
 ---
 
-## 3. Khung Khấu Trừ, Trần Điểm Cứng & Khóa Phủ Lạnh (`Anti-Score-Inflation`)
+## 3. Nguyên Tắc Khấu Trừ Linh Hoạt Trên Thang 40.00 & Khóa Phủ Lạnh (`Anti-Score-Inflation`)
 
-### 3.1. Bảng Khấu Trừ Mức Độ Nghiêm Trọng (Objective Severity-Band Deductions)
+### 3.1. Nguyên Tắc Ước Tính Trừ Điểm Theo Từng Lỗi Cụ Thể (Không Trần Cắt Ngang Nhân Tạo)
 
-| Mức Độ Nghiêm Trọng | Khấu Trừ / Lỗi | Định Nghĩa & Tác Động |
-| :--- | :---: | :--- |
-| **`Critical` / `Fatal Functional Bug`** | `-3.00` đến `-5.00` điểm | Mất tiền, lộ khóa/DNA bản rõ, vượt kiểm soát truy cập lõi, hoặc lỗi chức năng không thể vận hành -> **Tự động `REJECT`**. |
-| **`High` (Security / DoS / Privacy / Availability)** | `-1.50` đến `-2.50` điểm | DoS cạn kiệt hệ thống, crash toàn sàn, livelock giao diện, rò PII/PHI bản rõ, vượt hạn mức/auth -> **Tự động `REJECT`**. Nếu chạm tiêu chí lõi `01_project_rubric.md`, trừ đồng thời `-1.00..-2.00` trên **Thang A**. |
-| **`Medium` (Security / Concurrency / Build-CSP / Multi-Tenant / In-Repo Infra / Functional Gap)** | `-0.50` đến `-1.00` điểm | Bất kỳ lỗi Bảo mật, DoS cục bộ, Rò rỉ PII thứ cấp, Concurrency/Resilience, Lệch Build/CSP, Cô lập đa ví, Hardening hạ tầng trong repo, hoặc Thiếu kiểm chứng lõi — **bất kể bộ cổng happy-path có PASS hay không**. |
-| **`Low` / `Minor Robustness Risk`** | `-0.10` đến `-0.25` điểm | Rủi ro biên nhỏ, hardening phòng thủ sâu, hoặc sai lệch tài liệu nhỏ. |
-| **`Informational` / Off-Repo Mainnet Ops** | `0.00` điểm | Chỉ áp dụng cho vận hành ngoài repo thật sự (Mục 1.2) đã công bố minh bạch. |
+- **Điểm tối đa tự nhiên luôn là `40.00 / 40.00`:** Không áp dụng các mốc trần cắt ngang nhân tạo và không áp một khung số cố định cứng nhắc cho mọi lỗi cùng nhãn.
+- **Ước tính mức trừ riêng cho từng lỗi:** Với mỗi lỗi thực tế đã xác minh (`file:line` + bằng chứng tái hiện), hệ thống kiểm định độc lập tự ước tính một mức điểm trừ tương xứng với **khả năng khai thác, phạm vi ảnh hưởng, thiệt hại bảo mật/quyền riêng tư/tính sẵn sàng và mức độ tác động vào đúng tiêu chí liên quan**, kèm giải trình rõ ràng ngay bên cạnh từng khoản trừ:
+  - **`Critical` / `Fatal Functional Bug`:** Mức trừ rất nặng phản ánh nguy cơ mất tiền, lộ khóa/DNA bản rõ, vượt kiểm soát truy cập lõi hoặc hỏng vận hành -> chặn `APPROVE`.
+  - **`High` (Security / DoS / Privacy / Availability):** Mức trừ nặng thay đổi theo tác động thực tế (ví dụ DoS làm sập toàn hệ thống từ 1 IP không tốn phí trừ nặng hơn lỗi yêu cầu tiền điều kiện hẹp); đồng thời trừ tương ứng vào tiêu chí lõi liên quan trên **Thang A** -> chặn `APPROVE`.
+  - **`Medium` (Security / Concurrency / Build-CSP / Multi-Tenant / In-Repo Infra / Functional Gap):** Mức trừ trung bình tương xứng với tác động thực tế lên người dùng/vận hành — áp dụng **bất kể bộ 22 cổng happy-path có PASS hay không** -> chặn `APPROVE`.
+  - **`Low` / `Minor Robustness Risk`:** Mức trừ nhẹ phản ánh rủi ro biên nhỏ, phòng thủ sâu hoặc sai lệch tài liệu nhỏ.
+  - **`Informational` / Off-Repo Mainnet Ops:** `0.00` điểm **chỉ** áp dụng cho vận hành ngoài kho mã nguồn thật sự (Mục 1.2) đã công bố minh bạch.
+- **Không để sàn `0.00` của mục con làm "nuốt" mất điểm trừ:** Nếu nhiều lỗi nghiêm trọng tập trung vào cùng một hạng mục nhỏ (`2.50` điểm), phần khấu trừ đầy đủ của từng lỗi vẫn phải phản ánh trọn vẹn vào tổng trụ cột/tổng điểm thang `40.00`.
 
-### 3.2. Bảng Trần Điểm Cứng (`FinalScore = min(ArithmeticScore, ActiveCeiling)`)
-
-| Điều Kiện Lỗi Tồn Đọng Đã Xác Minh | Trần Cứng Thang B (`/40`) | Trần Cứng Thang A (`/40`) | Phán Quyết Bắt Buộc |
-| :--- | :---: | :---: | :---: |
-| `>= 1` `Critical` / `Fatal Functional Bug` | **`<= 28.00`** | **`<= 30.00`** *(nếu chạm tiêu chí lõi)* | **`REJECT`** |
-| `>= 3` `High` | **`<= 32.00`** | **`<= 36.00`** *(nếu `>= 3` High chạm tiêu chí lõi)* | **`REJECT`** |
-| `1 – 2` `High` | **`<= 35.00`** | **`<= 37.50`** *(nếu `>= 1` High chạm tiêu chí lõi)* | **`REJECT`** |
-| `>= 5` `Medium` | **`<= 36.00`** | **`<= 38.50`** *(nếu chạm privacy/UX/IPFS)* | **`REJECT`** |
-| `2 – 4` `Medium` | **`<= 37.90`** | Trừ theo rubric | **`REJECT`** |
-| `1` `Medium` | **`<= 38.50`** | Trừ theo rubric | **`REJECT`** |
-| Thiếu kiểm tra lạnh `>= 1` bề mặt (`S1–S6`) hoặc bỏ/cũ cổng nào trong 22 cổng | **`<= 36.00`** *(và `-1.00`/bề mặt thiếu)* | **`<= 36.00`** *(nếu thiếu `S1/S2/S4/S5`)* | **`REJECT (INCOMPLETE_COVERAGE)`** |
-
-### 3.3. Quy Tắc Chống Hạ Bậc & Khóa Phủ Lạnh 6 Bề Mặt (`S1–S6`)
-1. **Khóa `>= 38.00 / 40.00`:** Cấm tuyệt đối chấm `>= 38.00/40` nếu không đính kèm **Bảng Chứng Thực Phủ Lạnh 6 Bề Mặt (`S1–S6`)** liệt kê `file:line` đã đọc trực tiếp (trong đó `>= 50%` là tệp ngoài diff gần nhất) và công bố đủ `Uncapped Arithmetic Score`, `Active Ceiling`, `Final Score = min(Arithmetic, Ceiling)`.
+### 3.2. Quy Tắc Chống Hạ Bậc & Khóa Phủ Lạnh 6 Bề Mặt (`S1–S6`)
+1. **Khóa Phủ Lạnh 6 Bề Mặt (`S1–S6`):** Cấm tuyệt đối xuất phán quyết `APPROVE` nếu không đính kèm **Bảng Chứng Thực Phủ Lạnh 6 Bề Mặt (`S1–S6`)** liệt kê `file:line` đã đọc trực tiếp (trong đó `>= 50%` là tệp ngoài diff gần nhất) và bảng giải trình mức trừ từng lỗi trên thang `40.00`. Bỏ sót bất kỳ bề mặt nào dẫn tới **`REJECT (INCOMPLETE_COVERAGE)`** cùng mức khấu trừ phạm vi kiểm định tương ứng.
 2. **Kỷ luật Cold-Benchmark:** Cấm tin mặc định nhãn `FIXED`/`LOW-01`/`0 High` từ các báo cáo audit trước trong repo (`docs/reports/08_...md`, `GRAPH_REPORT.md`).
 3. **Cấm Hạ Bậc Cảm Tính:** Trong Dispute Recheck, mọi đề xuất hạ bậc `High -> Medium` hoặc `Medium -> Low` phải kèm bằng chứng mã nguồn + thực nghiệm chứng minh có lớp phòng thủ mạnh hơn chặn được vector tấn công — tuyệt đối không hạ bậc vì *"22 cổng đã PASS"* hay *"người vận hành nên đọc runbook"*.
 
@@ -91,8 +80,8 @@
 ## 4. Quy Chuẩn Xác Minh 3 Hệ Thống (Tri-System Blind Verification)
 
 1. Tác tử triển khai (`DeepCoder` / `builder-deepcoder`) tuyệt đối không tự chấm điểm sản phẩm do mình sửa và bắt buộc hoàn tất **Ma trận Tự kiểm Red-Team Cấp 2 (6 câu hỏi)** cho mọi bản vá bảo mật mới.
-2. Ba hệ thống kiểm toán độc lập (**Swarm**, **Teamwork**, **Boost**) thực hiện kiểm chứng lạnh trên cùng commit cục bộ, tự chạy kiểm tra đối kháng và xuất phiếu điểm công khai đủ `Uncapped / Ceiling / Final` cho **Thang A (`/40`)** và **Thang B (`/40`)**.
-3. Chỉ dừng tác vụ khi đồng thời thỏa mãn:
+2. Ba hệ thống kiểm toán độc lập (**Swarm**, **Teamwork**, **Boost**) thực hiện kiểm chứng lạnh trên cùng commit cục bộ, tự chạy kiểm tra đối kháng và xuất phiếu điểm công khai trên thang **`40.00`** kèm bảng ước tính trừ điểm từng lỗi cho **Thang A (`/40.00`)** và **Thang B (`/40.00`)**.
+3. Chỉ dừng đạt chuẩn nghiệm thu khi đồng thời thỏa mãn (hoặc khi chạm giới hạn số đợt do người dùng quy định):
    - Đồng thuận **3/3 `APPROVE`** ở vòng đầu (hoặc **>= 2/3** sau Dispute Recheck có bằng chứng trực tiếp);
-   - Điểm chung cuộc sau trần **Thang A `>= 39.00 / 40.00`** VÀ **Thang B `>= 39.00 / 40.00`**;
+   - Tổng điểm thực sau khấu trừ **Thang A `>= 39.00 / 40.00`** VÀ **Thang B `>= 39.00 / 40.00`**;
    - **22/22 cổng thực nghiệm `PASS`**, **6/6 bề mặt `S1–S6` được chứng thực đọc lạnh**, và **`0` lỗi `Critical` / `High` / `Medium` chặn**.

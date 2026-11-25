@@ -1386,11 +1386,15 @@ def reconcile_inflight_tx(
                     confirmed_after = int(w3.eth.get_transaction_count(worker_account, "latest"))
                     if confirmed_after > target_nonce:
                         clear_inflight_fields(entry)
+                        entry["reason"] = "cancel_nonce_consumed_recheck"
+                        entry["updatedAt"] = int(time.time())
                         try:
                             save_checkpoint(checkpoint_file, checkpoint, saved_block)
                         except Exception:
                             pass
-                        return "rbf_cancelled_terminal", (c_action, c_reason, c_pk_hash)
+                        # A different TX at target_nonce (e.g., original storeTransformedCapsule) may have mined:
+                        # clear in-flight state and re-evaluate authoritative on-chain status instead of guessing!
+                        return "cleared_reprocess", "cancel_nonce_consumed_recheck"
                 except Exception:
                     pass
             return "waiting", f"rbf_cancel_send_error ({c_reason}): {cancel_err}"
@@ -2229,6 +2233,10 @@ def main():
                                 f"inflight_mined_revert ({rev_reason or 'race'}): tx={tx_hex_rev}",
                                 clear_inflight=True,
                             )
+                        try:
+                            save_checkpoint(checkpoint_file, checkpoint, saved_block)
+                        except Exception:
+                            pass
                         skipped_count += 1
                         continue
                     if rec_status in ("waiting", "waiting_fee_cap", "waiting_gas_cap", "timeout_pending"):

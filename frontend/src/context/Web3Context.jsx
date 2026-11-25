@@ -30,12 +30,17 @@ const Web3Context = createContext(null);
 
 // Configurable EVM RPC & Chain ID (L-10 network portability; defaults to Local Hardhat 31337 / 1337)
 export const CONFIGURED_CHAIN_ID = (() => {
+  const parsePositiveChainId = (val) => {
+    const str = val !== undefined && val !== null ? String(val).trim() : "";
+    if (!/^\d+$/.test(str)) return null;
+    const num = Number(str);
+    return Number.isSafeInteger(num) && num > 0 ? num : null;
+  };
   const raw = typeof import.meta !== "undefined" ? import.meta.env?.VITE_CHAIN_ID : undefined;
-  const trimmed = raw !== undefined ? String(raw).trim() : "";
-  const envParsed = /^\d+$/.test(trimmed) ? Number(trimmed) : NaN;
-  if (Number.isSafeInteger(envParsed) && envParsed > 0) return envParsed;
-  const bakedParsed = Number(contractAddresses?.chainId);
-  if (Number.isSafeInteger(bakedParsed) && bakedParsed > 0) return bakedParsed;
+  const envParsed = parsePositiveChainId(raw);
+  if (envParsed !== null) return envParsed;
+  const bakedParsed = parsePositiveChainId(contractAddresses?.chainId);
+  if (bakedParsed !== null) return bakedParsed;
   return 31337;
 })();
 const COMPILE_TIME_NON_LOCAL =

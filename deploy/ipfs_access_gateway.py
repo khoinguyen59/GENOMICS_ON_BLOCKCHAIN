@@ -1602,6 +1602,7 @@ class UploadRateLimiter:
         multihash: str | None = None,
         content_sha256: str | None = None,
         verified_onchain_provenance: tuple[bool, str | None, set[str]] | None = None,
+        fallback_address: str | None = None,
     ) -> bool:
         """
         Finalize an in-flight reservation into persistent SQLite quota history, tracked_pins &
@@ -1615,7 +1616,12 @@ class UploadRateLimiter:
         cutoff = now - self._window
         with self._lock:
             info = self._inflight.get(token)
-            addr_key = info["address"] if info is not None else "unknown"
+            if info is not None and info.get("address"):
+                addr_key = info["address"]
+            elif fallback_address:
+                addr_key = str(fallback_address).strip().lower() or "unknown"
+            else:
+                addr_key = "unknown"
             sha = _normalize_sha256_hex(
                 content_sha256 if content_sha256 is not None else (info.get("content_sha256") if info else "")
             )
@@ -1802,12 +1808,17 @@ class UploadRateLimiter:
                             self._release_mh_claim_locked(token)
                 else:
                     self._inflight.pop(token, None)
-                    deferred = self._collect_emptying_deferred_locked(token)
-                    if deferred:
-                        self._token_deferred_rollbacks[token] = deferred
-                        self._rollback_guards[token] = (mh or deferred[0][0], sha)
+                    if cid is None and token in self._rollback_guards:
+                        # Quota-only debit after acquire_rollback_eligibility(): keep active rollback guard,
+                        # deferred rollbacks & multihash claim intact until release_rollback_guard(token) completes.
+                        pass
                     else:
-                        self._release_mh_claim_locked(token)
+                        deferred = self._collect_emptying_deferred_locked(token)
+                        if deferred:
+                            self._token_deferred_rollbacks[token] = deferred
+                            self._rollback_guards[token] = (mh or deferred[0][0], sha)
+                        else:
+                            self._release_mh_claim_locked(token)
                 self._quota_epoch += 1
                 self._repo_stat_mono = 0.0
         return cid_committed
@@ -6203,13 +6214,23 @@ def create_gateway_server(
                 self._send_json(401, {"error": "Missing X-GenoChain-Signature."}, early_abort_post=True)
                 return
 
-            # R2-H3: Enforce per-IP failed-signature rate limit STRICTLY BEFORE pure-Python ecrecover!
+            # R2-H3: Enforce per-IP failed-signature & upload-burst rate limits STRICTLY BEFORE pure-Python ecrecover!
             if bad_auth_ip_limiter.is_exceeded(client_ip):
                 with metrics_lock:
                     metrics["requestsDenied"] += 1
                 self._send_json(
                     429,
                     {"error": "Too many failed authentication attempts from this IP; retry shortly."},
+                    early_abort_post=True,
+                )
+                return
+
+            if upload_ip_limiter.is_exceeded(client_ip):
+                with metrics_lock:
+                    metrics["requestsDenied"] += 1
+                self._send_json(
+                    429,
+                    {"error": "Per-IP upload request rate limit exceeded; retry shortly."},
                     early_abort_post=True,
                 )
                 return
@@ -6239,6 +6260,7 @@ def create_gateway_server(
             nonce_flight_key = ("upload", recovered_addr.lower(), nonce)
             with inflight_nonces_lock:
                 if nonce_flight_key in inflight_nonces:
+                    bad_auth_ip_limiter.record(client_ip)
                     with metrics_lock:
                         metrics["requestsDenied"] += 1
                     self._send_json(
@@ -6436,7 +6458,6 @@ def create_gateway_server(
                 recovered_addr, content_length or 0, now_val
             )
             if not allowed_quota or not res_token:
-                self._post_eligible_for_active_drain = False
                 with metrics_lock:
                     metrics["requestsDenied"] += 1
                 self._send_json(429, {"error": quota_reason}, early_abort_post=True)
@@ -6461,6 +6482,7 @@ def create_gateway_server(
                         debit_now,
                         cid=None,
                         multihash=None,
+                        fallback_address=recovered_addr,
                     )
                     committed = True
                 except Exception:
@@ -6488,6 +6510,8 @@ def create_gateway_server(
                     pass
 
             try:
+                body_read_started_mono = time.monotonic()
+                stall_eof_threshold_sec = min(1.0, eff_upload_idle_timeout * 0.5)
                 if is_chunked:
                     actual_len, chunk_err_status, chunk_err_msg = _read_chunked_upload_body(
                         self.rfile,
@@ -6503,9 +6527,9 @@ def create_gateway_server(
                     )
                     bytes_spooled = actual_len
                     if chunk_err_status is not None:
+                        self._post_eligible_for_active_drain = False
                         if chunk_err_status == 408:
                             self._post_unread_cl = None
-                            self._post_eligible_for_active_drain = False
                             # R2-H2: ALWAYS debit quota (even at 0 spooled bytes) AND consume upload nonce on 408 timeout!
                             timeout_now = max(now_val, int(clock()))
                             _debit_aborted_spool(max(1, bytes_spooled))
@@ -6513,8 +6537,17 @@ def create_gateway_server(
                                 nonces.consume_checked(recovered_addr, nonce, now_ts=timeout_now, namespace="upload")
                             except Exception:
                                 pass
-                        elif bytes_spooled > 0:
-                            _debit_aborted_spool(bytes_spooled)
+                        else:
+                            # R2-H2 second-order: Always debit >= 1 byte + 1 upload slot on ANY post-reservation
+                            # body abort (400/413/429), and also burn upload nonce on stall-then-EOF aborts!
+                            _debit_aborted_spool(max(1, bytes_spooled))
+                            if chunk_err_status == 400 and (time.monotonic() - body_read_started_mono) >= stall_eof_threshold_sec:
+                                try:
+                                    nonces.consume_checked(
+                                        recovered_addr, nonce, now_ts=max(now_val, int(clock())), namespace="upload"
+                                    )
+                                except Exception:
+                                    pass
                         with metrics_lock:
                             metrics["requestsDenied"] += 1
                         self._send_json(chunk_err_status, {"error": chunk_err_msg}, early_abort_post=True)
@@ -6522,8 +6555,7 @@ def create_gateway_server(
                     ok_final_q, final_q_msg = upload_limiter.verify_streamed_quota(res_token, now_val)
                     if not ok_final_q:
                         self._post_eligible_for_active_drain = False
-                        if bytes_spooled > 0:
-                            _debit_aborted_spool(bytes_spooled)
+                        _debit_aborted_spool(max(1, bytes_spooled))
                         with metrics_lock:
                             metrics["requestsDenied"] += 1
                         self._send_json(429, {"error": final_q_msg}, early_abort_post=True)
@@ -6592,8 +6624,15 @@ def create_gateway_server(
                                 return
                             except OSError:
                                 self._post_unread_cl = None
-                                if bytes_spooled > 0:
-                                    _debit_aborted_spool(bytes_spooled)
+                                self._post_eligible_for_active_drain = False
+                                _debit_aborted_spool(max(1, bytes_spooled))
+                                if (time.monotonic() - body_read_started_mono) >= stall_eof_threshold_sec:
+                                    try:
+                                        nonces.consume_checked(
+                                            recovered_addr, nonce, now_ts=max(now_val, int(clock())), namespace="upload"
+                                        )
+                                    except Exception:
+                                        pass
                                 with metrics_lock:
                                     metrics["requestsDenied"] += 1
                                 self._send_json(
@@ -6604,8 +6643,15 @@ def create_gateway_server(
                                 return
                             if not chunk:
                                 self._post_unread_cl = 0
-                                if bytes_spooled > 0:
-                                    _debit_aborted_spool(bytes_spooled)
+                                self._post_eligible_for_active_drain = False
+                                _debit_aborted_spool(max(1, bytes_spooled))
+                                if (time.monotonic() - body_read_started_mono) >= stall_eof_threshold_sec:
+                                    try:
+                                        nonces.consume_checked(
+                                            recovered_addr, nonce, now_ts=max(now_val, int(clock())), namespace="upload"
+                                        )
+                                    except Exception:
+                                        pass
                                 with metrics_lock:
                                     metrics["requestsDenied"] += 1
                                 self._send_json(
@@ -6799,6 +6845,7 @@ def create_gateway_server(
                         upload_limiter.release_rollback_guard(res_token)
                         if not committed:
                             upload_limiter.release(res_token)
+                    bad_auth_ip_limiter.record(client_ip)
                     with metrics_lock:
                         metrics["requestsDenied"] += 1
                     self._send_json(401, {"error": "Nonce already used (replay rejected)."})
@@ -7033,13 +7080,19 @@ def create_gateway_server(
                 self._send_json(401, {"error": "Missing X-GenoChain-Signature."})
                 return
 
-            # R2-H3: Enforce per-IP failed-signature rate limit STRICTLY BEFORE pure-Python ecrecover!
+            # R2-H3 / R2-H4: Enforce per-IP failed-signature & denied-signed-GET rate limits STRICTLY BEFORE pure-Python ecrecover!
             # Keep decoupled from unauth_get_ip_limiter so an unauth public GET flood + 1 typo/replay
             # behind shared NAT NEVER locks out legitimate signed GETs (preserves H-07 isolation).
             if bad_auth_ip_limiter.is_exceeded(client_ip):
                 with metrics_lock:
                     metrics["requestsDenied"] += 1
                 self._send_json(429, {"error": "Too many failed authentication attempts from this IP; retry shortly."})
+                return
+
+            if denied_get_ip_limiter.is_exceeded(client_ip):
+                with metrics_lock:
+                    metrics["requestsDenied"] += 1
+                self._send_json(429, {"error": "Too many unauthorized download attempts from this IP; retry shortly."})
                 return
 
             now_val = int(clock())
@@ -7068,6 +7121,7 @@ def create_gateway_server(
             dl_nonce_flight_key = ("download", recovered_addr.lower(), nonce)
             with inflight_nonces_lock:
                 if dl_nonce_flight_key in inflight_nonces:
+                    bad_auth_ip_limiter.record(client_ip)
                     with metrics_lock:
                         metrics["requestsDenied"] += 1
                     self._send_json(401, {"error": "Download nonce is already in flight (concurrent replay rejected)."})
@@ -7128,6 +7182,7 @@ def create_gateway_server(
                     self._send_json(429, {"error": err_sat})
                     return
                 if dl_consume_status != "ok":
+                    bad_auth_ip_limiter.record(client_ip)
                     with metrics_lock:
                         metrics["requestsDenied"] += 1
                     self._send_json(401, {"error": "Nonce already used (replay rejected)."})

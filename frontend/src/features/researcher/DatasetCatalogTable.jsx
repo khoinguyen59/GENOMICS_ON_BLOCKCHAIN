@@ -237,12 +237,28 @@ export default function DatasetCatalogTable({ onPurchase }) {
                         className="btn-terminal btn-terminal-primary"
                         style={{ height: "30px", padding: "0 10px", fontSize: "12px" }}
                         onClick={() => onPurchase?.(ds)}
-                        disabled={ds.status !== "Active" || Boolean(ds.metadataTampered)}
-                        title={ds.metadataTampered ? t("evmMetadataTamperWarn") : undefined}
+                        disabled={
+                          ds.status !== "Active" ||
+                          Boolean(ds.metadataTampered) ||
+                          ds.metadataVerificationStatus === "malformed"
+                        }
+                        title={
+                          ds.metadataTampered
+                            ? t("evmMetadataTamperWarn")
+                            : ds.metadataVerificationStatus === "malformed"
+                              ? t("evmMetadataMalformedBadge")
+                              : undefined
+                        }
                         type="button"
                       >
                         <SealedCipherIcon size={12} />
-                        <span>{ds.metadataTampered ? t("btnMetadataTampered") : t("btnPurchase")}</span>
+                        <span>
+                          {ds.metadataTampered
+                            ? t("btnMetadataTampered")
+                            : ds.metadataVerificationStatus === "malformed"
+                              ? t("btnMetadataMalformed")
+                              : t("btnPurchase")}
+                        </span>
                       </button>
                     )}
                     <button

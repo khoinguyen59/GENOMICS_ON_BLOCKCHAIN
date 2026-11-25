@@ -7006,9 +7006,134 @@ with tempfile.TemporaryDirectory() as td:
     finally:
         rec.close()
 
+    # ------------------------------------------------------------------
+    # TEST 6: Round 2 Second-Order Audit Hardening (valid-sig ecrecover cap, in-flight replay cap,
+    #         already_pinned fallback_address debit, stall-then-EOF 0-byte quota + nonce burn)
+    # ------------------------------------------------------------------
+    class _LegacyPinnedKubo:
+        def add_stream(self, stream, filename, content_length, cid_version=1):
+            stream.read()
+            return {"cid": CID_UP_1, "size": content_length}
+        def is_connected(self): return True
+        def unpin_cid(self, c): return True
+
+    ec2 = [0]
+    orig_rec2 = gw.Account.recover_message
+    def _cnt_rec2(*a, **kw):
+        ec2[0] += 1
+        return orig_rec2(*a, **kw)
+    gw.Account.recover_message = _cnt_rec2
+    try:
+        now6 = [int(time.time())]
+        srv6 = gw.create_gateway_server(
+            host="127.0.0.1", port=0, chain_id=CHAIN_ID, registry_address=REGISTRY,
+            registry_adapter=R2Reg(), kubo_adapter=_LegacyPinnedKubo(),
+            state_db_path=os.path.join(td, "r2_so1.sqlite"),
+            upload_policy="onchain-eligible", now_fn=lambda: now6[0],
+            denied_get_ip_rate_per_min=3, upload_ip_rate_per_min=3, bad_auth_rate_per_min=3,
+            max_upload_bytes_per_hour=2500, max_uploads_per_hour=5, upload_idle_timeout_sec=0.4,
+        )
+        p6 = srv6.server_address[1]
+        threading.Thread(target=srv6.serve_forever, daemon=True).start()
+        try:
+            # 6A. Valid-sig throwaway GET flood -> 3x 403 + 7x 429 with EXACTLY 3 ecrecover calls!
+            ec2[0] = 0
+            c6g = []
+            for i in range(10):
+                eoa = Account.create()
+                req = urllib.request.Request(
+                    f"http://127.0.0.1:{p6}/ipfs/{CID_PRIV}",
+                    headers=sign_get(eoa, CID_PRIV, 1, now6[0], f"r2so-get-000000{i:02d}"),
+                )
+                try: urllib.request.urlopen(req, timeout=3)
+                except urllib.error.HTTPError as e: c6g.append(e.code)
+            assert c6g == [403] * 3 + [429] * 7 and ec2[0] == 3, f"Valid-sig GET ecrecover leak: {c6g} ec={ec2[0]}"
+
+            # 6B. Valid-sig throwaway POST flood -> 3x 403 + 7x 429 with EXACTLY 3 ecrecover calls!
+            ec2[0] = 0
+            c6p = []
+            sha6 = hashlib.sha256(b"P").hexdigest()
+            for i in range(10):
+                eoa = Account.create()
+                req = urllib.request.Request(
+                    f"http://127.0.0.1:{p6}/api/v0/upload",
+                    data=b"P", headers=sign_upload(eoa, sha6, now6[0], f"r2so-post-0000{i:02d}"), method="POST",
+                )
+                try: urllib.request.urlopen(req, timeout=3)
+                except urllib.error.HTTPError as e: c6p.append(e.code)
+            assert c6p == [403] * 3 + [429] * 7 and ec2[0] == 3, f"Valid-sig POST ecrecover leak: {c6p} ec={ec2[0]}"
+        finally:
+            srv6.shutdown()
+            srv6.server_close()
+
+        # 6C. In-flight replay flood capped by bad_auth_ip_limiter (0 post-429 ecrecover),
+        #     already_pinned post-spool replay charges real OWNER (NEVER 'unknown'),
+        #     AND stall-then-EOF 400 debits 1 byte + burns upload nonce!
+        srv6b = gw.create_gateway_server(
+            host="127.0.0.1", port=0, chain_id=CHAIN_ID, registry_address=REGISTRY,
+            registry_adapter=R2Reg(), kubo_adapter=_LegacyPinnedKubo(),
+            state_db_path=os.path.join(td, "r2_so2.sqlite"),
+            upload_policy="onchain-eligible", now_fn=lambda: now6[0],
+            bad_auth_rate_per_min=3, upload_ip_rate_per_min=100,
+            max_upload_bytes_per_hour=5000, max_uploads_per_hour=10, upload_idle_timeout_sec=0.4,
+        )
+        p6b = srv6b.server_address[1]
+        threading.Thread(target=srv6b.serve_forever, daemon=True).start()
+        try:
+            # 6C-1: already_pinned=True cross-process post-spool replay charges OWNER.address (not 'unknown')!
+            b_ap = b"Q" * 1200
+            sha_ap = hashlib.sha256(b_ap).hexdigest()
+            n_ap = "r2so-alreadypinned-0001"
+            s_ap = socket.create_connection(("127.0.0.1", p6b), timeout=5)
+            h_ap = sign_upload(OWNER, sha_ap, now6[0], n_ap)
+            s_ap.sendall((f"POST /api/v0/upload HTTP/1.1\\r\\nHost: 127.0.0.1\\r\\nContent-Length: {len(b_ap)}\\r\\n" + "".join(f"{k}: {v}\\r\\n" for k,v in h_ap.items()) + "\\r\\n").encode("ascii") + b_ap[:300])
+            time.sleep(0.08)
+            srv6b.gateway_nonce_store.consume_checked(OWNER.address, n_ap, now_ts=now6[0], namespace="upload")
+            s_ap.sendall(b_ap[300:])
+            r_ap = s_ap.recv(1024)
+            s_ap.close()
+            assert b"401" in r_ap, f"Expected 401 on cross-process replay, got {r_ap[:80]}"
+            qrows_ap = srv6b.gateway_upload_limiter._conn.execute("SELECT address, size_bytes FROM upload_quota_events").fetchall()
+            assert qrows_ap == [(OWNER.address.lower(), 1200)], f"already_pinned replay charged wrong address: {qrows_ap}"
+
+            # 6C-2: Stall 0.25s (< 0.4s idle) then EOF -> 400 MUST debit 1 byte + burn upload nonce!
+            n_eof = "r2so-stall-eof-0000001"
+            s_eof = socket.create_connection(("127.0.0.1", p6b), timeout=5)
+            h_eof = sign_upload(OWNER, hashlib.sha256(b"E").hexdigest(), now6[0], n_eof)
+            s_eof.sendall(("POST /api/v0/upload HTTP/1.1\\r\\nHost: 127.0.0.1\\r\\nTransfer-Encoding: chunked\\r\\n" + "".join(f"{k}: {v}\\r\\n" for k,v in h_eof.items()) + "\\r\\n").encode("ascii"))
+            time.sleep(0.26)
+            s_eof.shutdown(socket.SHUT_WR)
+            r_eof = s_eof.recv(1024)
+            s_eof.close()
+            assert b"400" in r_eof, f"Expected 400 on stall-then-EOF, got {r_eof[:80]}"
+            assert srv6b.gateway_nonce_store.is_used(OWNER.address, n_eof, now_ts=now6[0], namespace="upload"), "Stall-then-EOF failed to burn nonce!"
+            qrows_eof = srv6b.gateway_upload_limiter._conn.execute("SELECT address, size_bytes FROM upload_quota_events").fetchall()
+            assert (OWNER.address.lower(), 1) in qrows_eof, f"Stall-then-EOF failed to debit quota: {qrows_eof}"
+
+            # 6C-3: In-flight replay flood records into bad_auth_ip_limiter -> capped at remaining budget!
+            b_if = b"R" * 400
+            h_if = sign_upload(OWNER, hashlib.sha256(b_if).hexdigest(), now6[0], "r2so-inflight-flood-01")
+            s_if = socket.create_connection(("127.0.0.1", p6b), timeout=5)
+            s_if.sendall((f"POST /api/v0/upload HTTP/1.1\\r\\nHost: 127.0.0.1\\r\\nContent-Length: {len(b_if)}\\r\\n" + "".join(f"{k}: {v}\\r\\n" for k,v in h_if.items()) + "\\r\\n").encode("ascii") + b_if[:20])
+            time.sleep(0.08)
+            ec2[0] = 0
+            c6if = []
+            for _ in range(8):
+                req_if = urllib.request.Request(f"http://127.0.0.1:{p6b}/api/v0/upload", data=b_if, headers=h_if, method="POST")
+                try: urllib.request.urlopen(req_if, timeout=3)
+                except urllib.error.HTTPError as e: c6if.append(e.code)
+            s_if.close()
+            # 1 bad_auth already recorded in 6C-1 -> only 2 remaining before 429!
+            assert c6if == [401, 401] + [429] * 6 and ec2[0] == 2, f"In-flight replay flood leaked ecrecover: {c6if} ec={ec2[0]}"
+        finally:
+            srv6b.shutdown()
+            srv6b.server_close()
+    finally:
+        gw.Account.recover_message = orig_rec2
+
 print("R18_08A_OK")
 `;
-    const out = execFileSync(resolvePythonBin(), ["-c", pyR2Gw], { encoding: "utf8", timeout: 55000 });
+    const out = execFileSync(resolvePythonBin(), ["-"], { input: pyR2Gw, encoding: "utf8", timeout: 55000 });
     expect(out).to.include("R18_08A_OK");
   });
 
@@ -7170,6 +7295,36 @@ with tempfile.TemporaryDirectory() as td:
     )
     assert st3 == "mined_revert" and len(pl3) == 4
     assert pl3[1] == "quarantine" and pl3[3] == "H1_OLD_BAD", f"Mined revert clobbered rotated key H2! got {pl3}"
+
+    # 3b. Second-order BUG-4: cancel-RBF 'nonce too low' when original TX #1 mined (cancel receipt None,
+    #     confirmed_nonce > target_nonce) MUST return 'cleared_reprocess' (NEVER falsely quarantine)!
+    cp3b = {"lastBlock": 10, "pendingOrders": {}, "dispatchedKeys": {}, "quarantined": {}, "rotationHistory": {}}
+    disp.record_inflight_tx(
+        cp3b["pendingOrders"], "3b:0x888", 3, "0x888", True, "0x" + "cc" * 32,
+        {"nonce": 14, "gas": 21_000, "maxFeePerGas": int(20 * 1e9), "maxPriorityFeePerGas": int(2 * 1e9)},
+        "H1_ORIG_VALID", False,
+    )
+    cp3b["pendingOrders"]["3b:0x888"]["inFlightCancelAction"] = "quarantine"
+    cp3b["pendingOrders"]["3b:0x888"]["inFlightCancelReason"] = "InvalidCapsuleFormat"
+    cp3b["pendingOrders"]["3b:0x888"]["inFlightCancelPubkeyHash"] = "H2_BROKEN"
+    class _CancelRaceEth(_FakeEth):
+        def __init__(self):
+            super().__init__({}, confirmed_nonce=14)
+            self._nc_calls = 0
+        def get_transaction_count(self, addr, block="latest"):
+            self._nc_calls += 1
+            return 14 if self._nc_calls == 1 else 15
+        def send_transaction(self, tx_dict):
+            raise Exception("nonce too low")
+    st3b, pl3b = disp.reconcile_inflight_tx(
+        w3=_FakeW3(_CancelRaceEth()), worker_account=WORKER, private_key=None,
+        order_key="3b:0x888", data_id=3, buyer="0x888",
+        checkpoint=cp3b, checkpoint_file=cp_file, saved_block=10,
+        max_gas_limit=3_000_000, max_fee_wei=int(100 * 1e9), receipt_timeout=5.0,
+        error_selector_map={}, max_rotations_per_hour=5, build_tx_fn=lambda: None,
+    )
+    assert st3b == "cleared_reprocess", f"Cancel nonce-too-low race misclassified: {st3b} {pl3b}"
+    assert "inFlightTxHash" not in cp3b["pendingOrders"]["3b:0x888"]
 
     # 4. R2-L3: Verify dynamic Content-Length (no hardcoded 43) and no nonlocal saved_inflight_pubkey_hash
     src = open("scripts/demo/capsule_dispatcher.py", "r", encoding="utf-8").read()
@@ -7335,6 +7490,55 @@ print("R18_08B_OK")
       expect(decryptedCap.summaryKeyHex).to.match(/^[0-9a-f]{64}$/i);
       expect(storedStr.toLowerCase()).to.not.include(rawAesKeyHex.toLowerCase());
       expect(storedStr.toLowerCase()).to.not.include(decryptedCap.summaryKeyHex.toLowerCase());
+
+      // Second-order BUG-5: If donor edits metadata fields after failed reveal before retrying the SAME file,
+      // metadataFingerprint mismatch MUST invalidate stale metadataCid and mint fresh with updated metadata!
+      failRevealOnce = true;
+      let threwEdit = false;
+      try {
+        await publishGenomicDataset({
+          rawFileText: sampleVcf,
+          subjectId: "DONOR_RETRY_TEST",
+          disease: "ALDH2 Original Trait",
+          geneSymbol: "ALDH2",
+          hpoCode: "SO:0001583 - Missense",
+          ancestryRegion: "East Asian",
+          priceGeno: "50",
+          durationDays: 30,
+          royaltyBps: 1000,
+          account: seller.address,
+          signer: proxiedSeller,
+          registryAddress: regAddr,
+          sessionStore: fakeSessionStore,
+        });
+      } catch (err) {
+        threwEdit = String(err?.message || err).includes("Simulated post-commit");
+      }
+      expect(threwEdit).to.equal(true);
+      const staleSaved = JSON.parse(memSession.get(expectedKey));
+      expect(staleSaved.metadataFingerprint).to.match(/^0x[0-9a-f]{64}$/i);
+
+      const uploadsBeforeEdit = uploadCalls;
+      const commitsBeforeEdit = commitCalls;
+      const resEdited = await publishGenomicDataset({
+        rawFileText: sampleVcf,
+        subjectId: "DONOR_RETRY_TEST",
+        disease: "ALDH2 Updated Trait Edited",
+        geneSymbol: "ALDH2",
+        hpoCode: "SO:0001583 - Missense",
+        ancestryRegion: "East Asian",
+        priceGeno: "50",
+        durationDays: 30,
+        royaltyBps: 1000,
+        account: seller.address,
+        signer: proxiedSeller,
+        registryAddress: regAddr,
+        sessionStore: fakeSessionStore,
+      });
+      expect(resEdited.resumed).to.equal(false);
+      expect(uploadCalls).to.equal(uploadsBeforeEdit + 3);
+      expect(commitCalls).to.equal(commitsBeforeEdit + 1);
+      expect(resEdited.metadataCid).to.not.equal(staleSaved.metadataCid);
     } finally {
       if (prevKuboRpc === undefined) delete process.env.KUBO_RPC;
       else process.env.KUBO_RPC = prevKuboRpc;
@@ -7403,13 +7607,19 @@ print("R18_08B_OK")
     const pp1000g = buildPhenopacket({ subjectId: "SAMPLE_1000G_KHV01", disease: "Benign Trait" });
     expect(pp1000g.subject.id).to.equal("SAMPLE_1000G_KHV01");
 
-    // 5. R2-M3: AssetDetailModal fail-closed on malformed metadata + App.jsx blocks malformed purchase + EN/VI parity
+    // 5. R2-M3: AssetDetailModal & all 3 catalog views fail-closed on malformed metadata + App.jsx blocks malformed purchase + EN/VI parity
     const modalSrc = fs.readFileSync(path.resolve("frontend/src/components/modals/AssetDetailModal.jsx"), "utf8");
     const appSrc = fs.readFileSync(path.resolve("frontend/src/App.jsx"), "utf8");
+    const gridSrc = fs.readFileSync(path.resolve("frontend/src/features/researcher/DatasetCatalogGrid.jsx"), "utf8");
+    const tableSrc = fs.readFileSync(path.resolve("frontend/src/features/researcher/DatasetCatalogTable.jsx"), "utf8");
+    const spotSrc = fs.readFileSync(path.resolve("frontend/src/features/researcher/OpenSeaSpotlightShowcase.jsx"), "utf8");
     expect(modalSrc).to.include('verificationStatus === "verified"');
     expect(modalSrc).to.include('verificationStatus === "malformed"');
     expect(modalSrc).to.include('t("evmMetadataMalformedBadge")');
     expect(modalSrc).to.include('t("btnMetadataMalformed")');
+    expect(gridSrc).to.include('t("btnMetadataMalformed")');
+    expect(tableSrc).to.include('t("btnMetadataMalformed")');
+    expect(spotSrc).to.include('t("btnMetadataMalformed")');
     expect(appSrc).to.include('dataset?.metadataVerificationStatus === "malformed"');
     expect(appSrc).to.include('t("purchaseBlockedMalformedErr")');
     expect(enLocale.evmMetadataMalformedBadge).to.be.a("string");
@@ -7419,11 +7629,18 @@ print("R18_08B_OK")
     expect(enLocale.purchaseBlockedMalformedErr).to.be.a("string");
     expect(viLocale.purchaseBlockedMalformedErr).to.be.a("string");
 
+    // 5b. Second-order BUG-7: vcfParser handles null/non-string & CRLF FASTQ safely
+    const nullVcf = parseVcfMetadata(null, null);
+    expect(nullVcf.detectedGene).to.equal("Đa Alen Hệ Gen (Custom VCF Callset)");
+    const crlfFq = parseVcfMetadata("@SEQ1\r\nACGT\r\n+\r\nIIII\r\n", "reads.txt");
+    expect(crlfFq.detectedSubject).to.equal("RUN_FASTQ_LOCAL_01");
+
     // 6. R2-L4: vite.config.js fail-closed when unset+missing & Web3Context balance reset + healthCheckInFlight
     const viteSrc = fs.readFileSync(path.resolve("frontend/vite.config.js"), "utf8");
     const web3Src = fs.readFileSync(path.resolve("frontend/src/context/Web3Context.jsx"), "utf8");
     expect(viteSrc).to.include("normalizePositiveChainId");
     expect(viteSrc).to.include('const isNonLocal = effectiveChainId !== "31337";');
+    expect(web3Src).to.include("parsePositiveChainId");
     expect(web3Src).to.include("let healthCheckInFlight = false;");
     expect(web3Src).to.include("if (healthCheckInFlight) return;");
 

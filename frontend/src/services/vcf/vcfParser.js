@@ -9,7 +9,8 @@
  * Gene Locus, Genomic Trait, Variant Classification, Coordinates, and Subject ID.
  */
 export function parseVcfMetadata(content, filename = "genomic_specimen.vcf") {
-  const cleanFilename = filename.toLowerCase();
+  const safeContent = typeof content === "string" ? content : "";
+  const cleanFilename = String(filename || "genomic_specimen.vcf").toLowerCase();
 
   const formatResult = (res) => ({
     ...res,
@@ -20,9 +21,9 @@ export function parseVcfMetadata(content, filename = "genomic_specimen.vcf") {
   const safeStr = (val) => (typeof val === "string" && val.trim().length > 0 ? val.trim() : "");
 
   // 0. GA4GH PHENOPACKET JSON
-  if (cleanFilename.endsWith(".json") || content.trim().startsWith("{")) {
+  if (cleanFilename.endsWith(".json") || safeContent.trim().startsWith("{")) {
     try {
-      const obj = JSON.parse(content);
+      const obj = JSON.parse(safeContent);
       const gene =
         safeStr(
           obj?.interpretations?.[0]?.diagnosis?.genomicInterpretations?.[0]?.variantInterpretation?.variationDescriptor?.geneContext?.symbol
@@ -46,7 +47,7 @@ export function parseVcfMetadata(content, filename = "genomic_specimen.vcf") {
   }
 
   // 1. FASTQ RAW HIGH-THROUGHPUT SEQUENCING READS
-  if (cleanFilename.endsWith(".fastq") || cleanFilename.endsWith(".fq") || (content.startsWith("@") && content.includes("\n+\n"))) {
+  if (cleanFilename.endsWith(".fastq") || cleanFilename.endsWith(".fq") || (safeContent.startsWith("@") && /\r?\n\+\r?\n/.test(safeContent))) {
     return formatResult({
       detectedGene: "Toàn Bộ Hệ Gen Người (Whole Genome Sequencing Reads)",
       detectedTrait: "Giải Trình Tự Toàn Bộ Hệ Gen Người Đọc Thô 30x (Illumina NovaSeq FASTQ)",
@@ -57,8 +58,8 @@ export function parseVcfMetadata(content, filename = "genomic_specimen.vcf") {
   }
 
   // 2. FASTA REFERENCE CONTIG OR WHOLE CHROMOSOME
-  if (cleanFilename.endsWith(".fa") || cleanFilename.endsWith(".fasta") || content.startsWith(">")) {
-    const firstLine = content.split("\n")[0] || ">CONTIG_1";
+  if (cleanFilename.endsWith(".fa") || cleanFilename.endsWith(".fasta") || safeContent.startsWith(">")) {
+    const firstLine = safeContent.split("\n")[0] || ">CONTIG_1";
     const header = firstLine.replace(/^>/, "").trim();
     const rawContigToken = header.split(/\s+/)[0] || "";
     const isMito = /(?:^|\b)(?:chrm|chr_?mt|mitochon|nc_012920)/i.test(header);
@@ -78,7 +79,7 @@ export function parseVcfMetadata(content, filename = "genomic_specimen.vcf") {
   }
 
   // 3. 1000 GENOMES PROJECT VIETNAMESE (KHV) COHORT
-  if (cleanFilename.includes("khv") || content.includes("1000Genomes_Phase3_KHV") || content.includes("KHV_AF")) {
+  if (cleanFilename.includes("khv") || safeContent.includes("1000Genomes_Phase3_KHV") || safeContent.includes("KHV_AF")) {
     return formatResult({
       detectedGene: "ALDH2 / ADH1B Multi-locus Loci (chr12)",
       detectedTrait: "1000 Genomes Project - Quần thể Hệ Gen Người Kinh TP.HCM (KHV Cohort WGS)",
@@ -89,7 +90,7 @@ export function parseVcfMetadata(content, filename = "genomic_specimen.vcf") {
   }
 
   // 4. ACTN3 (Muscle Performance / rs1815739)
-  if (/\b(ACTN3|rs1815739)\b/i.test(content) || cleanFilename.includes("actn3")) {
+  if (/\b(ACTN3|rs1815739)\b/i.test(safeContent) || cleanFilename.includes("actn3")) {
     return formatResult({
       detectedGene: "ACTN3 (c.1729C>T, rs1815739, p.Arg577Ter)",
       detectedTrait: "Đặc Tính Cấu Trúc Sợi Cơ Nhanh & Sức Bền Thể Thao (R577X Polymorphism)",
@@ -100,7 +101,7 @@ export function parseVcfMetadata(content, filename = "genomic_specimen.vcf") {
   }
 
   // 5. HERC2 / OCA2 (Eye Color & Skin Pigmentation / rs12913832)
-  if (/\b(HERC2|OCA2|rs12913832)\b/i.test(content) || cleanFilename.includes("herc2")) {
+  if (/\b(HERC2|OCA2|rs12913832)\b/i.test(safeContent) || cleanFilename.includes("herc2")) {
     return formatResult({
       detectedGene: "HERC2 / OCA2 (c.72+208A>G, rs12913832)",
       detectedTrait: "Đặc Tính Đa Hình Sắc Tố Màu Mắt & Da (Human Eye Color Variation)",
@@ -111,7 +112,7 @@ export function parseVcfMetadata(content, filename = "genomic_specimen.vcf") {
   }
 
   // 6. TAS2R38 (Bitter Taste Perception / rs713598)
-  if (/\b(TAS2R38|rs713598)\b/i.test(content) || cleanFilename.includes("tas2r38")) {
+  if (/\b(TAS2R38|rs713598)\b/i.test(safeContent) || cleanFilename.includes("tas2r38")) {
     return formatResult({
       detectedGene: "TAS2R38 (c.145G>C, rs713598, p.Pro49Ala)",
       detectedTrait: "Đặc Tính Cảm Nhận Vị Giác Đắng PTC / Rau Xanh (Phenylthiocarbamide Perception)",
@@ -122,7 +123,7 @@ export function parseVcfMetadata(content, filename = "genomic_specimen.vcf") {
   }
 
   // 7. EDAR (East Asian Hair Thickness / rs3827760)
-  if (/\b(EDAR|rs3827760)\b/i.test(content) || cleanFilename.includes("edar")) {
+  if (/\b(EDAR|rs3827760)\b/i.test(safeContent) || cleanFilename.includes("edar")) {
     return formatResult({
       detectedGene: "EDAR (c.1109T>C, rs3827760, p.Val370Ala)",
       detectedTrait: "Đặc Tính Độ Dày Sợi Tóc & Hình Thái Răng Đặc Trưng Đông Á (Val370Ala)",
@@ -133,7 +134,7 @@ export function parseVcfMetadata(content, filename = "genomic_specimen.vcf") {
   }
 
   // 8. ALDH2 (Alcohol Flush Reaction / rs671)
-  if (/\b(ALDH2|rs671)\b/i.test(content) || cleanFilename.includes("aldh2")) {
+  if (/\b(ALDH2|rs671)\b/i.test(safeContent) || cleanFilename.includes("aldh2")) {
     return formatResult({
       detectedGene: "ALDH2 (c.1510G>A, rs671, p.Glu504Lys)",
       detectedTrait: "Tốc Độ Chuyển Hóa Acetaldehyde & Cồn (Alcohol Dehydrogenase Locus)",
@@ -144,7 +145,7 @@ export function parseVcfMetadata(content, filename = "genomic_specimen.vcf") {
   }
 
   // 9. MCM6 / LCT (Lactase Persistence / rs4988235)
-  if (/\b(MCM6|rs4988235)\b/i.test(content) || cleanFilename.includes("lct")) {
+  if (/\b(MCM6|rs4988235)\b/i.test(safeContent) || cleanFilename.includes("lct")) {
     return formatResult({
       detectedGene: "MCM6 / LCT (c.-13910C>T, rs4988235)",
       detectedTrait: "Duy Trì Enzyme Lactase Ở Người Trưởng Thành (Lactase Persistence Locus)",
@@ -155,7 +156,7 @@ export function parseVcfMetadata(content, filename = "genomic_specimen.vcf") {
   }
 
   // 10. ABCC11 (Dry Earwax Trait / rs17822931)
-  if (/\b(ABCC11|rs17822931)\b/i.test(content) || cleanFilename.includes("abcc11")) {
+  if (/\b(ABCC11|rs17822931)\b/i.test(safeContent) || cleanFilename.includes("abcc11")) {
     return formatResult({
       detectedGene: "ABCC11 (c.538G>A, rs17822931, p.Gly180Arg)",
       detectedTrait: "Đặc Tính Ráy Tai Khô & Tuyến Tiết Mồ Hôi Apocrine Đông Á",
@@ -166,7 +167,7 @@ export function parseVcfMetadata(content, filename = "genomic_specimen.vcf") {
   }
 
   // 11. CYP1A2 (Caffeine Metabolism / rs762551)
-  if (/\b(CYP1A2|rs762551)\b/i.test(content) || cleanFilename.includes("cyp1a2")) {
+  if (/\b(CYP1A2|rs762551)\b/i.test(safeContent) || cleanFilename.includes("cyp1a2")) {
     return formatResult({
       detectedGene: "CYP1A2 (c.-163A>C, rs762551)",
       detectedTrait: "Dược Di Truyền: Tốc Độ Thanh Thải Cafein Ở Gan (CYP1A2*1F Inducibility)",
@@ -195,7 +196,7 @@ export function parseVcfMetadata(content, filename = "genomic_specimen.vcf") {
   let firstLocus = "Custom VCF Callset";
   let sampleId = "SAMPLE_LOCAL_01";
 
-  const lines = content.split("\n");
+  const lines = safeContent.split("\n");
   for (const line of lines) {
     if (line.startsWith("#CHROM")) {
       const parts = line.split("\t");

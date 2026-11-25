@@ -214,6 +214,7 @@ export async function lookupReusableRegistrationCommitment(
     metadataCid: null,
     tokenURI: null,
     blindTags: [],
+    metadataFingerprint: null,
     hasFullBundle: false,
   };
   if (!sessionStore) {
@@ -273,6 +274,10 @@ export async function lookupReusableRegistrationCommitment(
               const blindTags = Array.isArray(parsed.blindTags)
                 ? parsed.blindTags.filter((t) => typeof t === "string" && BYTES32_HEX_RE.test(t)).slice(0, 16)
                 : [];
+              const metadataFingerprint =
+                typeof parsed.metadataFingerprint === "string" && BYTES32_HEX_RE.test(parsed.metadataFingerprint)
+                  ? parsed.metadataFingerprint
+                  : null;
               const hasFullBundle = Boolean(
                 parsed.rawDataHash &&
                   BYTES32_HEX_RE.test(parsed.rawDataHash) &&
@@ -296,6 +301,7 @@ export async function lookupReusableRegistrationCommitment(
                 metadataCid,
                 tokenURI,
                 blindTags,
+                metadataFingerprint,
                 hasFullBundle,
               };
             }
@@ -462,10 +468,33 @@ export async function publishGenomicDataset({
   }
   const blindTags = Array.from(blindTagSet);
 
-  // R2-M2 / L-FE-04: Compute deterministic plaintextFingerprint BEFORE Step 1 encryption so UI retry/reload
-  // resumes an already-mined commit-reveal session WITHOUT re-encrypting or re-uploading 3 IPFS artifacts,
-  // while storing ZERO plaintext DNA and ZERO raw AES secret keys in sessionStorage!
+  const resolvedClinicalSig = String(clinicalSignificance || "").trim() || "Physiological Traits";
+  const resolvedZygosity = String(zygosity || "").trim() || "0/1 Heterozygous";
+  const normalizedBloodGroup = bloodGroup && bloodGroup !== "N/A" ? String(bloodGroup).trim() : "";
+  const resolvedFileFormat = String(fileFormat || format || "VCF").trim() || "VCF";
+
+  // R2-M2 / L-FE-04: Compute deterministic plaintextFingerprint & metadataFingerprint BEFORE Step 1 encryption so
+  // UI retry/reload resumes an already-mined commit-reveal session WITHOUT re-encrypting or re-uploading 3 IPFS
+  // artifacts (and invalidates stale metadata if the donor explicitly edited form fields before retrying),
+  // while storing ZERO plaintext DNA, ZERO PII, and ZERO raw AES secret keys in sessionStorage!
   const plaintextFingerprint = await computePlaintextFingerprint(rawFileBlob, rawFileText);
+  const metadataFingerprint = await computeDataHash(
+    new TextEncoder().encode(
+      JSON.stringify({
+        fp: plaintextFingerprint,
+        subjectInput: String(subjectId || "").trim(),
+        disease: safeDiseaseStr,
+        geneSymbol: safeGeneStr,
+        hpoCode: safeHpoStr,
+        ancestryRegion: safeAncestryStr,
+        bloodGroup: normalizedBloodGroup,
+        clinicalSignificance: resolvedClinicalSig,
+        zygosity: resolvedZygosity,
+        fileFormat: resolvedFileFormat,
+        blindTags,
+      })
+    )
+  );
   const commitStorageKey = `GENO_COMMIT_REVEAL:${String(account).toLowerCase()}:${plaintextFingerprint.toLowerCase()}`;
   const registryWithSigner = new ethers.Contract(
     targetRegistryAddress,
@@ -490,7 +519,10 @@ export async function publishGenomicDataset({
       plaintextFingerprint,
       sessionStore
     );
-    if (resumed.hasFullBundle && resumed.commitBlock > 0) {
+    const metadataMatches =
+      !resumed.metadataFingerprint ||
+      resumed.metadataFingerprint.toLowerCase() === metadataFingerprint.toLowerCase();
+    if (resumed.hasFullBundle && resumed.commitBlock > 0 && metadataMatches) {
       const persistedOwnerCapsule = await loadOwnerCapsulePersistent(resumed.rawCid, account);
       if (persistedOwnerCapsule) {
         onStepProgress?.(3);
@@ -528,10 +560,15 @@ export async function publishGenomicDataset({
       try {
         sessionStore.removeItem(resumed.commitStorageKey);
       } catch {}
+    } else if (resumed.hasFullBundle && !metadataMatches) {
+      // Donor edited metadata/tags after failed reveal: clear stale commitment record so updated metadata is minted
+      try {
+        sessionStore.removeItem(resumed.commitStorageKey);
+      } catch {}
     }
   }
 
-  // H-04 / R2-M4 / INV-01: Strictly pseudonymize subjectId ONCE at entry so ZERO donor PII or raw filename
+  // H-04 / R2-M4 / INV-01: Strictly pseudonymize subjectId ONCE before Step 1 so ZERO donor PII or raw filename
   // ever enters PDF report, X-GenoChain-Filename, Pinata filenames, or public Phenopacket JSON.
   const safeSubjectId = pseudonymizeSubjectId(subjectId, null, { strict: true });
 
@@ -606,8 +643,6 @@ export async function publishGenomicDataset({
   const actualFileSize = fileSize || (rawFileBlob ? rawFileBlob.size : (encryptedRaw.totalPlaintextSize || (typeof rawFileText === "string" ? new TextEncoder().encode(rawFileText).length : 0)));
 
   const hpoParts = safeHpoStr.split(/\s*-\s*/);
-  const resolvedClinicalSig = String(clinicalSignificance || "").trim() || "Physiological Traits";
-  const resolvedZygosity = String(zygosity || "").trim() || "0/1 Heterozygous";
   const phenopacket = buildPhenopacket({
     subjectId: safeSubjectId,
     disease: safeDiseaseStr,
@@ -620,8 +655,8 @@ export async function publishGenomicDataset({
     summaryCid: summaryCid,
     summaryDataHash: encryptedSummary.rawDataHash,
     ancestry: safeAncestryStr,
-    bloodGroup: bloodGroup && bloodGroup !== "N/A" ? bloodGroup : "",
-    fileFormat: fileFormat || format || "VCF",
+    bloodGroup: normalizedBloodGroup,
+    fileFormat: resolvedFileFormat,
     format: format || fileFormat || "VCF",
     fileSize: actualFileSize
   });
@@ -675,6 +710,7 @@ export async function publishGenomicDataset({
         commitHash,
         commitBlock: 0,
         blindTags,
+        metadataFingerprint,
       };
       if (sessionStore) {
         try {

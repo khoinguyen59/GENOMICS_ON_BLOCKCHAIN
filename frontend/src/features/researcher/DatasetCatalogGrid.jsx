@@ -213,12 +213,28 @@ export default function DatasetCatalogGrid({ onPurchase }) {
                   <button
                     className="btn-terminal btn-terminal-primary btn-card-action"
                     onClick={() => onPurchase?.(ds)}
-                    disabled={ds.status !== "Active" || Boolean(ds.metadataTampered)}
-                    title={ds.metadataTampered ? t("evmMetadataTamperWarn") : undefined}
+                    disabled={
+                      ds.status !== "Active" ||
+                      Boolean(ds.metadataTampered) ||
+                      ds.metadataVerificationStatus === "malformed"
+                    }
+                    title={
+                      ds.metadataTampered
+                        ? t("evmMetadataTamperWarn")
+                        : ds.metadataVerificationStatus === "malformed"
+                          ? t("evmMetadataMalformedBadge")
+                          : undefined
+                    }
                     type="button"
                   >
                     <LockClosedIcon size={13} />
-                    <span>{ds.metadataTampered ? t("btnMetadataTampered") : t("btnPurchase")}</span>
+                    <span>
+                      {ds.metadataTampered
+                        ? t("btnMetadataTampered")
+                        : ds.metadataVerificationStatus === "malformed"
+                          ? t("btnMetadataMalformed")
+                          : t("btnPurchase")}
+                    </span>
                   </button>
                 )}
               </div>

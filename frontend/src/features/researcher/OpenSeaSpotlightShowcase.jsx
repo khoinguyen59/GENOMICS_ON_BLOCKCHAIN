@@ -564,17 +564,29 @@ export default function OpenSeaSpotlightShowcase({ onPurchase }) {
                       <button
                         type="button"
                         className="os2-hero-btn-buy"
-                        disabled={featured.status !== "Active" || Boolean(featured.metadataTampered)}
-                        title={featured.metadataTampered ? t("evmMetadataTamperWarn") : undefined}
+                        disabled={
+                          featured.status !== "Active" ||
+                          Boolean(featured.metadataTampered) ||
+                          featured.metadataVerificationStatus === "malformed"
+                        }
+                        title={
+                          featured.metadataTampered
+                            ? t("evmMetadataTamperWarn")
+                            : featured.metadataVerificationStatus === "malformed"
+                              ? t("evmMetadataMalformedBadge")
+                              : undefined
+                        }
                         onClick={() => onPurchase?.(featured)}
                       >
                         <LockClosedIcon size={13} />
                         <span>
                           {featured.metadataTampered
                             ? t("btnMetadataTampered")
-                            : featured.status !== "Active"
-                              ? (featured.status === "Revoked" ? t("statusRevoked") : t("statusPaused"))
-                              : t("btnPurchase")}
+                            : featured.metadataVerificationStatus === "malformed"
+                              ? t("btnMetadataMalformed")
+                              : featured.status !== "Active"
+                                ? (featured.status === "Revoked" ? t("statusRevoked") : t("statusPaused"))
+                                : t("btnPurchase")}
                         </span>
                       </button>
                     )}

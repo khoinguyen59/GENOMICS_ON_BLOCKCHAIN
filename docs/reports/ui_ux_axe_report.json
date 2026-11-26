@@ -1,5 +1,5 @@
 {
-  "scenarios_count": 42,
+  "scenarios_count": 52,
   "blocking_violations_total": 0,
   "overflow_failures_total": 0,
   "wcag_live_checks": {
@@ -57,6 +57,22 @@
       "tested": true,
       "lightEnabledBuyBtn": true,
       "darkEnabledBuyBtn": true,
+      "passed": true
+    },
+    "devSignerBadgeContrast": {
+      "tested": true,
+      "lightRatio": 9.07,
+      "darkRatio": 9.07,
+      "passed": true
+    },
+    "ipfsDegradedBanner": {
+      "tested": true,
+      "scenarios": [
+        "desktop_light_en_ipfs_degraded_banner",
+        "desktop_dark_en_ipfs_degraded_banner",
+        "mobile_light_en_ipfs_degraded_banner",
+        "mobile_dark_en_ipfs_degraded_banner"
+      ],
       "passed": true
     }
   },
@@ -543,6 +559,116 @@
     {
       "scenario": "mobile_dark_vi_modal",
       "passes_count": 44,
+      "violations_count": 0,
+      "axe_violations_count": 0,
+      "blocking_count": 0,
+      "overflow_px": 0,
+      "scroll_width": 390,
+      "client_width": 390,
+      "violations": []
+    },
+    {
+      "scenario": "desktop_light_en_dev_signer_confirm_modal",
+      "passes_count": 45,
+      "violations_count": 0,
+      "axe_violations_count": 0,
+      "blocking_count": 0,
+      "overflow_px": 0,
+      "scroll_width": 1440,
+      "client_width": 1440,
+      "violations": []
+    },
+    {
+      "scenario": "desktop_dark_en_dev_signer_confirm_modal",
+      "passes_count": 45,
+      "violations_count": 0,
+      "axe_violations_count": 0,
+      "blocking_count": 0,
+      "overflow_px": 0,
+      "scroll_width": 1440,
+      "client_width": 1440,
+      "violations": []
+    },
+    {
+      "scenario": "desktop_light_en_dev_signer_badge",
+      "passes_count": 43,
+      "violations_count": 0,
+      "axe_violations_count": 0,
+      "blocking_count": 0,
+      "overflow_px": 0,
+      "scroll_width": 1440,
+      "client_width": 1440,
+      "violations": []
+    },
+    {
+      "scenario": "desktop_dark_en_dev_signer_badge",
+      "passes_count": 43,
+      "violations_count": 0,
+      "axe_violations_count": 0,
+      "blocking_count": 0,
+      "overflow_px": 0,
+      "scroll_width": 1440,
+      "client_width": 1440,
+      "violations": []
+    },
+    {
+      "scenario": "mobile_light_en_dev_signer_confirm_modal",
+      "passes_count": 45,
+      "violations_count": 0,
+      "axe_violations_count": 0,
+      "blocking_count": 0,
+      "overflow_px": 0,
+      "scroll_width": 390,
+      "client_width": 390,
+      "violations": []
+    },
+    {
+      "scenario": "mobile_dark_en_dev_signer_confirm_modal",
+      "passes_count": 45,
+      "violations_count": 0,
+      "axe_violations_count": 0,
+      "blocking_count": 0,
+      "overflow_px": 0,
+      "scroll_width": 390,
+      "client_width": 390,
+      "violations": []
+    },
+    {
+      "scenario": "desktop_light_en_ipfs_degraded_banner",
+      "passes_count": 43,
+      "violations_count": 0,
+      "axe_violations_count": 0,
+      "blocking_count": 0,
+      "overflow_px": 0,
+      "scroll_width": 1440,
+      "client_width": 1440,
+      "violations": []
+    },
+    {
+      "scenario": "desktop_dark_en_ipfs_degraded_banner",
+      "passes_count": 43,
+      "violations_count": 0,
+      "axe_violations_count": 0,
+      "blocking_count": 0,
+      "overflow_px": 0,
+      "scroll_width": 1440,
+      "client_width": 1440,
+      "violations": []
+    },
+    {
+      "scenario": "mobile_light_en_ipfs_degraded_banner",
+      "passes_count": 43,
+      "violations_count": 0,
+      "axe_violations_count": 0,
+      "blocking_count": 0,
+      "overflow_px": 0,
+      "scroll_width": 390,
+      "client_width": 390,
+      "violations": []
+    },
+    {
+      "scenario": "mobile_dark_en_ipfs_degraded_banner",
+      "passes_count": 43,
       "violations_count": 0,
       "axe_violations_count": 0,
       "blocking_count": 0,

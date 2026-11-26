@@ -541,7 +541,7 @@ export default function DragDropMintingStudio({ onPublishSuccess }) {
               aria-label={t("dragDropBoxTitle")}
               ref={fileInputRef}
               style={{ display: "none" }}
-              accept=".vcf,.vcf.gz,.bam,.c4gh,.fastq,.fastq.gz,.fq,.fasta,.fa,.json,.txt"
+              accept=".vcf,.vcf.gz,.bcf,.gvcf,.g.vcf,.gvcf.gz,.bam,.c4gh,.fastq,.fastq.gz,.fq,.fq.gz,.fasta,.fa,.json,.txt"
               onChange={handleFileInputChange}
             />
             <div className="drop-icon-wrap">

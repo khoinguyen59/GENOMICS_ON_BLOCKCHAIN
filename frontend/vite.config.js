@@ -8,7 +8,7 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
 function normalizePositiveChainId(rawValue) {
   const trimmed = String(rawValue ?? "").trim();
-  if (!/^\d+$/.test(trimmed)) return "";
+  if (!/^[1-9]\d*$/.test(trimmed)) return "";
   const cid = Number(trimmed);
   return Number.isSafeInteger(cid) && cid > 0 ? String(cid) : "";
 }
@@ -64,10 +64,19 @@ function stripLoopbackCspForNonLocalChains(chainIdOrFlag) {
 
 export default defineConfig(({ mode }) => {
   const env = loadEnv(mode, process.cwd(), "");
-  const envChainId = normalizePositiveChainId(process.env.VITE_CHAIN_ID || env.VITE_CHAIN_ID || "");
-  // H-03 / R2-L4: Normalize positive VITE_CHAIN_ID consistently with Web3Context.jsx; fall back to
-  // baked contractAddresses.json when unset/invalid; FAIL CLOSED (isNonLocal = true) if BOTH are missing!
-  const effectiveChainId = envChainId !== "" ? envChainId : resolveBakedChainId();
+  const rawProcessChainId = process.env.VITE_CHAIN_ID;
+  const rawEnvChainId = String(
+    rawProcessChainId !== undefined && String(rawProcessChainId).trim() !== ""
+      ? rawProcessChainId
+      : (env.VITE_CHAIN_ID ?? "")
+  ).trim();
+  const envChainId = normalizePositiveChainId(rawEnvChainId);
+  // H-03 / R2-L4 / R1-L4: Explicit non-empty invalid VITE_CHAIN_ID (e.g. "0", "abc") MUST FAIL CLOSED
+  // (never silently fall back to baked contractAddresses.json 31337!). Fall back to baked chainId ONLY when unset/empty.
+  const hasExplicitInvalidEnvChainId = rawEnvChainId !== "" && envChainId === "";
+  const effectiveChainId = hasExplicitInvalidEnvChainId
+    ? ""
+    : (envChainId !== "" ? envChainId : resolveBakedChainId());
   const isNonLocal = effectiveChainId !== "31337";
   return {
     define: {

@@ -2,6 +2,7 @@ import React from "react";
 import { useWeb3, CONFIGURED_CHAIN_ID, CONFIGURED_CHAIN_NAME } from "../../context/Web3Context";
 import { useLanguage } from "../../context/LanguageContext";
 import { formatConfiguredChainText } from "../../utils/asyncResilience";
+import { isLocalRawKuboGateway } from "../../../../ipfs/pinata_uploader.js";
 
 /**
  * GenoChain Fixed Bottom Status Bar (28px height, bottom: 0, left: 52px, right: 0)
@@ -27,7 +28,8 @@ export default function OpenSeaBottomBar() {
   } = useWeb3();
   const { lang, t } = useLanguage();
 
-  const activeIpfsEndpoint = kuboRpc || kuboGateway || "";
+  const isPrivateGateway = Boolean(kuboGateway && !isLocalRawKuboGateway(kuboGateway));
+  const activeIpfsEndpoint = isPrivateGateway ? kuboGateway : (kuboRpc || kuboGateway || "");
   const kuboDisplayPort = (() => {
     if (!activeIpfsEndpoint) return "Local";
     try {

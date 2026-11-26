@@ -6291,11 +6291,6 @@ def create_gateway_server(
                 self._send_json(401, {"error": "Missing X-GenoChain-Signature."}, early_abort_post=True)
                 return
 
-            # Both numeric timestamp & signature headers present: permit tightly bounded (<= 3ms)
-            # RFC 9112 half-close drain on tiny (<= 64 KiB) early rejections so loopback clients
-            # sending headers+body in 2 TCP segments read 401/429 cleanly without TCP RST.
-            self._post_allow_half_close_grace = True
-
             # R2-H3: Enforce per-IP failed-signature & upload-burst rate limits STRICTLY BEFORE pure-Python ecrecover!
             if bad_auth_ip_limiter.is_exceeded(client_ip):
                 with metrics_lock:
@@ -6403,6 +6398,10 @@ def create_gateway_server(
                 self._send_json(401, {"error": sig_reason}, early_abort_post=True)
                 return
 
+            # R1-L1: Arm tightly bounded (<= 3ms) RFC 9112 half-close grace ONLY AFTER rate limiters,
+            # header format/skew/replay/capacity checks, AND cryptographic ecrecover succeed.
+            self._post_allow_half_close_grace = True
+
             # R2-H1: Atomic in-flight nonce reservation immediately after SIWE verification so two concurrent
             # uploads sharing (addr, nonce) NEVER both enter spooling (released unconditionally in finally).
             nonce_flight_key = ("upload", recovered_addr.lower(), nonce)
@@ -6445,6 +6444,7 @@ def create_gateway_server(
 
             # Per-IP POST /api/v0/upload burst cap (applied after local SIWE check so bad-sig/unauth returns 401)
             if not upload_ip_limiter.allow(client_ip):
+                self._post_allow_half_close_grace = False
                 with metrics_lock:
                     metrics["requestsDenied"] += 1
                 self._send_json(
@@ -6457,6 +6457,7 @@ def create_gateway_server(
             # C-01: Read-only upload nonce capacity check BEFORE eligibility RPCs & body spooling (TOCTOU guard)
             up_cap_post = nonces.check_capacity(recovered_addr.lower(), now_ts=now_val, namespace="upload")
             if up_cap_post in ("wallet_saturated", "saturated"):
+                self._post_allow_half_close_grace = False
                 with metrics_lock:
                     metrics["requestsDenied"] += 1
                 err_up_sat = (
@@ -6471,6 +6472,7 @@ def create_gateway_server(
             try:
                 eligible_ok, eligible_status, eligible_reason = _check_upload_eligibility(recovered_addr, client_ip)
             except TimeoutError:
+                self._post_allow_half_close_grace = False
                 with metrics_lock:
                     metrics["requestsDenied"] += 1
                 self._send_json(
@@ -6480,6 +6482,7 @@ def create_gateway_server(
                 )
                 return
             if not eligible_ok:
+                self._post_allow_half_close_grace = False
                 with metrics_lock:
                     metrics["requestsDenied"] += 1
                 self._send_json(eligible_status, {"error": eligible_reason}, early_abort_post=True)
@@ -6570,8 +6573,9 @@ def create_gateway_server(
                     active_uploads_by_ip[client_ip] = cur_ip_up + 1
                     active_uploads_state["global"] = cur_glob_up + 1
             if cap_err:
-                # 0ms non-blocking kernel drain on concurrency-cap 429 so stalled attackers cannot burn 0.5s active drain!
+                # 0ms non-blocking kernel drain on concurrency-cap 429 so stalled attackers cannot burn active/grace drain!
                 self._post_eligible_for_active_drain = False
+                self._post_allow_half_close_grace = False
                 with metrics_lock:
                     metrics["requestsDenied"] += 1
                 self._send_json(429, {"error": cap_err}, early_abort_post=True)
@@ -6619,6 +6623,7 @@ def create_gateway_server(
                 recovered_addr, content_length or 0, now_val
             )
             if not allowed_quota or not res_token:
+                self._post_allow_half_close_grace = False
                 with metrics_lock:
                     metrics["requestsDenied"] += 1
                 self._send_json(429, {"error": quota_reason}, early_abort_post=True)
@@ -6689,6 +6694,7 @@ def create_gateway_server(
                     bytes_spooled = actual_len
                     if chunk_err_status is not None:
                         self._post_eligible_for_active_drain = False
+                        self._post_allow_half_close_grace = False
                         if chunk_err_status == 408:
                             self._post_unread_cl = None
                             # R2-H2: ALWAYS debit quota (even at 0 spooled bytes) AND consume upload nonce on 408 timeout!
@@ -6716,6 +6722,7 @@ def create_gateway_server(
                     ok_final_q, final_q_msg = upload_limiter.verify_streamed_quota(res_token, now_val)
                     if not ok_final_q:
                         self._post_eligible_for_active_drain = False
+                        self._post_allow_half_close_grace = False
                         _debit_aborted_spool(max(1, bytes_spooled))
                         with metrics_lock:
                             metrics["requestsDenied"] += 1
@@ -6745,6 +6752,7 @@ def create_gateway_server(
                             if time_left <= 0.0:
                                 self._post_unread_cl = None
                                 self._post_eligible_for_active_drain = False
+                                self._post_allow_half_close_grace = False
                                 timeout_now = max(now_val, int(clock()))
                                 _debit_aborted_spool(max(1, bytes_spooled))
                                 try:
@@ -6769,6 +6777,7 @@ def create_gateway_server(
                             except (TimeoutError, socket.timeout):
                                 self._post_unread_cl = None
                                 self._post_eligible_for_active_drain = False
+                                self._post_allow_half_close_grace = False
                                 timeout_now = max(now_val, int(clock()))
                                 _debit_aborted_spool(max(1, bytes_spooled))
                                 try:
@@ -6786,6 +6795,7 @@ def create_gateway_server(
                             except OSError:
                                 self._post_unread_cl = None
                                 self._post_eligible_for_active_drain = False
+                                self._post_allow_half_close_grace = False
                                 _debit_aborted_spool(max(1, bytes_spooled))
                                 if (time.monotonic() - body_read_started_mono) >= stall_eof_threshold_sec:
                                     try:
@@ -6805,6 +6815,7 @@ def create_gateway_server(
                             if not chunk:
                                 self._post_unread_cl = 0
                                 self._post_eligible_for_active_drain = False
+                                self._post_allow_half_close_grace = False
                                 _debit_aborted_spool(max(1, bytes_spooled))
                                 if (time.monotonic() - body_read_started_mono) >= stall_eof_threshold_sec:
                                     try:

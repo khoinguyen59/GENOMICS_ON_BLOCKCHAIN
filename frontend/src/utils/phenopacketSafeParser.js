@@ -298,3 +298,98 @@ export function extractSafePhenopacketFields({
     posVal,
   };
 }
+
+/**
+ * Pure bilingual display & category resolver for catalog items (R1-C2):
+ * - When live verified IPFS Phenopacket matches an unmodified seeded cohort (`firstDiseaseLabel === fallbackSeed.disease`),
+ *   render English `titleEn`/`traitEn` from `fallbackPreset` in EN mode and Vietnamese `titleVi`/`traitVi` in VI mode.
+ * - When live IPFS Phenopacket is genuinely modified OR partial (omitting `diseases`/`phenotypicFeatures`/`clinicalSignificance`),
+ *   live IPFS is strictly authoritative — ZERO silent static backfill from `fallbackPreset`/`fallbackSeed`.
+ * - Static `fallbackSeed`/`fallbackPreset` backfill applies ONLY when `ipfsMeta === null` (IPFS offline/unreachable).
+ */
+export function resolveCatalogDisplayFields({
+  ipfsMeta,
+  extracted,
+  fallbackSeed = null,
+  fallbackPreset = null,
+  dId,
+}) {
+  const safeMeta = ipfsMeta && typeof ipfsMeta === "object" && !Array.isArray(ipfsMeta) ? ipfsMeta : null;
+  const staticBioSeed = safeMeta ? null : fallbackSeed;
+  const staticBioPreset = safeMeta ? null : fallbackPreset;
+
+  const liveDiseaseMatchesSeed = Boolean(
+    safeMeta &&
+    extracted.firstDiseaseLabel &&
+    fallbackSeed?.disease &&
+    extracted.firstDiseaseLabel === fallbackSeed.disease
+  );
+
+  const liveCatVi = asSafeString(safeMeta?.categoryVi).trim();
+  const liveCatEn = asSafeString(safeMeta?.categoryEn).trim();
+  const liveCatGeneric = asSafeString(safeMeta?.category).trim();
+  const liveSig = extracted.sig && extracted.sig !== "UNSPECIFIED" ? extracted.sig : "";
+  const liveCategoryMatchesSeed = Boolean(
+    safeMeta &&
+    !liveCatVi &&
+    !liveCatEn &&
+    !liveCatGeneric &&
+    liveSig &&
+    fallbackSeed?.clinicalSignificance &&
+    liveSig === fallbackSeed.clinicalSignificance
+  );
+
+  const disease =
+    extracted.firstDiseaseLabel ||
+    asSafeString(staticBioPreset?.titleVi) ||
+    asSafeString(staticBioSeed?.disease) ||
+    `Molecular Genomic Cohort #${dId}`;
+
+  const titleVi = liveDiseaseMatchesSeed
+    ? (asSafeString(fallbackPreset?.titleVi) || extracted.firstDiseaseLabel || `Mẫu Hệ Gen Phân Tử #${dId}`)
+    : (extracted.firstDiseaseLabel || asSafeString(staticBioPreset?.titleVi) || asSafeString(staticBioSeed?.disease) || `Mẫu Hệ Gen Phân Tử #${dId}`);
+
+  const titleEn = liveDiseaseMatchesSeed
+    ? (asSafeString(fallbackPreset?.titleEn) || extracted.firstDiseaseLabel || `Molecular Genomic Cohort #${dId}`)
+    : (extracted.firstDiseaseLabel || asSafeString(staticBioPreset?.titleEn) || asSafeString(staticBioSeed?.disease) || `Molecular Genomic Cohort #${dId}`);
+
+  const traitVi = liveDiseaseMatchesSeed
+    ? (asSafeString(fallbackPreset?.traitVi) || extracted.firstPhenoLabel || extracted.firstDiseaseLabel || `Đặc Tính Hệ Gen #${dId}`)
+    : (extracted.firstPhenoLabel || extracted.firstDiseaseLabel || asSafeString(staticBioPreset?.traitVi) || asSafeString(staticBioSeed?.disease) || `Đặc Tính Hệ Gen #${dId}`);
+
+  const traitEn = liveDiseaseMatchesSeed
+    ? (asSafeString(fallbackPreset?.traitEn) || extracted.firstPhenoLabel || extracted.firstDiseaseLabel || `Genomic Trait #${dId}`)
+    : (extracted.firstPhenoLabel || extracted.firstDiseaseLabel || asSafeString(staticBioPreset?.traitEn) || asSafeString(staticBioSeed?.disease) || `Genomic Trait #${dId}`);
+
+  const category =
+    liveCatGeneric ||
+    liveSig ||
+    asSafeString(staticBioPreset?.category) ||
+    extracted.sig ||
+    "UNSPECIFIED";
+
+  const categoryVi =
+    liveCatVi ||
+    liveCatGeneric ||
+    (liveCategoryMatchesSeed ? asSafeString(fallbackPreset?.categoryVi) : "") ||
+    (safeMeta ? liveSig : asSafeString(staticBioPreset?.categoryVi)) ||
+    "Mẫu Di Truyền On-Chain";
+
+  const categoryEn =
+    liveCatEn ||
+    liveCatGeneric ||
+    (liveCategoryMatchesSeed ? asSafeString(fallbackPreset?.categoryEn) : "") ||
+    (safeMeta ? liveSig : asSafeString(staticBioPreset?.categoryEn)) ||
+    "On-Chain Cohort";
+
+  return {
+    disease,
+    titleVi,
+    titleEn,
+    traitVi,
+    traitEn,
+    category,
+    categoryVi,
+    categoryEn,
+  };
+}

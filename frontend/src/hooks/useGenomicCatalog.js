@@ -13,6 +13,7 @@ import {
   asSafeNumber,
   extractPhenopacketBloodGroup,
   extractSafePhenopacketFields,
+  resolveCatalogDisplayFields,
 } from "../utils/phenopacketSafeParser";
 
 export {
@@ -21,6 +22,7 @@ export {
   asSafeNumber,
   extractPhenopacketBloodGroup,
   extractSafePhenopacketFields,
+  resolveCatalogDisplayFields,
 };
 
 const sanitizeMetaTree = sanitizeMetadataTree;
@@ -307,25 +309,19 @@ export function useGenomicCatalog({ account, getContracts, lang }) {
           const artifactHashCount = [raw.rawDataHash, resolvedSummaryHash, resolvedMetadataHash]
             .filter((h) => h && h !== ethers.ZeroHash).length;
 
-          const liveDiseaseOverridesSeed = Boolean(
-            ipfsMeta &&
-            extracted.firstDiseaseLabel &&
-            fallbackSeed?.disease &&
-            extracted.firstDiseaseLabel !== fallbackSeed.disease
-          );
           const staticBioSeed = ipfsMeta ? null : fallbackSeed;
           const staticBioPreset = ipfsMeta ? null : fallbackPreset;
+          const displayFields = resolveCatalogDisplayFields({
+            ipfsMeta,
+            extracted,
+            fallbackSeed,
+            fallbackPreset,
+            dId,
+          });
 
           return {
             dataId: dId, tokenId: tId, owner: dynamicOwner, originalCreator, metadataTampered, metadataVerificationStatus, metadataSource,
-            disease: (liveDiseaseOverridesSeed ? extracted.firstDiseaseLabel : (extracted.firstDiseaseLabel || asSafeString(fallbackPreset?.titleVi) || asSafeString(fallbackSeed?.disease))) || `Molecular Genomic Cohort #${dId}`,
-            titleVi: (liveDiseaseOverridesSeed ? extracted.firstDiseaseLabel : (asSafeString(fallbackPreset?.titleVi) || extracted.firstDiseaseLabel || asSafeString(fallbackSeed?.disease))) || `Mẫu Hệ Gen Phân Tử #${dId}`,
-            titleEn: (liveDiseaseOverridesSeed ? extracted.firstDiseaseLabel : (extracted.firstDiseaseLabel || asSafeString(fallbackPreset?.titleEn))) || `Molecular Genomic Cohort #${dId}`,
-            traitVi: (liveDiseaseOverridesSeed ? (extracted.firstPhenoLabel || extracted.firstDiseaseLabel) : (asSafeString(fallbackPreset?.traitVi) || extracted.firstPhenoLabel || asSafeString(fallbackSeed?.disease))) || `Đặc Tính Hệ Gen #${dId}`,
-            traitEn: (liveDiseaseOverridesSeed ? (extracted.firstPhenoLabel || extracted.firstDiseaseLabel) : (extracted.firstPhenoLabel || asSafeString(fallbackPreset?.traitEn))) || `Genomic Trait #${dId}`,
-            category: (ipfsMeta && extracted.sig !== "UNSPECIFIED" ? extracted.sig : "") || asSafeString(staticBioPreset?.category) || extracted.sig,
-            categoryVi: asSafeString(fallbackPreset?.categoryVi) || "Mẫu Di Truyền On-Chain",
-            categoryEn: asSafeString(fallbackPreset?.categoryEn) || "On-Chain Cohort",
+            ...displayFields,
             gene: extracted.geneInfo, geneSymbol: extracted.geneSym, chromosome: extracted.chrom, pos: extracted.posVal,
             rsId: extracted.cleanRsId,
             clinicalSignificance: extracted.sig, consequence: extracted.cons, zygosity: extracted.zyg, assembly: extracted.refAssembly, format: extracted.dataFormat, platform: extracted.seqPlatform,

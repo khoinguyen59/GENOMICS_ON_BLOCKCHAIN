@@ -21,7 +21,8 @@
 
 services:
   kubo:
-    image: ipfs/kubo:v0.32.1
+    # Multi-arch OCI index verified via docker buildx imagetools inspect (linux/amd64 + linux/arm64)
+    image: ipfs/kubo:v0.32.1@sha256:7cc0e0de8f845d6c9fa1dce414c069974c34ed3cd3742e0d4f5bccda4adc376d
     container_name: genochain-kubo
     restart: unless-stopped
     # Run directly as Kubo's pre-provisioned non-root ipfs:users (1000:100) so start_ipfs

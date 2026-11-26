@@ -25,10 +25,10 @@ This index links strictly to verified documents and artifacts currently present 
 | Artifact | Format | Description | Link |
 | :--- | :---: | :--- | :--- |
 | **Master Audit & Architecture Report** | Markdown | Full 22-gate empirical verification ledger, EIP-170/3860 metrics & candid wipe disclosure | [`08_project_master_audit_and_architecture_report.md`](reports/08_project_master_audit_and_architecture_report.md) |
-| **Full-Repo Security & Logic Audit (Round 1 Remediation)** | Markdown | Line-by-line cross-layer audit (`H-01..H-09`, `M-01..M-10`, `L-*`, `NEW-*`) & Round 1 remediation ledger | [`FULL_REPO_SECURITY_AND_LOGIC_AUDIT.md`](FULL_REPO_SECURITY_AND_LOGIC_AUDIT.md) |
+| **Full-Repo Security & Logic Audit (Round 1 + Round 2 Remediation)** | Markdown | Line-by-line cross-layer audit (`H-01..H-09`, `M-01..M-10`, `L-*`, `R1-C1..C4`, `R1-L1..L9`) & remediation ledger | [`FULL_REPO_SECURITY_AND_LOGIC_AUDIT.md`](FULL_REPO_SECURITY_AND_LOGIC_AUDIT.md) |
 | **Smart Contract Audit & Assignment 06 Rubric Report** | Markdown | Contract-layer rubric conformance (`RubricAndSecurityAudit.test.js`, `verify_deployment.js`, 7 edge cases) | [`smart_contract_audit_and_rubric.md`](reports/smart_contract_audit_and_rubric.md) |
 | **Verified Live Evidence Catalog** | Markdown + PNG | Inventory & SHA-256 digests of 22 fresh live-stack screenshots (`docs/evidence/live_screenshots/`) & 8 tracked README assets | [`evidence/README.md`](evidence/README.md) |
 | **Slither Static Analysis Output** | JSON | Live Slither scan on `contracts/` (`0 High / 0 Medium` on production contracts) | [`slither_latest.json`](reports/slither_latest.json) |
-| **Axe-Core WCAG 2.2 AA Report** | JSON | Live online accessibility audit (`42/42` scenarios, `0` blocking violations, `0px` overflow) | [`ui_ux_axe_report.json`](reports/ui_ux_axe_report.json) |
+| **Axe-Core WCAG 2.2 AA Report** | JSON | Live online accessibility audit (`52/52` scenarios, `0` blocking violations, `0px` overflow) | [`ui_ux_axe_report.json`](reports/ui_ux_axe_report.json) |
 | **Independent AI Audit Prompt** | Markdown | Blind external reviewer guide | [`INDEPENDENT_AI_AUDIT_PROMPT.md`](audit_guides/INDEPENDENT_AI_AUDIT_PROMPT.md) |
 | **Production VPS & Timelock Runbook** | Markdown | Base Sepolia / Sepolia deploy, `GenomicTimelock`, Private Kubo PNET, SIWE Gateway & Caddy TLS | [`DEPLOYMENT_RUNBOOK.md`](../deploy/DEPLOYMENT_RUNBOOK.md) |

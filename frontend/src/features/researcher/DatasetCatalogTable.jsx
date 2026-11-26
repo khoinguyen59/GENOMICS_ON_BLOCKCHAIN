@@ -88,9 +88,11 @@ export default function DatasetCatalogTable({ onPurchase }) {
                             title={
                               ds.metadataVerificationStatus === "malformed"
                                 ? t("evmMetadataMalformedBadge")
-                                : ds.metadataVerificationStatus === "unanchored"
-                                  ? t("evmMetadataUnanchoredBadge")
-                                  : t("evmMetadataUnverifiedBadge")
+                                : ds.metadataVerificationStatus === "ipfs_unreachable"
+                                  ? t("evmMetadataUnreachableBadge")
+                                  : ds.metadataVerificationStatus === "unanchored"
+                                    ? t("evmMetadataUnanchoredBadge")
+                                    : t("evmMetadataUnverifiedBadge")
                             }
                             style={{ display: "inline-flex", alignItems: "center" }}
                           >

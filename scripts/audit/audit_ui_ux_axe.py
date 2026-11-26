@@ -212,7 +212,11 @@ async def audit_scenario(page, axe_js: str, scenario_tag: str, save_shot: bool):
                 '.summary-val',
                 '.admin-bounty-badge',
                 '.filter-count-badge',
-                '.subnav-tab-item.active'
+                '.subnav-tab-item.active',
+                '#navbar-dev-signer-badge',
+                '#ipfs-degraded-banner',
+                '#ipfs-degraded-banner strong',
+                '#ipfs-degraded-banner span'
             ].join(', ');
             const checkContrast = (el, fgStr, labelTxt, suffix = '') => {
                 const bgCandidates = getBgCandidates(el);
@@ -1065,6 +1069,119 @@ async def run_audit():
                     await mob_page.keyboard.press("Escape")
                     await mob_page.wait_for_timeout(350)
         await ctx_mob.close()
+
+        # 3. Named WCAG 2.2 AA Scenarios for Round-1 Controls (R1-L6):
+        #    - #dev-signer-confirm-modal (Desktop & Mobile, Light & Dark)
+        #    - #navbar-dev-signer-badge (Desktop Light & Dark, explicit contrast check when EVM online)
+        #    - #ipfs-degraded-banner (Desktop & Mobile 390px, Light & Dark when IPFS unreachable)
+        dev_signer_badge_diag = {"tested": False, "lightRatio": 0.0, "darkRatio": 0.0, "passed": True}
+        for vp_label, vp_size in [("desktop", {"width": 1440, "height": 900}), ("mobile", {"width": 390, "height": 844})]:
+            ctx_ds = await browser.new_context(viewport=vp_size)
+            ds_page = await ctx_ds.new_page()
+            await ds_page.goto(BASE_URL, wait_until="networkidle")
+            await ds_page.wait_for_selector(".os2-signin-btn", timeout=15000)
+            for theme in ("light", "dark"):
+                await ensure_theme(ds_page, theme)
+                await ensure_lang(ds_page, "en")
+                await ds_page.click(".os2-signin-btn")
+                await ds_page.wait_for_selector("#dev-signer-confirm-modal", state="visible", timeout=5000)
+                await ds_page.wait_for_timeout(250)
+                tag = f"{vp_label}_{theme}_en_dev_signer_confirm_modal"
+                res = await audit_scenario(ds_page, axe_js, tag, False)
+                all_scenarios.append(res)
+                blocking_failures += res["blocking_count"]
+                if res["overflow_px"] > 0:
+                    overflow_failures += 1
+                cancel_btn = ds_page.locator("#btn-cancel-dev-signer")
+                if await cancel_btn.count() > 0:
+                    await cancel_btn.click()
+                else:
+                    await ds_page.keyboard.press("Escape")
+                await ds_page.wait_for_selector("#dev-signer-confirm-modal", state="hidden", timeout=5000)
+                await ds_page.wait_for_timeout(150)
+
+            if vp_label == "desktop":
+                # Confirm explicit local dev-signer opt-in and audit #navbar-dev-signer-badge in Light & Dark
+                await ds_page.click(".os2-signin-btn")
+                await ds_page.wait_for_selector("#btn-confirm-dev-signer", state="visible", timeout=5000)
+                await ds_page.click("#btn-confirm-dev-signer")
+                await ds_page.wait_for_timeout(1200)
+                badge_loc = ds_page.locator("#navbar-dev-signer-badge")
+                if await badge_loc.count() > 0 and await badge_loc.is_visible():
+                    dev_signer_badge_diag["tested"] = True
+                    light_c = {"passed": False, "ratio": 0.0}
+                    dark_c = {"passed": False, "ratio": 0.0}
+                    for theme in ("light", "dark"):
+                        await ensure_theme(ds_page, theme)
+                        await ensure_lang(ds_page, "en")
+                        await ds_page.wait_for_timeout(200)
+                        c_res = await _eval_contrast_pair(ds_page, "#navbar-dev-signer-badge", "text")
+                        if theme == "light":
+                            light_c = c_res
+                        else:
+                            dark_c = c_res
+                        tag = f"desktop_{theme}_en_dev_signer_badge"
+                        res = await audit_scenario(ds_page, axe_js, tag, False)
+                        all_scenarios.append(res)
+                        blocking_failures += res["blocking_count"]
+                        if res["overflow_px"] > 0:
+                            overflow_failures += 1
+                    dev_signer_badge_diag["lightRatio"] = light_c.get("ratio", 0.0)
+                    dev_signer_badge_diag["darkRatio"] = dark_c.get("ratio", 0.0)
+                    dev_signer_badge_diag["passed"] = bool(light_c.get("passed") and dark_c.get("passed"))
+                    if not dev_signer_badge_diag["passed"]:
+                        print(f"    [FAIL LIVE WCAG] #navbar-dev-signer-badge contrast failed: {dev_signer_badge_diag}")
+                        blocking_failures += 1
+            await ctx_ds.close()
+
+        wcag_live_checks["devSignerBadgeContrast"] = dev_signer_badge_diag
+
+        # Audit #ipfs-degraded-banner when IPFS endpoints are aborted/unreachable (Desktop & 390px Mobile, Light & Dark)
+        ipfs_banner_diag = {"tested": False, "scenarios": [], "passed": True}
+        for vp_label, vp_size in [("desktop", {"width": 1440, "height": 900}), ("mobile", {"width": 390, "height": 844})]:
+            ctx_deg = await browser.new_context(viewport=vp_size)
+            deg_page = await ctx_deg.new_page()
+
+            async def _abort_ipfs(route):
+                await route.abort("connectionrefused")
+
+            for pattern in (
+                "**/ipfs/**",
+                "**/ipfs-gw/**",
+                "**/ipfs-rpc/**",
+                "http://127.0.0.1:5001/**",
+                "http://127.0.0.1:8080/**",
+                "http://localhost:5001/**",
+                "http://localhost:8080/**",
+            ):
+                await deg_page.route(pattern, _abort_ipfs)
+
+            await deg_page.goto(BASE_URL, wait_until="domcontentloaded")
+            try:
+                await deg_page.wait_for_selector("#ipfs-degraded-banner", state="visible", timeout=7000)
+                banner_visible = True
+            except Exception:
+                banner_visible = False
+
+            if banner_visible:
+                ipfs_banner_diag["tested"] = True
+                for theme in ("light", "dark"):
+                    await ensure_theme(deg_page, theme)
+                    await ensure_lang(deg_page, "en")
+                    await deg_page.wait_for_timeout(250)
+                    tag = f"{vp_label}_{theme}_en_ipfs_degraded_banner"
+                    res = await audit_scenario(deg_page, axe_js, tag, False)
+                    all_scenarios.append(res)
+                    ipfs_banner_diag["scenarios"].append(tag)
+                    blocking_failures += res["blocking_count"]
+                    if res["overflow_px"] > 0:
+                        overflow_failures += 1
+                        ipfs_banner_diag["passed"] = False
+                    if res["blocking_count"] > 0:
+                        ipfs_banner_diag["passed"] = False
+            await ctx_deg.close()
+
+        wcag_live_checks["ipfsDegradedBanner"] = ipfs_banner_diag
         await browser.close()
 
     report_path = str(REPORT_OUTPUT_PATH)

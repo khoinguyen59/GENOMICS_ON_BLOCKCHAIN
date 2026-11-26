@@ -57,17 +57,21 @@ function isLoopbackEndpointUrl(url) {
   }
 }
 
-// Configurable EVM RPC & Chain ID (C-07 fail-closed when both VITE_CHAIN_ID and contractAddresses.chainId are absent/invalid)
+// Configurable EVM RPC & Chain ID (C-07 / R1-L4: explicit non-empty invalid VITE_CHAIN_ID fails closed;
+// falls back to baked contractAddresses.chainId ONLY when VITE_CHAIN_ID is truly unset/empty)
 const CHAIN_CONFIG_RESOLVED = (() => {
   const parsePositiveChainId = (val) => {
     const str = val !== undefined && val !== null ? String(val).trim() : "";
-    if (!/^\d+$/.test(str)) return null;
+    if (!/^[1-9]\d*$/.test(str)) return null;
     const num = Number(str);
     return Number.isSafeInteger(num) && num > 0 ? num : null;
   };
   const raw = typeof import.meta !== "undefined" ? import.meta.env?.VITE_CHAIN_ID : undefined;
-  const envParsed = parsePositiveChainId(raw);
-  if (envParsed !== null) return { chainId: envParsed, valid: true };
+  const rawTrimmed = raw !== undefined && raw !== null ? String(raw).trim() : "";
+  if (rawTrimmed !== "") {
+    const envParsed = parsePositiveChainId(rawTrimmed);
+    return envParsed !== null ? { chainId: envParsed, valid: true } : { chainId: 0, valid: false };
+  }
   const bakedParsed = parsePositiveChainId(contractAddresses?.chainId);
   if (bakedParsed !== null) return { chainId: bakedParsed, valid: true };
   return { chainId: 0, valid: false };
@@ -1117,10 +1121,12 @@ export function Web3Provider({ children }) {
     };
   }, [buildContractBundle, getContracts, initPersistentKey, showToast]);
 
-  // U-03: Non-overlapping live IPFS / Private Gateway health probe (never dials ANY loopback host on non-local builds)
+  // U-03 / R1-L3: Non-overlapping live IPFS / Private Gateway health probe (same-origin /ipfs-rpc parity,
+  // zero duplicate /api/v0 prefix, AbortController on unmount, never dials loopback on non-local builds)
   useEffect(() => {
     let alive = true;
     let ipfsProbeInFlight = false;
+    const effectAbortCtrl = typeof AbortController === "function" ? new AbortController() : null;
     const isBlockedNonLocalLoopback = (url) => Boolean(COMPILE_TIME_NON_LOCAL && isLoopbackEndpointUrl(url));
     const isPrivateGw = Boolean(
       kuboGateway && !isLocalRawKuboGateway(kuboGateway) && !isBlockedNonLocalLoopback(kuboGateway)
@@ -1128,8 +1134,28 @@ export function Web3Provider({ children }) {
     const canProbeLocalRpc = Boolean(kuboRpc && !isBlockedNonLocalLoopback(kuboRpc));
     const canProbeLocalGw = Boolean(kuboGateway && !isBlockedNonLocalLoopback(kuboGateway));
 
+    const fetchWithProbeTimeout = async (url, init = {}) => {
+      const probeCtrl = typeof AbortController === "function" ? new AbortController() : null;
+      const onEffectAbort = () => probeCtrl?.abort();
+      if (effectAbortCtrl?.signal?.aborted) {
+        probeCtrl?.abort();
+      } else {
+        effectAbortCtrl?.signal?.addEventListener("abort", onEffectAbort, { once: true });
+      }
+      const timeoutId = setTimeout(() => probeCtrl?.abort(), 3500);
+      try {
+        return await fetch(url, {
+          ...init,
+          signal: probeCtrl ? probeCtrl.signal : AbortSignal.timeout(3500)
+        });
+      } finally {
+        clearTimeout(timeoutId);
+        effectAbortCtrl?.signal?.removeEventListener("abort", onEffectAbort);
+      }
+    };
+
     const probeIpfsHealth = async () => {
-      if (ipfsProbeInFlight) return;
+      if (ipfsProbeInFlight || !alive) return;
       if (!isPrivateGw && !canProbeLocalRpc && !canProbeLocalGw) {
         // C-03 / INV-17: Never fabricate "online" when no readable Private Gateway or Kubo endpoint is configured
         if (alive) setIpfsHealthStatus("unconfigured");
@@ -1144,23 +1170,37 @@ export function Web3Provider({ children }) {
         let ok = false;
         if (isPrivateGw) {
           const healthBase = kuboGateway.replace(/\/(?:v1\/)?ipfs\/?$/i, "").replace(/\/+$/, "");
-          const res = await fetch(`${healthBase}/healthz`, {
-            method: "GET",
-            signal: AbortSignal.timeout(3500)
-          });
+          const res = await fetchWithProbeTimeout(`${healthBase}/healthz`, { method: "GET" });
           ok = Boolean(res && res.ok);
         } else if (canProbeLocalRpc) {
-          const res = await fetch(`${kuboRpc}/api/v0/version`, {
-            method: "POST",
-            signal: AbortSignal.timeout(3500)
-          });
-          ok = Boolean(res && res.ok);
+          const rpcTrimmed = kuboRpc.replace(/\/+$/, "");
+          const isProxyPath = rpcTrimmed === "/ipfs-rpc" || rpcTrimmed.endsWith("/ipfs-rpc");
+          const isBrowserLocalOrigin =
+            typeof window !== "undefined" &&
+            (window.location?.hostname === "127.0.0.1" || window.location?.hostname === "localhost");
+          const candidates = isProxyPath
+            ? [`${rpcTrimmed}/version`]
+            : isBrowserLocalOrigin && isLocalRawKuboRpc(rpcTrimmed)
+              ? ["/ipfs-rpc/version", `${rpcTrimmed}/api/v0/version`]
+              : [`${rpcTrimmed}/api/v0/version`];
+          for (const url of candidates) {
+            if (!alive) break;
+            try {
+              const res = await fetchWithProbeTimeout(url, { method: "POST" });
+              const ct = (res?.headers?.get?.("content-type") || "").toLowerCase();
+              const isHtmlFallback = url.includes("/ipfs-rpc/") && ct.includes("text/html");
+              if (res && res.ok && !isHtmlFallback) {
+                ok = true;
+                break;
+              }
+            } catch {}
+          }
         } else if (canProbeLocalGw) {
           const gwBase = kuboGateway.replace(/\/(?:v1\/)?ipfs\/?$/i, "").replace(/\/+$/, "");
-          const res = await fetch(`${gwBase}/ipfs/QmUNLLsPACCz1vLxQVkXqqLX5R1X345qqfHbsf67hvA3Nn`, {
-            method: "HEAD",
-            signal: AbortSignal.timeout(3500)
-          });
+          const res = await fetchWithProbeTimeout(
+            `${gwBase}/ipfs/QmUNLLsPACCz1vLxQVkXqqLX5R1X345qqfHbsf67hvA3Nn`,
+            { method: "HEAD" }
+          );
           ok = Boolean(res && res.ok);
         }
         if (alive) setIpfsHealthStatus(ok ? "online" : "offline");
@@ -1176,6 +1216,7 @@ export function Web3Provider({ children }) {
     return () => {
       alive = false;
       clearInterval(ipfsHealthTimer);
+      effectAbortCtrl?.abort();
     };
   }, [kuboRpc, kuboGateway]);
 

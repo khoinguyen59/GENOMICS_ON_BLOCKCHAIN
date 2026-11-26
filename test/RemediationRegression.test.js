@@ -60,6 +60,7 @@ import {
   asSafeNumber,
   extractPhenopacketBloodGroup,
   extractSafePhenopacketFields,
+  resolveCatalogDisplayFields,
 } from "../frontend/src/utils/phenopacketSafeParser.js";
 import {
   decodeGenomicPayloadOnce,
@@ -70,6 +71,8 @@ import {
   publishGenomicDataset,
 } from "../frontend/src/services/datasetService.js";
 import {
+  base58Encode,
+  base32Encode,
   computeIpfsCidV0,
   computeIpfsCidV1,
   MULTIHASH_SHA2_256,
@@ -8407,5 +8410,945 @@ print("C02_U04_U05_GATE21_ALL_PASS")
       expect(dsSrc, `${pyDs} uses unverified SSL context`).to.not.include("_create_unverified_context");
       expect(dsSrc, `${pyDs} missing ssl.create_default_context`).to.include("ssl.create_default_context()");
     }
+  });
+
+  // =========================================================================
+  // R2-01 [R1-C1]: Dispatcher UnsupportedAlgorithm SPKI PEM HoL Cancel & Auto-Unquarantine
+  // =========================================================================
+  it("R2-01 [R1-C1]: Dispatcher normalizes secp160r1 & SM2 UnsupportedAlgorithm SPKI PEMs to ValueError, emits 21k-gas cancel tx, quarantines H2, and auto-unquarantines on valid RSA-2048 H3", async function () {
+    this.timeout(45000);
+    const pyR2C1 = `
+import base64
+import json
+import os
+import sys
+import tempfile
+from cryptography.exceptions import UnsupportedAlgorithm
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import rsa
+from web3 import Web3
+
+sys.path.insert(0, os.path.abspath("scripts/demo"))
+import capsule_dispatcher as disp
+
+WORKER = "0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266"
+OWNER_ADDR = "0x70997970C51812dc3A010C7d01b50e0d17dc79C8"
+BUYER = "0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC"
+TX1 = Web3.to_hex(bytes.fromhex("a1" * 32))
+SEED_AES_HEX = "22" * 32
+
+def make_ec_spki_pem(curve_oid_der: bytes, pub_bitstring_len: int) -> str:
+    ec_oid = bytes.fromhex("06072a8648ce3d0201")
+    alg_inner = ec_oid + curve_oid_der
+    alg_seq = bytes([0x30, len(alg_inner)]) + alg_inner
+    pub_bytes = bytes([0x00, 0x04]) + bytes([0x11] * (pub_bitstring_len - 1))
+    bit_str = bytes([0x03, len(pub_bytes)]) + pub_bytes
+    spki_inner = alg_seq + bit_str
+    spki = bytes([0x30, len(spki_inner)]) + spki_inner
+    return "-----BEGIN PUBLIC KEY-----\\n" + base64.b64encode(spki).decode("ascii") + "\\n-----END PUBLIC KEY-----"
+
+pem_secp160r1 = make_ec_spki_pem(bytes.fromhex("06052b81040008"), 41)
+pem_sm2 = make_ec_spki_pem(bytes.fromhex("06082a811ccf5501822d"), 65)
+
+# Non-tautological proof: raw cryptography.load_pem_public_key raises UnsupportedAlgorithm for BOTH curves
+for label, pem in [("secp160r1", pem_secp160r1), ("SM2", pem_sm2)]:
+    try:
+        serialization.load_pem_public_key(pem.encode("utf-8"))
+        raise AssertionError(f"{label} unexpectedly loaded by cryptography!")
+    except UnsupportedAlgorithm:
+        pass
+    try:
+        disp.import_jwk_rsa_pubkey(pem)
+        raise AssertionError(f"{label} was NOT rejected by import_jwk_rsa_pubkey!")
+    except ValueError:
+        pass
+
+# Generate genuine RSA-2048 SPKI PEM for H3 recovery
+rsa_priv = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+pem_rsa2048 = rsa_priv.public_key().public_bytes(
+    encoding=serialization.Encoding.PEM,
+    format=serialization.PublicFormat.SubjectPublicKeyInfo,
+).decode("utf-8")
+
+class _CallObj:
+    def __init__(self, val):
+        self._val = val
+    def call(self, *args, **kwargs):
+        return self._val
+
+class _FakeTxFn:
+    def __init__(self, capsule_json):
+        self.capsule_json = capsule_json
+    def estimate_gas(self, params):
+        return 600_000
+    def build_transaction(self, params):
+        return dict(params)
+
+class _FakeRegFuncs:
+    def __init__(self, pubkey_ref):
+        self._pk_ref = pubkey_ref
+    def getGenomicData(self, data_id):
+        # tuple layout: index 2 = currentOwner, index 9 = status (0 = Active)
+        return _CallObj((data_id, data_id, OWNER_ADDR, "raw", "sum", "meta", b"\\x00"*32, 100, 86400, 0, 0, 1))
+    def researcherPublicKeys(self, buyer):
+        return _CallObj(self._pk_ref[0])
+    def storeTransformedCapsule(self, data_id, buyer, cap_json):
+        return _FakeTxFn(cap_json)
+
+class _FakeReg:
+    def __init__(self, pubkey_ref):
+        self.functions = _FakeRegFuncs(pubkey_ref)
+
+class _FakeEth:
+    def __init__(self):
+        self.chain_id = 31337
+        self.sent_txs = []
+        self.max_priority_fee = 2_000_000_000
+    def get_transaction_receipt(self, tx_hash):
+        raise Exception("Transaction not found")
+    def get_transaction_count(self, addr, block="latest"):
+        return 7
+    def get_block(self, blk):
+        return {"baseFeePerGas": 1_000_000_000}
+    def send_transaction(self, tx):
+        self.sent_txs.append(dict(tx))
+        return bytes.fromhex("cc" * 32)
+    def wait_for_transaction_receipt(self, tx_hash, timeout=120):
+        return {"status": 1, "transactionHash": tx_hash}
+
+class _FakeW3:
+    def __init__(self):
+        self.eth = _FakeEth()
+    @staticmethod
+    def to_wei(val, unit):
+        return Web3.to_wei(val, unit)
+
+with tempfile.TemporaryDirectory() as tmpd:
+    cp_file = os.path.join(tmpd, "cp.json")
+    for label, bad_pem in [("secp160r1", pem_secp160r1), ("SM2", pem_sm2)]:
+        pk_ref = [bad_pem]
+        reg = _FakeReg(pk_ref)
+        w3 = _FakeW3()
+        h1 = disp.compute_pubkey_hash("old-valid-key")
+        h2 = disp.compute_pubkey_hash(bad_pem)
+        order_key = f"1:{BUYER.lower()}"
+        cp = {
+            "chainId": 31337,
+            "registryAddress": "0x" + "11" * 20,
+            "genesisHash": "",
+            "lastBlock": 10,
+            "pendingOrders": {
+                order_key: {
+                    "dataId": 1,
+                    "buyer": BUYER,
+                    "isEscrow": False,
+                    "inFlightTxHash": TX1,
+                    "inFlightNonce": 7,
+                    "inFlightGasLimit": 1_500_000,
+                    "inFlightMaxFeePerGas": 10_000_000_000,
+                    "inFlightMaxPriorityFeePerGas": 2_000_000_000,
+                    "inFlightPubkeyHash": h1,
+                    "rbfAttempts": 0,
+                }
+            },
+            "dispatchedKeys": {},
+            "quarantined": {},
+            "rotationHistory": {},
+        }
+        status, payload = disp.reconcile_inflight_tx(
+            w3=w3,
+            worker_account=WORKER,
+            private_key=None,
+            order_key=order_key,
+            data_id=1,
+            buyer=BUYER,
+            checkpoint=cp,
+            checkpoint_file=cp_file,
+            saved_block=10,
+            max_gas_limit=3_000_000,
+            max_fee_wei=100_000_000_000,
+            receipt_timeout=5.0,
+            error_selector_map={},
+            max_rotations_per_hour=20,
+            build_tx_fn=lambda: disp.build_rbf_tx_for_order(
+                registry=reg,
+                registry_abi=[],
+                seed_keys={1: SEED_AES_HEX},
+                seed_summary_keys={},
+                error_selector_map={},
+                data_id=1,
+                buyer=BUYER,
+                saved_inflight_pubkey_hash=h1,
+            ),
+            base_fee_override=1_000_000_000,
+            chain_id=31337,
+        )
+        assert status == "rbf_cancelled_terminal", f"{label}: expected rbf_cancelled_terminal, got {status} ({payload})"
+        c_action, c_reason, c_pk_hash = payload
+        assert c_action == "quarantine", f"{label}: expected quarantine action, got {c_action}"
+        assert c_pk_hash == h2, f"{label}: expected quarantine hash H2={h2}, got {c_pk_hash}"
+        assert len(w3.eth.sent_txs) == 1, f"{label}: expected exactly 1 cancel tx, got {len(w3.eth.sent_txs)}"
+        ctx = w3.eth.sent_txs[0]
+        assert ctx["to"] == WORKER and ctx["value"] == 0 and ctx["gas"] == 21_000 and ctx["nonce"] == 7, f"{label}: bad cancel tx {ctx}"
+        assert "inFlightTxHash" not in cp["pendingOrders"][order_key], f"{label}: inFlightTxHash not cleared"
+
+        # Buyer rotates on-chain to valid RSA-2048 H3 != H2 -> auto-unquarantine & valid capsule build!
+        pk_ref[0] = pem_rsa2048
+        h3 = disp.compute_pubkey_hash(pem_rsa2048)
+        assert h3 != h2, f"{label}: H3 collided with H2"
+        tx_fn_ok, built_h3 = disp.build_rbf_tx_for_order(
+            registry=reg,
+            registry_abi=[],
+            seed_keys={1: SEED_AES_HEX},
+            seed_summary_keys={},
+            error_selector_map={},
+            data_id=1,
+            buyer=BUYER,
+            saved_inflight_pubkey_hash=h2,
+        )
+        assert built_h3 == h3
+        cap_obj = json.loads(tx_fn_ok.capsule_json)
+        assert cap_obj["version"] == "GENO-ASYM-RSA-OAEP-v2" and len(cap_obj["keyCipher"]) == 512
+
+print("R2_01_OK")
+`;
+    const out = execFileSync(resolvePythonBin(), ["-"], { input: pyR2C1, encoding: "utf8", timeout: 40000 });
+    expect(out).to.include("R2_01_OK");
+  });
+
+  // =========================================================================
+  // R2-02 [R1-C3 & R1-C4]: Dispatcher 4-Matrix Fee Escalation, Cap Guard, chainId & build_transaction Guard
+  // =========================================================================
+  it("R2-02 [R1-C3 & R1-C4]: Dispatcher escalates fees on underpriced & unmined already-known across regular RBF and 21k cancel, enforces max-fee cap, caches chainId & guards build_transaction", async function () {
+    this.timeout(45000);
+    const pyR2C34 = `
+import json
+import os
+import sys
+import tempfile
+from web3 import Web3
+
+sys.path.insert(0, os.path.abspath("scripts/demo"))
+import capsule_dispatcher as disp
+
+WORKER = "0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266"
+BUYER = "0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC"
+TX1 = Web3.to_hex(bytes.fromhex("b2" * 32))
+
+class _FakeTxFn:
+    def __init__(self, fail_build=False):
+        self.fail_build = fail_build
+        self.built_params = []
+    def estimate_gas(self, params):
+        return 600_000
+    def build_transaction(self, params):
+        self.built_params.append(dict(params))
+        if self.fail_build:
+            raise RuntimeError("transient rpc build_transaction failure")
+        return dict(params)
+
+class _RejectingEth:
+    def __init__(self, err_msg, max_rejects=10):
+        self._err_msg = err_msg
+        self._max_rejects = max_rejects
+        self.attempted_fees = []
+        self.chain_id_reads = 0
+        self.max_priority_fee = 1_000_000_000
+    @property
+    def chain_id(self):
+        self.chain_id_reads += 1
+        return 31337
+    def get_transaction_receipt(self, tx_hash):
+        raise Exception("Transaction not found")
+    def get_transaction_count(self, addr, block="latest"):
+        return 9
+    def get_block(self, blk):
+        return {"baseFeePerGas": 1_000_000_000}
+    def send_transaction(self, tx):
+        self.attempted_fees.append((int(tx["maxFeePerGas"]), int(tx["maxPriorityFeePerGas"]), int(tx["gas"]), tx.get("chainId")))
+        if len(self.attempted_fees) <= self._max_rejects:
+            raise ValueError(self._err_msg)
+        return bytes.fromhex("dd" * 32)
+    def wait_for_transaction_receipt(self, tx_hash, timeout=120):
+        return {"status": 1, "transactionHash": tx_hash}
+
+class _FakeW3:
+    def __init__(self, eth):
+        self.eth = eth
+    @staticmethod
+    def to_wei(val, unit):
+        return Web3.to_wei(val, unit)
+
+with tempfile.TemporaryDirectory() as tmpd:
+    # Test ALL 4 matrices: {regular_rbf, cancel_21k} x {"replacement transaction underpriced", "already known"}
+    for mode in ("regular_rbf", "cancel_21k"):
+        for err_msg in ("replacement transaction underpriced", "already known"):
+            cp_file = os.path.join(tmpd, f"cp_{mode}_{err_msg.replace(' ', '_')}.json")
+            eth = _RejectingEth(err_msg, max_rejects=2)
+            w3 = _FakeW3(eth)
+            order_key = f"1:{BUYER.lower()}"
+            cp = {
+                "chainId": 31337,
+                "registryAddress": "0x" + "11" * 20,
+                "genesisHash": "",
+                "lastBlock": 10,
+                "pendingOrders": {
+                    order_key: {
+                        "dataId": 1,
+                        "buyer": BUYER,
+                        "isEscrow": False,
+                        "inFlightTxHash": TX1,
+                        "inFlightNonce": 9,
+                        "inFlightGasLimit": 1_500_000,
+                        "inFlightMaxFeePerGas": 20_000_000_000,
+                        "inFlightMaxPriorityFeePerGas": 2_000_000_000,
+                        "inFlightPubkeyHash": "0x" + "aa" * 32,
+                        "rbfAttempts": 0,
+                    }
+                },
+                "dispatchedKeys": {},
+                "quarantined": {},
+                "rotationHistory": {},
+            }
+            if mode == "cancel_21k":
+                cp["pendingOrders"][order_key]["inFlightCancelAction"] = "requeue"
+                cp["pendingOrders"][order_key]["inFlightCancelReason"] = "test_cancel"
+
+            tx_fn = _FakeTxFn()
+            for cyc in (1, 2):
+                st, _ = disp.reconcile_inflight_tx(
+                    w3=w3,
+                    worker_account=WORKER,
+                    private_key=None,
+                    order_key=order_key,
+                    data_id=1,
+                    buyer=BUYER,
+                    checkpoint=cp,
+                    checkpoint_file=cp_file,
+                    saved_block=10,
+                    max_gas_limit=3_000_000,
+                    max_fee_wei=100_000_000_000,
+                    receipt_timeout=5.0,
+                    error_selector_map={},
+                    max_rotations_per_hour=20,
+                    build_tx_fn=lambda: tx_fn,
+                    base_fee_override=1_000_000_000,
+                    chain_id=31337,
+                )
+                assert st == "waiting", f"{mode}/{err_msg} cyc {cyc}: expected waiting, got {st}"
+                assert cp["pendingOrders"][order_key]["rbfAttempts"] == cyc, f"{mode}/{err_msg}: rbfAttempts not incremented"
+                # Checkpoint file must be persisted on disk with updated fee floor
+                with open(cp_file, "r", encoding="utf-8") as cf:
+                    disk_cp = json.load(cf)
+                assert disk_cp["pendingOrders"][order_key]["inFlightMaxFeePerGas"] == eth.attempted_fees[-1][0]
+
+            # Cycle 3 succeeds at strictly higher fee!
+            st3, _ = disp.reconcile_inflight_tx(
+                w3=w3,
+                worker_account=WORKER,
+                private_key=None,
+                order_key=order_key,
+                data_id=1,
+                buyer=BUYER,
+                checkpoint=cp,
+                checkpoint_file=cp_file,
+                saved_block=10,
+                max_gas_limit=3_000_000,
+                max_fee_wei=100_000_000_000,
+                receipt_timeout=5.0,
+                error_selector_map={},
+                max_rotations_per_hour=20,
+                build_tx_fn=lambda: tx_fn,
+                base_fee_override=1_000_000_000,
+                chain_id=31337,
+            )
+            expected_st3 = "rbf_cancelled_terminal" if mode == "cancel_21k" else "mined_ok"
+            assert st3 == expected_st3, f"{mode}/{err_msg} cyc 3: expected {expected_st3}, got {st3}"
+            assert len(eth.attempted_fees) == 3
+            f0, f1, f2 = [x[0] for x in eth.attempted_fees]
+            assert f0 < f1 < f2 <= 100_000_000_000, f"{mode}/{err_msg}: non-monotonic fees {eth.attempted_fees}"
+            assert all(x[3] == 31337 for x in eth.attempted_fees), f"{mode}/{err_msg}: missing chainId"
+            assert eth.chain_id_reads == 0, f"{mode}/{err_msg}: redundant w3.eth.chain_id RPC call made!"
+
+    # Cap guard: NEVER exceed max_fee_wei even under repeated underpriced rejections
+    cp_cap_file = os.path.join(tmpd, "cp_cap.json")
+    eth_cap = _RejectingEth("replacement transaction underpriced", max_rejects=10)
+    w3_cap = _FakeW3(eth_cap)
+    ok_cap = f"2:{BUYER.lower()}"
+    cp_cap = {
+        "chainId": 31337,
+        "registryAddress": "0x" + "11" * 20,
+        "genesisHash": "",
+        "lastBlock": 10,
+        "pendingOrders": {
+            ok_cap: {
+                "dataId": 2,
+                "buyer": BUYER,
+                "isEscrow": False,
+                "inFlightTxHash": TX1,
+                "inFlightNonce": 9,
+                "inFlightGasLimit": 1_500_000,
+                "inFlightMaxFeePerGas": 20_000_000_000,
+                "inFlightMaxPriorityFeePerGas": 2_000_000_000,
+                "inFlightPubkeyHash": "0x" + "aa" * 32,
+                "rbfAttempts": 0,
+            }
+        },
+        "dispatchedKeys": {},
+        "quarantined": {},
+        "rotationHistory": {},
+    }
+    hit_cap = False
+    for _ in range(10):
+        st_c, _ = disp.reconcile_inflight_tx(
+            w3=w3_cap,
+            worker_account=WORKER,
+            private_key=None,
+            order_key=ok_cap,
+            data_id=2,
+            buyer=BUYER,
+            checkpoint=cp_cap,
+            checkpoint_file=cp_cap_file,
+            saved_block=10,
+            max_gas_limit=3_000_000,
+            max_fee_wei=30_000_000_000,
+            receipt_timeout=5.0,
+            error_selector_map={},
+            max_rotations_per_hour=20,
+            build_tx_fn=lambda: _FakeTxFn(),
+            base_fee_override=1_000_000_000,
+            chain_id=31337,
+        )
+        if st_c == "waiting_fee_cap":
+            hit_cap = True
+            break
+    assert hit_cap, "Cap guard failed to stop escalating at max_fee_wei=30 gwei!"
+    assert all(x[0] <= 30_000_000_000 for x in eth_cap.attempted_fees), f"Exceeded max_fee_wei: {eth_cap.attempted_fees}"
+
+    # R1-C4: Guarded tx_fn.build_transaction() transient RPC failure returns ('waiting', 'rbf_build_tx_error: ...')
+    eth_b = _RejectingEth("never_sent", max_rejects=0)
+    w3_b = _FakeW3(eth_b)
+    cp_b = {
+        "chainId": 31337,
+        "registryAddress": "0x" + "11" * 20,
+        "genesisHash": "",
+        "lastBlock": 10,
+        "pendingOrders": {
+            ok_cap: {
+                "dataId": 2,
+                "buyer": BUYER,
+                "isEscrow": False,
+                "inFlightTxHash": TX1,
+                "inFlightNonce": 9,
+                "inFlightGasLimit": 1_500_000,
+                "inFlightMaxFeePerGas": 10_000_000_000,
+                "inFlightMaxPriorityFeePerGas": 2_000_000_000,
+                "inFlightPubkeyHash": "0x" + "aa" * 32,
+                "rbfAttempts": 0,
+            }
+        },
+        "dispatchedKeys": {},
+        "quarantined": {},
+        "rotationHistory": {},
+    }
+    st_b, msg_b = disp.reconcile_inflight_tx(
+        w3=w3_b,
+        worker_account=WORKER,
+        private_key=None,
+        order_key=ok_cap,
+        data_id=2,
+        buyer=BUYER,
+        checkpoint=cp_b,
+        checkpoint_file=cp_cap_file,
+        saved_block=10,
+        max_gas_limit=3_000_000,
+        max_fee_wei=100_000_000_000,
+        receipt_timeout=5.0,
+        error_selector_map={},
+        max_rotations_per_hour=20,
+        build_tx_fn=lambda: _FakeTxFn(fail_build=True),
+        base_fee_override=1_000_000_000,
+        chain_id=31337,
+    )
+    assert st_b == "waiting" and "rbf_build_tx_error" in str(msg_b), f"Expected rbf_build_tx_error, got {st_b} {msg_b}"
+
+print("R2_02_OK")
+`;
+    const out = execFileSync(resolvePythonBin(), ["-"], { input: pyR2C34, encoding: "utf8", timeout: 40000 });
+    expect(out).to.include("R2_02_OK");
+  });
+
+  // =========================================================================
+  // R2-03 [R1-L8]: Block-Window Preservation, Checkpoint Sanitization, Strict b64url & Strict v2 vaultKdf
+  // =========================================================================
+  it("R2-03 [R1-L8]: Dispatcher preserves Cycle-1 start_block across unresolved cycles, sanitizes corrupt numeric checkpoint fields, enforces strict RFC 4648 b64url_decode & fails closed on missing v2 vaultKdf", async function () {
+    this.timeout(30000);
+    const pyR2L8 = `
+import json
+import os
+import sys
+import tempfile
+from web3 import Web3
+
+sys.path.insert(0, os.path.abspath("scripts/demo"))
+import capsule_dispatcher as disp
+
+# 1. Block-window preservation across Cycle 2+ when saved_block == 0 && deployed_block == 0
+s1, init1 = disp.compute_cycle_start_block(
+    cycle_num=1, from_block=None, saved_block=0, deployed_block=0,
+    latest_block=2100, block_window=2000, initial_start_block=None
+)
+assert s1 == 100 and init1 == 100, f"Cycle 1 expected 100, got {(s1, init1)}"
+
+s2, init2 = disp.compute_cycle_start_block(
+    cycle_num=2, from_block=None, saved_block=0, deployed_block=0,
+    latest_block=5000, block_window=2000, initial_start_block=init1
+)
+assert s2 == 100 and init2 == 100, f"Cycle 2 skipped blocks! Expected 100, got {(s2, init2)}"
+
+s3, init3 = disp.compute_cycle_start_block(
+    cycle_num=3, from_block=None, saved_block=5000, deployed_block=0,
+    latest_block=5050, block_window=2000, initial_start_block=init2
+)
+assert s3 == 4995 and init3 is None, f"Cycle 3 after save expected (4995, None), got {(s3, init3)}"
+
+# 2. Checkpoint schema sanitization ('' / corrupt numeric fields never crash load/partition/reconcile)
+with tempfile.TemporaryDirectory() as tmpd:
+    cp_file = os.path.join(tmpd, "corrupt_cp.json")
+    buyer = "0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC"
+    okey = f"1:{buyer.lower()}"
+    raw_cp = {
+        "chainId": 31337,
+        "registryAddress": "0x" + "11" * 20,
+        "genesisHash": "",
+        "lastBlock": "",
+        "initialStartBlock": 100,
+        "updatedAt": "bad",
+        "pendingOrders": {
+            okey: {
+                "dataId": 1,
+                "buyer": buyer,
+                "isEscrow": False,
+                "inFlightTxHash": "0x" + "ee" * 32,
+                "inFlightNonce": "",
+                "inFlightGasLimit": "not-an-int",
+                "inFlightMaxFeePerGas": "",
+                "inFlightMaxPriorityFeePerGas": "nan",
+                "rbfAttempts": "",
+            }
+        },
+        "dispatchedKeys": {},
+        "quarantined": {},
+        "rotationHistory": {buyer.lower(): ["bad", "", 9999999999]},
+    }
+    with open(cp_file, "w", encoding="utf-8") as f:
+        json.dump(raw_cp, f)
+    loaded = disp.load_checkpoint(cp_file, chain_id=31337, registry_address="0x" + "11" * 20)
+    assert loaded["lastBlock"] == 0 and loaded["initialStartBlock"] == 100
+    assert "inFlightNonce" not in loaded["pendingOrders"][okey]
+    assert "inFlightGasLimit" not in loaded["pendingOrders"][okey]
+    disp.prune_rotation_history(loaded["rotationHistory"], now_ts=1_700_000_000)
+
+    # Direct call with unsanitized '' inFlightNonce still must not crash partition or reconcile
+    bad_pending = {okey: {"dataId": 1, "buyer": buyer, "inFlightTxHash": "0x" + "ee" * 32, "inFlightNonce": "", "inFlightGasLimit": ""}}
+    inf_tasks, reg_tasks = disp.partition_inflight_tasks([{"orderKey": okey, "dataId": 1, "buyer": buyer}], bad_pending)
+    assert len(inf_tasks) == 1 and len(reg_tasks) == 0
+
+    class _EthMin:
+        chain_id = 31337
+        def get_transaction_receipt(self, h): raise Exception("Transaction not found")
+        def get_transaction_count(self, a, b="latest"): return 0
+    class _W3Min:
+        eth = _EthMin()
+    cp_live = {"chainId": 31337, "registryAddress": "", "genesisHash": "", "lastBlock": 0, "pendingOrders": bad_pending, "dispatchedKeys": {}, "quarantined": {}, "rotationHistory": {}}
+    st_bad, rsn_bad = disp.reconcile_inflight_tx(
+        w3=_W3Min(), worker_account="0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266",
+        private_key=None, order_key=okey, data_id=1, buyer=buyer,
+        checkpoint=cp_live, checkpoint_file=cp_file, saved_block=0,
+        max_gas_limit=3_000_000, max_fee_wei=100_000_000_000, receipt_timeout=5.0,
+        error_selector_map={}, max_rotations_per_hour=20, build_tx_fn=None, chain_id=31337,
+    )
+    assert st_bad == "cleared_reprocess" and rsn_bad == "missing_inflight_nonce", f"Got {(st_bad, rsn_bad)}"
+
+# 3. Strict RFC 4648 b64url_decode
+assert disp.b64url_decode("AQAB") == b"\\x01\\x00\\x01"
+assert disp.b64url_decode("YWI") == b"ab"
+assert disp.b64url_decode("YWI=") == b"ab"
+for bad_b64 in ["", "AQ+B", "AQ/B", "AQ AB", "AQ!B", "a", "ab=", "abc==", "AQ==="]:
+    try:
+        disp.b64url_decode(bad_b64)
+        raise AssertionError(f"b64url_decode accepted invalid input: {bad_b64!r}")
+    except ValueError:
+        pass
+
+# 4. Strict v2 vaultKdf fail-closed when GENOCHAIN_SEED_VAULT_SECRET is set
+prev_sec = os.environ.get("GENOCHAIN_SEED_VAULT_SECRET")
+os.environ["GENOCHAIN_SEED_VAULT_SECRET"] = "test-v2-secret-value"
+try:
+    for bad_v2 in [
+        {"vaultVersion": 2},
+        {"vaultVersion": 2, "vaultKdf": None},
+        {"vaultVersion": 2, "vaultKdf": {}},
+        {"vaultVersion": 2, "vaultKdf": {"mode": ""}},
+        {"vaultVersion": 2, "vaultKdf": {"mode": "keyfile"}},
+        {"vaultVersion": 2, "vaultKdf": {"mode": "none"}},
+    ]:
+        try:
+            disp.load_dispatcher_vault_key(os.getcwd(), vault_data=bad_v2)
+            raise AssertionError(f"v2 vault silently fell back to unsalted v1 SHA-256 for {bad_v2!r}")
+        except ValueError:
+            pass
+    # Legacy v1 still supported
+    v1_key = disp.load_dispatcher_vault_key(os.getcwd(), vault_data={"vaultVersion": 1})
+    assert len(v1_key) == 32
+finally:
+    if prev_sec is None:
+        os.environ.pop("GENOCHAIN_SEED_VAULT_SECRET", None)
+    else:
+        os.environ["GENOCHAIN_SEED_VAULT_SECRET"] = prev_sec
+
+print("R2_03_OK")
+`;
+    const out = execFileSync(resolvePythonBin(), ["-"], { input: pyR2L8, encoding: "utf8", timeout: 30000 });
+    expect(out).to.include("R2_03_OK");
+  });
+
+  // =========================================================================
+  // R2-04 [R1-L1]: Gateway Delayed _post_allow_half_close_grace & 0ms Non-Blocking Concurrency-Cap 429
+  // =========================================================================
+  it("R2-04 [R1-L1]: Gateway rejects 40 concurrent stalled dummy-header POSTs on max_workers=8 with 0x503 and returns 0ms drain on L6574 concurrency-cap 429", async function () {
+    this.timeout(45000);
+    const pyR2L1 = `
+import concurrent.futures
+import hashlib
+import os
+import socket
+import sys
+import tempfile
+import threading
+import time
+from eth_account import Account
+from eth_account.messages import encode_defunct
+
+sys.path.insert(0, os.path.abspath("deploy"))
+import ipfs_access_gateway as gw
+
+OWNER = Account.create()
+CHAIN_ID = 31337
+REG = "0x5FbDB2315678afecb367f032d93F642f64180aa3"
+
+def sign_upload(acct, sha_hex, ts, nonce):
+    msg = gw.build_siwe_upload_message(CHAIN_ID, REG, sha_hex, acct.address, ts, nonce)
+    sig = Account.sign_message(encode_defunct(text=msg), acct.key).signature.hex()
+    if not sig.startswith("0x"):
+        sig = "0x" + sig
+    return {
+        "Content-Type": "application/octet-stream",
+        "X-GenoChain-Address": acct.address,
+        "X-GenoChain-Timestamp": str(ts),
+        "X-GenoChain-Nonce": nonce,
+        "X-GenoChain-Signature": sig,
+        "X-GenoChain-Content-Sha256": sha_hex,
+        "X-GenoChain-Filename": "payload.enc",
+    }
+
+class _FakeReg:
+    def is_connected(self):
+        return True
+    def get_all_datasets(self):
+        return []
+    def get_genomic_data(self, data_id):
+        raise KeyError("DataNotFound")
+    def has_active_access(self, data_id, addr):
+        return False
+    def check_uploader_eligibility_with_status(self, addr, min_wei=0, min_geno=0):
+        return (addr.lower() == OWNER.address.lower(), "eligible" if addr.lower() == OWNER.address.lower() else "denied", False)
+
+class _FakeKubo:
+    def health_check(self):
+        return True
+    def cat_cid(self, cid):
+        return b"{}"
+    def add_stream(self, stream, filename, content_length, cid_version=1, pin=True, only_hash=False):
+        data = stream.read(content_length)
+        return {"cid": "QmYwAPJzv5CZsnA625s3Xf2nemtYgPpHdWEz79ojWnPbdG", "size": len(data)}
+    def list_recursive_pins(self):
+        return []
+    def unpin_cid(self, cid):
+        return True
+
+with tempfile.TemporaryDirectory() as tmpd:
+    now_ts = [1_700_000_000]
+    srv = gw.create_gateway_server(
+        host="127.0.0.1",
+        port=0,
+        chain_id=CHAIN_ID,
+        registry_address=REG,
+        registry_adapter=_FakeReg(),
+        kubo_adapter=_FakeKubo(),
+        state_db_path=os.path.join(tmpd, "gw_r2l1.sqlite"),
+        spool_dir=os.path.join(tmpd, "spool"),
+        now_fn=lambda: now_ts[0],
+        max_workers=8,
+        max_concurrent_uploads_per_wallet=1,
+        max_concurrent_uploads_per_ip=4,
+        max_concurrent_uploads_global=4,
+        upload_idle_timeout_sec=2.0,
+        upload_body_deadline_sec=4.0,
+        bad_auth_rate_per_min=100,
+    )
+    port = srv.server_address[1]
+    t_srv = threading.Thread(target=srv.serve_forever, daemon=True)
+    t_srv.start()
+    try:
+        # (i) 40 concurrent stalled POSTs with dummy Timestamp: 1 + Signature: fake + CL: 100 (body never sent!)
+        def _send_dummy_stalled(_idx):
+            s = socket.create_connection(("127.0.0.1", port), timeout=5)
+            try:
+                req = (
+                    "POST /api/v0/upload HTTP/1.1\\r\\n"
+                    "Host: 127.0.0.1\\r\\n"
+                    "X-GenoChain-Timestamp: 1\\r\\n"
+                    "X-GenoChain-Signature: fake\\r\\n"
+                    "Content-Length: 100\\r\\n\\r\\n"
+                ).encode("ascii")
+                s.sendall(req)
+                resp = s.recv(1024)
+                first_line = resp.split(b"\\r\\n", 1)[0].decode("ascii", errors="replace")
+                parts = first_line.split(" ")
+                return int(parts[1]) if len(parts) >= 2 and parts[1].isdigit() else 0
+            finally:
+                s.close()
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=40) as pool:
+            codes = list(pool.map(_send_dummy_stalled, range(40)))
+        assert len(codes) == 40, f"Expected 40 responses, got {len(codes)}"
+        assert 503 not in codes, f"Worker pool starved (503 seen) under dummy-header stalled POSTs: {codes}"
+        assert all(c in (401, 429) for c in codes), f"Unexpected status codes: {codes}"
+
+        # (ii) L6574 concurrency-cap 429 with stalled CL=100 body -> strict 0ms drain (no 3ms/500ms hold!)
+        sha1 = hashlib.sha256(b"A" * 100).hexdigest()
+        h1 = sign_upload(OWNER, sha1, now_ts[0], "r2l1-holder-nonce-0001")
+        holder = socket.create_connection(("127.0.0.1", port), timeout=5)
+        try:
+            holder.sendall((
+                "POST /api/v0/upload HTTP/1.1\\r\\nHost: 127.0.0.1\\r\\nContent-Length: 100\\r\\n"
+                + "".join(f"{k}: {v}\\r\\n" for k, v in h1.items()) + "\\r\\n"
+            ).encode("ascii") + b"A" * 10)
+            time.sleep(0.08)
+
+            sha2 = hashlib.sha256(b"B" * 100).hexdigest()
+            h2 = sign_upload(OWNER, sha2, now_ts[0], "r2l1-cap429-nonce-0002")
+            s2 = socket.create_connection(("127.0.0.1", port), timeout=5)
+            try:
+                t0 = time.monotonic()
+                s2.sendall((
+                    "POST /api/v0/upload HTTP/1.1\\r\\nHost: 127.0.0.1\\r\\nContent-Length: 100\\r\\n"
+                    + "".join(f"{k}: {v}\\r\\n" for k, v in h2.items()) + "\\r\\n"
+                ).encode("ascii"))
+                chunks = []
+                while True:
+                    c = s2.recv(2048)
+                    if not c:
+                        break
+                    chunks.append(c)
+                resp2 = b"".join(chunks)
+                elapsed_ms = (time.monotonic() - t0) * 1000.0
+                assert b"429" in resp2 and b"Too many concurrent uploads" in resp2, f"Expected concurrency-cap 429, got {resp2[:250]}"
+                assert elapsed_ms < 150.0, f"Concurrency-cap 429 stalled for {elapsed_ms:.1f}ms (expected 0ms non-blocking drain)!"
+            finally:
+                s2.close()
+        finally:
+            holder.close()
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+print("R2_04_OK")
+`;
+    const out = execFileSync(resolvePythonBin(), ["-"], { input: pyR2L1, encoding: "utf8", timeout: 40000 });
+    expect(out).to.include("R2_04_OK");
+  });
+
+  // =========================================================================
+  // R2-05 [R1-L2]: On-Chain Canonical Multihash Distinctness in GenomicNFT.sol
+  // =========================================================================
+  it("R2-05 [R1-L2]: GenomicNFT blocks identical-multihash CIDv0 / CIDv1 dag-pb / CIDv1 raw aliasing on both registerGenomicData and registerGenomicDataBundle", async function () {
+    const payload1 = new TextEncoder().encode("GENOCHAIN-R2-CANONICAL-MULTIHASH-PAYLOAD-1");
+    const payload2 = new TextEncoder().encode("GENOCHAIN-R2-CANONICAL-MULTIHASH-PAYLOAD-2");
+    const payload3 = new TextEncoder().encode("GENOCHAIN-R2-CANONICAL-MULTIHASH-PAYLOAD-3");
+
+    // Same 32-byte SHA2-256 digest encoded as CIDv0 (Qm...), CIDv1 dag-pb (bafybei...), and CIDv1 raw (bafkrei...)
+    const dig1 = ethers.getBytes(ethers.sha256(payload1));
+    const cidV0_1 = base58Encode(Uint8Array.from([0x12, 0x20, ...dig1]));
+    const cidV1DagPb_1 = `b${base32Encode(Uint8Array.from([0x01, 0x70, 0x12, 0x20, ...dig1]))}`;
+    const cidV1Raw_1 = `b${base32Encode(Uint8Array.from([0x01, 0x55, 0x12, 0x20, ...dig1]))}`;
+
+    const cidV1DagPb_2 = await computeIpfsCidV1(payload2, { codec: 0x70 });
+    const cidV1Raw_3 = await computeIpfsCidV1(payload3, { codec: 0x55 });
+
+    // Confirm all individual encodings pass validateCid and are distinct strings sharing 1 multihash
+    expect(await nft.validateCid(cidV0_1)).to.equal(true);
+    expect(await nft.validateCid(cidV1DagPb_1)).to.equal(true);
+    expect(await nft.validateCid(cidV1Raw_1)).to.equal(true);
+    expect(cidV0_1.startsWith("Qm")).to.equal(true);
+    expect(cidV1DagPb_1.startsWith("bafybei")).to.equal(true);
+    expect(cidV1Raw_1.startsWith("bafkrei")).to.equal(true);
+    expect(cidV0_1).to.not.equal(cidV1DagPb_1);
+    expect(cidV1DagPb_1).to.not.equal(cidV1Raw_1);
+
+    const h1 = ethers.sha256(payload1);
+    const h2 = ethers.sha256(payload2);
+    const h3 = ethers.sha256(payload3);
+
+    // (a) registerGenomicData: CIDv0 + identical-multihash CIDv1 dag-pb -> REVERT
+    await expect(
+      registry.connect(seller).registerGenomicData(
+        h1, cidV0_1, cidV1DagPb_1, cidV1Raw_3, URI_A, PRICE, DURATION, 1000
+      )
+    ).to.be.revertedWithCustomError(nft, "InvalidDataHashOrCid");
+
+    // (b) registerGenomicData: CIDv1 dag-pb + identical-multihash CIDv1 raw -> REVERT
+    await expect(
+      registry.connect(seller).registerGenomicData(
+        h1, cidV1DagPb_1, cidV1DagPb_2, cidV1Raw_1, URI_A, PRICE, DURATION, 1000
+      )
+    ).to.be.revertedWithCustomError(nft, "InvalidDataHashOrCid");
+
+    // (c) registerGenomicDataBundle: CIDv0 + identical-multihash CIDv1 dag-pb + CIDv1 raw -> REVERT
+    await expect(
+      registry.connect(seller).registerGenomicDataBundle(
+        [h1, h2, h3], [cidV0_1, cidV1DagPb_1, cidV1Raw_1, URI_A], PRICE, DURATION, 1000, []
+      )
+    ).to.be.revertedWithCustomError(nft, "InvalidDataHashOrCid");
+
+    // (d) registerGenomicDataBundle: 3 genuinely distinct multihashes (CIDv0 + CIDv1 dag-pb + CIDv1 raw) -> SUCCEEDS!
+    await (await registry.connect(seller).registerGenomicDataBundle(
+      [h1, h2, h3], [cidV0_1, cidV1DagPb_2, cidV1Raw_3, URI_A], PRICE, DURATION, 1000, []
+    )).wait();
+    const rec = await nft.getGenomicRecord(1);
+    expect(rec.rawCiphertextCid).to.equal(cidV0_1);
+    expect(rec.summaryCiphertextCid).to.equal(cidV1DagPb_2);
+    expect(rec.metadataCid).to.equal(cidV1Raw_3);
+  });
+
+  // =========================================================================
+  // R2-06 [R1-C2, R1-L3, R1-L4, R1-L7, R1-L9]: 13/13 EN Localization, Partial Live Phenopacket, Web3/UI & Docker Digests
+  // =========================================================================
+  it("R2-06 [R1-C2/L3/L4/L7/L9]: All 13 seeded cohorts render English titleEn in EN mode, modified live Phenopacket overrides, partial live Phenopacket has 0 static backfill, and L3/L4/L7/L9 invariants hold", async function () {
+    const { PRESET_CATALOG } = await import("../frontend/src/services/vcf/presetCatalog.js");
+    const PRESET_KEY_BY_DATA_ID = {
+      1: "KHV_1000G", 2: "ACTN3_PERFORMANCE", 3: "ALDH2_METABOLISM", 4: "LCT_LACTASE",
+      5: "CYP1A2_CAFFEINE", 6: "ABCC11_EARWAX", 7: "NA12878_GIAB", 8: "HERC2_PIGMENTATION",
+      9: "TAS2R38_TASTE", 10: "EDAR_MORPHOLOGY", 11: "WGS_FASTQ_READS",
+      12: "CHRM_MITOCHONDRIAL", 13: "SAMTOOLS_REF_PANEL",
+    };
+    const seedMeta = JSON.parse(fs.readFileSync(path.resolve("frontend/src/contracts/seedMetadata.json"), "utf8"));
+    const VIET_DIACRITICS_RE = /[àáảãạăằắẳẵặâầấẩẫậđèéẻẽẹêềếểễệìíỉĩịòóỏõọôồốổỗộơờớởỡợùúủũụưừứửữựỳýỷỹỵ]/i;
+
+    // (i) ALL 13 seeded cohorts with live IPFS matching deploy.js Vietnamese disease -> English titleEn/traitEn, Vietnamese titleVi!
+    for (const seedRec of seedMeta.seeds) {
+      const preset = PRESET_CATALOG[PRESET_KEY_BY_DATA_ID[Number(seedRec.dataId)]];
+      const liveSeedPheno = {
+        id: `pheno-seed-${seedRec.dataId}`,
+        diseases: [{ term: { id: "SO:0000694", label: seedRec.disease } }],
+        phenotypicFeatures: [{ type: { id: "SO:0000694", label: "Seed Trait Label" } }],
+        metaData: {
+          externalReferences: [{ id: "GENOCHAIN_CLINICAL_SIGNIFICANCE", description: seedRec.clinicalSignificance }],
+        },
+        files: [{ uri: `ipfs://${seedRec.rawCid}` }],
+      };
+      const extracted = extractSafePhenopacketFields({
+        ipfsMeta: liveSeedPheno,
+        raw: { rawCiphertextCid: seedRec.rawCid, summaryCiphertextCid: seedRec.summaryCid },
+        seedMatch: seedRec,
+        preset,
+      });
+      const disp = resolveCatalogDisplayFields({
+        ipfsMeta: liveSeedPheno,
+        extracted,
+        fallbackSeed: seedRec,
+        fallbackPreset: preset,
+        dId: seedRec.dataId,
+      });
+      expect(disp.titleEn, `Cohort #${seedRec.dataId} titleEn leaked Vietnamese: ${disp.titleEn}`).to.equal(preset.titleEn);
+      expect(VIET_DIACRITICS_RE.test(disp.titleEn), `Cohort #${seedRec.dataId} titleEn has Vietnamese diacritics: ${disp.titleEn}`).to.equal(false);
+      expect(VIET_DIACRITICS_RE.test(disp.traitEn), `Cohort #${seedRec.dataId} traitEn has Vietnamese diacritics: ${disp.traitEn}`).to.equal(false);
+      expect(disp.titleVi, `Cohort #${seedRec.dataId} titleVi mismatch`).to.equal(preset.titleVi);
+      expect(disp.categoryEn, `Cohort #${seedRec.dataId} categoryEn mismatch`).to.equal(preset.categoryEn);
+    }
+
+    // (ii) Genuinely modified live Phenopacket overrides titleEn/titleVi AND live category overrides categoryEn/categoryVi
+    const seed1 = seedMeta.seeds[0];
+    const preset1 = PRESET_CATALOG.KHV_1000G;
+    const editedLive = {
+      id: "pheno-edited-live",
+      diseases: [{ term: { id: "SO:0001583", label: "Custom Edited Live Cohort" } }],
+      phenotypicFeatures: [{ type: { id: "SO:0001583", label: "Custom Edited Phenotype" } }],
+      categoryEn: "Custom Live Category EN",
+      categoryVi: "Danh Muc Live Tuy Chinh",
+      metaData: { externalReferences: [{ id: "GENOCHAIN_CLINICAL_SIGNIFICANCE", description: "Pharmacogenomics" }] },
+      files: [{ uri: `ipfs://${seed1.rawCid}` }],
+    };
+    const extEdited = extractSafePhenopacketFields({ ipfsMeta: editedLive, raw: { rawCiphertextCid: seed1.rawCid }, seedMatch: seed1, preset: preset1 });
+    const dispEdited = resolveCatalogDisplayFields({ ipfsMeta: editedLive, extracted: extEdited, fallbackSeed: seed1, fallbackPreset: preset1, dId: 1 });
+    expect(dispEdited.titleEn).to.equal("Custom Edited Live Cohort");
+    expect(dispEdited.titleVi).to.equal("Custom Edited Live Cohort");
+    expect(dispEdited.traitEn).to.equal("Custom Edited Phenotype");
+    expect(dispEdited.categoryEn).to.equal("Custom Live Category EN");
+    expect(dispEdited.categoryVi).to.equal("Danh Muc Live Tuy Chinh");
+
+    // (iii) Partial live Phenopacket matching a seed has ZERO static backfill of omitted disease/titleEn/categoryEn
+    const partialLive = { id: "pheno-partial", files: [{ uri: `ipfs://${seed1.rawCid}` }] };
+    const extPartial = extractSafePhenopacketFields({ ipfsMeta: partialLive, raw: { rawCiphertextCid: seed1.rawCid }, seedMatch: seed1, preset: preset1 });
+    const dispPartial = resolveCatalogDisplayFields({ ipfsMeta: partialLive, extracted: extPartial, fallbackSeed: seed1, fallbackPreset: preset1, dId: 1 });
+    expect(dispPartial.disease).to.equal("Molecular Genomic Cohort #1");
+    expect(dispPartial.titleEn).to.equal("Molecular Genomic Cohort #1");
+    expect(dispPartial.titleVi).to.equal("Mẫu Hệ Gen Phân Tử #1");
+    expect(dispPartial.traitEn).to.equal("Genomic Trait #1");
+    expect(dispPartial.category).to.equal("UNSPECIFIED");
+    expect(dispPartial.categoryEn).to.equal("On-Chain Cohort");
+    expect(dispPartial.categoryVi).to.equal("Mẫu Di Truyền On-Chain");
+
+    // R1-L3, R1-L4, R1-L7 & R1-L9 invariants
+    const studioSrc = fs.readFileSync(path.resolve("frontend/src/features/donor/DragDropMintingStudio.jsx"), "utf8");
+    for (const ext of [".bcf", ".gvcf", ".g.vcf", ".gvcf.gz", ".fq.gz"]) {
+      expect(studioSrc, `DragDropMintingStudio <input accept> missing ${ext}`).to.include(ext);
+    }
+    for (const badgeFile of [
+      "frontend/src/features/researcher/DatasetCatalogGrid.jsx",
+      "frontend/src/features/researcher/DatasetCatalogTable.jsx",
+      "frontend/src/features/researcher/OpenSeaSpotlightShowcase.jsx",
+      "frontend/src/components/modals/AssetDetailModal.jsx",
+    ]) {
+      const bSrc = fs.readFileSync(path.resolve(badgeFile), "utf8");
+      expect(bSrc, `${badgeFile} missing ipfs_unreachable badge branch`).to.include('=== "ipfs_unreachable"');
+      expect(bSrc, `${badgeFile} missing evmMetadataUnreachableBadge`).to.include("evmMetadataUnreachableBadge");
+    }
+
+    const bottomBarSrc = fs.readFileSync(path.resolve("frontend/src/components/common/OpenSeaBottomBar.jsx"), "utf8");
+    expect(bottomBarSrc).to.include("isPrivateGateway ? kuboGateway :");
+    const web3Src = fs.readFileSync(path.resolve("frontend/src/context/Web3Context.jsx"), "utf8");
+    expect(web3Src).to.include('"/ipfs-rpc/version"');
+    expect(web3Src).to.include("effectAbortCtrl?.abort()");
+    expect(web3Src).to.include("/^[1-9]\\d*$/");
+
+    const viteSrc = fs.readFileSync(path.resolve("frontend/vite.config.js"), "utf8");
+    expect(viteSrc).to.include("hasExplicitInvalidEnvChainId");
+    expect(viteSrc).to.include("/^[1-9]\\d*$/");
+
+    // R1-L9: Verified multi-arch OCI image index @sha256: pins across all 4 Docker files
+    expect(fs.readFileSync(path.resolve("deploy/docker-compose.vps.yml"), "utf8")).to.match(
+      /image:\s+ipfs\/kubo:v0\.32\.1@sha256:[0-9a-f]{64}/
+    );
+    expect(fs.readFileSync(path.resolve("deploy/Dockerfile.caddy"), "utf8")).to.match(
+      /FROM\s+caddy:2\.8\.4-alpine@sha256:[0-9a-f]{64}/
+    );
+    expect(fs.readFileSync(path.resolve("deploy/Dockerfile.gateway"), "utf8")).to.match(
+      /FROM\s+python:3\.12\.10-slim-bookworm@sha256:[0-9a-f]{64}/
+    );
+    expect(fs.readFileSync(path.resolve("deploy/Dockerfile.dispatcher"), "utf8")).to.match(
+      /FROM\s+python:3\.12\.10-slim-bookworm@sha256:[0-9a-f]{64}/
+    );
   });
 });

@@ -171,18 +171,20 @@ contract GenomicNFT is ERC721URIStorage, ERC2981, Ownable2Step, ReentrancyGuard 
         string calldata metadataCid,
         uint96 royaltyBps
     ) external onlyRegistry returns (uint256 tokenId) {
-        if (
-            !_validateTokenUri(uri) ||
-            !_validateCid(rawCid) ||
-            !_validateCid(summaryCid) ||
-            !_validateCid(metadataCid)
-        ) {
+        if (!_validateTokenUri(uri)) {
             revert InvalidDataHashOrCid();
         }
-        bytes32 rawCidHash = keccak256(bytes(rawCid));
-        bytes32 summaryCidHash = keccak256(bytes(summaryCid));
-        bytes32 metadataCidHash = keccak256(bytes(metadataCid));
-        if (rawCidHash == summaryCidHash || rawCidHash == metadataCidHash || summaryCidHash == metadataCidHash) {
+        (bool rawOk, bytes32 rawDigest) = _validateCidAndExtractDigest(rawCid);
+        (bool summaryOk, bytes32 summaryDigest) = _validateCidAndExtractDigest(summaryCid);
+        (bool metadataOk, bytes32 metadataDigest) = _validateCidAndExtractDigest(metadataCid);
+        if (
+            !rawOk ||
+            !summaryOk ||
+            !metadataOk ||
+            rawDigest == summaryDigest ||
+            rawDigest == metadataDigest ||
+            summaryDigest == metadataDigest
+        ) {
             revert InvalidDataHashOrCid();
         }
         tokenId = ++_nextTokenId;
@@ -234,20 +236,14 @@ contract GenomicNFT is ERC721URIStorage, ERC2981, Ownable2Step, ReentrancyGuard 
         return records[tokenId].originalCreator;
     }
 
-    bytes internal constant CIDV0_MIN = "QmNLei78zWmzUdbeRB3CiUfAizWUrbeeZh5K1rhAQKCh51";
-    bytes internal constant CIDV0_MAX = "QmfZy5bvk7a3DQAjCbGNtmrPXWkyVvPrdnZMyBZ5q5ieKG";
-
-    function _cmpBytes46(bytes calldata a, bytes memory b) internal pure returns (int256) {
-        for (uint256 i = 0; i < 46; ) {
-            bytes1 ca = a[i];
-            bytes1 cb = b[i];
-            if (ca < cb) return -1;
-            if (ca > cb) return 1;
-            unchecked {
-                ++i;
-            }
-        }
-        return 0;
+    function _base58Val(bytes1 c) internal pure returns (uint8) {
+        if (c > 0x30 && c < 0x3a) return uint8(c) - 0x31; // '1'..'9' -> 0..8
+        if (c > 0x40 && c < 0x49) return uint8(c) - 0x38; // 'A'..'H' -> 9..16
+        if (c > 0x49 && c < 0x4f) return uint8(c) - 0x39; // 'J'..'N' -> 17..21
+        if (c > 0x4f && c < 0x5b) return uint8(c) - 0x3a; // 'P'..'Z' -> 22..32
+        if (c > 0x60 && c < 0x6c) return uint8(c) - 0x40; // 'a'..'k' -> 33..43
+        if (c > 0x6c && c < 0x7b) return uint8(c) - 0x41; // 'm'..'z' -> 44..57
+        return 255;
     }
 
     function _base32Val(bytes1 c) internal pure returns (uint8) {
@@ -320,31 +316,63 @@ contract GenomicNFT is ERC721URIStorage, ERC2981, Ownable2Step, ReentrancyGuard 
     }
 
     function _validateCid(string calldata cid) internal pure returns (bool) {
-        bytes calldata b = bytes(cid);
-        uint256 len = b.length;
-        if (len == 46 && b[0] == "Q" && b[1] == "m") return _validateCidV0(b);
-        if ((len == 59 || len == 62 || len == 110) && b[0] == "b") return _validateCidV1(b, len);
-        return false;
+        (bool valid, ) = _validateCidAndExtractDigest(cid);
+        return valid;
     }
 
-    function _validateCidV0(bytes calldata b) internal pure returns (bool) {
-        for (uint256 i = 2; i < 46; ) {
-            bytes1 c = b[i];
-            if (
-                !((c > 0x30 && c < 0x3a) ||
-                    (c > 0x40 && c < 0x5b && c != "I" && c != "O") ||
-                    (c > 0x60 && c < 0x7b && c != "l"))
-            ) return false;
+    function _validateCidAndExtractDigest(string calldata cid) internal pure returns (bool valid, bytes32 canonicalDigest) {
+        bytes calldata b = bytes(cid);
+        uint256 len = b.length;
+        if (len == 46 && b[0] == "Q" && b[1] == "m") return _validateCidV0AndExtractDigest(b);
+        if ((len == 59 || len == 62 || len == 110) && b[0] == "b") return _validateCidV1AndExtractDigest(b, len);
+        return (false, bytes32(0));
+    }
+
+    function _validateCidV0AndExtractDigest(bytes calldata b) internal pure returns (bool valid, bytes32 canonicalDigest) {
+        uint256 hi = 0;
+        uint256 lo = 0;
+        uint256 mask248 = (uint256(1) << 248) - 1;
+        for (uint256 i = 0; i < 46; ) {
+            uint8 v = _base58Val(b[i]);
+            if (v == 255) return (false, bytes32(0));
+            uint256 loHi = lo >> 248;
+            uint256 loRest = lo & mask248;
+            uint256 t = loRest * 58 + uint256(v);
+            uint256 top = loHi * 58 + (t >> 248);
+            lo = ((top & 0xff) << 248) | (t & mask248);
+            hi = hi * 58 + (top >> 8);
             unchecked {
                 ++i;
             }
         }
-        return !(_cmpBytes46(b, CIDV0_MIN) < 0) && !(_cmpBytes46(b, CIDV0_MAX) > 0);
+        if (hi != 0x1220) return (false, bytes32(0));
+        return (true, keccak256(abi.encodePacked(bytes2(0x1220), bytes32(lo))));
     }
 
-    function _validateCidV1(bytes calldata b, uint256 len) internal pure returns (bool) {
+    function _extractBase32Word(
+        bytes calldata b,
+        uint256 startIdx,
+        uint8 startMask,
+        uint256 endIdx,
+        uint8 tailVal,
+        uint8 tailShift
+    ) internal pure returns (uint256 word) {
+        word = uint256(_base32Val(b[startIdx]) & startMask);
+        for (uint256 i = startIdx + 1; i < endIdx; ) {
+            word = (word << 5) | uint256(_base32Val(b[i]));
+            unchecked {
+                ++i;
+            }
+        }
+        word = (word << (5 - tailShift)) | uint256(tailVal >> tailShift);
+    }
+
+    function _validateCidV1AndExtractDigest(
+        bytes calldata b,
+        uint256 len
+    ) internal pure returns (bool valid, bytes32 canonicalDigest) {
         for (uint256 i = 1; i < len; ) {
-            if (_base32Val(b[i]) == 255) return false;
+            if (_base32Val(b[i]) == 255) return (false, bytes32(0));
             unchecked {
                 ++i;
             }
@@ -366,18 +394,27 @@ contract GenomicNFT is ERC721URIStorage, ERC2981, Ownable2Step, ReentrancyGuard 
         uint8 mh2 = uint8(hdr50 >> 10);
         uint8 mh3 = uint8(hdr50 >> 2);
 
-        if (ver != 0x01) return false;
-        if (codec != 0x70 && codec != 0x55 && codec != 0x71) return false;
-
-        bool validHashLen = (len == 59 && mh0 == 0x12 && mh1 == 0x20) ||
-            (len == 110 && mh0 == 0x13 && mh1 == 0x40) ||
-            (len == 62 && mh0 == 0xa0 && mh1 == 0xe4 && mh2 == 0x02 && mh3 == 0x20);
-        if (!validHashLen) return false;
+        if (ver != 0x01 || (codec != 0x70 && codec != 0x55 && codec != 0x71)) return (false, bytes32(0));
 
         uint8 lastVal = _base32Val(b[len - 1]);
         uint8 trailingBits = uint8(((len - 1) * 5) & 7);
-        if (trailingBits > 0 && (lastVal & ((uint8(1) << trailingBits) - 1)) != 0) return false;
-        return true;
+        if (trailingBits > 0 && (lastVal & ((uint8(1) << trailingBits) - 1)) != 0) return (false, bytes32(0));
+
+        if (len == 59 && mh0 == 0x12 && mh1 == 0x20) {
+            uint256 dig = _extractBase32Word(b, 7, 0x07, 58, lastVal, 2);
+            return (true, keccak256(abi.encodePacked(bytes2(0x1220), bytes32(dig))));
+        }
+        if (len == 62 && mh0 == 0xa0 && mh1 == 0xe4 && mh2 == 0x02 && mh3 == 0x20) {
+            uint256 dig = _extractBase32Word(b, 10, 0x03, 61, lastVal, 1);
+            return (true, keccak256(abi.encodePacked(bytes4(0xa0e40220), bytes32(dig))));
+        }
+        if (len == 110 && mh0 == 0x13 && mh1 == 0x40) {
+            uint8 midVal = _base32Val(b[58]);
+            uint256 hi256 = _extractBase32Word(b, 7, 0x07, 58, midVal, 2);
+            uint256 lo256 = _extractBase32Word(b, 58, 0x03, 109, lastVal, 1);
+            return (true, keccak256(abi.encodePacked(bytes2(0x1340), bytes32(hi256), bytes32(lo256))));
+        }
+        return (false, bytes32(0));
     }
 
     function _isAllHexWord(uint256 word) internal pure returns (bool ok) {

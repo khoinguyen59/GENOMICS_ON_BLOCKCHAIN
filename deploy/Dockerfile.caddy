@@ -1,5 +1,6 @@
 # GenoChain Protocol - Immutable Non-Root Caddy Reverse Proxy Image (L-INFRA-01 / NEW-S6-01)
-FROM caddy:2.8.4-alpine
+# Multi-arch OCI index verified via docker buildx imagetools inspect (linux/amd64 + linux/arm64/v8)
+FROM caddy:2.8.4-alpine@sha256:af32e97399febea808609119bb21544d0265c58a02836576e32a2d082c262c17
 
 RUN mkdir -p /data /config \
     && chown -R 10001:10001 /data /config

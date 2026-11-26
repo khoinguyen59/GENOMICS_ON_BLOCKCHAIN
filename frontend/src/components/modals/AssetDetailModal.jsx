@@ -640,9 +640,11 @@ export default function AssetDetailModal({ onPurchase }) {
                       ? t("evmMetadataTamperWarn")
                       : verificationStatus === "malformed"
                         ? t("evmMetadataMalformedBadge")
-                        : verificationStatus === "unanchored"
-                          ? t("evmMetadataUnanchoredBadge")
-                          : t("evmMetadataUnverifiedBadge")}
+                        : verificationStatus === "ipfs_unreachable"
+                          ? t("evmMetadataUnreachableBadge")
+                          : verificationStatus === "unanchored"
+                            ? t("evmMetadataUnanchoredBadge")
+                            : t("evmMetadataUnverifiedBadge")}
                 </span>
               </div>
               <div className="opensea-hash-row">

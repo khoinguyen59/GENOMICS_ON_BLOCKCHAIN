@@ -38,6 +38,7 @@ try:
 except Exception:
     ContractCustomError = tuple()
     ContractLogicError = tuple()
+from cryptography.exceptions import UnsupportedAlgorithm
 from cryptography.hazmat.primitives.asymmetric import padding
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric.rsa import RSAPublicKey, RSAPublicNumbers
@@ -185,8 +186,8 @@ def load_dispatcher_vault_key(
                 int(kdf_meta.get("iterations", 0) or 0),
                 kdf_meta.get("domain", VAULT_KDF_DOMAIN),
             )
-        if vault_ver >= 2 and isinstance(kdf_meta, dict) and kdf_meta.get("mode") not in (None, "", "keyfile", "none"):
-            raise ValueError(f"Unsupported or incomplete vault v2 KDF metadata: {kdf_meta}")
+        if vault_ver >= 2:
+            raise ValueError(f"Unsupported or missing vault v2 KDF metadata: {kdf_meta}")
         # Legacy v1 unversioned vault compatibility fallback
         return hashlib.sha256(env_secret.encode("utf-8")).digest()
 
@@ -315,7 +316,11 @@ def check_and_record_rotation_rate_limit(
     cutoff = now - 3600
     key = str(buyer_addr or "").lower()
     raw_list = rotation_history.get(key)
-    recent = [int(ts) for ts in (raw_list if isinstance(raw_list, list) else []) if int(ts) > cutoff]
+    recent = []
+    for ts in (raw_list if isinstance(raw_list, list) else []):
+        parsed_ts = _parse_optional_int(ts, min_value=0)
+        if parsed_ts is not None and parsed_ts > cutoff:
+            recent.append(parsed_ts)
     limit = max(1, int(max_per_hour))
     if len(recent) >= limit:
         rotation_history[key] = recent
@@ -589,12 +594,72 @@ def unwrap_seed_key_envelope(envelope_hex: str, vault_key: bytes) -> str:
     return raw_key.hex()
 
 
+_B64URL_RE = re.compile(r"^[A-Za-z0-9_-]*={0,2}$")
+
+
+def _parse_optional_int(value, *, min_value: int | None = None) -> int | None:
+    """Safely parse optional integer checkpoint fields without raising on '', None, bool, or corrupt strings."""
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        parsed = value
+    elif isinstance(value, str):
+        s = value.strip()
+        if not s:
+            return None
+        try:
+            parsed = int(s, 10)
+        except ValueError:
+            return None
+    else:
+        return None
+    if min_value is not None and parsed < min_value:
+        return None
+    return parsed
+
+
+def compute_cycle_start_block(
+    *,
+    cycle_num: int,
+    from_block: int | None,
+    saved_block: int,
+    deployed_block: int,
+    latest_block: int,
+    block_window: int,
+    initial_start_block: int | None = None,
+) -> tuple[int, int | None]:
+    """
+    Compute event scan start_block and preserved initial_start_block across cycles.
+    Preserves Cycle 1's effective initial_start_block while saved_block == 0 && deployed_block == 0
+    so interrupted/unresolved-inFlight Cycle 1 never causes Cycle 2+ to skip blocks.
+    """
+    if from_block is not None and cycle_num == 1:
+        start_block = max(0, int(from_block))
+        next_initial = start_block if saved_block == 0 else initial_start_block
+        return start_block, next_initial
+    if 0 < saved_block <= latest_block:
+        return max(deployed_block, saved_block - 5), None
+    if deployed_block > 0:
+        return min(latest_block, deployed_block), None
+    if initial_start_block is not None:
+        preserved = max(0, min(int(latest_block), int(initial_start_block)))
+        return preserved, preserved
+    start_block = max(0, int(latest_block) - int(block_window))
+    return start_block, start_block
+
+
 def b64url_decode(b64_str: str) -> bytes:
-    """Decode base64url string with padding."""
-    rem = len(b64_str) % 4
-    if rem > 0:
-        b64_str += "=" * (4 - rem)
-    return base64.urlsafe_b64decode(b64_str.encode("utf-8"))
+    """Decode base64url string strictly per RFC 4648 (rejecting non-alphabet characters and invalid padding)."""
+    if not isinstance(b64_str, str) or not b64_str or not _B64URL_RE.fullmatch(b64_str):
+        raise ValueError("Invalid base64url encoding: illegal character or padding.")
+    stripped = b64_str.rstrip("=")
+    rem = len(stripped) % 4
+    if rem == 1:
+        raise ValueError("Invalid base64url length (len % 4 == 1).")
+    if "=" in b64_str and len(b64_str) % 4 != 0:
+        raise ValueError("Invalid base64url padding length.")
+    padded = stripped + ("=" * ((4 - rem) % 4))
+    return base64.urlsafe_b64decode(padded.encode("ascii"))
 
 
 def _validate_rsa_pubkey(pub_key):
@@ -627,7 +692,10 @@ def import_jwk_rsa_pubkey(jwk_str: str):
             )
         if trimmed.count("-----BEGIN PUBLIC KEY-----") != 1 or not trimmed.endswith("-----END PUBLIC KEY-----"):
             raise ValueError("Malformed or concatenated SPKI PEM public key block.")
-        pub_key = serialization.load_pem_public_key(pem_bytes)
+        try:
+            pub_key = serialization.load_pem_public_key(pem_bytes)
+        except (UnsupportedAlgorithm, ValueError, TypeError) as pem_err:
+            raise ValueError(f"Unsupported or invalid SPKI PEM public key: {pem_err}") from pem_err
         return _validate_rsa_pubkey(pub_key)
 
     if isinstance(jwk_str, str):
@@ -668,7 +736,10 @@ def import_jwk_rsa_pubkey(jwk_str: str):
         raise ValueError(
             f"Invalid RSA public exponent e={e_int} (must be odd integer in [3, {MAX_RSA_PUBLIC_EXPONENT}])."
         )
-    pub_key = RSAPublicNumbers(e_int, n_int).public_key()
+    try:
+        pub_key = RSAPublicNumbers(e_int, n_int).public_key()
+    except (UnsupportedAlgorithm, ValueError, TypeError) as rsa_err:
+        raise ValueError(f"Invalid RSA JWK public key parameters: {rsa_err}") from rsa_err
     return _validate_rsa_pubkey(pub_key)
 
 
@@ -746,6 +817,41 @@ def _fetch_log_window(event_obj, start_blk: int, end_blk: int):
         raise
 
 
+def _sanitize_pending_orders(raw_pending) -> dict:
+    """Sanitize numeric checkpoint fields in pendingOrders so '' or corrupt values never raise ValueError."""
+    if not isinstance(raw_pending, dict):
+        return {}
+    sanitized: dict = {}
+    int_fields = (
+        "inFlightNonce",
+        "inFlightGasLimit",
+        "inFlightMaxFeePerGas",
+        "inFlightMaxPriorityFeePerGas",
+        "inFlightGasPrice",
+        "rbfAttempts",
+        "addedAt",
+        "updatedAt",
+    )
+    for k, val in raw_pending.items():
+        if not isinstance(val, dict):
+            continue
+        entry = dict(val)
+        parsed_did = _parse_optional_int(entry.get("dataId"), min_value=1)
+        if parsed_did is not None:
+            entry["dataId"] = parsed_did
+        elif "dataId" in entry:
+            entry.pop("dataId", None)
+        for f in int_fields:
+            if f in entry:
+                parsed = _parse_optional_int(entry.get(f), min_value=0)
+                if parsed is None:
+                    entry.pop(f, None)
+                else:
+                    entry[f] = parsed
+        sanitized[str(k)] = entry
+    return sanitized
+
+
 def load_checkpoint(
     checkpoint_file: str,
     chain_id: int | None = None,
@@ -761,6 +867,7 @@ def load_checkpoint(
         "registryAddress": (registry_address or "").lower(),
         "genesisHash": (genesis_hash or "").lower(),
         "lastBlock": 0,
+        "initialStartBlock": None,
         "updatedAt": 0,
         "pendingOrders": {},
         "dispatchedKeys": {},
@@ -774,8 +881,9 @@ def load_checkpoint(
             raw = json.load(cf)
         if not isinstance(raw, dict):
             return default_cp
-        saved_last = int(raw.get("lastBlock", 0) or 0)
-        saved_chain_id = raw.get("chainId")
+        saved_last = _parse_optional_int(raw.get("lastBlock"), min_value=0) or 0
+        saved_initial_start = _parse_optional_int(raw.get("initialStartBlock"), min_value=0)
+        saved_chain_id = _parse_optional_int(raw.get("chainId"), min_value=0)
         saved_registry = str(raw.get("registryAddress") or "").lower()
         saved_genesis = str(raw.get("genesisHash") or "").lower()
         hard_mismatch = (
@@ -828,8 +936,9 @@ def load_checkpoint(
             "registryAddress": (registry_address or saved_registry).lower(),
             "genesisHash": (genesis_hash or saved_genesis).lower(),
             "lastBlock": effective_last,
-            "updatedAt": int(raw.get("updatedAt", 0) or 0),
-            "pendingOrders": raw.get("pendingOrders") if isinstance(raw.get("pendingOrders"), dict) else {},
+            "initialStartBlock": saved_initial_start if effective_last == 0 else None,
+            "updatedAt": _parse_optional_int(raw.get("updatedAt"), min_value=0) or 0,
+            "pendingOrders": _sanitize_pending_orders(raw.get("pendingOrders")),
             "dispatchedKeys": raw.get("dispatchedKeys") if isinstance(raw.get("dispatchedKeys"), dict) else {},
             "quarantined": raw.get("quarantined") if isinstance(raw.get("quarantined"), dict) else {},
             "rotationHistory": raw.get("rotationHistory") if isinstance(raw.get("rotationHistory"), dict) else {},
@@ -849,7 +958,11 @@ def prune_rotation_history(rotation_history: dict, now_ts: int | None = None) ->
         if not isinstance(ts_list, list):
             stale_keys.append(buyer_k)
             continue
-        recent = [int(ts) for ts in ts_list if int(ts) > cutoff]
+        recent = []
+        for ts in ts_list:
+            parsed_ts = _parse_optional_int(ts, min_value=0)
+            if parsed_ts is not None and parsed_ts > cutoff:
+                recent.append(parsed_ts)
         if recent:
             rotation_history[buyer_k] = recent
         else:
@@ -863,17 +976,21 @@ def save_checkpoint(checkpoint_file: str, checkpoint: dict, latest_block: int) -
     """Atomically persist dispatcher checkpoint."""
     abs_path = os.path.abspath(checkpoint_file)
     os.makedirs(os.path.dirname(abs_path), exist_ok=True)
+    last_blk_int = _parse_optional_int(latest_block, min_value=0) or 0
     payload = {
         "chainId": checkpoint.get("chainId"),
         "registryAddress": checkpoint.get("registryAddress", ""),
         "genesisHash": checkpoint.get("genesisHash", ""),
-        "lastBlock": int(latest_block),
+        "lastBlock": last_blk_int,
         "updatedAt": int(time.time()),
         "pendingOrders": checkpoint.get("pendingOrders", {}),
         "dispatchedKeys": checkpoint.get("dispatchedKeys", {}),
         "quarantined": checkpoint.get("quarantined", {}),
         "rotationHistory": checkpoint.get("rotationHistory", {}),
     }
+    init_start = _parse_optional_int(checkpoint.get("initialStartBlock"), min_value=0)
+    if last_blk_int == 0 and init_start is not None:
+        payload["initialStartBlock"] = init_start
     tmp_path = f"{abs_path}.tmp"
     with open(tmp_path, "w", encoding="utf-8") as cf:
         json.dump(payload, cf, indent=2)
@@ -1216,8 +1333,8 @@ def partition_inflight_tasks(tasks: list[dict], pending_orders: dict) -> tuple[l
         order_key = task["orderKey"]
         entry = pending_orders.get(order_key)
         if isinstance(entry, dict) and entry.get("inFlightTxHash"):
-            raw_nonce = entry.get("inFlightNonce")
-            sort_nonce = int(raw_nonce) if raw_nonce is not None else (1 << 62)
+            parsed_nonce = _parse_optional_int(entry.get("inFlightNonce"), min_value=0)
+            sort_nonce = parsed_nonce if parsed_nonce is not None else (1 << 62)
             inflight.append((sort_nonce, str(order_key), task))
         else:
             regular.append(task)
@@ -1274,7 +1391,7 @@ def build_rbf_tx_for_order(
             _owner,
             summary_key_hex=seed_summary_keys.get(data_id),
         )
-    except (ValueError, json.JSONDecodeError, TypeError) as pkg_err:
+    except (ValueError, json.JSONDecodeError, TypeError, UnsupportedAlgorithm) as pkg_err:
         raise _RbfUnrecoverableError("quarantine", f"invalid_rsa_pubkey: {pkg_err}", _cur_pk_hash) from pkg_err
     return registry.functions.storeTransformedCapsule(data_id, buyer, _cap_json), _cur_pk_hash
 
@@ -1297,6 +1414,7 @@ def reconcile_inflight_tx(
     max_rotations_per_hour: int,
     build_tx_fn,
     base_fee_override: int | None = None,
+    chain_id: int | None = None,
 ) -> tuple[str, object]:
     """
     Reconcile a checkpointed inFlightTxHash BEFORE estimate_gas / sending a new nonce:
@@ -1304,7 +1422,8 @@ def reconcile_inflight_tx(
     - Mined status==0 -> clear inFlight*, classify revert & return ('mined_revert', (receipt, action, reason)).
     - Unmined & confirmed_nonce > inFlightNonce -> clear inFlight*, save checkpoint & return ('cleared_reprocess', reason).
     - Unmined & confirmed_nonce <= inFlightNonce -> perform same-nonce RBF (>=1.15x fee bump capped by max_fee_wei).
-      Never falls through to N+1 when fee cap is exceeded; re-checks receipt on 'nonce too low'.
+      Never falls through to N+1 when fee cap is exceeded; re-checks receipt on 'nonce too low',
+      and persists bumped attempted fee floor on 'underpriced'/'fee too low'/unmined 'already known'.
     """
     pending_orders = checkpoint["pendingOrders"]
     dispatched_keys = checkpoint["dispatchedKeys"]
@@ -1316,16 +1435,22 @@ def reconcile_inflight_tx(
         return "none", None
 
     tx_hash_hex = str(entry["inFlightTxHash"])
-    in_flight_nonce = entry.get("inFlightNonce")
-    in_flight_gas_limit = int(entry.get("inFlightGasLimit", 0) or 0)
+    in_flight_nonce = _parse_optional_int(entry.get("inFlightNonce"), min_value=0)
+    in_flight_gas_limit = _parse_optional_int(entry.get("inFlightGasLimit"), min_value=0) or 0
     in_flight_pubkey_hash = str(entry.get("inFlightPubkeyHash") or "")
     active_pubkey_hash = in_flight_pubkey_hash
     in_flight_is_rotation = bool(entry.get("inFlightIsKeyRotation", False))
     in_flight_cancel_action = str(entry.get("inFlightCancelAction") or "")
     in_flight_cancel_reason = str(entry.get("inFlightCancelReason") or "")
     in_flight_cancel_pk_hash = str(entry.get("inFlightCancelPubkeyHash") or active_pubkey_hash)
-    rbf_attempts = int(entry.get("rbfAttempts", 0) or 0)
+    rbf_attempts = _parse_optional_int(entry.get("rbfAttempts"), min_value=0) or 0
     is_escrow_flag = bool(entry.get("isEscrow", False))
+    resolved_chain_id = _parse_optional_int(chain_id, min_value=1)
+    if resolved_chain_id is None:
+        try:
+            resolved_chain_id = _parse_optional_int(getattr(w3.eth, "chain_id", None), min_value=1)
+        except Exception:
+            resolved_chain_id = None
 
     def _finalize_mined(receipt):
         status = int(_receipt_field(receipt, "status", 0) or 0)
@@ -1421,9 +1546,9 @@ def reconcile_inflight_tx(
 
     # confirmed_nonce <= target_nonce: perform strictly same-nonce RBF (>= 1.15x bump, capped by max_fee_wei)
     cur_bumped = build_fee_params(w3, bump_factor=1.15, base_fee_override=base_fee_override)
-    prev_max_fee = entry.get("inFlightMaxFeePerGas")
-    prev_prio_fee = entry.get("inFlightMaxPriorityFeePerGas")
-    prev_gas_price = entry.get("inFlightGasPrice")
+    prev_max_fee = _parse_optional_int(entry.get("inFlightMaxFeePerGas"), min_value=0)
+    prev_prio_fee = _parse_optional_int(entry.get("inFlightMaxPriorityFeePerGas"), min_value=0)
+    prev_gas_price = _parse_optional_int(entry.get("inFlightGasPrice"), min_value=0)
     if prev_max_fee is not None or prev_prio_fee is not None or "maxFeePerGas" in cur_bumped:
         min_prio = int(int(prev_prio_fee or 0) * 1.15) + (1 if prev_prio_fee else 0)
         min_max = int(int(prev_max_fee or 0) * 1.15) + (1 if prev_max_fee else 0)
@@ -1449,6 +1574,56 @@ def reconcile_inflight_tx(
             pass
         return "waiting_fee_cap", fee_msg
 
+    def _persist_rejected_rbf_fee_floor(err_obj: Exception, label: str) -> tuple[str, object]:
+        """
+        Persist rejected RBF fee floor on 'underpriced'/'fee too low'/unmined 'already known' so the next
+        cycle bumps 1.15x above the rejected floor instead of looping forever at identical fees.
+        Strictly enforces --max-fee-gwei ceiling: if already at cap, returns 'waiting_fee_cap'.
+        """
+        cap = max(1, int(max_fee_wei))
+        now_ts = int(time.time())
+        if "maxFeePerGas" in rbf_fee_params:
+            attempted_max = int(rbf_fee_params["maxFeePerGas"])
+            attempted_prio = int(rbf_fee_params.get("maxPriorityFeePerGas", 0) or 0)
+            if attempted_max >= cap:
+                entry["inFlightMaxFeePerGas"] = cap
+                entry["inFlightMaxPriorityFeePerGas"] = min(cap, attempted_prio)
+                entry.pop("inFlightGasPrice", None)
+                entry["reason"] = f"rbf_waiting_fee_cap_reached ({label}): {err_obj}"[:240]
+                entry["updatedAt"] = now_ts
+                try:
+                    save_checkpoint(checkpoint_file, checkpoint, saved_block)
+                except Exception:
+                    pass
+                return "waiting_fee_cap", f"fee_cap_exceeded ({label} reached max_fee_wei={cap})"
+            entry["inFlightMaxFeePerGas"] = min(cap, attempted_max)
+            entry["inFlightMaxPriorityFeePerGas"] = min(cap, attempted_prio)
+            entry.pop("inFlightGasPrice", None)
+        elif "gasPrice" in rbf_fee_params:
+            attempted_gp = int(rbf_fee_params["gasPrice"])
+            if attempted_gp >= cap:
+                entry["inFlightGasPrice"] = cap
+                entry.pop("inFlightMaxFeePerGas", None)
+                entry.pop("inFlightMaxPriorityFeePerGas", None)
+                entry["reason"] = f"rbf_waiting_fee_cap_reached ({label}): {err_obj}"[:240]
+                entry["updatedAt"] = now_ts
+                try:
+                    save_checkpoint(checkpoint_file, checkpoint, saved_block)
+                except Exception:
+                    pass
+                return "waiting_fee_cap", f"fee_cap_exceeded ({label} reached max_fee_wei={cap})"
+            entry["inFlightGasPrice"] = min(cap, attempted_gp)
+            entry.pop("inFlightMaxFeePerGas", None)
+            entry.pop("inFlightMaxPriorityFeePerGas", None)
+        entry["rbfAttempts"] = rbf_attempts + 1
+        entry["reason"] = f"{label}: {err_obj}"[:240]
+        entry["updatedAt"] = now_ts
+        try:
+            save_checkpoint(checkpoint_file, checkpoint, saved_block)
+        except Exception:
+            pass
+        return "waiting", f"{label}: {err_obj}"
+
     def _send_same_nonce_cancel(c_action: str, c_reason: str | None, c_pk_hash: str) -> tuple[str, object]:
         if int(max_gas_limit) < 21_000:
             entry["reason"] = f"rbf_cancel_waiting_gas_cap (21000 > max_gas_limit={max_gas_limit})"[:240]
@@ -1466,12 +1641,8 @@ def reconcile_inflight_tx(
             "gas": 21_000,
             **rbf_fee_params,
         }
-        try:
-            cid_val = getattr(w3.eth, "chain_id", None)
-            if cid_val is not None:
-                cancel_tx["chainId"] = int(cid_val)
-        except Exception:
-            pass
+        if resolved_chain_id is not None:
+            cancel_tx["chainId"] = int(resolved_chain_id)
         try:
             cancel_tx_hash = _send_signed_or_unlocked(w3, cancel_tx, private_key)
         except Exception as cancel_err:
@@ -1498,6 +1669,10 @@ def reconcile_inflight_tx(
                         return "cleared_reprocess", "cancel_nonce_consumed_recheck"
                 except Exception:
                     pass
+                if "already known" in err_l:
+                    return _persist_rejected_rbf_fee_floor(cancel_err, f"rbf_cancel_already_known ({c_reason})")
+            if "underpriced" in err_l or "fee too low" in err_l:
+                return _persist_rejected_rbf_fee_floor(cancel_err, f"rbf_cancel_underpriced ({c_reason})")
             return "waiting", f"rbf_cancel_send_error ({c_reason}): {cancel_err}"
         cancel_tx_hex = Web3.to_hex(cancel_tx_hash)
         cancel_entry = record_inflight_tx(
@@ -1611,7 +1786,12 @@ def reconcile_inflight_tx(
         "gas": rbf_gas_limit,
         **rbf_fee_params,
     }
-    tx_dict = tx_fn.build_transaction(tx_params)
+    if resolved_chain_id is not None:
+        tx_params["chainId"] = int(resolved_chain_id)
+    try:
+        tx_dict = tx_fn.build_transaction(tx_params)
+    except Exception as build_tx_err:
+        return "waiting", f"rbf_build_tx_error: {build_tx_err}"
     try:
         rbf_tx_hash = _send_signed_or_unlocked(w3, tx_dict, private_key)
     except Exception as send_err:
@@ -1629,11 +1809,18 @@ def reconcile_inflight_tx(
                     clear_inflight_fields(entry)
                     entry["reason"] = "rbf_nonce_too_low_consumed"
                     entry["updatedAt"] = int(time.time())
-                    save_checkpoint(checkpoint_file, checkpoint, saved_block)
+                    try:
+                        save_checkpoint(checkpoint_file, checkpoint, saved_block)
+                    except Exception:
+                        pass
                     return "cleared_reprocess", "nonce_too_low_consumed"
             except Exception:
                 pass
+            if "already known" in err_l:
+                return _persist_rejected_rbf_fee_floor(send_err, "rbf_already_known")
             return "waiting", f"rbf_nonce_too_low_pending: {send_err}"
+        if "underpriced" in err_l or "fee too low" in err_l:
+            return _persist_rejected_rbf_fee_floor(send_err, "rbf_underpriced")
         return "waiting", f"rbf_send_error: {send_err}"
 
     rbf_tx_hex = Web3.to_hex(rbf_tx_hash)
@@ -2045,6 +2232,7 @@ def main():
             except (ValueError, OSError, AttributeError):
                 pass
 
+    initial_start_block: int | None = None
     while not stop_event.is_set() and (max_cycles == 0 or cycle_num < max_cycles):
         cycle_num += 1
         try:
@@ -2106,19 +2294,23 @@ def main():
                 json_logs=json_logs,
             )
             saved_block = checkpoint["lastBlock"]
+            if initial_start_block is None and checkpoint.get("initialStartBlock") is not None:
+                initial_start_block = _parse_optional_int(checkpoint.get("initialStartBlock"), min_value=0)
             pending_orders = checkpoint["pendingOrders"]
             dispatched_keys = checkpoint["dispatchedKeys"]
             quarantined = checkpoint["quarantined"]
             rotation_history = checkpoint["rotationHistory"]
 
-            if args.from_block is not None and cycle_num == 1:
-                start_block = max(0, args.from_block)
-            elif 0 < saved_block <= latest_block:
-                start_block = max(deployed_block, saved_block - 5)  # Recheck 5 blocks for chain safety
-            elif deployed_block > 0:
-                start_block = min(latest_block, deployed_block)
-            else:
-                start_block = max(0, latest_block - args.block_window)
+            start_block, initial_start_block = compute_cycle_start_block(
+                cycle_num=cycle_num,
+                from_block=args.from_block,
+                saved_block=saved_block,
+                deployed_block=deployed_block,
+                latest_block=latest_block,
+                block_window=args.block_window,
+                initial_start_block=initial_start_block,
+            )
+            checkpoint["initialStartBlock"] = initial_start_block if saved_block == 0 else None
 
             emit_log(
                 json_logs,
@@ -2269,24 +2461,39 @@ def main():
                         saved_inflight_pubkey_hash=_saved_pk,
                     )
 
-                rec_status, rec_payload = reconcile_inflight_tx(
-                    w3=w3,
-                    worker_account=worker_account,
-                    private_key=resolved_private_key,
-                    order_key=order_key,
-                    data_id=data_id,
-                    buyer=buyer,
-                    checkpoint=checkpoint,
-                    checkpoint_file=checkpoint_file,
-                    saved_block=saved_block,
-                    max_gas_limit=max_gas_limit,
-                    max_fee_wei=max_fee_wei,
-                    receipt_timeout=receipt_timeout,
-                    error_selector_map=error_selector_map,
-                    max_rotations_per_hour=max_rotations_per_hour,
-                    build_tx_fn=_build_rbf_tx_fn,
-                    base_fee_override=latest_base_fee,
-                )
+                try:
+                    rec_status, rec_payload = reconcile_inflight_tx(
+                        w3=w3,
+                        worker_account=worker_account,
+                        private_key=resolved_private_key,
+                        order_key=order_key,
+                        data_id=data_id,
+                        buyer=buyer,
+                        checkpoint=checkpoint,
+                        checkpoint_file=checkpoint_file,
+                        saved_block=saved_block,
+                        max_gas_limit=max_gas_limit,
+                        max_fee_wei=max_fee_wei,
+                        receipt_timeout=receipt_timeout,
+                        error_selector_map=error_selector_map,
+                        max_rotations_per_hour=max_rotations_per_hour,
+                        build_tx_fn=_build_rbf_tx_fn,
+                        base_fee_override=latest_base_fee,
+                        chain_id=chain_id,
+                    )
+                except Exception as rec_err:
+                    has_unresolved_inflight_nonce = True
+                    skipped_count += 1
+                    emit_log(
+                        json_logs,
+                        "warn",
+                        "inflight_reconcile_error",
+                        f"    [!] Loi Stage-0 reconcile in-flight dataId={data_id}, buyer={buyer[:10]}...: {rec_err}",
+                        dataId=data_id,
+                        buyer=buyer,
+                        error=str(rec_err)[:240],
+                    )
+                    continue
                 if rec_status == "mined_ok":
                     dispatched_count += 1
                     tx_hex_ok = Web3.to_hex(_receipt_field(rec_payload, "transactionHash"))
@@ -3100,6 +3307,8 @@ def main():
                         "gas": gas_limit,
                         **fee_params,
                     }
+                    if chain_id is not None:
+                        tx_params["chainId"] = int(chain_id)
                     tx_dict = tx_fn.build_transaction(tx_params)
 
                     try:
@@ -3134,6 +3343,8 @@ def main():
                                 "gas": gas_limit,
                                 **bumped_fees,
                             }
+                            if chain_id is not None:
+                                bumped_params["chainId"] = int(chain_id)
                             tx_dict = tx_fn.build_transaction(bumped_params)
                             tx_hash = _send_signed_or_unlocked(w3, tx_dict, resolved_private_key)
                         else:
@@ -3314,6 +3525,11 @@ def main():
                     skipped_count += 1
 
             checkpoint_block = saved_block if (interrupted_mid_cycle or has_unresolved_inflight_nonce) else latest_block
+            if checkpoint_block > 0:
+                initial_start_block = None
+                checkpoint["initialStartBlock"] = None
+            else:
+                checkpoint["initialStartBlock"] = initial_start_block
             emit_log(
                 json_logs,
                 "info",

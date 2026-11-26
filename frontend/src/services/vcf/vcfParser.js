@@ -14,7 +14,7 @@ export function parseVcfMetadata(content, filename = "") {
 
   const formatResult = (res) => ({
     ...res,
-    detectedFormat: res.detectedFormat || "VCF v4.2",
+    detectedFormat: res.detectedFormat || "UNSPECIFIED",
     detectedDisease: res.detectedTrait,
     detectedHpo: res.detectedVariantClass
   });
@@ -55,7 +55,7 @@ export function parseVcfMetadata(content, filename = "") {
     });
   }
 
-  if (cleanFilename.endsWith(".vcf.gz")) {
+  if (cleanFilename.endsWith(".vcf.gz") || cleanFilename.endsWith(".gvcf.gz")) {
     return formatResult({
       detectedFormat: "VCF.GZ (BGZF)",
       detectedGene: "Compressed Variant Callset (BGZF VCF.GZ)",

@@ -133,7 +133,7 @@ export default function DragDropMintingStudio({ onPublishSuccess }) {
     setGeneSymbol(parsed.detectedGene);
     setDisease(parsed.detectedTrait || parsed.detectedDisease);
     setHpoCode(parsed.detectedVariantClass || parsed.detectedHpo);
-    setFileFormat(parsed.detectedFormat || "VCF v4.2");
+    setFileFormat(parsed.detectedFormat || "UNSPECIFIED");
     setAncestryRegion(parsed.detectedRegion);
     setSubjectId(parsed.detectedSubject);
     setBloodGroup(parsed.detectedBloodGroup || "N/A");
@@ -245,7 +245,7 @@ export default function DragDropMintingStudio({ onPublishSuccess }) {
       setGeneSymbol(parsed.detectedGene);
       setDisease(parsed.detectedTrait || parsed.detectedDisease);
       setHpoCode(parsed.detectedVariantClass || parsed.detectedHpo);
-      setFileFormat(parsed.detectedFormat || "VCF v4.2");
+      setFileFormat(parsed.detectedFormat || "UNSPECIFIED");
       setAncestryRegion(parsed.detectedRegion);
       setSubjectId(parsed.detectedSubject);
       setBloodGroup(parsed.detectedBloodGroup || "N/A");
@@ -651,6 +651,7 @@ export default function DragDropMintingStudio({ onPublishSuccess }) {
                   onChange={(e) => setFileFormat(e.target.value)}
                   aria-label={t("formFormat")}
                 >
+                  <option value="UNSPECIFIED">{t("sigUnspecified")}</option>
                   <option value="VCF v4.2">VCF v4.2 (Variant Call Format)</option>
                   <option value="VCF.GZ (BGZF)">VCF.GZ (BGZF Compressed Variant Call Format)</option>
                   <option value="gVCF">gVCF (Genomic VCF with Reference Blocks)</option>

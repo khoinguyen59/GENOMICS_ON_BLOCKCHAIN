@@ -274,7 +274,7 @@ export async function retrieveFromIpfs(cid, gatewayUrl = "https://gateway.pinata
   //   - fastCatalog === true
   //   - NOT privatePayload, no dataId, no signer/account/address/headers, and no Private IPFS Gateway configured.
   const isPublicMetadataOptIn =
-    Boolean(options?.allowPublicGatewayFallback) &&
+    options?.allowPublicGatewayFallback === true &&
     Boolean(fastCatalog) &&
     !options?.privatePayload &&
     (options?.dataId === undefined || options?.dataId === null) &&

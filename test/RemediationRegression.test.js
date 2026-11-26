@@ -7801,7 +7801,7 @@ with tempfile.TemporaryDirectory() as td:
     db_path = os.path.join(td, "c01_state.sqlite")
     now_box = [int(time.time())]
     reg = C01Reg()
-    nonces = gw.NonceStore(db_path=db_path, ttl_sec=5, max_entries_per_address=4, max_entries=500)
+    nonces = gw.NonceStore(db_path=db_path, ttl_sec=5, max_entries_per_address=4, upload_max_entries_per_address=4, max_entries=500)
     srv = gw.create_gateway_server(
         host="127.0.0.1", port=0, chain_id=CHAIN_ID, registry_address=REG,
         registry_adapter=reg, kubo_adapter=C01Kubo(), nonce_store=nonces,
@@ -7834,6 +7834,14 @@ with tempfile.TemporaryDirectory() as td:
         st_vic, body_vic = do_get(port, CID_PRIV, sign_get(VICTIM, CID_PRIV, 1, "c01-victim-legit-0001", ts=now_box[0]), xff="10.2.2.1")
         assert st_vic == 200 and body_vic == b"ENCRYPTED_GENOMIC_CIPHERTEXT_C01", f"Victim was locked out! status={st_vic}"
 
+        # (ii-b) Pre-ecrecover GET nonce replay check (VICTIM not over-quota -> 401 at 0 ecrecover & 0 RPCs!)
+        ec_before = ecrecover_calls[0]
+        rpc_before = reg.rpc_auth_calls
+        st_rep, _ = do_get(port, CID_PRIV, sign_get(VICTIM, CID_PRIV, 1, "c01-victim-legit-0001", ts=now_box[0]), xff="10.2.2.2")
+        assert st_rep == 401, f"Expected 401 on replayed GET nonce, got {st_rep}"
+        assert ecrecover_calls[0] == ec_before, f"Expected 0 ecrecover on GET replay, delta={ecrecover_calls[0] - ec_before}"
+        assert reg.rpc_auth_calls == rpc_before, f"Expected 0 RPCs on GET replay, delta={reg.rpc_auth_calls - rpc_before}"
+
         # (iii) Per-IP signed-GET multi-wallet Sybil cap (auth_get_ip_rate_per_min=6): 6 distinct wallets 200, 7th -> 429 at 0 ecrecover & 0 RPCs
         for idx in range(6):
             st, _ = do_get(port, CID_PRIV, sign_get(SYBIL_WALLETS[idx], CID_PRIV, 1, f"c01-sybil-nonce-{idx:04d}", ts=now_box[0]), xff="10.3.3.3")
@@ -7846,8 +7854,6 @@ with tempfile.TemporaryDirectory() as td:
         assert reg.rpc_auth_calls == rpc_before, f"Expected 0 RPCs on IP cap, delta={reg.rpc_auth_calls - rpc_before}"
 
         # (iv) Pre-RPC wallet_saturated (0 ecrecover, 0 RPCs) + TTL-expiry recovery (AND expires_at >= ?)
-        srv.gateway_auth_get_wallet_limiter = gw.SlidingWindowRateLimiter(max_requests=50, window_sec=60, now_fn=lambda: now_box[0])
-        srv.gateway_auth_get_ip_limiter = gw.SlidingWindowRateLimiter(max_requests=50, window_sec=60, now_fn=lambda: now_box[0])
         now0 = now_box[0]
         for idx in range(4):
             res = nonces.consume_checked(SAT_WALLET.address.lower(), f"c01-sat-seed-n-{idx:04d}", now_ts=now0, namespace="download")
@@ -7866,6 +7872,64 @@ with tempfile.TemporaryDirectory() as td:
         now_box[0] = now0 + 61
         st_rec, _ = do_get(port, CID_PRIV, sign_get(SAT_WALLET, CID_PRIV, 1, "c01-sat-recov-n-0001", ts=now_box[0]), xff="10.4.4.4")
         assert st_rec == 200, f"Expected 200 recovery after TTL expiry, got {st_rec}"
+
+        # (v) do_POST pre-ecrecover upload replay (401) & upload wallet_saturated (429) at 0 ecrecover & 0 RPCs
+        import hashlib, socket
+        up_body = b"UPLOAD_PAYLOAD_C01"
+        up_sha = hashlib.sha256(up_body).hexdigest()
+        for idx in range(4):
+            r_up = nonces.consume_checked(SAT_WALLET.address.lower(), f"c01-up-seed-n-{idx:04d}", now_ts=now_box[0], namespace="upload")
+            assert r_up == "ok", f"Expected ok seeding upload nonce {idx}, got {r_up}"
+        def do_post_signed(acct, nonce_val, xff_ip):
+            msg = gw.build_siwe_upload_message(CHAIN_ID, REG, up_sha, acct.address, now_box[0], nonce_val)
+            sig_hex = Account.sign_message(encode_defunct(text=msg), acct.key).signature.hex()
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            conn.request("POST", "/api/v0/upload", body=up_body, headers={
+                "X-GenoChain-Address": acct.address,
+                "X-GenoChain-Timestamp": str(now_box[0]),
+                "X-GenoChain-Nonce": nonce_val,
+                "X-GenoChain-Signature": sig_hex,
+                "X-GenoChain-Content-Sha256": up_sha,
+                "X-Forwarded-For": xff_ip,
+            })
+            resp = conn.getresponse()
+            resp.read()
+            conn.close()
+            return resp.status
+        ec_before = ecrecover_calls[0]
+        rpc_before = reg.rpc_auth_calls
+        assert do_post_signed(SAT_WALLET, "c01-up-seed-n-0000", "10.5.5.1") == 401
+        assert do_post_signed(SAT_WALLET, "c01-up-fresh-n-9999", "10.5.5.2") == 429
+        assert ecrecover_calls[0] == ec_before, f"Expected 0 ecrecover on pre-ecrecover POST replay/saturation, delta={ecrecover_calls[0] - ec_before}"
+        assert reg.rpc_auth_calls == rpc_before, f"Expected 0 RPCs on pre-ecrecover POST replay/saturation"
+
+        # (vi) Second-order DoS guard: 40 unclosed stalled CL=100 unauth POSTs on 8 workers -> 40/40 401 (0 503!)
+        srv8 = gw.create_gateway_server(
+            host="127.0.0.1", port=0, chain_id=CHAIN_ID, registry_address=REG,
+            registry_adapter=reg, kubo_adapter=C01Kubo(), state_db_path=os.path.join(td, "stalled8.sqlite"),
+            max_workers=8,
+        )
+        port8 = srv8.server_address[1]
+        t8 = threading.Thread(target=srv8.serve_forever, daemon=True)
+        t8.start()
+        try:
+            stalled_socks = []
+            for _ in range(40):
+                sk = socket.create_connection(("127.0.0.1", port8), timeout=5)
+                sk.sendall(b"POST /api/v0/upload HTTP/1.1\\r\\nHost: 127.0.0.1\\r\\nContent-Length: 100\\r\\n\\r\\n")
+                stalled_socks.append(sk)
+            got_401 = 0
+            for sk in stalled_socks:
+                line0 = sk.recv(4096).split(b"\\r\\n")[0]
+                assert b"401" in line0, f"Unauth stalled CL=100 POST exhausted workers or failed: {line0}"
+                got_401 += 1
+            for sk in stalled_socks:
+                sk.close()
+            assert got_401 == 40
+        finally:
+            srv8.shutdown()
+            srv8.server_close()
+
         print("C01_GATE20_ALL_PASS")
     finally:
         srv.shutdown()
@@ -8004,11 +8068,11 @@ def make_ckpt(nonce=7, gas=1_500_000):
                 "inFlightTxHash": "0x" + "11"*32,
                 "inFlightNonce": nonce,
                 "inFlightGasLimit": gas,
-                "inFlightMaxFee": 2 * 10**9,
-                "inFlightPriorityFee": 10**9,
+                "inFlightMaxFeePerGas": 2 * 10**9,
+                "inFlightMaxPriorityFeePerGas": 10**9,
                 "inFlightSentAt": int(time.time()) - 300,
-                "inFlightRbfCount": 0,
-                "inFlightPubKeyHash": "old_h1",
+                "inFlightRbfAttempts": 0,
+                "inFlightPubkeyHash": "old_h1",
             }
         },
         "quarantined": {},
@@ -8090,6 +8154,10 @@ with tempfile.TemporaryDirectory() as td:
     st, d, sent = run_reconcile(MockRegistry(), build_override=net_err)
     assert st == "waiting" and sent == 0, f"Branch 10 (transient RPC error) failed: {st}, {d}, sent={sent}"
 
+# Verify Stage-0 defers higher-nonce inFlight tasks once a lower nonce remains unresolved
+main_src = inspect.getsource(cd.main)
+assert "inflight_deferred_by_lower_nonce" in main_src, "Stage 0 missing higher-nonce deferral guard"
+
 print("C02_U04_U05_GATE21_ALL_PASS")
 `;
     const out = execFileSync(resolvePythonBin(), ["-c", pyScript], { encoding: "utf8" });
@@ -8120,10 +8188,14 @@ print("C02_U04_U05_GATE21_ALL_PASS")
         throw new Error("ECONNREFUSED");
       };
 
-      for (const opts of [{ privatePayload: true }, { fastCatalog: true }]) {
+      for (const opts of [
+        { privatePayload: true },
+        { fastCatalog: true },
+        { fastCatalog: true, allowPublicGatewayFallback: "false" },
+      ]) {
         let caughtErr = null;
         try {
-          await retrieveFromIpfs(CID_A, opts);
+          await retrieveFromIpfs(CID_A, undefined, opts);
         } catch (err) {
           caughtErr = err;
         }
@@ -8135,6 +8207,13 @@ print("C02_U04_U05_GATE21_ALL_PASS")
         /gateway\.pinata\.cloud|dweb\.link|ipfs\.io|w3s\.link/i.test(u)
       );
       expect(publicLeaks, `Public gateway leak detected on 31337: ${publicLeaks.join(", ")}`).to.deep.equal([]);
+
+      // Invalid explicit VITE_CHAIN_ID must fail closed (never fall through to baked 31337)
+      const { isNonLocalConfiguredChain } = await import("../ipfs/kubo_client.js");
+      process.env.VITE_CHAIN_ID = "not-a-chain-id";
+      expect(isNonLocalConfiguredChain()).to.equal(true);
+      process.env.VITE_CHAIN_ID = "0";
+      expect(isNonLocalConfiguredChain()).to.equal(true);
     } finally {
       globalThis.fetch = origFetch;
       if (prevChain === undefined) delete process.env.VITE_CHAIN_ID;
@@ -8194,11 +8273,39 @@ print("C02_U04_U05_GATE21_ALL_PASS")
       expect(JSON.stringify(parsedEmpty)).to.not.include(forbidden);
     }
 
+    // 2b. Partial live IPFS Phenopacket MUST NOT backfill omitted biological fields from static seedMatch/preset
+    const parsedPartialLive = extractSafePhenopacketFields({
+      ipfsMeta: { id: "pheno-partial", files: [{ uri: `ipfs://${CID_A}` }] },
+      raw: { rawCiphertextCid: CID_A },
+      seedMatch: {
+        geneSymbol: "STALE_SEED",
+        chromosome: "chr12",
+        rsId: "rs671",
+        consequence: "missense_variant",
+        assembly: "GRCh38",
+        platform: "Illumina NovaSeq",
+        bloodGroup: "O+",
+        format: "VCF v4.2",
+        zygosity: "0/1 Heterozygous",
+      },
+      preset: { geneSymbol: "STALE_PRESET", format: "VCF v4.2", bloodGroup: "A+", zygosity: "1/1 Homozygous Alt" },
+      dId: 1,
+    });
+    expect(parsedPartialLive.cons).to.equal("UNSPECIFIED");
+    expect(parsedPartialLive.refAssembly).to.equal("UNSPECIFIED");
+    expect(parsedPartialLive.seqPlatform).to.equal("UNSPECIFIED");
+    expect(parsedPartialLive.zyg).to.equal("UNSPECIFIED");
+    expect(parsedPartialLive.dataFormat).to.equal("UNSPECIFIED");
+    expect(parsedPartialLive.bloodGrp).to.equal("N/A");
+    expect(parsedPartialLive.chrom).to.equal("UNSPECIFIED");
+    expect(parsedPartialLive.cleanRsId).to.equal("N/A");
+
     // 3. U-01 & P2-03: Binary/compressed genomic format detection + strict ANON_<32hex> col-10 guard
     expect(parseVcfMetadata("binary-bam", "cohort.bam").detectedFormat).to.equal("BAM (Binary)");
     expect(parseVcfMetadata("binary-bcf", "cohort.bcf").detectedFormat).to.equal("BCF (Binary)");
     expect(parseVcfMetadata("crypt4gh", "vault.c4gh").detectedFormat).to.equal("Crypt4GH");
     expect(parseVcfMetadata("gzipped", "calls.vcf.gz").detectedFormat).to.equal("VCF.GZ (BGZF)");
+    expect(parseVcfMetadata("gzipped-gvcf", "calls.gvcf.gz").detectedFormat).to.equal("VCF.GZ (BGZF)");
     expect(parseVcfMetadata("gzipped", "reads.fastq.gz").detectedFormat).to.equal("FASTQ (Reads)");
     expect(parseVcfMetadata("##fileformat=VCFv4.2\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n", "calls.g.vcf").detectedFormat).to.equal("gVCF");
 
@@ -8220,20 +8327,38 @@ print("C02_U04_U05_GATE21_ALL_PASS")
     expect(encChunkNoHex.keyHex).to.equal("");
     expect(encChunkNoHex.activeKey).to.not.equal(undefined);
 
-    // 5. U-06: presetCatalog 13/13 format + bloodGroup parity with seedMetadata.json
+    // 5. U-06: Non-tautological presetCatalog 13/13 format + bloodGroup parity against seedMetadata.json.seeds
     const { PRESET_CATALOG } = await import("../frontend/src/services/vcf/presetCatalog.js");
-    const presetEntries = Object.values(PRESET_CATALOG);
+    const PRESET_KEY_BY_DATA_ID = {
+      1: "KHV_1000G", 2: "ACTN3_PERFORMANCE", 3: "ALDH2_METABOLISM", 4: "LCT_LACTASE",
+      5: "CYP1A2_CAFFEINE", 6: "ABCC11_EARWAX", 7: "NA12878_GIAB", 8: "HERC2_PIGMENTATION",
+      9: "TAS2R38_TASTE", 10: "EDAR_MORPHOLOGY", 11: "WGS_FASTQ_READS",
+      12: "CHRM_MITOCHONDRIAL", 13: "SAMTOOLS_REF_PANEL",
+    };
     const seedMeta = JSON.parse(fs.readFileSync(path.resolve("frontend/src/contracts/seedMetadata.json"), "utf8"));
-    expect(presetEntries.length).to.equal(13);
-    for (let i = 0; i < presetEntries.length; i++) {
-      expect(presetEntries[i].format, `Missing format on preset #${i + 1}`).to.be.a("string").and.not.equal("");
-      const seedRec = seedMeta[String(i + 1)];
-      if (seedRec && seedRec.bloodGroup) {
-        expect(presetEntries[i].bloodGroup, `BloodGroup mismatch on preset #${i + 1}`).to.equal(seedRec.bloodGroup);
-      }
+    expect(Array.isArray(seedMeta.seeds)).to.equal(true);
+    expect(seedMeta.seeds.length).to.equal(13);
+    expect(Object.keys(PRESET_CATALOG).length).to.equal(13);
+    let checkedSeeds = 0;
+    for (const seedRec of seedMeta.seeds) {
+      const presetKey = PRESET_KEY_BY_DATA_ID[Number(seedRec.dataId)];
+      expect(presetKey, `Missing preset mapping for dataId=${seedRec.dataId}`).to.be.a("string");
+      const preset = PRESET_CATALOG[presetKey];
+      expect(preset.format, `Missing format on preset #${seedRec.dataId}`).to.equal(seedRec.format);
+      expect(preset.bloodGroup, `BloodGroup mismatch on preset #${seedRec.dataId}`).to.equal(seedRec.bloodGroup);
+      checkedSeeds += 1;
     }
+    expect(checkedSeeds).to.equal(13);
 
-    // 6. C-05, C-06, C-07, U-03, U-05, U-07 & P2-01/P3-01 source hygiene assertions
+    // 6. C-04b, C-05, C-06, C-07, U-03, U-05, U-07 & P2-01/P2-10/P3-01 source hygiene assertions
+    const dsSvcSrc = fs.readFileSync(path.resolve("frontend/src/services/datasetService.js"), "utf8");
+    expect(dsSvcSrc).to.not.include('clinicalSignificance = "Physiological Traits"');
+    expect(dsSvcSrc).to.not.include('zygosity = "0/1 Heterozygous"');
+    const studioSrc = fs.readFileSync(path.resolve("frontend/src/features/donor/DragDropMintingStudio.jsx"), "utf8");
+    expect(studioSrc).to.include('<option value="UNSPECIFIED">{t("sigUnspecified")}</option>');
+    const kvSrc = fs.readFileSync(path.resolve("crypto/storage/key_vault.js"), "utf8");
+    expect(kvSrc).to.include("IDB_UNAVAILABLE");
+
     const pkgJson = JSON.parse(fs.readFileSync(path.resolve("package.json"), "utf8"));
     expect(pkgJson.scripts["demo:web3"]).to.not.include("--offline");
     expect(pkgJson.scripts["demo:web3:offline"]).to.include("--offline-demo");
@@ -8253,6 +8378,8 @@ print("C02_U04_U05_GATE21_ALL_PASS")
     expect(web3CtxSrc).to.include("HAS_VALID_CHAIN_CONFIG");
     expect(web3CtxSrc).to.include("clearBlindTagSessionStorage");
     expect(web3CtxSrc).to.include("clearKuboLocalRefsCache");
+    expect(web3CtxSrc).to.include("isLoopbackEndpointUrl");
+    expect(web3CtxSrc).to.not.include('setIpfsHealthStatus(pinataJwt ? "online" : "unconfigured")');
     expect(fs.existsSync(path.resolve("frontend/src/components/modals/DevSignerConfirmModal.jsx"))).to.equal(true);
 
     const ipfsModalSrc = fs.readFileSync(path.resolve("frontend/src/components/modals/IpfsSettingsModal.jsx"), "utf8");

@@ -5989,21 +5989,27 @@ def create_gateway_server(
                         sock.shutdown(socket.SHUT_WR)
                     except OSError:
                         pass
-                    # RFC 9112 §9.6 clean half-close: for tiny fixed-length bodies (<= 64 KiB) whose
-                    # second TCP segment may still be in flight on loopback, drain for at most 10ms
-                    # after SHUT_WR so closesocket() does not emit TCP RST before client reads 401/429.
+                    # RFC 9112 §9.6 clean half-close: strictly ONLY when SIWE auth headers were supplied
+                    # (`_post_allow_half_close_grace`) or caller is eligible, drain tiny fixed-length
+                    # bodies (<= 64 KiB) for at most 3ms after SHUT_WR so loopback closesocket() does not emit
+                    # TCP RST before the client reads 401/429. Missing-header unauthenticated POSTs NEVER
+                    # enter this wait (strict 0ms non-blocking drain -> zero worker-pool exhaustion).
                     rem_cl = getattr(self, "_post_unread_cl", None)
-                    if isinstance(rem_cl, int) and 0 < rem_cl <= UNAUTH_KERNEL_DRAIN_MAX_BYTES:
+                    allow_grace = bool(
+                        getattr(self, "_post_allow_half_close_grace", False)
+                        or getattr(self, "_post_eligible_for_active_drain", False)
+                    )
+                    if allow_grace and isinstance(rem_cl, int) and 0 < rem_cl <= UNAUTH_KERNEL_DRAIN_MAX_BYTES:
                         prev_to = None
                         try:
                             prev_to = sock.gettimeout()
-                            fin_dl = time.monotonic() + 0.015
+                            fin_dl = time.monotonic() + 0.003
                             rem = rem_cl
                             while rem > 0:
                                 left = fin_dl - time.monotonic()
                                 if left <= 0.0:
                                     break
-                                sock.settimeout(min(0.015, left))
+                                sock.settimeout(min(0.003, left))
                                 chunk = sock.recv(min(4096, rem))
                                 if not chunk:
                                     break
@@ -6248,6 +6254,7 @@ def create_gateway_server(
             # a 0ms non-blocking kernel drain; active drain is gated behind eligible_ok == True.
             self._post_unread_cl: int | None = None
             self._post_eligible_for_active_drain: bool = False
+            self._post_allow_half_close_grace: bool = False
             _init_cl = self.headers.get_all("Content-Length") or []
             _init_te = self.headers.get_all("Transfer-Encoding") or []
             if len(_init_cl) == 1 and not _init_te:
@@ -6283,6 +6290,11 @@ def create_gateway_server(
                     metrics["requestsDenied"] += 1
                 self._send_json(401, {"error": "Missing X-GenoChain-Signature."}, early_abort_post=True)
                 return
+
+            # Both numeric timestamp & signature headers present: permit tightly bounded (<= 3ms)
+            # RFC 9112 half-close drain on tiny (<= 64 KiB) early rejections so loopback clients
+            # sending headers+body in 2 TCP segments read 401/429 cleanly without TCP RST.
+            self._post_allow_half_close_grace = True
 
             # R2-H3: Enforce per-IP failed-signature & upload-burst rate limits STRICTLY BEFORE pure-Python ecrecover!
             if bad_auth_ip_limiter.is_exceeded(client_ip):

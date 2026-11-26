@@ -75,20 +75,24 @@ export function isNonLocalConfiguredChain() {
     if (typeof import.meta !== "undefined" && import.meta.env?.VITE_CHAIN_ID !== undefined) {
       const raw = String(import.meta.env.VITE_CHAIN_ID).trim();
       if (raw !== "") {
-        const parsed = Number(raw);
+        const parsed = /^\d+$/.test(raw) ? Number(raw) : NaN;
         if (Number.isInteger(parsed) && parsed > 0) {
           return parsed !== 31337;
         }
+        // Fail closed when VITE_CHAIN_ID is explicitly set to an invalid value
+        return true;
       }
     }
   } catch (_) {}
   if (typeof process !== "undefined" && process.env?.VITE_CHAIN_ID !== undefined) {
     const raw = String(process.env.VITE_CHAIN_ID).trim();
     if (raw !== "") {
-      const parsed = Number(raw);
+      const parsed = /^\d+$/.test(raw) ? Number(raw) : NaN;
       if (Number.isInteger(parsed) && parsed > 0) {
         return parsed !== 31337;
       }
+      // Fail closed when VITE_CHAIN_ID is explicitly set to an invalid value
+      return true;
     }
   }
   const bakedChainId = Number(contractAddresses?.chainId);

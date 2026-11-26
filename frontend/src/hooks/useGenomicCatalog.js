@@ -292,11 +292,15 @@ export function useGenomicCatalog({ account, getContracts, lang }) {
             }
           }
           const metadataTampered = metadataVerificationStatus === "tampered";
+          const metadataMalformed = metadataVerificationStatus === "malformed";
+          const allowStaticFallback = !metadataTampered && !metadataMalformed;
+          const fallbackSeed = allowStaticFallback ? seedMatch : null;
+          const fallbackPreset = allowStaticFallback ? p : null;
           const extracted = extractSafePhenopacketFields({
             ipfsMeta,
             raw,
-            seedMatch,
-            preset: p,
+            seedMatch: fallbackSeed,
+            preset: fallbackPreset,
             dId,
           });
           const resolvedSummaryHash = onChainSummaryHash || extracted.extractedSummaryHash;
@@ -306,27 +310,29 @@ export function useGenomicCatalog({ account, getContracts, lang }) {
           const liveDiseaseOverridesSeed = Boolean(
             ipfsMeta &&
             extracted.firstDiseaseLabel &&
-            seedMatch?.disease &&
-            extracted.firstDiseaseLabel !== seedMatch.disease
+            fallbackSeed?.disease &&
+            extracted.firstDiseaseLabel !== fallbackSeed.disease
           );
+          const staticBioSeed = ipfsMeta ? null : fallbackSeed;
+          const staticBioPreset = ipfsMeta ? null : fallbackPreset;
 
           return {
             dataId: dId, tokenId: tId, owner: dynamicOwner, originalCreator, metadataTampered, metadataVerificationStatus, metadataSource,
-            disease: (liveDiseaseOverridesSeed ? extracted.firstDiseaseLabel : (extracted.firstDiseaseLabel || asSafeString(p?.titleVi) || asSafeString(seedMatch?.disease))) || `Molecular Genomic Cohort #${dId}`,
-            titleVi: (liveDiseaseOverridesSeed ? extracted.firstDiseaseLabel : (asSafeString(p?.titleVi) || extracted.firstDiseaseLabel || asSafeString(seedMatch?.disease))) || `Mẫu Hệ Gen Phân Tử #${dId}`,
-            titleEn: (liveDiseaseOverridesSeed ? extracted.firstDiseaseLabel : (extracted.firstDiseaseLabel || asSafeString(p?.titleEn))) || `Molecular Genomic Cohort #${dId}`,
-            traitVi: (liveDiseaseOverridesSeed ? (extracted.firstPhenoLabel || extracted.firstDiseaseLabel) : (asSafeString(p?.traitVi) || extracted.firstPhenoLabel || asSafeString(seedMatch?.disease))) || `Đặc Tính Hệ Gen #${dId}`,
-            traitEn: (liveDiseaseOverridesSeed ? (extracted.firstPhenoLabel || extracted.firstDiseaseLabel) : (extracted.firstPhenoLabel || asSafeString(p?.traitEn))) || `Genomic Trait #${dId}`,
-            category: (ipfsMeta && extracted.sig !== "UNSPECIFIED" ? extracted.sig : "") || asSafeString(p?.category) || extracted.sig,
-            categoryVi: asSafeString(p?.categoryVi) || "Mẫu Di Truyền On-Chain",
-            categoryEn: asSafeString(p?.categoryEn) || "On-Chain Cohort",
+            disease: (liveDiseaseOverridesSeed ? extracted.firstDiseaseLabel : (extracted.firstDiseaseLabel || asSafeString(fallbackPreset?.titleVi) || asSafeString(fallbackSeed?.disease))) || `Molecular Genomic Cohort #${dId}`,
+            titleVi: (liveDiseaseOverridesSeed ? extracted.firstDiseaseLabel : (asSafeString(fallbackPreset?.titleVi) || extracted.firstDiseaseLabel || asSafeString(fallbackSeed?.disease))) || `Mẫu Hệ Gen Phân Tử #${dId}`,
+            titleEn: (liveDiseaseOverridesSeed ? extracted.firstDiseaseLabel : (extracted.firstDiseaseLabel || asSafeString(fallbackPreset?.titleEn))) || `Molecular Genomic Cohort #${dId}`,
+            traitVi: (liveDiseaseOverridesSeed ? (extracted.firstPhenoLabel || extracted.firstDiseaseLabel) : (asSafeString(fallbackPreset?.traitVi) || extracted.firstPhenoLabel || asSafeString(fallbackSeed?.disease))) || `Đặc Tính Hệ Gen #${dId}`,
+            traitEn: (liveDiseaseOverridesSeed ? (extracted.firstPhenoLabel || extracted.firstDiseaseLabel) : (extracted.firstPhenoLabel || asSafeString(fallbackPreset?.traitEn))) || `Genomic Trait #${dId}`,
+            category: (ipfsMeta && extracted.sig !== "UNSPECIFIED" ? extracted.sig : "") || asSafeString(staticBioPreset?.category) || extracted.sig,
+            categoryVi: asSafeString(fallbackPreset?.categoryVi) || "Mẫu Di Truyền On-Chain",
+            categoryEn: asSafeString(fallbackPreset?.categoryEn) || "On-Chain Cohort",
             gene: extracted.geneInfo, geneSymbol: extracted.geneSym, chromosome: extracted.chrom, pos: extracted.posVal,
             rsId: extracted.cleanRsId,
             clinicalSignificance: extracted.sig, consequence: extracted.cons, zygosity: extracted.zyg, assembly: extracted.refAssembly, format: extracted.dataFormat, platform: extracted.seqPlatform,
-            hpoTerm: extracted.firstPhenoLabel || asSafeString(p?.variantClass) || asSafeString(seedMatch?.hpoTerm) || "N/A",
-            region: extracted.hancestroLabel || extracted.subjectAncestry || asSafeString(p?.ancestryRegion) || asSafeString(seedMatch?.region) || "N/A",
-            ancestry: extracted.hancestroLabel || extracted.subjectAncestry || asSafeString(seedMatch?.ancestry) || asSafeString(p?.ancestryRegion) || "N/A",
-            clinvarId: (extracted.cleanRsId && extracted.cleanRsId !== "N/A" ? `dbSNP:${extracted.cleanRsId}` : "") || asSafeString(seedMatch?.clinvarId) || "N/A",
+            hpoTerm: extracted.firstPhenoLabel || asSafeString(staticBioPreset?.variantClass) || asSafeString(staticBioSeed?.hpoTerm) || "N/A",
+            region: extracted.hancestroLabel || extracted.subjectAncestry || asSafeString(staticBioPreset?.ancestryRegion) || asSafeString(staticBioSeed?.region) || "N/A",
+            ancestry: extracted.hancestroLabel || extracted.subjectAncestry || asSafeString(staticBioSeed?.ancestry) || asSafeString(staticBioPreset?.ancestryRegion) || "N/A",
+            clinvarId: (extracted.cleanRsId && extracted.cleanRsId !== "N/A" ? `dbSNP:${extracted.cleanRsId}` : "") || asSafeString(staticBioSeed?.clinvarId) || "N/A",
             bloodGroup: extracted.bloodGrp, bloodType: extracted.bloodGrp,
             price: priceFmt, priceWei: priceWeiStr, priceFormatted, durationDays: durationDay, accessDurationSec: asSafeNumber(raw.accessDuration, durationDay * 86400), accessCount,
             accumulatedRoyalty: asSafeNumber(ethers.formatUnits(royaltyWeiByDataId.get(dId) || 0n, 18), 0), royaltyBps, status: statusStr, statusNum,

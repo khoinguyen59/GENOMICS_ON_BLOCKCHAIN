@@ -45,6 +45,18 @@ function clearBlindTagSessionStorage() {
   } catch {}
 }
 
+function isLoopbackEndpointUrl(url) {
+  if (!url || typeof url !== "string") return false;
+  const trimmed = url.trim();
+  if (trimmed === "/ipfs-rpc" || trimmed === "/ipfs-gw") return true;
+  try {
+    const host = new URL(trimmed).hostname.trim().toLowerCase();
+    return host === "127.0.0.1" || host === "localhost" || host === "[::1]" || host === "::1";
+  } catch {
+    return false;
+  }
+}
+
 // Configurable EVM RPC & Chain ID (C-07 fail-closed when both VITE_CHAIN_ID and contractAddresses.chainId are absent/invalid)
 const CHAIN_CONFIG_RESOLVED = (() => {
   const parsePositiveChainId = (val) => {
@@ -141,7 +153,7 @@ export function Web3Provider({ children }) {
   const [kuboRpcInput, setKuboRpcInput] = useState(getKuboRpcEndpoint() || "");
   const [kuboGatewayInput, setKuboGatewayInput] = useState(getKuboGatewayEndpoint() || "");
   const [ipfsHealthStatus, setIpfsHealthStatus] = useState(() =>
-    getKuboGatewayEndpoint() || getKuboRpcEndpoint() || getPinataJwt() ? "offline" : "unconfigured"
+    getKuboGatewayEndpoint() || getKuboRpcEndpoint() ? "offline" : "unconfigured"
   );
 
   // Explicit Local Dev Signer Confirmation Modal State (C-07)
@@ -398,7 +410,6 @@ export function Web3Provider({ children }) {
     const prevIdx = localAccountIndexRef.current;
     // Update ref synchronously BEFORE any await so in-flight EIP-1193 handlers abort immediately
     localAccountIndexRef.current = targetIdx;
-    setLocalAccountIndex(targetIdx);
     // M-01 / R2-L4: Clear prior wallet keypair & balance state BEFORE async getSigner() when switching accounts
     if (accountRef.current && prevIdx !== targetIdx) {
       setResearcherKeyPair(null);
@@ -408,6 +419,9 @@ export function Web3Provider({ children }) {
     try {
       const jsonRpc = LOCAL_RPC_PROVIDER;
       if (!jsonRpc) {
+        if (connectionEpochRef.current === myEpoch) {
+          localAccountIndexRef.current = prevIdx;
+        }
         showToast(
           langRef.current === "vi"
             ? "Chưa cấu hình VITE_RPC_URL cho mạng EVM hiện tại."
@@ -424,6 +438,7 @@ export function Web3Provider({ children }) {
       if (accountRef.current && accountRef.current.toLowerCase() !== addr.toLowerCase()) {
         clearVaultMemoryCache();
         clearLocalIpfsCache();
+        clearBlindTagSessionStorage();
         setResearcherKeyPair(null);
         setIsPubKeyRegisteredOnChain(false);
       }
@@ -431,6 +446,7 @@ export function Web3Provider({ children }) {
       signerRef.current = s;
       providerRef.current = jsonRpc;
 
+      setLocalAccountIndex(targetIdx);
       setWrongChain(false);
       setRpcOnline(true);
       setAccount(addr);
@@ -452,22 +468,29 @@ export function Web3Provider({ children }) {
       return addr;
     } catch (err) {
       if (connectionEpochRef.current === myEpoch) {
+        localAccountIndexRef.current = prevIdx;
         showToast("Local RPC connection failed: " + (err.shortMessage || err.message), "error");
       }
       return null;
     }
   }, [getContracts, initPersistentKey, showToast]);
 
-  // Connect Wallet Action (MetaMask with automatic fallback to Local Hardhat RPC)
+  // Connect Wallet Action (MetaMask, or explicit DevSignerConfirmModal on localhost 31337)
   const connectWallet = useCallback(async (customIdx) => {
     if (typeof customIdx === "number") {
       return await connectLocalAccount(customIdx);
     }
+    if (!HAS_VALID_CHAIN_CONFIG || CONFIGURED_CHAIN_ID <= 0) {
+      showToast(
+        langRef.current === "vi"
+          ? "Chưa cấu hình Chain ID EVM hợp lệ (VITE_CHAIN_ID)."
+          : "Invalid or missing EVM chain configuration (VITE_CHAIN_ID).",
+        "error"
+      );
+      return null;
+    }
     const myEpoch = ++connectionEpochRef.current;
     manualDisconnectRef.current = false;
-    const connectLocalHardhat = async () => {
-      return await connectLocalAccount(1);
-    };
 
     if (typeof window !== "undefined" && window.ethereum) {
       try {
@@ -519,10 +542,11 @@ export function Web3Provider({ children }) {
         if (connectionEpochRef.current !== myEpoch) return null;
         if (accounts.length > 0) {
           const userAddr = accounts[0];
-          // M-01 / R2-L4: Clear prior wallet keypair & balance state strictly AFTER MetaMask returns and BEFORE async getSigner()
+          // M-01 / R2-L4 / P3-01: Clear prior wallet keypair, cache, blind tags & balance strictly AFTER MetaMask returns and BEFORE async getSigner()
           if (accountRef.current && accountRef.current.toLowerCase() !== userAddr.toLowerCase()) {
             clearVaultMemoryCache();
             clearLocalIpfsCache();
+            clearBlindTagSessionStorage();
             setResearcherKeyPair(null);
             setIsPubKeyRegisteredOnChain(false);
             setGenoBalance(0);
@@ -1093,18 +1117,22 @@ export function Web3Provider({ children }) {
     };
   }, [buildContractBundle, getContracts, initPersistentKey, showToast]);
 
-  // U-03: Non-overlapping live IPFS / Private Gateway health probe (never dials 127.0.0.1 on non-local builds)
+  // U-03: Non-overlapping live IPFS / Private Gateway health probe (never dials ANY loopback host on non-local builds)
   useEffect(() => {
     let alive = true;
     let ipfsProbeInFlight = false;
-    const isPrivateGw = Boolean(kuboGateway && !isLocalRawKuboGateway(kuboGateway));
-    const canProbeLocalRpc = Boolean(kuboRpc && (!COMPILE_TIME_NON_LOCAL || !isLocalRawKuboRpc(kuboRpc)));
-    const canProbeLocalGw = Boolean(kuboGateway && (!COMPILE_TIME_NON_LOCAL || !isLocalRawKuboGateway(kuboGateway)));
+    const isBlockedNonLocalLoopback = (url) => Boolean(COMPILE_TIME_NON_LOCAL && isLoopbackEndpointUrl(url));
+    const isPrivateGw = Boolean(
+      kuboGateway && !isLocalRawKuboGateway(kuboGateway) && !isBlockedNonLocalLoopback(kuboGateway)
+    );
+    const canProbeLocalRpc = Boolean(kuboRpc && !isBlockedNonLocalLoopback(kuboRpc));
+    const canProbeLocalGw = Boolean(kuboGateway && !isBlockedNonLocalLoopback(kuboGateway));
 
     const probeIpfsHealth = async () => {
       if (ipfsProbeInFlight) return;
       if (!isPrivateGw && !canProbeLocalRpc && !canProbeLocalGw) {
-        if (alive) setIpfsHealthStatus(pinataJwt ? "online" : "unconfigured");
+        // C-03 / INV-17: Never fabricate "online" when no readable Private Gateway or Kubo endpoint is configured
+        if (alive) setIpfsHealthStatus("unconfigured");
         return;
       }
       if (typeof fetch !== "function") {
@@ -1115,7 +1143,8 @@ export function Web3Provider({ children }) {
       try {
         let ok = false;
         if (isPrivateGw) {
-          const res = await fetch(`${kuboGateway}/healthz`, {
+          const healthBase = kuboGateway.replace(/\/(?:v1\/)?ipfs\/?$/i, "").replace(/\/+$/, "");
+          const res = await fetch(`${healthBase}/healthz`, {
             method: "GET",
             signal: AbortSignal.timeout(3500)
           });
@@ -1127,7 +1156,8 @@ export function Web3Provider({ children }) {
           });
           ok = Boolean(res && res.ok);
         } else if (canProbeLocalGw) {
-          const res = await fetch(`${kuboGateway}/ipfs/QmUNLLsPACCz1vLxQVkXqqLX5R1X345qqfHbsf67hvA3Nn`, {
+          const gwBase = kuboGateway.replace(/\/(?:v1\/)?ipfs\/?$/i, "").replace(/\/+$/, "");
+          const res = await fetch(`${gwBase}/ipfs/QmUNLLsPACCz1vLxQVkXqqLX5R1X345qqfHbsf67hvA3Nn`, {
             method: "HEAD",
             signal: AbortSignal.timeout(3500)
           });
@@ -1147,7 +1177,7 @@ export function Web3Provider({ children }) {
       alive = false;
       clearInterval(ipfsHealthTimer);
     };
-  }, [kuboRpc, kuboGateway, pinataJwt]);
+  }, [kuboRpc, kuboGateway]);
 
   const ipfsOnline = ipfsHealthStatus === "online";
 

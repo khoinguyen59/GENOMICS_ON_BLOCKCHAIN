@@ -2229,6 +2229,9 @@ def main():
 
             # Stage 0 (U-04 / M-10 / C-02): Reconcile ALL checkpointed inFlightTxHash entries FIRST,
             # ordered ascending by inFlightNonce, BEFORE reading next_nonce or broadcasting any new TX.
+            # On EVM, a higher nonce (N+1) cannot mine until lower nonce (N) clears; once any lower
+            # inFlightNonce remains unresolved, defer higher-nonce entries without bumping their fees
+            # or blocking another receipt_timeout cycle.
             for task in inflight_tasks:
                 if stop_event.is_set():
                     interrupted_mid_cycle = True
@@ -2238,6 +2241,18 @@ def main():
                 buyer = task["buyer"]
                 if not (isinstance(pending_orders.get(order_key), dict) and pending_orders[order_key].get("inFlightTxHash")):
                     reprocess_tasks.append(task)
+                    continue
+                if has_unresolved_inflight_nonce:
+                    emit_log(
+                        json_logs,
+                        "warn",
+                        "inflight_deferred_by_lower_nonce",
+                        f"    [!] Tam hoan RBF in-flight dataId={data_id}, buyer={buyer[:10]}... (nonce={pending_orders[order_key].get('inFlightNonce')}) vi nonce thap hon chua xac nhan.",
+                        dataId=data_id,
+                        buyer=buyer,
+                        inFlightNonce=pending_orders[order_key].get("inFlightNonce"),
+                    )
+                    skipped_count += 1
                     continue
 
                 saved_inflight_pubkey_hash = str(pending_orders[order_key].get("inFlightPubkeyHash") or "")

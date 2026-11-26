@@ -135,9 +135,11 @@ function openKeyDatabase() {
   });
 }
 
-async function withStore(name, mode, fn) {
+const IDB_UNAVAILABLE = Symbol("IDB_UNAVAILABLE");
+
+async function withStore(name, mode, fn, options = {}) {
   const db = await openKeyDatabase();
-  if (!db) return null;
+  if (!db) return options.unavailableSentinel !== undefined ? options.unavailableSentinel : null;
   const closeDb = () => {
     try {
       if (typeof db.close === "function") db.close();
@@ -795,20 +797,9 @@ export async function savePersistentKeyPair(account, keyPair) {
     throw new Error("Account address is required to persist key pair.");
   }
   const norm = account.trim().toLowerCase();
+  // Use withStore() for full tx.oncomplete/tx.onabort durability; mutate activeVaultAccount & memKeyStore strictly AFTER commit.
+  await withStore("keypairs", "readwrite", (s) => s.put(keyPair, norm));
   activeVaultAccount = norm;
-  const db = await openKeyDatabase();
-  if (db) {
-    try {
-      await new Promise((resolve, reject) => {
-        const tx = db.transaction("keypairs", "readwrite");
-        const req = tx.objectStore("keypairs").put(keyPair, norm);
-        req.onsuccess = () => resolve(req.result);
-        req.onerror = () => reject(req.error);
-      });
-    } finally {
-      if (typeof db.close === "function") db.close();
-    }
-  }
   memKeyStore.set(norm, keyPair);
   return true;
 }
@@ -817,20 +808,11 @@ export async function loadPersistentKeyPair(account) {
   const norm = account.trim().toLowerCase();
   // L-FE-01: Read path must NEVER mutate module-global activeVaultAccount.
   // P2-10: Only fall back to memKeyStore when IndexedDB is unavailable (openKeyDatabase() === null).
-  const db = await openKeyDatabase();
-  if (!db) {
+  const res = await withStore("keypairs", "readonly", (s) => s.get(norm), {
+    unavailableSentinel: IDB_UNAVAILABLE,
+  });
+  if (res === IDB_UNAVAILABLE) {
     return memKeyStore.get(norm) || null;
-  }
-  let res = null;
-  try {
-    res = await new Promise((resolve, reject) => {
-      const tx = db.transaction("keypairs", "readonly");
-      const req = tx.objectStore("keypairs").get(norm);
-      req.onsuccess = () => resolve(req.result);
-      req.onerror = () => reject(req.error);
-    });
-  } finally {
-    if (typeof db.close === "function") db.close();
   }
   if (res && typeof res === "object" && res.publicKey && res.privateKey) return res;
   return null;

@@ -10532,7 +10532,7 @@ def pad_u256_topic(n):
     return "0x" + hex(n)[2:].zfill(64)
 
 now_ts = int(time.time())
-rpc_state = {"poison_rotated": False, "tx_count": 0, "block_num": 25}
+rpc_state = {"poison_rotated": False, "fail_get_data": False, "tx_count": 0, "block_num": 25}
 
 class Stage1RpcHandler(http.server.BaseHTTPRequestHandler):
     def log_message(self, *_a):
@@ -10616,6 +10616,14 @@ class Stage1RpcHandler(http.server.BaseHTTPRequestHandler):
             elif sel == SEL_VALIDATE_CAP:
                 res = "0x" + abi_encode(["bool"], [True]).hex()
             elif sel == SEL_GET_DATA:
+                if rpc_state["fail_get_data"]:
+                    body = json.dumps({"jsonrpc": "2.0", "id": req.get("id", 1), "error": {"code": -32000, "message": "temporary upstream timeout"}}).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
                 res = "0x" + abi_encode(
                     ["(uint256,uint256,address,bytes32,string,string,string,uint256,uint256,uint8,uint256,uint256)"],
                     [(1, 1, OWNER_ADDR, b"\x01"*32, "QmRaw", "QmSum", "QmMeta", 100, 86400, 0, 0, now_ts - 100)],
@@ -10732,9 +10740,30 @@ try:
         reloaded = cd.load_checkpoint(cp_path, chain_id=31337, registry_address=REG_ADDR)
         assert reloaded["quarantined"][kp].get("isEscrow") is True
 
-        # Cycle 2: BUYER_POISON rotates to valid RSA key (no new EscrowDeposited log in block 26) -> auto-unquarantined & delivered with isEscrow=True!
-        rpc_state["poison_rotated"] = True
+        # Cycle 1b: Transient getGenomicData RPC fault while kp is quarantined MUST NOT duplicate kp into pendingOrders!
+        rpc_state["fail_get_data"] = True
         rpc_state["block_num"] = 26
+        proc1b = subprocess.run(
+            [
+                sys.executable, os.path.abspath("scripts/demo/capsule_dispatcher.py"),
+                "--rpc-url", f"http://127.0.0.1:{port}",
+                "--registry-address", REG_ADDR,
+                "--vault-file", vault_path,
+                "--checkpoint", cp_path,
+                "--deployed-block", "1",
+                "--max-cycles", "1",
+            ],
+            env=env, capture_output=True, text=True, timeout=30,
+        )
+        assert proc1b.returncode == 0, f"Cycle 1b failed: {proc1b.stdout}\n{proc1b.stderr}"
+        cp1b = json.load(open(cp_path, "r", encoding="utf-8"))
+        assert kp in cp1b["quarantined"] and cp1b["quarantined"][kp].get("isEscrow") is True
+        assert kp not in cp1b["pendingOrders"], "Quarantined order MUST NOT be duplicated into pendingOrders on transient getGenomicData error!"
+
+        # Cycle 2: BUYER_POISON rotates to valid RSA key (no new EscrowDeposited log in block 27) -> auto-unquarantined & delivered with isEscrow=True!
+        rpc_state["fail_get_data"] = False
+        rpc_state["poison_rotated"] = True
+        rpc_state["block_num"] = 27
         proc2 = subprocess.run(
             [
                 sys.executable, os.path.abspath("scripts/demo/capsule_dispatcher.py"),
@@ -10815,11 +10844,13 @@ class DummyTxFn:
     def build_transaction(self, params):
         return dict(params)
 
-# 1. Sub-1-gwei L2 build_fee_params across 0.1, 0.05, and 0.001 gwei (normal RPC, RPC failure, and 0-tip RPC)
+# 1. Sub-1-gwei AND exact 1.0..1.5 gwei tight L2 caps (normal RPC, RPC failure, 0-tip RPC, and 1-wei 1.25x bump)
 cases = [
     (int(0.005 * 1e9), int(0.01 * 1e9), int(0.1 * 1e9)),
     (int(0.005 * 1e9), int(0.01 * 1e9), int(0.05 * 1e9)),
     (int(0.0001 * 1e9), int(0.0002 * 1e9), int(0.001 * 1e9)),
+    (int(0.005 * 1e9), int(0.01 * 1e9), int(1.0 * 1e9)),
+    (int(0.3 * 1e9), int(0.01 * 1e9), int(1.5 * 1e9)),
 ]
 for base_f, prio_f, cap in cases:
     for fail_p in (False, True):
@@ -10830,6 +10861,12 @@ for base_f, prio_f, cap in cases:
                 ok, msg = cd.validate_fee_params_ceiling(fees, cap)
                 assert ok, f"base={base_f} prio={test_prio} fail={fail_p} bump={bump} cap={cap} failed: {fees} ({msg})"
                 assert 1 <= fees["maxPriorityFeePerGas"] <= fees["maxFeePerGas"] <= cap
+
+# 1b. Ultra-low 1-wei RPC tip MUST strictly bump to >= 2 wei on 1.25x Stage-1 retry (never truncate to 1)
+w3_1wei = MockL2W3(int(0.0001 * 1e9), 1)
+fees_1wei = cd.build_fee_params(w3_1wei, bump_factor=1.25, base_fee_override=int(0.0001 * 1e9), max_fee_wei=int(0.001 * 1e9))
+assert fees_1wei["maxPriorityFeePerGas"] >= 2, f"1-wei tip * 1.25 must bump to >= 2 wei, got {fees_1wei}"
+assert cd.validate_fee_params_ceiling(fees_1wei, int(0.001 * 1e9))[0]
 
 # 2. Genuine baseFee > cap spike AND genuine RPC max_priority_fee > cap spike MUST STILL fail ceiling & halt in waiting_fee_cap
 w3_base_spike = MockL2W3(int(0.2 * 1e9), int(0.01 * 1e9))
@@ -10843,7 +10880,7 @@ fees_pspike = cd.build_fee_params(w3_prio_spike, bump_factor=1.0, base_fee_overr
 ok_psp, _ = cd.validate_fee_params_ceiling(fees_pspike, cap_01)
 assert not ok_psp, f"Genuine RPC prio=0.2 gwei > cap=0.1 gwei MUST be rejected! got {fees_pspike}"
 
-# 3. Stage-0 RBF on sub-1-gwei L2 (0.1, 0.05, 0.001 gwei) succeeds with >=1.15x bump & <= cap, while baseFee spike halts
+# 3. Stage-0 RBF on sub-1-gwei & exact 1.0..1.5 gwei L2 caps (incl. legacy->1559) succeeds with >=1.15x bump & <= cap, while baseFee spike halts
 with tempfile.TemporaryDirectory() as td:
     for idx, (base_f, prio_f, cap) in enumerate(cases):
         w3_rbf = MockL2W3(base_f, prio_f)
@@ -10869,12 +10906,39 @@ with tempfile.TemporaryDirectory() as td:
             build_tx_fn=lambda: (DummyTxFn(), "h1"),
             base_fee_override=base_f, chain_id=84532,
         )
-        assert st == "mined_ok", f"Sub-gwei RBF case {idx} expected mined_ok, got {st}"
+        assert st == "mined_ok", f"Sub/tight-gwei RBF case {idx} expected mined_ok, got {st}"
         assert len(w3_rbf.eth.sent) == 1
         tx = w3_rbf.eth.sent[0]
         assert tx["maxPriorityFeePerGas"] >= (prio_f * 115 + 99) // 100
         assert tx["maxFeePerGas"] >= (prev_max * 115 + 99) // 100
         assert tx["maxPriorityFeePerGas"] <= tx["maxFeePerGas"] <= cap
+
+    # Legacy Type-0 checkpoint -> EIP-1559 RBF at both 0.05 gwei and exact 1.0 gwei
+    for leg_idx, leg_cap in enumerate((int(0.05 * 1e9), int(1.0 * 1e9))):
+        w3_leg = MockL2W3(int(0.005 * 1e9), int(0.01 * 1e9))
+        ok_key = f"1:{BUYER.lower()}"
+        cp_leg = {
+            "chainId": 84532, "registryAddress": REG.lower(), "genesisHash": "",
+            "lastBlock": 10, "pendingOrders": {
+                ok_key: {
+                    "dataId": 1, "buyer": BUYER, "isEscrow": False,
+                    "inFlightTxHash": "0x" + "ab" * 32, "inFlightNonce": 5,
+                    "inFlightGasLimit": 400_000, "inFlightGasPrice": int(0.02 * 1e9),
+                    "inFlightPubkeyHash": "h1",
+                }
+            }, "dispatchedKeys": {}, "quarantined": {}, "rotationHistory": {},
+        }
+        st_leg, _ = cd.reconcile_inflight_tx(
+            w3=w3_leg, worker_account=WORKER, private_key=None,
+            order_key=ok_key, data_id=1, buyer=BUYER,
+            checkpoint=cp_leg, checkpoint_file=os.path.join(td, f"rbf_leg_{leg_idx}.json"), saved_block=10,
+            max_gas_limit=3_000_000, max_fee_wei=leg_cap, receipt_timeout=5.0,
+            error_selector_map={}, max_rotations_per_hour=20,
+            build_tx_fn=lambda: (DummyTxFn(), "h1"),
+            base_fee_override=int(0.005 * 1e9), chain_id=84532,
+        )
+        assert st_leg == "mined_ok", f"Legacy->1559 RBF cap={leg_cap} expected mined_ok, got {st_leg}"
+        assert w3_leg.eth.sent[0]["maxFeePerGas"] <= leg_cap
 
     # Stage-0 RBF with genuine baseFee=0.2 gwei > cap=0.1 gwei MUST halt in waiting_fee_cap
     cp_sp = {
@@ -10927,19 +10991,33 @@ print("R4_02_OK")
     expect(pinataMod.stripTrailingIpfsGatewaySuffix).to.equal(stripTrailingIpfsGatewaySuffix);
     expect(pinataMod.normalizeKuboGatewayEndpoint).to.equal(normalizeKuboGatewayEndpoint);
 
-    // 1. Unit parity for /ipfs, /ipfs/, /v1/ipfs, /v1/ipfs/, and /ipfs-gw preservation
+    // 1. Unit parity for /ipfs, /ipfs/, /v1/ipfs, /V1/IPFS/, query/hash, scheme-less, invalid /ipfs-gw/ipfs & /ipfs-gw preservation
     expect(stripTrailingIpfsGatewaySuffix("http://127.0.0.1:8080/ipfs")).to.equal("http://127.0.0.1:8080");
     expect(stripTrailingIpfsGatewaySuffix("http://127.0.0.1:8080/ipfs/")).to.equal("http://127.0.0.1:8080");
     expect(stripTrailingIpfsGatewaySuffix("http://127.0.0.1:8080/v1/ipfs")).to.equal("http://127.0.0.1:8080");
+    expect(stripTrailingIpfsGatewaySuffix("http://127.0.0.1:8080/V1/IPFS/")).to.equal("http://127.0.0.1:8080");
+    expect(stripTrailingIpfsGatewaySuffix("http://127.0.0.1:8080/ipfs?format=raw")).to.equal("http://127.0.0.1:8080");
+    expect(stripTrailingIpfsGatewaySuffix("http://127.0.0.1:8080/v1/ipfs#frag")).to.equal("http://127.0.0.1:8080");
     expect(stripTrailingIpfsGatewaySuffix("https://gateway.example/v1/ipfs/")).to.equal("https://gateway.example");
+    expect(stripTrailingIpfsGatewaySuffix("https://gateway.example/proxy/v1/ipfs/")).to.equal("https://gateway.example/proxy");
     expect(stripTrailingIpfsGatewaySuffix("/ipfs-gw")).to.equal("/ipfs-gw");
     expect(stripTrailingIpfsGatewaySuffix("/ipfs-gw/")).to.equal("/ipfs-gw");
+    expect(stripTrailingIpfsGatewaySuffix("/ipfs-gw/ipfs")).to.equal("/ipfs-gw/ipfs");
 
     expect(isLocalRawKuboGateway("http://127.0.0.1:8080/ipfs")).to.equal(true);
     expect(isLocalRawKuboGateway("http://127.0.0.1:8080/ipfs/")).to.equal(true);
     expect(isLocalRawKuboGateway("http://127.0.0.1:8080/v1/ipfs")).to.equal(true);
+    expect(isLocalRawKuboGateway("http://127.0.0.1:8080/V1/IPFS/")).to.equal(true);
+    expect(isLocalRawKuboGateway("http://127.0.0.1:8080/ipfs?format=raw")).to.equal(true);
+    expect(isLocalRawKuboGateway("http://127.0.0.1:8080/v1/ipfs#frag")).to.equal(true);
+    expect(isLocalRawKuboGateway("127.0.0.1:8080/ipfs")).to.equal(true);
+    expect(isLocalRawKuboGateway("http://[::1]:8080/ipfs")).to.equal(true);
     expect(isLocalRawKuboGateway("http://localhost:8080/ipfs")).to.equal(true);
     expect(isLocalRawKuboGateway("/ipfs-gw")).to.equal(true);
+    expect(isLocalRawKuboGateway("/ipfs-gw/ipfs")).to.equal(false);
+    expect(normalizeKuboGatewayEndpoint("/ipfs-gw/ipfs", null)).to.equal(null);
+    expect(isLocalRawKuboGateway("javascript:alert(1)/ipfs")).to.equal(false);
+    expect(isLocalRawKuboGateway("http://127.0.0.1:8080/ipfs/../../evil")).to.equal(false);
     expect(isLocalRawKuboGateway("http://127.0.0.1:8090/ipfs")).to.equal(false);
     expect(isLocalRawKuboGateway("https://gateway.example/v1/ipfs")).to.equal(false);
 
@@ -10954,7 +11032,7 @@ print("R4_02_OK")
       activeIpfsEndpoint: "http://127.0.0.1:5001",
     });
     expect(
-      resolveIpfsGatewayProbeUrls("http://127.0.0.1:8080/ipfs", {
+      resolveIpfsGatewayProbeUrls("http://127.0.0.1:8080/ipfs?format=raw", {
         isBrowserLocalOrigin: true,
         isLocalRawKuboGatewayFn: isLocalRawKuboGateway,
       })
@@ -10962,6 +11040,9 @@ print("R4_02_OK")
       "/ipfs-gw/ipfs/QmUNLLsPACCz1vLxQVkXqqLX5R1X345qqfHbsf67hvA3Nn?format=raw",
       "http://127.0.0.1:8080/ipfs/QmUNLLsPACCz1vLxQVkXqqLX5R1X345qqfHbsf67hvA3Nn?format=raw",
     ]);
+    const web3CtxSrc = fs.readFileSync(path.resolve("frontend/src/context/Web3Context.jsx"), "utf8");
+    expect(web3CtxSrc).to.include("normalizeKuboGatewayEndpoint(rawGw, null)");
+    expect(web3CtxSrc).to.include("stripTrailingIpfsGatewaySuffix(kuboGateway)");
 
     // 2. Live ephemeral 127.0.0.1:0 HTTP test verifying exact POST /api/v0/upload & GET /ipfs/<cid> routes
     const TEST_CID = "QmYwAPJzv5CZsnA625s3Xf2nemtYgPpHdWEz79ojWnPbdG";
@@ -11062,13 +11143,15 @@ print("R4_02_OK")
       expect(viDiacriticRe.test(p.traitEn), `preset ${p.id} traitEn leaked Vietnamese: ${p.traitEn}`).to.equal(false);
     }
 
-    // DragDropMintingStudio source assertions for all 3 sites
+    // DragDropMintingStudio source assertions for all 3 sites + full uploaded/parsed toggle sync
     const studioSrc = fs.readFileSync(path.resolve("frontend/src/features/donor/DragDropMintingStudio.jsx"), "utf8");
     expect(studioSrc).to.include("DEFAULT_TRAIT_EN");
     expect(studioSrc).to.include("DEFAULT_TRAIT_VI");
     expect(studioSrc).to.include('lang === "en" ? DEFAULT_TRAIT_EN : DEFAULT_TRAIT_VI');
-    expect(studioSrc).to.include("parseVcfMetadata(content, filename, lang)");
-    expect(studioSrc).to.include('parseVcfMetadata("", file.name, lang)');
+    expect(studioSrc).to.include("langRef.current");
+    expect(studioSrc).to.include("parseVcfMetadata(content, filename, activeLang)");
+    expect(studioSrc).to.include('parseVcfMetadata("", file.name, activeLang)');
+    expect(studioSrc).to.include("parseVcfMetadata(auto.fileContent, auto.fileName, lang)");
     expect(studioSrc).to.include("preset.traitEn || preset.titleEn");
     expect(studioSrc).to.include('t("royaltyDefaultLabel")');
     expect(studioSrc).to.not.include("1000 bps — Default");

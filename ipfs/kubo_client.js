@@ -111,8 +111,10 @@ function isLoopbackHostname(hostname) {
 
 export function stripTrailingIpfsGatewaySuffix(url) {
   const s = String(url || "").trim().replace(/\/+$/, "");
-  if (s === "/ipfs-gw" || s === "/ipfs-rpc") return s;
-  return s.replace(/\/(?:v1\/)?ipfs$/i, "").replace(/\/+$/, "");
+  if (!s || s === "/ipfs-gw" || s === "/ipfs-rpc") return s;
+  if (s.startsWith("/") || s.startsWith("\\")) return s;
+  const withoutQueryOrHash = s.replace(/[?#].*$/, "").replace(/\/+$/, "");
+  return withoutQueryOrHash.replace(/\/(?:v1\/)?ipfs$/i, "").replace(/\/+$/, "");
 }
 
 export function normalizeKuboGatewayEndpoint(raw, fallback = null) {
@@ -123,7 +125,12 @@ export function normalizeKuboGatewayEndpoint(raw, fallback = null) {
 }
 
 export function isLocalRawKuboGateway(url) {
-  const norm = stripTrailingIpfsGatewaySuffix(url);
+  if (typeof url !== "string") return false;
+  const trimmed = url.trim().replace(/\/+$/, "");
+  if (!trimmed) return false;
+  if (trimmed === "/ipfs-gw") return true;
+  const norm = normalizeKuboGatewayEndpoint(trimmed, null);
+  if (!norm) return false;
   if (norm === "/ipfs-gw") return true;
   try {
     const parsed = new URL(norm);

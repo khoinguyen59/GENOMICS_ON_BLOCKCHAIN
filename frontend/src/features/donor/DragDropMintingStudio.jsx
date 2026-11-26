@@ -47,6 +47,16 @@ export default function DragDropMintingStudio({ onPublishSuccess }) {
   const [showTelemetry, setShowTelemetry] = useState(false);
   const fileInputRef = useRef(null);
   const uploadSeqRef = useRef(0);
+  const langRef = useRef(lang);
+  langRef.current = lang;
+  const autoLocalizedRef = useRef({
+    mode: "default",
+    presetKey: null,
+    fileContent: INITIAL_VCF_CONTENT,
+    fileName: "KHV_chr12_1000genomes.vcf",
+    disease: lang === "en" ? DEFAULT_TRAIT_EN : DEFAULT_TRAIT_VI,
+    geneSymbol: "ALDH2 / ADH1B Multi-locus Loci (chr12)",
+  });
 
   // Form State
   const [subjectId, setSubjectId] = useState("1000G_KHV_VN_01");
@@ -66,23 +76,35 @@ export default function DragDropMintingStudio({ onPublishSuccess }) {
   const [isPublishing, setIsPublishing] = useState(false);
   const [publishStep, setPublishStep] = useState(0);
 
-  // Sync unmodified default or preset trait smoothly when user toggles EN/VI (L-I18N-01)
+  // Sync unmodified default, preset, or uploaded/parsed VCF/FASTQ/FASTA trait & gene smoothly on EN/VI toggle (L-I18N-01)
   useEffect(() => {
-    setDisease((prev) => {
-      if (lang === "en" && prev === DEFAULT_TRAIT_VI) return DEFAULT_TRAIT_EN;
-      if (lang === "vi" && prev === DEFAULT_TRAIT_EN) return DEFAULT_TRAIT_VI;
-      for (const preset of Object.values(PRESET_CATALOG)) {
-        const viForms = [preset.traitVi, preset.genomicTrait].filter(Boolean);
-        const enForms = [preset.traitEn, preset.titleEn].filter(Boolean);
-        if (lang === "en" && viForms.includes(prev) && preset.traitEn) {
-          return preset.traitEn;
-        }
-        if (lang === "vi" && enForms.includes(prev) && (preset.traitVi || preset.genomicTrait)) {
-          return preset.traitVi || preset.genomicTrait;
-        }
-      }
-      return prev;
-    });
+    const auto = autoLocalizedRef.current;
+    let nextDisease = auto.disease;
+    let nextGene = auto.geneSymbol;
+    if (auto.mode === "default") {
+      nextDisease = lang === "en" ? DEFAULT_TRAIT_EN : DEFAULT_TRAIT_VI;
+    } else if (auto.mode === "preset" && auto.presetKey && PRESET_CATALOG[auto.presetKey]) {
+      const preset = PRESET_CATALOG[auto.presetKey];
+      nextDisease =
+        lang === "vi"
+          ? preset.traitVi || preset.genomicTrait || preset.disease || auto.disease
+          : preset.traitEn || preset.titleEn || preset.genomicTrait || preset.disease || auto.disease;
+      nextGene = preset.geneSymbol || auto.geneSymbol;
+    } else if (auto.mode === "parsed") {
+      const reparsed = parseVcfMetadata(auto.fileContent, auto.fileName, lang);
+      nextDisease = reparsed.detectedTrait || reparsed.detectedDisease || auto.disease;
+      nextGene = reparsed.detectedGene || auto.geneSymbol;
+    }
+    const prevAutoDisease = auto.disease;
+    const prevAutoGene = auto.geneSymbol;
+    auto.disease = nextDisease;
+    auto.geneSymbol = nextGene;
+    if (nextDisease && nextDisease !== prevAutoDisease) {
+      setDisease((prev) => (prev === prevAutoDisease ? nextDisease : prev));
+    }
+    if (nextGene && nextGene !== prevAutoGene) {
+      setGeneSymbol((prev) => (prev === prevAutoGene ? nextGene : prev));
+    }
   }, [lang]);
 
   // Live Transmission Privacy Audit State
@@ -150,9 +172,19 @@ export default function DragDropMintingStudio({ onPublishSuccess }) {
       setRawFileText(content);
     }
 
-    const parsed = parseVcfMetadata(content, filename, lang);
+    const activeLang = langRef.current;
+    const parsed = parseVcfMetadata(content, filename, activeLang);
+    const parsedTrait = parsed.detectedTrait || parsed.detectedDisease;
+    autoLocalizedRef.current = {
+      mode: "parsed",
+      presetKey: null,
+      fileContent: content,
+      fileName: filename,
+      disease: parsedTrait,
+      geneSymbol: parsed.detectedGene,
+    };
     setGeneSymbol(parsed.detectedGene);
-    setDisease(parsed.detectedTrait || parsed.detectedDisease);
+    setDisease(parsedTrait);
     setHpoCode(parsed.detectedVariantClass || parsed.detectedHpo);
     setFileFormat(parsed.detectedFormat || "UNSPECIFIED");
     setAncestryRegion(parsed.detectedRegion);
@@ -193,7 +225,7 @@ export default function DragDropMintingStudio({ onPublishSuccess }) {
           status: `VERIFIED: GA4GH Crypt4GH Streaming Engine Active (${(fileSize / (1024 * 1024)).toFixed(1)} MB full dataset, 256KB preview slice hashed) - 64KB Slices`
         });
         showToast(
-          lang === "vi"
+          langRef.current === "vi"
             ? `Phát hiện tệp lớn (${(fileSize / (1024 * 1024)).toFixed(1)} MB): đã băm lát xem trước 256KB, bật chế độ luồng 64KB`
             : `Large file detected (${(fileSize / (1024 * 1024)).toFixed(1)} MB): 256KB preview slice hashed, GA4GH Streaming Mode Active`
         );
@@ -222,7 +254,7 @@ export default function DragDropMintingStudio({ onPublishSuccess }) {
           status: "VERIFIED: Zero Plaintext Leaked Across Network Boundary"
         });
         showToast(
-          lang === "vi"
+          langRef.current === "vi"
             ? `Đã phân tích & tiền mã hóa trong RAM: ${filename} (${fileSize.toLocaleString()} bytes)`
             : `Parsed & Pre-encrypted: ${filename} (${fileSize.toLocaleString()} bytes)`
         );
@@ -262,9 +294,19 @@ export default function DragDropMintingStudio({ onPublishSuccess }) {
       setRawFileBlob(file);
       setUploadedFileName(file.name);
       setUploadedFileSize(file.size);
-      const parsed = parseVcfMetadata("", file.name, lang);
+      const activeLang = langRef.current;
+      const parsed = parseVcfMetadata("", file.name, activeLang);
+      const parsedTrait = parsed.detectedTrait || parsed.detectedDisease;
+      autoLocalizedRef.current = {
+        mode: "parsed",
+        presetKey: null,
+        fileContent: "",
+        fileName: file.name,
+        disease: parsedTrait,
+        geneSymbol: parsed.detectedGene,
+      };
       setGeneSymbol(parsed.detectedGene);
-      setDisease(parsed.detectedTrait || parsed.detectedDisease);
+      setDisease(parsedTrait);
       setHpoCode(parsed.detectedVariantClass || parsed.detectedHpo);
       setFileFormat(parsed.detectedFormat || "UNSPECIFIED");
       setAncestryRegion(parsed.detectedRegion);
@@ -306,7 +348,7 @@ export default function DragDropMintingStudio({ onPublishSuccess }) {
       }
       if (uploadSeqRef.current !== seq) return;
       showToast(
-        lang === "vi"
+        langRef.current === "vi"
           ? `Đã nạp nguyên vẹn container nhị phân: ${file.name} (${file.size.toLocaleString()} bytes)`
           : `Binary genomic container loaded losslessly: ${file.name} (${file.size.toLocaleString()} bytes)`
       );
@@ -371,15 +413,24 @@ export default function DragDropMintingStudio({ onPublishSuccess }) {
         setChunkProgress(null);
         await parseVcfAndAutofill(text, preset.file, fileSize, false, seq);
         if (uploadSeqRef.current !== seq) return;
+        const activeLang = langRef.current;
         if (preset.subjectId) setSubjectId(preset.subjectId);
         const localizedPresetTrait =
-          lang === "vi"
+          activeLang === "vi"
             ? preset.traitVi || preset.genomicTrait || preset.disease
             : preset.traitEn || preset.titleEn || preset.genomicTrait || preset.disease;
         if (localizedPresetTrait) setDisease(localizedPresetTrait);
         if (preset.variantClass) setHpoCode(preset.variantClass);
         else if (preset.hpoCode) setHpoCode(preset.hpoCode);
         if (preset.geneSymbol) setGeneSymbol(preset.geneSymbol);
+        autoLocalizedRef.current = {
+          mode: "preset",
+          presetKey,
+          fileContent: "",
+          fileName: preset.file,
+          disease: localizedPresetTrait || autoLocalizedRef.current.disease,
+          geneSymbol: preset.geneSymbol || autoLocalizedRef.current.geneSymbol,
+        };
         if (preset.format || preset.fileFormat) setFileFormat(preset.format || preset.fileFormat);
         if (preset.ancestryRegion) setAncestryRegion(preset.ancestryRegion);
         if (preset.bloodGroup || preset.bloodType) setBloodGroup(preset.bloodGroup || preset.bloodType);
@@ -389,7 +440,7 @@ export default function DragDropMintingStudio({ onPublishSuccess }) {
         if (preset.priceGeno) setPriceGeno(preset.priceGeno);
         if (preset.durationDays) setDurationDays(preset.durationDays);
         showToast(
-          (lang === "vi" ? preset.toastVi : preset.toastEn) ||
+          (activeLang === "vi" ? preset.toastVi : preset.toastEn) ||
             preset.toastMsg ||
             preset.toastVi ||
             preset.toastEn ||
@@ -410,15 +461,24 @@ export default function DragDropMintingStudio({ onPublishSuccess }) {
       const fileSize = new TextEncoder().encode(preset.sampleContent).length;
       await parseVcfAndAutofill(preset.sampleContent, preset.file, fileSize, false, seq);
       if (uploadSeqRef.current !== seq) return;
+      const activeLang = langRef.current;
       if (preset.subjectId) setSubjectId(preset.subjectId);
       const localizedSampleTrait =
-        lang === "vi"
+        activeLang === "vi"
           ? preset.traitVi || preset.genomicTrait || preset.disease
           : preset.traitEn || preset.titleEn || preset.genomicTrait || preset.disease;
       if (localizedSampleTrait) setDisease(localizedSampleTrait);
       if (preset.variantClass) setHpoCode(preset.variantClass);
       else if (preset.hpoCode) setHpoCode(preset.hpoCode);
       if (preset.geneSymbol) setGeneSymbol(preset.geneSymbol);
+      autoLocalizedRef.current = {
+        mode: "preset",
+        presetKey,
+        fileContent: "",
+        fileName: preset.file,
+        disease: localizedSampleTrait || autoLocalizedRef.current.disease,
+        geneSymbol: preset.geneSymbol || autoLocalizedRef.current.geneSymbol,
+      };
       if (preset.format || preset.fileFormat) setFileFormat(preset.format || preset.fileFormat);
       if (preset.ancestryRegion) setAncestryRegion(preset.ancestryRegion);
       if (preset.bloodGroup || preset.bloodType) setBloodGroup(preset.bloodGroup || preset.bloodType);
@@ -428,7 +488,7 @@ export default function DragDropMintingStudio({ onPublishSuccess }) {
       if (preset.priceGeno) setPriceGeno(preset.priceGeno);
       if (preset.durationDays) setDurationDays(preset.durationDays);
       showToast(
-        (lang === "vi" ? preset.toastVi : preset.toastEn) ||
+        (activeLang === "vi" ? preset.toastVi : preset.toastEn) ||
           preset.toastMsg ||
           preset.toastVi ||
           preset.toastEn ||

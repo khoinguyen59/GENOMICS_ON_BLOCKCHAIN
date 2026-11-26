@@ -17,6 +17,8 @@ import {
   getKuboRpcEndpoint,
   getKuboGatewayEndpoint,
   normalizeKuboEndpoint,
+  normalizeKuboGatewayEndpoint,
+  stripTrailingIpfsGatewaySuffix,
   setPinataJwt as setPinataJwtStorage,
   setKuboRpcEndpoint as setKuboRpcStorage,
   setKuboGatewayEndpoint as setKuboGatewayStorage,
@@ -188,7 +190,7 @@ export function Web3Provider({ children }) {
     }
     if (gateway !== undefined) {
       const rawGw = typeof gateway === "string" ? gateway.trim() : "";
-      if (rawGw && !normalizeKuboEndpoint(rawGw, null)) {
+      if (rawGw && !normalizeKuboGatewayEndpoint(rawGw, null)) {
         throw new Error("Invalid Kubo Gateway URL: expected an http:// or https:// endpoint.");
       }
     }
@@ -1199,7 +1201,7 @@ export function Web3Provider({ children }) {
       try {
         let ok = false;
         if (isPrivateGw) {
-          const healthBase = kuboGateway.replace(/\/(?:v1\/)?ipfs\/?$/i, "").replace(/\/+$/, "");
+          const healthBase = stripTrailingIpfsGatewaySuffix(kuboGateway);
           const res = await fetchWithProbeTimeout(`${healthBase}/healthz`, { method: "GET" });
           const ct = (res?.headers?.get?.("content-type") || "").toLowerCase();
           if (res && res.ok && !ct.includes("text/html")) {

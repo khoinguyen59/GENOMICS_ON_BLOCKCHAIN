@@ -24,6 +24,7 @@ Resilience & Safety Guarantees:
 import os
 import re
 import sys
+import math
 import json
 import base64
 import time
@@ -1500,23 +1501,30 @@ def unpack_abi_outputs(abi: list, fn_name: str, values) -> dict:
     return {}
 
 
-def _resolve_min_priority_fee_floor(w3: Web3, base_fee: int, max_fee_wei: int | None = None) -> int:
+def _resolve_min_priority_fee_floor(
+    w3: Web3,
+    base_fee: int,
+    max_fee_wei: int | None = None,
+    bump_factor: float = 1.0,
+) -> int:
     """
     Resolve minimum/fallback EIP-1559 priority-fee floor (B3-L1):
-    - On L1/default caps (max_fee_wei is None or >= 1 gwei): preserve 1 gwei floor.
-    - On sub-1-gwei L2 caps (0.001 <= --max-fee-gwei < 1.0): bound fallback floor strictly below
-      max_fee_wei so low-fee L2 chains (e.g., Base / Base Sepolia) never self-deadlock in waiting_fee_cap.
+    - When max_fee_wei is None OR 2*base_fee*bump + 1 gwei <= max_fee_wei: preserve 1 gwei floor.
+    - When 2*base_fee*bump + 1 gwei > max_fee_wei (including sub-1-gwei L2 caps 0.001..0.999 gwei AND
+      tight caps such as --max-fee-gwei=1.0..1.5 on low-fee L2 chains): bound fallback floor strictly
+      inside remaining headroom (cap - 2*base_fee*bump) so the dispatcher never self-deadlocks in
+      waiting_fee_cap while still letting genuine baseFee / RPC priority-fee spikes halt cleanly.
     """
     one_gwei = int(w3.to_wei(1, "gwei"))
     if max_fee_wei is None:
         return one_gwei
     cap = max(1, int(max_fee_wei))
-    if cap >= one_gwei:
-        return one_gwei
     base_int = max(0, int(base_fee))
-    base_2x = base_int * 2
-    if base_2x < cap:
-        headroom = cap - base_2x
+    bumped_base_2x = int(base_int * 2 * bump_factor)
+    if bumped_base_2x + one_gwei <= cap:
+        return one_gwei
+    if bumped_base_2x < cap:
+        headroom = cap - bumped_base_2x
         return max(1, min(one_gwei, headroom // 4))
     if base_int < cap:
         headroom = cap - base_int
@@ -1544,8 +1552,13 @@ def build_fee_params(
         base_int = max(0, int(base_fee))
         one_gwei = int(w3.to_wei(1, "gwei"))
         cap = max(1, int(max_fee_wei)) if max_fee_wei is not None else None
-        is_sub_gwei_cap = cap is not None and cap < one_gwei
-        min_prio_floor = _resolve_min_priority_fee_floor(w3, base_int, max_fee_wei)
+        bumped_base_2x = int(base_int * 2 * bump_factor)
+        # Treat cap as tight whenever an artificial 1 gwei priority floor would itself exceed cap
+        # (covers both sub-1-gwei L2 caps and exact 1.0..1.5 gwei boundary caps!).
+        is_tight_cap = cap is not None and (bumped_base_2x + one_gwei > cap)
+        min_prio_floor = _resolve_min_priority_fee_floor(
+            w3, base_int, max_fee_wei, bump_factor=bump_factor
+        )
         used_fallback_floor = False
         try:
             raw_prio = int(w3.eth.max_priority_fee)
@@ -1555,22 +1568,28 @@ def build_fee_params(
         except Exception:
             raw_prio = min_prio_floor
             used_fallback_floor = True
-        if is_sub_gwei_cap:
-            prio_fee = max(int(raw_prio * bump_factor), 1)
-            bumped_base_2x = int(base_int * 2 * bump_factor)
+        bumped_prio = (
+            int(math.ceil(raw_prio * bump_factor))
+            if bump_factor > 1.0
+            else int(raw_prio * bump_factor)
+        )
+        if is_tight_cap:
+            prio_fee = max(bumped_prio, 1)
             # Only cap artificial fallback-floor bumps against (cap - 2*base_fee*bump) when
             # 2*base_fee*bump < cap; never mask a genuine RPC max_priority_fee or base_fee spike!
             if used_fallback_floor and bumped_base_2x < cap:
                 prio_fee = min(prio_fee, max(1, cap - bumped_base_2x))
         else:
-            prio_fee = max(int(raw_prio * bump_factor), min_prio_floor)
-        max_fee = max(int(base_int * 2 * bump_factor) + prio_fee, prio_fee)
+            prio_fee = max(bumped_prio, min_prio_floor)
+        max_fee = max(bumped_base_2x + prio_fee, prio_fee)
         return {
             "maxPriorityFeePerGas": prio_fee,
             "maxFeePerGas": max_fee,
         }
     try:
-        return {"gasPrice": max(int(w3.eth.gas_price * bump_factor), 1)}
+        raw_gp = int(w3.eth.gas_price)
+        bumped_gp = int(math.ceil(raw_gp * bump_factor)) if bump_factor > 1.0 else int(raw_gp * bump_factor)
+        return {"gasPrice": max(bumped_gp, 1)}
     except Exception:
         return {}
 
@@ -1857,9 +1876,11 @@ def reconcile_inflight_tx(
             min_prio = min(min_max, min_prio)
         one_gwei = int(w3.to_wei(1, "gwei"))
         cap_int = max(1, int(max_fee_wei))
-        rbf_prio_floor = one_gwei if cap_int >= one_gwei else 1
-        new_prio = max(min_prio, int(cur_bumped.get("maxPriorityFeePerGas", 0) or 0), rbf_prio_floor)
-        new_max = max(min_max, int(cur_bumped.get("maxFeePerGas", 0) or 0), new_prio)
+        cur_max_ref = int(cur_bumped.get("maxFeePerGas", 0) or 0)
+        cur_prio_ref = int(cur_bumped.get("maxPriorityFeePerGas", 0) or 0)
+        rbf_prio_floor = one_gwei if (cur_max_ref <= cap_int and cur_prio_ref >= one_gwei) else 1
+        new_prio = max(min_prio, cur_prio_ref, rbf_prio_floor)
+        new_max = max(min_max, cur_max_ref, new_prio)
         rbf_fee_params = {
             "maxPriorityFeePerGas": new_prio,
             "maxFeePerGas": new_max,
@@ -2954,7 +2975,7 @@ def main():
                 # U-04: Never broadcast N+1 transactions while an earlier inFlightNonce remains unresolved;
                 # persist confirmed orders to pendingOrders at 0 gas so no order is lost across restarts.
                 if has_unresolved_inflight_nonce:
-                    if task.get("confirmedOrder") or order_key in pending_orders:
+                    if (task.get("confirmedOrder") or order_key in pending_orders) and order_key not in quarantined:
                         mark_pending_order(
                             pending_orders,
                             order_key,
@@ -3086,7 +3107,7 @@ def main():
                     except Exception as gd_err:
                         if decode_custom_error(gd_err, error_selector_map) == "DataNotFound":
                             prune_order_state(pending_orders, dispatched_keys, quarantined, order_key)
-                        elif task["confirmedOrder"]:
+                        elif task["confirmedOrder"] and order_key not in quarantined:
                             mark_pending_order(
                                 pending_orders,
                                 order_key,
@@ -3145,7 +3166,7 @@ def main():
                             if keep_paused_order:
                                 # Always track an unfulfilled paused escrow (capsuleDelivered=False) even if
                                 # dispatched_keys holds a prior completed purchase under the same pubkey!
-                                if needs_new_paused_escrow or not is_already_delivered_same_key(dispatched_keys, order_key, buyer):
+                                if order_key not in quarantined and (needs_new_paused_escrow or not is_already_delivered_same_key(dispatched_keys, order_key, buyer)):
                                     mark_pending_order(
                                         pending_orders,
                                         order_key,
@@ -3184,14 +3205,15 @@ def main():
                                 dataId=data_id,
                                 buyer=buyer,
                             )
-                            mark_pending_order(
-                                pending_orders,
-                                order_key,
-                                data_id,
-                                buyer,
-                                True,
-                                "escrow_disputed",
-                            )
+                            if order_key not in quarantined:
+                                mark_pending_order(
+                                    pending_orders,
+                                    order_key,
+                                    data_id,
+                                    buyer,
+                                    True,
+                                    "escrow_disputed",
+                                )
                             skipped_count += 1
                             continue
                         if not escrow_delivered:
@@ -3259,7 +3281,7 @@ def main():
                                 )
                                 # Always track an unfulfilled escrow (capsuleDelivered=False) even if
                                 # dispatched_keys holds a prior completed purchase under the same pubkey!
-                                if (is_pending_escrow and not escrow_delivered) or not is_already_delivered_same_key(dispatched_keys, order_key, buyer):
+                                if order_key not in quarantined and ((is_pending_escrow and not escrow_delivered) or not is_already_delivered_same_key(dispatched_keys, order_key, buyer)):
                                     mark_pending_order(
                                         pending_orders,
                                         order_key,

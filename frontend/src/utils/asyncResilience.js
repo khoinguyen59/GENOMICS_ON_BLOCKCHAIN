@@ -571,7 +571,12 @@ export function resolveIpfsRpcProbeUrls(kuboRpc, { isBrowserLocalOrigin = false,
  * - On local browser origins with raw `:8080`, tries same-origin `/ipfs-gw/...?format=raw` first.
  */
 export function resolveIpfsGatewayProbeUrls(kuboGateway, { isBrowserLocalOrigin = false, isLocalRawKuboGatewayFn } = {}) {
-  const gwBase = String(kuboGateway || "").trim().replace(/\/(?:v1\/)?ipfs\/?$/i, "").replace(/\/+$/, "");
+  const raw = String(kuboGateway || "").trim().replace(/[?#].*$/, "").replace(/\/+$/, "");
+  if (!raw) return [];
+  const gwBase =
+    raw === "/ipfs-gw" || raw.startsWith("/")
+      ? raw
+      : raw.replace(/\/(?:v1\/)?ipfs$/i, "").replace(/\/+$/, "");
   if (!gwBase) return [];
   const rawProbeSuffix = `/ipfs/${EMPTY_UNIXFS_DIR_CID}?format=raw`;
   const isProxyPath = gwBase === "/ipfs-gw" || gwBase.endsWith("/ipfs-gw");

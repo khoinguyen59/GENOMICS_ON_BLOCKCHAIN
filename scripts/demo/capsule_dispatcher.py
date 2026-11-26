@@ -35,8 +35,9 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from eth_abi import decode as abi_decode, encode as abi_encode
 from web3 import Web3
 try:
-    from web3.exceptions import ContractCustomError, ContractLogicError
+    from web3.exceptions import BadFunctionCallOutput, ContractCustomError, ContractLogicError
 except Exception:
+    BadFunctionCallOutput = None
     ContractCustomError = tuple()
     ContractLogicError = tuple()
 from cryptography.exceptions import UnsupportedAlgorithm
@@ -877,11 +878,15 @@ def fetch_researcher_pubkey_safe(w3, registry, buyer_addr: str) -> str:
         else:
             raw_ret_bytes = bytes(raw_ret)
         if not raw_ret_bytes:
-            return ""
-        try:
-            (raw_bytes,) = abi_decode(["bytes"], raw_ret_bytes)
-        except Exception as dec_err:
-            raise InvalidUtf8PubkeyError(raw_ret_bytes, cause=dec_err) from dec_err
+            err_msg = "Empty eth_call response (0x) from researcherPublicKeys — transient RPC/node-sync fault"
+            if BadFunctionCallOutput is not None:
+                raise BadFunctionCallOutput(err_msg)
+            raise RuntimeError(err_msg)
+        # R3-S3-M1: Let eth_abi DecodingError (truncated ABI, raw EVM revert 0x08c379a0...,
+        # NonEmptyPaddingBytes) propagate as a transient RPC fault instead of classifying it as
+        # InvalidUtf8PubkeyError. A genuine on-chain non-UTF-8 string (0xff) ALWAYS ABI-decodes cleanly
+        # as `bytes` and fails ONLY on raw_bytes.decode("utf-8") below.
+        (raw_bytes,) = abi_decode(["bytes"], raw_ret_bytes)
         try:
             return raw_bytes.decode("utf-8")
         except UnicodeDecodeError as ude:
@@ -1069,6 +1074,8 @@ def _sanitize_order_records(raw_map, *, ts_field: str) -> dict:
         entry = dict(val)
         entry["dataId"] = parsed_did
         entry["buyer"] = clean_buyer
+        if "isEscrow" in entry:
+            entry["isEscrow"] = bool(entry["isEscrow"])
         if ts_field in entry:
             parsed_ts = _parse_optional_int(entry.get(ts_field), min_value=0)
             if parsed_ts is not None:
@@ -1493,7 +1500,36 @@ def unpack_abi_outputs(abi: list, fn_name: str, values) -> dict:
     return {}
 
 
-def build_fee_params(w3: Web3, bump_factor: float = 1.0, base_fee_override: int | None = None) -> dict:
+def _resolve_min_priority_fee_floor(w3: Web3, base_fee: int, max_fee_wei: int | None = None) -> int:
+    """
+    Resolve minimum/fallback EIP-1559 priority-fee floor (B3-L1):
+    - On L1/default caps (max_fee_wei is None or >= 1 gwei): preserve 1 gwei floor.
+    - On sub-1-gwei L2 caps (0.001 <= --max-fee-gwei < 1.0): bound fallback floor strictly below
+      max_fee_wei so low-fee L2 chains (e.g., Base / Base Sepolia) never self-deadlock in waiting_fee_cap.
+    """
+    one_gwei = int(w3.to_wei(1, "gwei"))
+    if max_fee_wei is None:
+        return one_gwei
+    cap = max(1, int(max_fee_wei))
+    if cap >= one_gwei:
+        return one_gwei
+    base_int = max(0, int(base_fee))
+    base_2x = base_int * 2
+    if base_2x < cap:
+        headroom = cap - base_2x
+        return max(1, min(one_gwei, headroom // 4))
+    if base_int < cap:
+        headroom = cap - base_int
+        return max(1, min(one_gwei, headroom // 4))
+    return max(1, min(one_gwei, cap // 4))
+
+
+def build_fee_params(
+    w3: Web3,
+    bump_factor: float = 1.0,
+    base_fee_override: int | None = None,
+    max_fee_wei: int | None = None,
+) -> dict:
     """Construct EIP-1559 fee parameters (with optional fee bump) or legacy gasPrice fallback."""
     if base_fee_override is not None:
         base_fee = base_fee_override
@@ -1505,12 +1541,30 @@ def build_fee_params(w3: Web3, bump_factor: float = 1.0, base_fee_override: int 
             base_fee = None
 
     if base_fee is not None:
+        base_int = max(0, int(base_fee))
+        one_gwei = int(w3.to_wei(1, "gwei"))
+        cap = max(1, int(max_fee_wei)) if max_fee_wei is not None else None
+        is_sub_gwei_cap = cap is not None and cap < one_gwei
+        min_prio_floor = _resolve_min_priority_fee_floor(w3, base_int, max_fee_wei)
+        used_fallback_floor = False
         try:
-            prio_fee = int(w3.eth.max_priority_fee)
+            raw_prio = int(w3.eth.max_priority_fee)
+            if raw_prio <= 0:
+                raw_prio = min_prio_floor
+                used_fallback_floor = True
         except Exception:
-            prio_fee = int(w3.to_wei(1, "gwei"))
-        prio_fee = max(int(prio_fee * bump_factor), int(w3.to_wei(1, "gwei")))
-        max_fee = max(int(int(base_fee) * 2 * bump_factor) + prio_fee, prio_fee)
+            raw_prio = min_prio_floor
+            used_fallback_floor = True
+        if is_sub_gwei_cap:
+            prio_fee = max(int(raw_prio * bump_factor), 1)
+            bumped_base_2x = int(base_int * 2 * bump_factor)
+            # Only cap artificial fallback-floor bumps against (cap - 2*base_fee*bump) when
+            # 2*base_fee*bump < cap; never mask a genuine RPC max_priority_fee or base_fee spike!
+            if used_fallback_floor and bumped_base_2x < cap:
+                prio_fee = min(prio_fee, max(1, cap - bumped_base_2x))
+        else:
+            prio_fee = max(int(raw_prio * bump_factor), min_prio_floor)
+        max_fee = max(int(base_int * 2 * bump_factor) + prio_fee, prio_fee)
         return {
             "maxPriorityFeePerGas": prio_fee,
             "maxFeePerGas": max_fee,
@@ -1780,7 +1834,12 @@ def reconcile_inflight_tx(
         return "cleared_reprocess", "nonce_consumed"
 
     # confirmed_nonce <= target_nonce: perform strictly same-nonce RBF (>= 1.15x bump, capped by max_fee_wei)
-    cur_bumped = build_fee_params(w3, bump_factor=1.15, base_fee_override=base_fee_override)
+    cur_bumped = build_fee_params(
+        w3,
+        bump_factor=1.15,
+        base_fee_override=base_fee_override,
+        max_fee_wei=max_fee_wei,
+    )
     prev_max_fee = _parse_optional_int(entry.get("inFlightMaxFeePerGas"), min_value=0)
     prev_prio_fee = _parse_optional_int(entry.get("inFlightMaxPriorityFeePerGas"), min_value=0)
     prev_gas_price = _parse_optional_int(entry.get("inFlightGasPrice"), min_value=0)
@@ -1796,7 +1855,10 @@ def reconcile_inflight_tx(
         min_prio = (int(prev_prio_ref) * 115 + 99) // 100
         if min_max > 0:
             min_prio = min(min_max, min_prio)
-        new_prio = max(min_prio, int(cur_bumped.get("maxPriorityFeePerGas", 0) or 0), int(w3.to_wei(1, "gwei")))
+        one_gwei = int(w3.to_wei(1, "gwei"))
+        cap_int = max(1, int(max_fee_wei))
+        rbf_prio_floor = one_gwei if cap_int >= one_gwei else 1
+        new_prio = max(min_prio, int(cur_bumped.get("maxPriorityFeePerGas", 0) or 0), rbf_prio_floor)
         new_max = max(min_max, int(cur_bumped.get("maxFeePerGas", 0) or 0), new_prio)
         rbf_fee_params = {
             "maxPriorityFeePerGas": new_prio,
@@ -2610,7 +2672,12 @@ def main():
                     add_candidate(entry["dataId"], entry["buyer"], bool(entry.get("isEscrow", False)), confirmed_order=True)
             for _k, entry in list(quarantined.items()):
                 if isinstance(entry, dict) and entry.get("dataId") and entry.get("buyer"):
-                    add_candidate(entry["dataId"], entry["buyer"], False, confirmed_order=True)
+                    add_candidate(
+                        entry["dataId"],
+                        entry["buyer"],
+                        bool(entry.get("isEscrow", False)),
+                        confirmed_order=True,
+                    )
 
             # 2. Scan AccessGranted, EscrowDeposited, DirectAccessGranted, CapsuleDelivered, ResearcherKeyRegistered
             if hasattr(registry.events, "AccessGranted"):
@@ -2786,6 +2853,7 @@ def main():
                         quarantined[order_key] = {
                             "dataId": data_id,
                             "buyer": buyer,
+                            "isEscrow": bool(task.get("isEscrow", False)),
                             "pubkeyHash": reconciled_term_pk,
                             "reason": f"RBF preflight reverted ({term_reason or 'invalid_capsule'}); stuck nonce cancelled",
                             "timestamp": int(time.time()),
@@ -2832,6 +2900,7 @@ def main():
                         quarantined[order_key] = {
                             "dataId": data_id,
                             "buyer": buyer,
+                            "isEscrow": bool(task.get("isEscrow", False)),
                             "pubkeyHash": reconciled_pk_hash,
                             "reason": f"In-flight tx reverted ({rev_reason or 'invalid_capsule'}, tx={tx_hex_rev})",
                             "timestamp": int(time.time()),
@@ -3223,6 +3292,7 @@ def main():
                         quarantined[order_key] = {
                             "dataId": data_id,
                             "buyer": buyer,
+                            "isEscrow": bool(is_pending_escrow or task.get("isEscrow", False)),
                             "pubkeyHash": bad_pk_hash,
                             "reason": f"invalid_utf8_pubkey: {pk_err}"[:240],
                             "timestamp": int(time.time()),
@@ -3371,6 +3441,7 @@ def main():
                         quarantined[order_key] = {
                             "dataId": data_id,
                             "buyer": buyer,
+                            "isEscrow": bool(is_pending_escrow or task.get("isEscrow", False)),
                             "pubkeyHash": pubkey_hash,
                             "reason": str(wrap_err)[:240],
                             "timestamp": int(time.time()),
@@ -3429,6 +3500,7 @@ def main():
                             quarantined[order_key] = {
                                 "dataId": data_id,
                                 "buyer": buyer,
+                                "isEscrow": bool(is_pending_escrow or task.get("isEscrow", False)),
                                 "pubkeyHash": pubkey_hash,
                                 "reason": "GenomicNFT.validateCapsule() returned false",
                                 "timestamp": int(time.time()),
@@ -3515,6 +3587,7 @@ def main():
                         quarantined[order_key] = {
                             "dataId": data_id,
                             "buyer": buyer,
+                            "isEscrow": bool(is_pending_escrow or task.get("isEscrow", False)),
                             "pubkeyHash": pubkey_hash,
                             "reason": f"estimate_gas reverted ({decoded_err or 'unknown'}): {err_str[:180]}",
                             "timestamp": int(time.time()),
@@ -3558,7 +3631,9 @@ def main():
                         )
                         continue
 
-                    fee_params = build_fee_params(w3, bump_factor=1.0, base_fee_override=latest_base_fee)
+                    fee_params = build_fee_params(
+                        w3, bump_factor=1.0, base_fee_override=latest_base_fee, max_fee_wei=max_fee_wei
+                    )
                     fee_ok, fee_msg = validate_fee_params_ceiling(fee_params, max_fee_wei)
                     if not fee_ok:
                         mark_pending_order(
@@ -3611,7 +3686,9 @@ def main():
                         tx_hash = _send_signed_or_unlocked(w3, tx_dict, resolved_private_key)
                     except Exception as send_err:
                         if _is_underpriced_or_fee_too_low_error(str(send_err)):
-                            bumped_fees = build_fee_params(w3, bump_factor=1.25, base_fee_override=latest_base_fee)
+                            bumped_fees = build_fee_params(
+                                w3, bump_factor=1.25, base_fee_override=latest_base_fee, max_fee_wei=max_fee_wei
+                            )
                             bumped_ok, bumped_msg = validate_fee_params_ceiling(bumped_fees, max_fee_wei)
                             if not bumped_ok:
                                 mark_pending_order(
@@ -3733,6 +3810,7 @@ def main():
                             quarantined[order_key] = {
                                 "dataId": data_id,
                                 "buyer": buyer,
+                                "isEscrow": bool(is_pending_escrow or task.get("isEscrow", False)),
                                 "pubkeyHash": pubkey_hash,
                                 "reason": f"On-chain tx reverted ({rev_reason or 'invalid_capsule'}, tx={tx_hex})",
                                 "timestamp": int(time.time()),
@@ -3809,7 +3887,7 @@ def main():
                         buyer=buyer,
                         error=str(item_err)[:240],
                     )
-                    if task.get("confirmedOrder"):
+                    if task.get("confirmedOrder") and order_key not in quarantined:
                         mark_pending_order(
                             pending_orders,
                             order_key,

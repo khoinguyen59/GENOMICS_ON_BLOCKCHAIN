@@ -466,6 +466,18 @@ contract GenomicZkVerifier is GenomicZkBountyStorage, ReentrancyGuard, Ownable2S
         ) {
             revert InvalidBountyParameters();
         }
+        bool hasNonWs = false;
+        for (uint256 i = 0; i < descLen; ) {
+            bytes1 c = descBytes[i];
+            if (c > 0x20 && c != 0x7f) {
+                hasNonWs = true;
+                break;
+            }
+            unchecked {
+                ++i;
+            }
+        }
+        if (!hasNonWs) revert InvalidBountyParameters();
         _pruneSponsorInactiveBounties(msg.sender);
         if (!(_activeBountyCount < MAX_ACTIVE_BOUNTIES)) {
             _pruneExpiredBounded(32, true);

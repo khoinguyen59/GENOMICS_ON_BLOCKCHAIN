@@ -27,6 +27,8 @@ const INITIAL_VCF_CONTENT =
   `chr12\t111803962\trs671\tG\tA\t100\tPASS\tAF=0.380;KHV_AF=0.520;GENE=ALDH2;TRAIT=Alcohol_Dehydrogenase_Metabolism;DP=2400;ANN=A|missense_variant|MODERATE|ALDH2|transcript|NM_000690.4|c.1510G>A|p.Glu504Lys\tGT:DP:GQ\t0/1:42:99`;
 
 const INITIAL_VCF_BYTES = new TextEncoder().encode(INITIAL_VCF_CONTENT).length;
+const DEFAULT_TRAIT_EN = "1000 Genomes Project - Kinh in Ho Chi Minh City (KHV Cohort WGS)";
+const DEFAULT_TRAIT_VI = "1000 Genomes Project - Quần thể Hệ Gen Người Kinh TP.HCM (KHV Cohort WGS)";
 
 export default function DragDropMintingStudio({ onPublishSuccess }) {
   const { account, showToast } = useWeb3();
@@ -48,7 +50,7 @@ export default function DragDropMintingStudio({ onPublishSuccess }) {
 
   // Form State
   const [subjectId, setSubjectId] = useState("1000G_KHV_VN_01");
-  const [disease, setDisease] = useState("1000 Genomes Project - Quần thể Hệ Gen Người Kinh TP.HCM (KHV Cohort WGS)");
+  const [disease, setDisease] = useState(() => (lang === "en" ? DEFAULT_TRAIT_EN : DEFAULT_TRAIT_VI));
   const [hpoCode, setHpoCode] = useState("SO:0000694 - Population Genomic SNP Callset");
   const [geneSymbol, setGeneSymbol] = useState("ALDH2 / ADH1B Multi-locus Loci (chr12)");
   const [fileFormat, setFileFormat] = useState("VCF v4.2");
@@ -63,6 +65,25 @@ export default function DragDropMintingStudio({ onPublishSuccess }) {
   const [blindTagSalt, setBlindTagSalt] = useState("");
   const [isPublishing, setIsPublishing] = useState(false);
   const [publishStep, setPublishStep] = useState(0);
+
+  // Sync unmodified default or preset trait smoothly when user toggles EN/VI (L-I18N-01)
+  useEffect(() => {
+    setDisease((prev) => {
+      if (lang === "en" && prev === DEFAULT_TRAIT_VI) return DEFAULT_TRAIT_EN;
+      if (lang === "vi" && prev === DEFAULT_TRAIT_EN) return DEFAULT_TRAIT_VI;
+      for (const preset of Object.values(PRESET_CATALOG)) {
+        const viForms = [preset.traitVi, preset.genomicTrait].filter(Boolean);
+        const enForms = [preset.traitEn, preset.titleEn].filter(Boolean);
+        if (lang === "en" && viForms.includes(prev) && preset.traitEn) {
+          return preset.traitEn;
+        }
+        if (lang === "vi" && enForms.includes(prev) && (preset.traitVi || preset.genomicTrait)) {
+          return preset.traitVi || preset.genomicTrait;
+        }
+      }
+      return prev;
+    });
+  }, [lang]);
 
   // Live Transmission Privacy Audit State
   const [liveTransmissionAudit, setLiveTransmissionAudit] = useState({
@@ -129,7 +150,7 @@ export default function DragDropMintingStudio({ onPublishSuccess }) {
       setRawFileText(content);
     }
 
-    const parsed = parseVcfMetadata(content, filename);
+    const parsed = parseVcfMetadata(content, filename, lang);
     setGeneSymbol(parsed.detectedGene);
     setDisease(parsed.detectedTrait || parsed.detectedDisease);
     setHpoCode(parsed.detectedVariantClass || parsed.detectedHpo);
@@ -241,7 +262,7 @@ export default function DragDropMintingStudio({ onPublishSuccess }) {
       setRawFileBlob(file);
       setUploadedFileName(file.name);
       setUploadedFileSize(file.size);
-      const parsed = parseVcfMetadata("", file.name);
+      const parsed = parseVcfMetadata("", file.name, lang);
       setGeneSymbol(parsed.detectedGene);
       setDisease(parsed.detectedTrait || parsed.detectedDisease);
       setHpoCode(parsed.detectedVariantClass || parsed.detectedHpo);
@@ -351,8 +372,11 @@ export default function DragDropMintingStudio({ onPublishSuccess }) {
         await parseVcfAndAutofill(text, preset.file, fileSize, false, seq);
         if (uploadSeqRef.current !== seq) return;
         if (preset.subjectId) setSubjectId(preset.subjectId);
-        if (preset.genomicTrait) setDisease(preset.genomicTrait);
-        else if (preset.disease) setDisease(preset.disease);
+        const localizedPresetTrait =
+          lang === "vi"
+            ? preset.traitVi || preset.genomicTrait || preset.disease
+            : preset.traitEn || preset.titleEn || preset.genomicTrait || preset.disease;
+        if (localizedPresetTrait) setDisease(localizedPresetTrait);
         if (preset.variantClass) setHpoCode(preset.variantClass);
         else if (preset.hpoCode) setHpoCode(preset.hpoCode);
         if (preset.geneSymbol) setGeneSymbol(preset.geneSymbol);
@@ -387,8 +411,11 @@ export default function DragDropMintingStudio({ onPublishSuccess }) {
       await parseVcfAndAutofill(preset.sampleContent, preset.file, fileSize, false, seq);
       if (uploadSeqRef.current !== seq) return;
       if (preset.subjectId) setSubjectId(preset.subjectId);
-      if (preset.genomicTrait) setDisease(preset.genomicTrait);
-      else if (preset.disease) setDisease(preset.disease);
+      const localizedSampleTrait =
+        lang === "vi"
+          ? preset.traitVi || preset.genomicTrait || preset.disease
+          : preset.traitEn || preset.titleEn || preset.genomicTrait || preset.disease;
+      if (localizedSampleTrait) setDisease(localizedSampleTrait);
       if (preset.variantClass) setHpoCode(preset.variantClass);
       else if (preset.hpoCode) setHpoCode(preset.hpoCode);
       if (preset.geneSymbol) setGeneSymbol(preset.geneSymbol);
@@ -832,7 +859,7 @@ export default function DragDropMintingStudio({ onPublishSuccess }) {
                   <option value={700}>7% (700 bps)</option>
                   <option value={800}>8% (800 bps)</option>
                   <option value={900}>9% (900 bps)</option>
-                  <option value={1000}>10% (1000 bps — Default)</option>
+                  <option value={1000}>10% (1000 bps — {t("royaltyDefaultLabel")})</option>
                 </select>
               </div>
             </div>

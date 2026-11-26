@@ -394,6 +394,7 @@ export const en = {
   sigUnspecified: "Unspecified", zygUnspecified: "Unspecified",
   evmStatusUnconfigured: "EVM Unconfigured", evmStatusWalletRequired: "EVM Awaiting Wallet",
   evmUnconfiguredTitle: "EVM Network Unconfigured", evmUnconfiguredDesc: "Target chain configuration (VITE_CHAIN_ID / contractAddresses.json) is missing or invalid. Configure a valid chain before transacting.",
+  royaltyDefaultLabel: "Default",
 };
 
 export default en;

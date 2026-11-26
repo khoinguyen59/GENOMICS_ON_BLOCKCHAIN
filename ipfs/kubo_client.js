@@ -109,10 +109,24 @@ function isLoopbackHostname(hostname) {
   return h === "127.0.0.1" || h === "localhost" || h === "[::1]" || h === "::1";
 }
 
+export function stripTrailingIpfsGatewaySuffix(url) {
+  const s = String(url || "").trim().replace(/\/+$/, "");
+  if (s === "/ipfs-gw" || s === "/ipfs-rpc") return s;
+  return s.replace(/\/(?:v1\/)?ipfs$/i, "").replace(/\/+$/, "");
+}
+
+export function normalizeKuboGatewayEndpoint(raw, fallback = null) {
+  const norm = normalizeKuboEndpoint(raw, null);
+  if (!norm) return fallback;
+  const stripped = stripTrailingIpfsGatewaySuffix(norm);
+  return stripped || fallback;
+}
+
 export function isLocalRawKuboGateway(url) {
-  if (url === "/ipfs-gw") return true;
+  const norm = stripTrailingIpfsGatewaySuffix(url);
+  if (norm === "/ipfs-gw") return true;
   try {
-    const parsed = new URL(url);
+    const parsed = new URL(norm);
     return (
       parsed.protocol === "http:" &&
       isLoopbackHostname(parsed.hostname) &&
@@ -153,7 +167,7 @@ export function isLocalRawKuboRpc(url) {
 export function isPrivateIpfsGatewayConfigured(customGateway = null) {
   const explicitGw =
     customGateway && String(customGateway).trim().length > 0
-      ? normalizeKuboEndpoint(String(customGateway).trim(), null)
+      ? normalizeKuboGatewayEndpoint(String(customGateway).trim(), null)
       : getExplicitKuboGatewayEndpoint();
   return Boolean(explicitGw && !isLocalRawKuboGateway(explicitGw));
 }
@@ -189,18 +203,18 @@ export function getExplicitKuboRpcEndpoint() {
 export function getExplicitKuboGatewayEndpoint() {
   if (typeof window !== "undefined" && window.sessionStorage) {
     const sessionSaved = window.sessionStorage.getItem("GENO_KUBO_GATEWAY");
-    const norm = normalizeKuboEndpoint(sessionSaved, null);
+    const norm = normalizeKuboGatewayEndpoint(sessionSaved, null);
     if (norm) return norm;
   }
   try {
     if (typeof import.meta !== "undefined" && import.meta.env?.VITE_KUBO_GATEWAY) {
-      const norm = normalizeKuboEndpoint(import.meta.env.VITE_KUBO_GATEWAY, null);
+      const norm = normalizeKuboGatewayEndpoint(import.meta.env.VITE_KUBO_GATEWAY, null);
       if (norm) return norm;
     }
   } catch (_) {}
   if (typeof process !== "undefined" && process.env) {
     const envGw = process.env.IPFS_GATEWAY || process.env.KUBO_GATEWAY;
-    const norm = normalizeKuboEndpoint(envGw, null);
+    const norm = normalizeKuboGatewayEndpoint(envGw, null);
     if (norm) return norm;
   }
   return null;
@@ -247,7 +261,7 @@ export function setKuboGatewayEndpoint(endpoint) {
     }
     return "";
   }
-  const normalized = normalizeKuboEndpoint(raw, null);
+  const normalized = normalizeKuboGatewayEndpoint(raw, null);
   if (!normalized) {
     throw new Error("Invalid Kubo Gateway URL: expected an http:// or https:// endpoint.");
   }
@@ -670,7 +684,7 @@ export async function uploadToPrivateGateway(
 ) {
   if (typeof fetch === "undefined") return null;
   const rawGw = options?.customGateway || getExplicitKuboGatewayEndpoint();
-  const gateway = normalizeKuboEndpoint(rawGw, null);
+  const gateway = normalizeKuboGatewayEndpoint(rawGw, null);
   if (!gateway) return null;
   const isPrivateGw = !isLocalRawKuboGateway(gateway);
   if (!isPrivateGw && !options?.forceGatewayUpload) return null;
@@ -935,7 +949,7 @@ export async function fetchFromKuboGateway(cid, customGateway = null, options = 
   const kuboRpc = normalizeKuboEndpoint(getKuboRpcEndpoint(), null);
   const explicitGw =
     customGateway && customGateway.trim().length > 0
-      ? normalizeKuboEndpoint(customGateway.trim(), null)
+      ? normalizeKuboGatewayEndpoint(customGateway.trim(), null)
       : getExplicitKuboGatewayEndpoint();
   const isPrivateGatewayConfigured = Boolean(explicitGw && !isLocalRawKuboGateway(explicitGw));
   const isBrowser = typeof window !== "undefined";
@@ -1006,7 +1020,11 @@ export async function fetchFromKuboGateway(cid, customGateway = null, options = 
   if (fastOffline && !isPrivateGatewayConfigured) return null;
 
   // Step 2: Configured Private IPFS SIWE Gateway (or local Kubo HTTP gateway)
-  const gateway = explicitGw || (isNonLocalConfiguredChain() ? null : normalizeKuboEndpoint(getKuboGatewayEndpoint(), DEFAULT_KUBO_GATEWAY));
+  const gateway =
+    explicitGw ||
+    (isNonLocalConfiguredChain()
+      ? null
+      : normalizeKuboGatewayEndpoint(getKuboGatewayEndpoint(), DEFAULT_KUBO_GATEWAY));
   if (!gateway) return null;
   const isLocalDefault = isLocalRawKuboGateway(gateway);
 

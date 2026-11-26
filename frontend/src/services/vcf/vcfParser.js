@@ -8,9 +8,10 @@
  * Parses VCF, FASTQ, FASTA, and JSON files to extract pure genomic parameters:
  * Gene Locus, Genomic Trait, Variant Classification, Coordinates, and Subject ID.
  */
-export function parseVcfMetadata(content, filename = "") {
+export function parseVcfMetadata(content, filename = "", lang = "vi") {
   const safeContent = typeof content === "string" ? content : "";
   const cleanFilename = typeof filename === "string" ? filename.trim().toLowerCase() : "";
+  const isVi = String(lang || "vi").trim().toLowerCase() === "vi";
 
   const formatResult = (res) => ({
     ...res,
@@ -103,8 +104,12 @@ export function parseVcfMetadata(content, filename = "") {
   ) {
     return formatResult({
       detectedFormat: "FASTQ (Reads)",
-      detectedGene: "Toàn Bộ Hệ Gen Người (Whole Genome Sequencing Reads)",
-      detectedTrait: "Giải Trình Tự Toàn Bộ Hệ Gen Người Đọc Thô 30x (Illumina NovaSeq FASTQ)",
+      detectedGene: isVi
+        ? "Toàn Bộ Hệ Gen Người (Whole Genome Sequencing Reads)"
+        : "Whole Human Genome (Whole Genome Sequencing Reads)",
+      detectedTrait: isVi
+        ? "Giải Trình Tự Toàn Bộ Hệ Gen Người Đọc Thô 30x (Illumina NovaSeq FASTQ)"
+        : "Human Whole Genome 30x Raw Sequencing Reads (Illumina NovaSeq FASTQ)",
       detectedVariantClass: "SO:0001483 - snv_sequencing_read (Q30 Quality)",
       detectedRegion: "Illumina Sequencing Platform",
       detectedSubject: "RUN_FASTQ_LOCAL_01"
@@ -125,8 +130,12 @@ export function parseVcfMetadata(content, filename = "") {
       : "CONTIG_LOCAL_01";
     return formatResult({
       detectedFormat: "FASTA (Sequence)",
-      detectedGene: isMito ? "Hệ Gen Ty Thể Người (16,569 bp chrM)" : `Trình Tự Contig Tham Chiếu: ${safeContigId}`,
-      detectedTrait: isMito ? "Hệ Gen Ty Thể Toàn Vẹn (Human Mitochondrial Genome)" : `Trình Tự Đồng Thuận Nhiễm Sắc Thể ${safeContigId}`,
+      detectedGene: isMito
+        ? (isVi ? "Hệ Gen Ty Thể Người (16,569 bp chrM)" : "Human Mitochondrial Genome (16,569 bp chrM)")
+        : (isVi ? `Trình Tự Contig Tham Chiếu: ${safeContigId}` : `Reference Contig Sequence: ${safeContigId}`),
+      detectedTrait: isMito
+        ? (isVi ? "Hệ Gen Ty Thể Toàn Vẹn (Human Mitochondrial Genome)" : "Complete Human Mitochondrial Reference Genome (chrM)")
+        : (isVi ? `Trình Tự Đồng Thuận Nhiễm Sắc Thể ${safeContigId}` : `Chromosome Consensus Sequence ${safeContigId}`),
       detectedVariantClass: "SO:0000340 - chromosome_contig",
       detectedRegion: "GRCh38 / Ensembl Reference Standard",
       detectedSubject: "REF_FASTA_LOCAL_01"
@@ -141,7 +150,9 @@ export function parseVcfMetadata(content, filename = "") {
     return formatResult({
       detectedFormat: vcfFormatLabel,
       detectedGene: "ALDH2 / ADH1B Multi-locus Loci (chr12)",
-      detectedTrait: "1000 Genomes Project - Quần thể Hệ Gen Người Kinh TP.HCM (KHV Cohort WGS)",
+      detectedTrait: isVi
+        ? "1000 Genomes Project - Quần thể Hệ Gen Người Kinh TP.HCM (KHV Cohort WGS)"
+        : "1000 Genomes Project - Kinh in Ho Chi Minh City (KHV Cohort WGS)",
       detectedVariantClass: "SO:0000694 - Population Genomic SNP Callset",
       detectedRegion: "Vietnamese Kinh (1000 Genomes: KHV)",
       detectedSubject: "1000G_KHV_VN_01"
@@ -153,7 +164,9 @@ export function parseVcfMetadata(content, filename = "") {
     return formatResult({
       detectedFormat: vcfFormatLabel,
       detectedGene: "ACTN3 (c.1729C>T, rs1815739, p.Arg577Ter)",
-      detectedTrait: "Đặc Tính Cấu Trúc Sợi Cơ Nhanh & Sức Bền Thể Thao (R577X Polymorphism)",
+      detectedTrait: isVi
+        ? "Đặc Tính Cấu Trúc Sợi Cơ Nhanh & Sức Bền Thể Thao (R577X Polymorphism)"
+        : "Fast-Twitch Muscle Fiber & Athletic Sprint Performance (R577X Polymorphism)",
       detectedVariantClass: "SO:0001587 - Stop-Gained Nonsense Polymorphism",
       detectedRegion: "Global Multi-ethnic Cohort",
       detectedSubject: "SUBJECT_VN_ACTN3"
@@ -165,7 +178,9 @@ export function parseVcfMetadata(content, filename = "") {
     return formatResult({
       detectedFormat: vcfFormatLabel,
       detectedGene: "HERC2 / OCA2 (c.72+208A>G, rs12913832)",
-      detectedTrait: "Đặc Tính Đa Hình Sắc Tố Màu Mắt & Da (Human Eye Color Variation)",
+      detectedTrait: isVi
+        ? "Đặc Tính Đa Hình Sắc Tố Màu Mắt & Da (Human Eye Color Variation)"
+        : "Human Eye & Skin Melanin Pigmentation Variation (HERC2/OCA2)",
       detectedVariantClass: "SO:0001627 - Regulatory Intronic Variant",
       detectedRegion: "European & Global Reference Panel",
       detectedSubject: "SUBJECT_HERC2_01"
@@ -177,7 +192,9 @@ export function parseVcfMetadata(content, filename = "") {
     return formatResult({
       detectedFormat: vcfFormatLabel,
       detectedGene: "TAS2R38 (c.145G>C, rs713598, p.Pro49Ala)",
-      detectedTrait: "Đặc Tính Cảm Nhận Vị Giác Đắng PTC / Rau Xanh (Phenylthiocarbamide Perception)",
+      detectedTrait: isVi
+        ? "Đặc Tính Cảm Nhận Vị Giác Đắng PTC / Rau Xanh (Phenylthiocarbamide Perception)"
+        : "Bitter Taste Receptor Sensitivity (Phenylthiocarbamide Perception)",
       detectedVariantClass: "SO:0001583 - Missense Variant (Sensory Receptor)",
       detectedRegion: "East Asian & Southeast Asian",
       detectedSubject: "SUBJECT_TAS2R38_VN"
@@ -189,7 +206,9 @@ export function parseVcfMetadata(content, filename = "") {
     return formatResult({
       detectedFormat: vcfFormatLabel,
       detectedGene: "EDAR (c.1109T>C, rs3827760, p.Val370Ala)",
-      detectedTrait: "Đặc Tính Độ Dày Sợi Tóc & Hình Thái Răng Đặc Trưng Đông Á (Val370Ala)",
+      detectedTrait: isVi
+        ? "Đặc Tính Độ Dày Sợi Tóc & Hình Thái Răng Đặc Trưng Đông Á (Val370Ala)"
+        : "East Asian Hair Thickness & Tooth Morphology Variation (Val370Ala)",
       detectedVariantClass: "SO:0001583 - Adaptive Missense Variant",
       detectedRegion: "East Asian & Southeast Asian",
       detectedSubject: "SUBJECT_EA_EDAR"
@@ -201,7 +220,9 @@ export function parseVcfMetadata(content, filename = "") {
     return formatResult({
       detectedFormat: vcfFormatLabel,
       detectedGene: "ALDH2 (c.1510G>A, rs671, p.Glu504Lys)",
-      detectedTrait: "Tốc Độ Chuyển Hóa Acetaldehyde & Cồn (Alcohol Dehydrogenase Locus)",
+      detectedTrait: isVi
+        ? "Tốc Độ Chuyển Hóa Acetaldehyde & Cồn (Alcohol Dehydrogenase Locus)"
+        : "Acetaldehyde & Alcohol Metabolic Clearance Rate (Alcohol Dehydrogenase Locus)",
       detectedVariantClass: "SO:0001583 - Missense Polymorphism",
       detectedRegion: "Vietnamese (Kinh Cohort)",
       detectedSubject: "DONOR_VN_KINH_01"
@@ -213,7 +234,9 @@ export function parseVcfMetadata(content, filename = "") {
     return formatResult({
       detectedFormat: vcfFormatLabel,
       detectedGene: "MCM6 / LCT (c.-13910C>T, rs4988235)",
-      detectedTrait: "Duy Trì Enzyme Lactase Ở Người Trưởng Thành (Lactase Persistence Locus)",
+      detectedTrait: isVi
+        ? "Duy Trì Enzyme Lactase Ở Người Trưởng Thành (Lactase Persistence Locus)"
+        : "Adult Lactase Persistence & Dairy Tolerance (Lactase Persistence Locus)",
       detectedVariantClass: "SO:0001627 - Intronic Enhancer Polymorphism",
       detectedRegion: "Vietnamese (Kinh Cohort)",
       detectedSubject: "DONOR_VN_KINH_02"
@@ -225,7 +248,9 @@ export function parseVcfMetadata(content, filename = "") {
     return formatResult({
       detectedFormat: vcfFormatLabel,
       detectedGene: "ABCC11 (c.538G>A, rs17822931, p.Gly180Arg)",
-      detectedTrait: "Đặc Tính Ráy Tai Khô & Tuyến Tiết Mồ Hôi Apocrine Đông Á",
+      detectedTrait: isVi
+        ? "Đặc Tính Ráy Tai Khô & Tuyến Tiết Mồ Hôi Apocrine Đông Á"
+        : "East Asian Dry Earwax Type & Apocrine Gland Secretion",
       detectedVariantClass: "SO:0001583 - Missense Variant",
       detectedRegion: "Vietnamese (Kinh Cohort)",
       detectedSubject: "DONOR_VN_KINH_04"
@@ -237,7 +262,9 @@ export function parseVcfMetadata(content, filename = "") {
     return formatResult({
       detectedFormat: vcfFormatLabel,
       detectedGene: "CYP1A2 (c.-163A>C, rs762551)",
-      detectedTrait: "Dược Di Truyền: Tốc Độ Thanh Thải Cafein Ở Gan (CYP1A2*1F Inducibility)",
+      detectedTrait: isVi
+        ? "Dược Di Truyền: Tốc Độ Thanh Thải Cafein Ở Gan (CYP1A2*1F Inducibility)"
+        : "Pharmacogenomics: Hepatic Caffeine Clearance Rate (CYP1A2*1F Inducibility)",
       detectedVariantClass: "SO:0001627 - Intronic Regulatory Variant",
       detectedRegion: "East Asian Panel",
       detectedSubject: "DONOR_EA_03"
@@ -249,7 +276,9 @@ export function parseVcfMetadata(content, filename = "") {
     return formatResult({
       detectedFormat: vcfFormatLabel,
       detectedGene: "CHR20 RNA-seq Non-Ref Variant Cohort",
-      detectedTrait: "Bộ Chuẩn Đối Chứng Hệ Gen Vàng NIST GIAB (High-Confidence Benchmark Callset)",
+      detectedTrait: isVi
+        ? "Bộ Chuẩn Đối Chứng Hệ Gen Vàng NIST GIAB (High-Confidence Benchmark Callset)"
+        : "NIST GIAB Golden Reference Genome (High-Confidence Benchmark Callset)",
       detectedVariantClass: "SO:0001483 - Benchmark Truth Callset (GIAB)",
       detectedRegion: "European (CEU Utah Trio)",
       detectedSubject: "NIST_GIAB_NA12878"
@@ -314,10 +343,14 @@ export function parseVcfMetadata(content, filename = "") {
 
   return formatResult({
     detectedFormat: vcfFormatLabel,
-    detectedGene: `Đa Alen Hệ Gen (${firstLocus})`,
+    detectedGene: isVi ? `Đa Alen Hệ Gen (${firstLocus})` : `Multi-Allelic Genomic Locus (${firstLocus})`,
     detectedTrait: isGvcf
-      ? "Bộ Gọi Biến Dị Tham Chiếu Genomic VCF (gVCF Reference Blocks)"
-      : "Dữ Liệu Biến Dị Hệ Gen dbSNP & Quần Thể (Genomic Variant Callset)",
+      ? (isVi
+          ? "Bộ Gọi Biến Dị Tham Chiếu Genomic VCF (gVCF Reference Blocks)"
+          : "Genomic VCF Reference Variant Callset (gVCF Reference Blocks)")
+      : (isVi
+          ? "Dữ Liệu Biến Dị Hệ Gen dbSNP & Quần Thể (Genomic Variant Callset)"
+          : "dbSNP & Population Genomic Variant Callset"),
     detectedVariantClass: "SO:0000694 - Single Nucleotide Polymorphism (SNP)",
     detectedRegion: "1000 Genomes Reference Panel",
     detectedSubject: sampleId

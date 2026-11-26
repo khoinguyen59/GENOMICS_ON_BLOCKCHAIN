@@ -25,7 +25,7 @@ This index links strictly to verified documents and artifacts currently present 
 | Artifact | Format | Description | Link |
 | :--- | :---: | :--- | :--- |
 | **Master Audit & Architecture Report** | Markdown | Full 22-gate empirical verification ledger, EIP-170/3860 metrics & candid wipe disclosure | [`08_project_master_audit_and_architecture_report.md`](reports/08_project_master_audit_and_architecture_report.md) |
-| **Full-Repo Security & Logic Audit (Round 1 + Round 2 Remediation)** | Markdown | Line-by-line cross-layer audit (`H-01..H-09`, `M-01..M-10`, `L-*`, `R1-C1..C4`, `R1-L1..L9`) & remediation ledger | [`FULL_REPO_SECURITY_AND_LOGIC_AUDIT.md`](FULL_REPO_SECURITY_AND_LOGIC_AUDIT.md) |
+| **Full-Repo Security & Logic Audit (Round 1–4 Tri-System Remediation)** | Markdown | Line-by-line cross-layer audit (`H-01..H-09`, `M-01..M-10`, `L-*`, `R1-C1..C4`, `R1-L1..L9`, `R2-C1`, `R2-L1..L6`, `R2-I1`, `R3-S3-M1`, `R3-NEW-L1`, `L-I18N-01`, `B3-L1`, `B3-L2`, `B3-I1`) & remediation ledger | [`FULL_REPO_SECURITY_AND_LOGIC_AUDIT.md`](FULL_REPO_SECURITY_AND_LOGIC_AUDIT.md) |
 | **Smart Contract Audit & Assignment 06 Rubric Report** | Markdown | Contract-layer rubric conformance (`RubricAndSecurityAudit.test.js`, `verify_deployment.js`, 7 edge cases) | [`smart_contract_audit_and_rubric.md`](reports/smart_contract_audit_and_rubric.md) |
 | **Verified Live Evidence Catalog** | Markdown + PNG | Inventory & SHA-256 digests of 22 fresh live-stack screenshots (`docs/evidence/live_screenshots/`) & 8 tracked README assets | [`evidence/README.md`](evidence/README.md) |
 | **Slither Static Analysis Output** | JSON | Live Slither scan on `contracts/` (`0 High / 0 Medium` on production contracts) | [`slither_latest.json`](reports/slither_latest.json) |

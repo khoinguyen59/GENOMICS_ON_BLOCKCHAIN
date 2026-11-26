@@ -10302,4 +10302,813 @@ print("R3_03_OK")
     expect(quotaIdx).to.be.greaterThan(0);
     expect(gwSrc.slice(quotaIdx, quotaIdx + 360)).to.not.include("_post_allow_half_close_grace = False");
   });
+
+  // =========================================================================
+  // R4-01 [R3-S3-M1]: Transient Corrupt/Empty RPC eth_call Never Cancels Honest RBF or Quarantines Buyers; isEscrow Preserved
+  // =========================================================================
+  it("R4-01: fetch_researcher_pubkey_safe propagates truncated ABI, EVM revert & empty 0x as transient (0 cancel TXs / 0 false quarantine) while preserving genuine 0xff handling & quarantine isEscrow", async function () {
+    const pyR401 = String.raw`
+import http.server, json, os, socketserver, subprocess, sys, tempfile, threading, time, hashlib
+from eth_abi import encode as abi_encode
+from eth_abi.exceptions import DecodingError
+from eth_account import Account
+from web3 import Web3
+from cryptography.hazmat.primitives.asymmetric import rsa
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+sys.path.insert(0, os.path.abspath("scripts/demo"))
+import capsule_dispatcher as cd
+
+WORKER = Account.from_key("0x" + "11" * 32)
+OWNER_ADDR = Web3.to_checksum_address("0x" + "22" * 20)
+BUYER_TRUNC = Web3.to_checksum_address("0x" + "31" * 20)
+BUYER_REVERT = Web3.to_checksum_address("0x" + "32" * 20)
+BUYER_EMPTY0X = Web3.to_checksum_address("0x" + "33" * 20)
+BUYER_POISON = Web3.to_checksum_address("0x" + "34" * 20)
+BUYER_UNREG = Web3.to_checksum_address("0x" + "35" * 20)
+REG_ADDR = Web3.to_checksum_address("0x" + "55" * 20)
+NFT_ADDR = Web3.to_checksum_address("0x" + "66" * 20)
+SEED_AES_HEX = "ab" * 32
+
+rsa_priv = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+VALID_PEM = rsa_priv.public_key().public_bytes(
+    encoding=serialization.Encoding.PEM,
+    format=serialization.PublicFormat.SubjectPublicKeyInfo,
+).decode("ascii")
+
+# (a) Truncated 68B ABI (offset=0x20, length=0x40, only 4 bytes of data -> InsufficientDataBytes)
+TRUNC_68B = abi_encode(["uint256", "uint256"], [32, 64]) + b"\xde\xad\xbe\xef"
+assert len(TRUNC_68B) == 68
+# (b) Raw EVM Error(string) revert payload (0x08c379a0... -> InvalidPointer)
+EVM_REVERT_PAYLOAD = bytes.fromhex("08c379a0") + abi_encode(["string"], ["execution reverted: node syncing"])
+# (c) Empty 0x response (lagging/pruned node)
+EMPTY_0X = b""
+# (d) Genuine unregistered buyer (64B ABI-encoded empty string)
+GENUINE_EMPTY_ABI = abi_encode(["bytes"], [b""])
+assert len(GENUINE_EMPTY_ABI) == 64
+# (e) Genuine on-chain non-UTF-8 string (0xff)
+POISON_RAW = b"\xff\xfe\xfd"
+POISON_ABI = abi_encode(["bytes"], [POISON_RAW])
+POISON_SHA256 = "sha256:" + hashlib.sha256(POISON_RAW).hexdigest()
+
+# ------------------------------------------------------------------
+# Part A: Unit tests on fetch_researcher_pubkey_safe + Stage-0 RBF
+# ------------------------------------------------------------------
+class RawReturnEth:
+    def __init__(self, raw_ret):
+        self.raw_ret = raw_ret
+        self.sent_txs = []
+        self.chain_id = 31337
+    def call(self, _tx):
+        return self.raw_ret
+    def get_transaction_receipt(self, _h):
+        return None
+    def get_transaction_count(self, _addr, _blk="latest"):
+        return 7
+    def get_block(self, _blk):
+        return {"number": 50, "timestamp": int(time.time()), "baseFeePerGas": 1_000_000_000}
+    @property
+    def max_priority_fee(self):
+        return 1_000_000_000
+    def send_transaction(self, tx):
+        self.sent_txs.append(tx)
+        return b"\xbb" * 32
+    def wait_for_transaction_receipt(self, h, timeout=5):
+        return {"status": 1, "transactionHash": h, "gasUsed": 21_000}
+
+class MockW3Raw:
+    def __init__(self, raw_ret):
+        self.eth = RawReturnEth(raw_ret)
+    @staticmethod
+    def to_wei(v, u):
+        return Web3.to_wei(v, u)
+
+class MockRegRaw:
+    def __init__(self):
+        self.address = REG_ADDR
+        # Intentionally omit researcherPublicKeys so fetch_researcher_pubkey_safe uses raw w3.eth.call
+        self.functions = type("F", (), {
+            "getGenomicData": lambda _s, did: type("C", (), {
+                "call": lambda _c: (did, 1, OWNER_ADDR, OWNER_ADDR, b"\x01"*32, "QmA", "QmB", "QmC", 100, 0, 86400, 1000, 0, 0)
+            })(),
+            "storeTransformedCapsule": lambda _s, *_a: None,
+        })()
+
+with tempfile.TemporaryDirectory() as td:
+    # 1. All 3 transient payloads MUST raise non-InvalidUtf8PubkeyError and keep Stage-0 in 'waiting' (0 cancel TXs!)
+    for label, raw_ret in [
+        ("truncated_68b", TRUNC_68B),
+        ("evm_revert", EVM_REVERT_PAYLOAD),
+        ("empty_0x", EMPTY_0X),
+    ]:
+        w3_t = MockW3Raw(raw_ret)
+        reg_t = MockRegRaw()
+        raised = None
+        try:
+            cd.fetch_researcher_pubkey_safe(w3_t, reg_t, BUYER_TRUNC)
+        except Exception as exc:
+            raised = exc
+        assert raised is not None, f"{label}: MUST raise transient error"
+        assert not isinstance(raised, cd.InvalidUtf8PubkeyError), f"{label}: MUST NOT raise InvalidUtf8PubkeyError, got {raised!r}"
+        if label in ("truncated_68b", "evm_revert"):
+            assert isinstance(raised, DecodingError), f"{label}: expected DecodingError, got {type(raised)}"
+
+        cp_file = os.path.join(td, f"s0_{label}.json")
+        ok = f"1:{BUYER_TRUNC.lower()}"
+        cp = {
+            "chainId": 31337, "registryAddress": REG_ADDR.lower(), "genesisHash": "",
+            "lastBlock": 10, "pendingOrders": {
+                ok: {
+                    "dataId": 1, "buyer": BUYER_TRUNC, "isEscrow": True,
+                    "inFlightTxHash": "0x" + "99" * 32, "inFlightNonce": 7,
+                    "inFlightGasLimit": 1_500_000, "inFlightMaxFeePerGas": 10_000_000_000,
+                    "inFlightMaxPriorityFeePerGas": 2_000_000_000, "inFlightPubkeyHash": "old_h",
+                }
+            }, "dispatchedKeys": {}, "quarantined": {}, "rotationHistory": {},
+        }
+        st, payload = cd.reconcile_inflight_tx(
+            w3=w3_t, worker_account=WORKER.address, private_key=None,
+            order_key=ok, data_id=1, buyer=BUYER_TRUNC,
+            checkpoint=cp, checkpoint_file=cp_file, saved_block=10,
+            max_gas_limit=3_000_000, max_fee_wei=100_000_000_000, receipt_timeout=5.0,
+            error_selector_map={}, max_rotations_per_hour=20,
+            build_tx_fn=lambda _w=w3_t, _r=reg_t: cd.build_rbf_tx_for_order(
+                registry=_r, registry_abi=[], seed_keys={1: SEED_AES_HEX},
+                seed_summary_keys={}, error_selector_map={}, data_id=1,
+                buyer=BUYER_TRUNC, saved_inflight_pubkey_hash="old_h", w3=_w,
+            ),
+            base_fee_override=1_000_000_000, chain_id=31337,
+        )
+        assert st == "waiting", f"{label}: Stage-0 expected 'waiting', got {st} ({payload})"
+        assert len(w3_t.eth.sent_txs) == 0, f"{label}: Stage-0 MUST send 0 cancel TXs, sent {len(w3_t.eth.sent_txs)}"
+        assert cp["pendingOrders"][ok]["inFlightNonce"] == 7, f"{label}: inFlightNonce must stay intact"
+
+    # 2. Genuine unregistered buyer (64B ABI empty string) -> returns "" and Stage-0 cancels+requeues
+    w3_unreg = MockW3Raw(GENUINE_EMPTY_ABI)
+    reg_unreg = MockRegRaw()
+    assert cd.fetch_researcher_pubkey_safe(w3_unreg, reg_unreg, BUYER_UNREG) == ""
+    cp_u = {
+        "chainId": 31337, "registryAddress": REG_ADDR.lower(), "genesisHash": "",
+        "lastBlock": 10, "pendingOrders": {
+            f"1:{BUYER_UNREG.lower()}": {
+                "dataId": 1, "buyer": BUYER_UNREG, "isEscrow": False,
+                "inFlightTxHash": "0x" + "88" * 32, "inFlightNonce": 7,
+                "inFlightGasLimit": 1_500_000, "inFlightMaxFeePerGas": 10_000_000_000,
+                "inFlightMaxPriorityFeePerGas": 2_000_000_000, "inFlightPubkeyHash": "old_h",
+            }
+        }, "dispatchedKeys": {}, "quarantined": {}, "rotationHistory": {},
+    }
+    st_u, pay_u = cd.reconcile_inflight_tx(
+        w3=w3_unreg, worker_account=WORKER.address, private_key=None,
+        order_key=f"1:{BUYER_UNREG.lower()}", data_id=1, buyer=BUYER_UNREG,
+        checkpoint=cp_u, checkpoint_file=os.path.join(td, "s0_unreg.json"), saved_block=10,
+        max_gas_limit=3_000_000, max_fee_wei=100_000_000_000, receipt_timeout=5.0,
+        error_selector_map={}, max_rotations_per_hour=20,
+        build_tx_fn=lambda: cd.build_rbf_tx_for_order(
+            registry=reg_unreg, registry_abi=[], seed_keys={1: SEED_AES_HEX},
+            seed_summary_keys={}, error_selector_map={}, data_id=1,
+            buyer=BUYER_UNREG, saved_inflight_pubkey_hash="old_h", w3=w3_unreg,
+        ),
+        base_fee_override=1_000_000_000, chain_id=31337,
+    )
+    assert st_u == "rbf_cancelled_terminal" and pay_u[0] == "requeue" and pay_u[1] == "missing_pubkey"
+    assert len(w3_unreg.eth.sent_txs) == 1 and w3_unreg.eth.sent_txs[0]["gas"] == 21_000
+
+    # 3. Genuine 0xff non-UTF-8 string STILL raises InvalidUtf8PubkeyError and triggers Stage-0 cancel+quarantine
+    w3_p = MockW3Raw(POISON_ABI)
+    reg_p = MockRegRaw()
+    try:
+        cd.fetch_researcher_pubkey_safe(w3_p, reg_p, BUYER_POISON)
+        raise AssertionError("Expected InvalidUtf8PubkeyError")
+    except cd.InvalidUtf8PubkeyError as e:
+        assert e.pubkey_hash == POISON_SHA256
+    cp_p = {
+        "chainId": 31337, "registryAddress": REG_ADDR.lower(), "genesisHash": "",
+        "lastBlock": 10, "pendingOrders": {
+            f"1:{BUYER_POISON.lower()}": {
+                "dataId": 1, "buyer": BUYER_POISON, "isEscrow": True,
+                "inFlightTxHash": "0x" + "77" * 32, "inFlightNonce": 7,
+                "inFlightGasLimit": 1_500_000, "inFlightMaxFeePerGas": 10_000_000_000,
+                "inFlightMaxPriorityFeePerGas": 2_000_000_000, "inFlightPubkeyHash": "old_h",
+            }
+        }, "dispatchedKeys": {}, "quarantined": {}, "rotationHistory": {},
+    }
+    st_p, pay_p = cd.reconcile_inflight_tx(
+        w3=w3_p, worker_account=WORKER.address, private_key=None,
+        order_key=f"1:{BUYER_POISON.lower()}", data_id=1, buyer=BUYER_POISON,
+        checkpoint=cp_p, checkpoint_file=os.path.join(td, "s0_poison.json"), saved_block=10,
+        max_gas_limit=3_000_000, max_fee_wei=100_000_000_000, receipt_timeout=5.0,
+        error_selector_map={}, max_rotations_per_hour=20,
+        build_tx_fn=lambda: cd.build_rbf_tx_for_order(
+            registry=reg_p, registry_abi=[], seed_keys={1: SEED_AES_HEX},
+            seed_summary_keys={}, error_selector_map={}, data_id=1,
+            buyer=BUYER_POISON, saved_inflight_pubkey_hash="old_h", w3=w3_p,
+        ),
+        base_fee_override=1_000_000_000, chain_id=31337,
+    )
+    assert st_p == "rbf_cancelled_terminal" and pay_p == ("quarantine", "invalid_utf8_pubkey", POISON_SHA256)
+
+# ------------------------------------------------------------------
+# Part B: LIVE subprocess Stage-1 test + isEscrow=True quarantine/unquarantine preservation
+# ------------------------------------------------------------------
+TOPIC_ACCESS_GRANTED = Web3.to_hex(Web3.keccak(text="AccessGranted(uint256,address,uint256,uint256,uint256)"))
+TOPIC_ESCROW_DEP = Web3.to_hex(Web3.keccak(text="EscrowDeposited(uint256,address,uint256,uint256)"))
+SEL_CAPSULE_DISP = Web3.keccak(text="capsuleDispatcher()")[:4].hex()
+SEL_GET_DATA = Web3.keccak(text="getGenomicData(uint256)")[:4].hex()
+SEL_ESCROW = Web3.keccak(text="escrowDeposits(uint256,address)")[:4].hex()
+SEL_HAS_ACCESS = Web3.keccak(text="hasActiveAccess(uint256,address)")[:4].hex()
+SEL_PUBKEY = Web3.keccak(text="researcherPublicKeys(address)")[:4].hex()
+SEL_BUYER_CAP = Web3.keccak(text="buyerCapsules(uint256,address)")[:4].hex()
+SEL_IS_WORKER = Web3.keccak(text="isAuthorizedWorker(uint256,address)")[:4].hex()
+SEL_DISP_DIS = Web3.keccak(text="dispatcherDisabled(uint256)")[:4].hex()
+SEL_GENOMIC_NFT = Web3.keccak(text="genomicNFT()")[:4].hex()
+SEL_VALIDATE_CAP = Web3.keccak(text="validateCapsule(string)")[:4].hex()
+
+def pad_addr_topic(a):
+    return "0x" + ("0" * 24) + a[2:].lower()
+
+def pad_u256_topic(n):
+    return "0x" + hex(n)[2:].zfill(64)
+
+now_ts = int(time.time())
+rpc_state = {"poison_rotated": False, "tx_count": 0, "block_num": 25}
+
+class Stage1RpcHandler(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *_a):
+        pass
+    def do_POST(self):
+        ln = int(self.headers.get("Content-Length", "0"))
+        req = json.loads(self.rfile.read(ln).decode("utf-8"))
+        m = req.get("method")
+        p = req.get("params") or []
+        res = None
+        if m == "web3_clientVersion":
+            res = "MockR401RPC/1.0"
+        elif m == "eth_chainId":
+            res = hex(31337)
+        elif m == "eth_blockNumber":
+            res = hex(rpc_state["block_num"])
+        elif m == "eth_getBlockByNumber":
+            blk_num = 0 if p and p[0] in ("0x0", 0) else rpc_state["block_num"]
+            res = {
+                "number": hex(blk_num),
+                "hash": "0x" + ("01" if blk_num == 0 else "25") * 32,
+                "parentHash": "0x" + "00" * 32, "nonce": "0x" + "00" * 8,
+                "sha3Uncles": "0x" + "00" * 32, "logsBloom": "0x" + "00" * 256,
+                "transactionsRoot": "0x" + "00" * 32, "stateRoot": "0x" + "00" * 32,
+                "receiptsRoot": "0x" + "00" * 32, "miner": OWNER_ADDR,
+                "difficulty": "0x0", "totalDifficulty": "0x0", "extraData": "0x",
+                "size": "0x100", "gasLimit": hex(30_000_000), "gasUsed": "0x0",
+                "timestamp": hex(now_ts), "baseFeePerGas": hex(1_000_000_000),
+                "transactions": [], "uncles": [],
+            }
+        elif m == "eth_getLogs":
+            flt = p[0] if p else {}
+            topics = flt.get("topics") or []
+            t0 = topics[0].lower() if topics and isinstance(topics[0], str) else ""
+            if t0 == TOPIC_ACCESS_GRANTED.lower() and not rpc_state["poison_rotated"]:
+                ag_data = "0x" + abi_encode(["uint256", "uint256"], [100, 10]).hex()
+                res = [
+                    {
+                        "address": REG_ADDR, "blockHash": "0x" + "10" * 32, "blockNumber": hex(20),
+                        "transactionHash": "0x" + "a1" * 32, "transactionIndex": "0x0", "logIndex": "0x0",
+                        "removed": False,
+                        "topics": [TOPIC_ACCESS_GRANTED, pad_u256_topic(1), pad_addr_topic(BUYER_REVERT), pad_u256_topic(now_ts + 86400)],
+                        "data": ag_data,
+                    },
+                    {
+                        "address": REG_ADDR, "blockHash": "0x" + "10" * 32, "blockNumber": hex(21),
+                        "transactionHash": "0x" + "a2" * 32, "transactionIndex": "0x0", "logIndex": "0x1",
+                        "removed": False,
+                        "topics": [TOPIC_ACCESS_GRANTED, pad_u256_topic(1), pad_addr_topic(BUYER_EMPTY0X), pad_u256_topic(now_ts + 86400)],
+                        "data": ag_data,
+                    },
+                ]
+            elif t0 == TOPIC_ESCROW_DEP.lower() and not rpc_state["poison_rotated"]:
+                ed_data = "0x" + abi_encode(["uint256"], [86400]).hex()
+                res = [
+                    {
+                        "address": REG_ADDR, "blockHash": "0x" + "10" * 32, "blockNumber": hex(22),
+                        "transactionHash": "0x" + "a3" * 32, "transactionIndex": "0x0", "logIndex": "0x0",
+                        "removed": False,
+                        "topics": [TOPIC_ESCROW_DEP, pad_u256_topic(1), pad_addr_topic(BUYER_TRUNC), pad_u256_topic(100)],
+                        "data": ed_data,
+                    },
+                    {
+                        "address": REG_ADDR, "blockHash": "0x" + "10" * 32, "blockNumber": hex(23),
+                        "transactionHash": "0x" + "a4" * 32, "transactionIndex": "0x0", "logIndex": "0x1",
+                        "removed": False,
+                        "topics": [TOPIC_ESCROW_DEP, pad_u256_topic(1), pad_addr_topic(BUYER_POISON), pad_u256_topic(100)],
+                        "data": ed_data,
+                    },
+                ]
+            else:
+                res = []
+        elif m == "eth_call":
+            tx = p[0]
+            data_hex = (tx.get("data") or tx.get("input") or "0x")[2:].lower()
+            sel = data_hex[:8]
+            if sel == SEL_CAPSULE_DISP:
+                res = "0x" + abi_encode(["address"], [WORKER.address]).hex()
+            elif sel == SEL_GENOMIC_NFT:
+                res = "0x" + abi_encode(["address"], [NFT_ADDR]).hex()
+            elif sel == SEL_VALIDATE_CAP:
+                res = "0x" + abi_encode(["bool"], [True]).hex()
+            elif sel == SEL_GET_DATA:
+                res = "0x" + abi_encode(
+                    ["(uint256,uint256,address,bytes32,string,string,string,uint256,uint256,uint8,uint256,uint256)"],
+                    [(1, 1, OWNER_ADDR, b"\x01"*32, "QmRaw", "QmSum", "QmMeta", 100, 86400, 0, 0, now_ts - 100)],
+                ).hex()
+            elif sel == SEL_ESCROW:
+                addr_arg = Web3.to_checksum_address("0x" + data_hex[-40:])
+                if addr_arg.lower() in (BUYER_TRUNC.lower(), BUYER_POISON.lower()):
+                    res = "0x" + abi_encode(
+                        ["address","bool","bool","bool","address","uint256","uint256","uint256"],
+                        [OWNER_ADDR, False, False, False, OWNER_ADDR, 100, now_ts - 50, 86400],
+                    ).hex()
+                else:
+                    res = "0x" + abi_encode(
+                        ["address","bool","bool","bool","address","uint256","uint256","uint256"],
+                        [OWNER_ADDR, False, False, False, OWNER_ADDR, 0, 0, 0],
+                    ).hex()
+            elif sel == SEL_HAS_ACCESS:
+                res = "0x" + abi_encode(["bool"], [True]).hex()
+            elif sel == SEL_IS_WORKER:
+                res = "0x" + abi_encode(["bool"], [True]).hex()
+            elif sel == SEL_DISP_DIS:
+                res = "0x" + abi_encode(["bool"], [False]).hex()
+            elif sel == SEL_PUBKEY:
+                addr_arg = Web3.to_checksum_address("0x" + data_hex[-40:])
+                if addr_arg.lower() == BUYER_TRUNC.lower():
+                    res = "0x" + TRUNC_68B.hex()
+                elif addr_arg.lower() == BUYER_REVERT.lower():
+                    res = "0x" + EVM_REVERT_PAYLOAD.hex()
+                elif addr_arg.lower() == BUYER_EMPTY0X.lower():
+                    res = "0x"
+                elif addr_arg.lower() == BUYER_POISON.lower():
+                    if rpc_state["poison_rotated"]:
+                        res = "0x" + abi_encode(["bytes"], [VALID_PEM.encode("utf-8")]).hex()
+                    else:
+                        res = "0x" + POISON_ABI.hex()
+                else:
+                    res = "0x" + GENUINE_EMPTY_ABI.hex()
+            elif sel == SEL_BUYER_CAP:
+                res = "0x" + abi_encode(["bytes"], [b""]).hex()
+            else:
+                res = "0x" + ("00" * 32)
+        elif m == "eth_getTransactionCount":
+            res = hex(rpc_state["tx_count"])
+        elif m == "eth_estimateGas":
+            res = hex(400_000)
+        elif m == "eth_maxPriorityFeePerGas":
+            res = hex(1_000_000_000)
+        elif m == "eth_gasPrice":
+            res = hex(2_000_000_000)
+        elif m == "eth_sendRawTransaction":
+            rpc_state["tx_count"] += 1
+            res = "0x" + hex(rpc_state["tx_count"])[2:].zfill(64)
+        elif m == "eth_getTransactionReceipt":
+            res = {
+                "transactionHash": p[0], "transactionIndex": "0x0",
+                "blockHash": "0x" + "26" * 32, "blockNumber": hex(rpc_state["block_num"]),
+                "from": WORKER.address, "to": REG_ADDR,
+                "cumulativeGasUsed": hex(300_000), "gasUsed": hex(300_000),
+                "contractAddress": None, "logs": [], "logsBloom": "0x" + "00" * 256, "status": "0x1",
+            }
+        else:
+            res = "0x0"
+        body = json.dumps({"jsonrpc": "2.0", "id": req.get("id", 1), "result": res}).encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+srv = socketserver.TCPServer(("127.0.0.1", 0), Stage1RpcHandler)
+port = srv.server_address[1]
+t = threading.Thread(target=srv.serve_forever, daemon=True)
+t.start()
+try:
+    with tempfile.TemporaryDirectory() as td:
+        vault_path = os.path.join(td, "vault.json")
+        vkey_path = os.path.join(td, "dispatcher_vault.key")
+        cp_path = os.path.join(td, "cp.json")
+        vkey = os.urandom(32)
+        with open(vkey_path, "w", encoding="utf-8") as kf:
+            kf.write(vkey.hex())
+        nonce12 = os.urandom(12)
+        env_hex = (nonce12 + AESGCM(vkey).encrypt(nonce12, bytes.fromhex(SEED_AES_HEX), None)).hex()
+        with open(vault_path, "w", encoding="utf-8") as vf:
+            json.dump({"vaultVersion": 2, "seeds": [{"dataId": 1, "encryptedKeyEnvelopeHex": env_hex}]}, vf)
+        env = dict(os.environ)
+        env["DISPATCHER_PRIVATE_KEY"] = WORKER.key.hex()
+        env["GENOMICS_REGISTRY_ADDRESS"] = REG_ADDR
+        # Cycle 1: transient faults stay in pendingOrders (0 quarantine); genuine 0xff escrow buyer quarantined with isEscrow=True
+        proc1 = subprocess.run(
+            [
+                sys.executable, os.path.abspath("scripts/demo/capsule_dispatcher.py"),
+                "--rpc-url", f"http://127.0.0.1:{port}",
+                "--registry-address", REG_ADDR,
+                "--vault-file", vault_path,
+                "--checkpoint", cp_path,
+                "--deployed-block", "1",
+                "--from-block", "1",
+                "--max-cycles", "1",
+            ],
+            env=env, capture_output=True, text=True, timeout=30,
+        )
+        assert proc1.returncode == 0, f"Cycle 1 failed: {proc1.stdout}\n{proc1.stderr}"
+        cp1 = json.load(open(cp_path, "r", encoding="utf-8"))
+        for b_addr in (BUYER_TRUNC, BUYER_REVERT, BUYER_EMPTY0X):
+            k = f"1:{b_addr.lower()}"
+            assert k in cp1["pendingOrders"], f"{k} MUST stay in pendingOrders on transient eth_call fault!"
+            assert k not in cp1["quarantined"], f"{k} MUST NOT be falsely quarantined!"
+        kp = f"1:{BUYER_POISON.lower()}"
+        assert kp in cp1["quarantined"], f"{kp} genuine 0xff MUST be quarantined"
+        assert cp1["quarantined"][kp].get("isEscrow") is True, f"Quarantined escrow entry MUST preserve isEscrow=True, got {cp1['quarantined'][kp]}"
+
+        # Verify load_checkpoint preserves isEscrow=True on quarantined records
+        reloaded = cd.load_checkpoint(cp_path, chain_id=31337, registry_address=REG_ADDR)
+        assert reloaded["quarantined"][kp].get("isEscrow") is True
+
+        # Cycle 2: BUYER_POISON rotates to valid RSA key (no new EscrowDeposited log in block 26) -> auto-unquarantined & delivered with isEscrow=True!
+        rpc_state["poison_rotated"] = True
+        rpc_state["block_num"] = 26
+        proc2 = subprocess.run(
+            [
+                sys.executable, os.path.abspath("scripts/demo/capsule_dispatcher.py"),
+                "--rpc-url", f"http://127.0.0.1:{port}",
+                "--registry-address", REG_ADDR,
+                "--vault-file", vault_path,
+                "--checkpoint", cp_path,
+                "--deployed-block", "1",
+                "--max-cycles", "1",
+            ],
+            env=env, capture_output=True, text=True, timeout=30,
+        )
+        assert proc2.returncode == 0, f"Cycle 2 failed: {proc2.stdout}\n{proc2.stderr}"
+        cp2 = json.load(open(cp_path, "r", encoding="utf-8"))
+        assert kp not in cp2["quarantined"], "Rotated buyer MUST be auto-unquarantined"
+        assert kp in cp2["dispatchedKeys"], "Rotated buyer MUST be delivered"
+        assert cp2["dispatchedKeys"][kp].get("isEscrow") is True, "Delivered unquarantined escrow buyer MUST preserve isEscrow=True"
+finally:
+    srv.shutdown()
+    srv.server_close()
+
+print("R4_01_OK")
+`;
+    const out = execFileSync(resolvePythonBin(), ["-"], { input: pyR401, encoding: "utf8", timeout: 60000 });
+    expect(out).to.include("R4_01_OK");
+  });
+
+  // =========================================================================
+  // R4-02 [B3-L1]: Sub-1-Gwei L2 --max-fee-gwei Support (No 1-Gwei Self-Deadlock; Real Spikes Still Halted)
+  // =========================================================================
+  it("R4-02: build_fee_params & Stage-0 RBF support sub-1-gwei L2 caps (0.1/0.05/0.001 gwei) without self-deadlock while halting on genuine fee spikes", async function () {
+    const pyR402 = String.raw`
+import os, sys, tempfile, time
+from web3 import Web3
+
+sys.path.insert(0, os.path.abspath("scripts/demo"))
+import capsule_dispatcher as cd
+
+WORKER = Web3.to_checksum_address("0x" + "11" * 20)
+OWNER = Web3.to_checksum_address("0x" + "22" * 20)
+BUYER = Web3.to_checksum_address("0x" + "33" * 20)
+REG = Web3.to_checksum_address("0x" + "44" * 20)
+
+class L2Eth:
+    def __init__(self, base_fee, prio_fee, fail_prio=False):
+        self._base = base_fee
+        self._prio = prio_fee
+        self._fail_prio = fail_prio
+        self.sent = []
+        self.chain_id = 84532
+    def get_block(self, _blk):
+        return {"number": 100, "baseFeePerGas": self._base}
+    @property
+    def max_priority_fee(self):
+        if self._fail_prio:
+            raise RuntimeError("eth_maxPriorityFeePerGas unsupported")
+        return self._prio
+    def get_transaction_receipt(self, _h):
+        return None
+    def get_transaction_count(self, _addr, _blk="latest"):
+        return 5
+    def send_transaction(self, tx):
+        self.sent.append(tx)
+        return b"\xcc" * 32
+    def wait_for_transaction_receipt(self, h, timeout=5):
+        return {"status": 1, "transactionHash": h, "gasUsed": 250_000}
+
+class MockL2W3:
+    def __init__(self, base_fee, prio_fee, fail_prio=False):
+        self.eth = L2Eth(base_fee, prio_fee, fail_prio=fail_prio)
+    @staticmethod
+    def to_wei(v, u):
+        return Web3.to_wei(v, u)
+
+class DummyTxFn:
+    def estimate_gas(self, _p):
+        return 300_000
+    def build_transaction(self, params):
+        return dict(params)
+
+# 1. Sub-1-gwei L2 build_fee_params across 0.1, 0.05, and 0.001 gwei (normal RPC, RPC failure, and 0-tip RPC)
+cases = [
+    (int(0.005 * 1e9), int(0.01 * 1e9), int(0.1 * 1e9)),
+    (int(0.005 * 1e9), int(0.01 * 1e9), int(0.05 * 1e9)),
+    (int(0.0001 * 1e9), int(0.0002 * 1e9), int(0.001 * 1e9)),
+]
+for base_f, prio_f, cap in cases:
+    for fail_p in (False, True):
+        for test_prio in ([prio_f, 0] if not fail_p else [prio_f]):
+            for bump in (1.0, 1.25):
+                w3_l2 = MockL2W3(base_f, test_prio, fail_prio=fail_p)
+                fees = cd.build_fee_params(w3_l2, bump_factor=bump, base_fee_override=base_f, max_fee_wei=cap)
+                ok, msg = cd.validate_fee_params_ceiling(fees, cap)
+                assert ok, f"base={base_f} prio={test_prio} fail={fail_p} bump={bump} cap={cap} failed: {fees} ({msg})"
+                assert 1 <= fees["maxPriorityFeePerGas"] <= fees["maxFeePerGas"] <= cap
+
+# 2. Genuine baseFee > cap spike AND genuine RPC max_priority_fee > cap spike MUST STILL fail ceiling & halt in waiting_fee_cap
+w3_base_spike = MockL2W3(int(0.2 * 1e9), int(0.01 * 1e9))
+cap_01 = int(0.1 * 1e9)
+fees_spike = cd.build_fee_params(w3_base_spike, bump_factor=1.0, base_fee_override=int(0.2 * 1e9), max_fee_wei=cap_01)
+ok_sp, _ = cd.validate_fee_params_ceiling(fees_spike, cap_01)
+assert not ok_sp, f"Genuine baseFee=0.2 gwei > cap=0.1 gwei MUST be rejected! got {fees_spike}"
+
+w3_prio_spike = MockL2W3(int(0.005 * 1e9), int(0.2 * 1e9))
+fees_pspike = cd.build_fee_params(w3_prio_spike, bump_factor=1.0, base_fee_override=int(0.005 * 1e9), max_fee_wei=cap_01)
+ok_psp, _ = cd.validate_fee_params_ceiling(fees_pspike, cap_01)
+assert not ok_psp, f"Genuine RPC prio=0.2 gwei > cap=0.1 gwei MUST be rejected! got {fees_pspike}"
+
+# 3. Stage-0 RBF on sub-1-gwei L2 (0.1, 0.05, 0.001 gwei) succeeds with >=1.15x bump & <= cap, while baseFee spike halts
+with tempfile.TemporaryDirectory() as td:
+    for idx, (base_f, prio_f, cap) in enumerate(cases):
+        w3_rbf = MockL2W3(base_f, prio_f)
+        ok_key = f"1:{BUYER.lower()}"
+        prev_max = base_f * 2 + prio_f
+        cp = {
+            "chainId": 84532, "registryAddress": REG.lower(), "genesisHash": "",
+            "lastBlock": 10, "pendingOrders": {
+                ok_key: {
+                    "dataId": 1, "buyer": BUYER, "isEscrow": False,
+                    "inFlightTxHash": "0x" + "aa" * 32, "inFlightNonce": 5,
+                    "inFlightGasLimit": 400_000, "inFlightMaxFeePerGas": prev_max,
+                    "inFlightMaxPriorityFeePerGas": prio_f, "inFlightPubkeyHash": "h1",
+                }
+            }, "dispatchedKeys": {}, "quarantined": {}, "rotationHistory": {},
+        }
+        st, _ = cd.reconcile_inflight_tx(
+            w3=w3_rbf, worker_account=WORKER, private_key=None,
+            order_key=ok_key, data_id=1, buyer=BUYER,
+            checkpoint=cp, checkpoint_file=os.path.join(td, f"rbf_{idx}.json"), saved_block=10,
+            max_gas_limit=3_000_000, max_fee_wei=cap, receipt_timeout=5.0,
+            error_selector_map={}, max_rotations_per_hour=20,
+            build_tx_fn=lambda: (DummyTxFn(), "h1"),
+            base_fee_override=base_f, chain_id=84532,
+        )
+        assert st == "mined_ok", f"Sub-gwei RBF case {idx} expected mined_ok, got {st}"
+        assert len(w3_rbf.eth.sent) == 1
+        tx = w3_rbf.eth.sent[0]
+        assert tx["maxPriorityFeePerGas"] >= (prio_f * 115 + 99) // 100
+        assert tx["maxFeePerGas"] >= (prev_max * 115 + 99) // 100
+        assert tx["maxPriorityFeePerGas"] <= tx["maxFeePerGas"] <= cap
+
+    # Stage-0 RBF with genuine baseFee=0.2 gwei > cap=0.1 gwei MUST halt in waiting_fee_cap
+    cp_sp = {
+        "chainId": 84532, "registryAddress": REG.lower(), "genesisHash": "",
+        "lastBlock": 10, "pendingOrders": {
+            f"1:{BUYER.lower()}": {
+                "dataId": 1, "buyer": BUYER, "isEscrow": False,
+                "inFlightTxHash": "0x" + "aa" * 32, "inFlightNonce": 5,
+                "inFlightGasLimit": 400_000, "inFlightMaxFeePerGas": int(0.02 * 1e9),
+                "inFlightMaxPriorityFeePerGas": int(0.01 * 1e9), "inFlightPubkeyHash": "h1",
+            }
+        }, "dispatchedKeys": {}, "quarantined": {}, "rotationHistory": {},
+    }
+    st_sp, _ = cd.reconcile_inflight_tx(
+        w3=w3_base_spike, worker_account=WORKER, private_key=None,
+        order_key=f"1:{BUYER.lower()}", data_id=1, buyer=BUYER,
+        checkpoint=cp_sp, checkpoint_file=os.path.join(td, "rbf_spike.json"), saved_block=10,
+        max_gas_limit=3_000_000, max_fee_wei=cap_01, receipt_timeout=5.0,
+        error_selector_map={}, max_rotations_per_hour=20,
+        build_tx_fn=lambda: (DummyTxFn(), "h1"),
+        base_fee_override=int(0.2 * 1e9), chain_id=84532,
+    )
+    assert st_sp == "waiting_fee_cap" and len(w3_base_spike.eth.sent) == 0
+
+# 4. Backward compatibility: omitting max_fee_wei or >=1 gwei keeps >=1 gwei floor
+w3_l1 = MockL2W3(int(1 * 1e9), int(0.1 * 1e9))
+fees_l1 = cd.build_fee_params(w3_l1, bump_factor=1.0, base_fee_override=int(1 * 1e9))
+assert fees_l1["maxPriorityFeePerGas"] >= int(1e9)
+
+print("R4_02_OK")
+`;
+    const out = execFileSync(resolvePythonBin(), ["-"], { input: pyR402, encoding: "utf8", timeout: 40000 });
+    expect(out).to.include("R4_02_OK");
+  });
+
+  // =========================================================================
+  // R4-03 [R3-NEW-L1]: Trailing /ipfs & /v1/ipfs Normalization Across kubo_client.js, pinata_uploader.js & Live HTTP
+  // =========================================================================
+  it("R4-03: strips trailing /ipfs and /v1/ipfs across isLocalRawKuboGateway, uploadToPrivateGateway & fetchFromKuboGateway while preserving /ipfs-gw", async function () {
+    const {
+      stripTrailingIpfsGatewaySuffix,
+      normalizeKuboGatewayEndpoint,
+    } = await import("../ipfs/kubo_client.js");
+    const pinataMod = await import("../ipfs/pinata_uploader.js");
+    const {
+      selectActiveIpfsEndpoint,
+      resolveIpfsGatewayProbeUrls,
+    } = await import("../frontend/src/utils/asyncResilience.js");
+
+    expect(pinataMod.stripTrailingIpfsGatewaySuffix).to.equal(stripTrailingIpfsGatewaySuffix);
+    expect(pinataMod.normalizeKuboGatewayEndpoint).to.equal(normalizeKuboGatewayEndpoint);
+
+    // 1. Unit parity for /ipfs, /ipfs/, /v1/ipfs, /v1/ipfs/, and /ipfs-gw preservation
+    expect(stripTrailingIpfsGatewaySuffix("http://127.0.0.1:8080/ipfs")).to.equal("http://127.0.0.1:8080");
+    expect(stripTrailingIpfsGatewaySuffix("http://127.0.0.1:8080/ipfs/")).to.equal("http://127.0.0.1:8080");
+    expect(stripTrailingIpfsGatewaySuffix("http://127.0.0.1:8080/v1/ipfs")).to.equal("http://127.0.0.1:8080");
+    expect(stripTrailingIpfsGatewaySuffix("https://gateway.example/v1/ipfs/")).to.equal("https://gateway.example");
+    expect(stripTrailingIpfsGatewaySuffix("/ipfs-gw")).to.equal("/ipfs-gw");
+    expect(stripTrailingIpfsGatewaySuffix("/ipfs-gw/")).to.equal("/ipfs-gw");
+
+    expect(isLocalRawKuboGateway("http://127.0.0.1:8080/ipfs")).to.equal(true);
+    expect(isLocalRawKuboGateway("http://127.0.0.1:8080/ipfs/")).to.equal(true);
+    expect(isLocalRawKuboGateway("http://127.0.0.1:8080/v1/ipfs")).to.equal(true);
+    expect(isLocalRawKuboGateway("http://localhost:8080/ipfs")).to.equal(true);
+    expect(isLocalRawKuboGateway("/ipfs-gw")).to.equal(true);
+    expect(isLocalRawKuboGateway("http://127.0.0.1:8090/ipfs")).to.equal(false);
+    expect(isLocalRawKuboGateway("https://gateway.example/v1/ipfs")).to.equal(false);
+
+    expect(
+      selectActiveIpfsEndpoint({
+        kuboGateway: "http://127.0.0.1:8080/ipfs",
+        kuboRpc: "http://127.0.0.1:5001",
+        isLocalRawKuboGatewayFn: isLocalRawKuboGateway,
+      })
+    ).to.deep.equal({
+      isPrivateGateway: false,
+      activeIpfsEndpoint: "http://127.0.0.1:5001",
+    });
+    expect(
+      resolveIpfsGatewayProbeUrls("http://127.0.0.1:8080/ipfs", {
+        isBrowserLocalOrigin: true,
+        isLocalRawKuboGatewayFn: isLocalRawKuboGateway,
+      })
+    ).to.deep.equal([
+      "/ipfs-gw/ipfs/QmUNLLsPACCz1vLxQVkXqqLX5R1X345qqfHbsf67hvA3Nn?format=raw",
+      "http://127.0.0.1:8080/ipfs/QmUNLLsPACCz1vLxQVkXqqLX5R1X345qqfHbsf67hvA3Nn?format=raw",
+    ]);
+
+    // 2. Live ephemeral 127.0.0.1:0 HTTP test verifying exact POST /api/v0/upload & GET /ipfs/<cid> routes
+    const TEST_CID = "QmYwAPJzv5CZsnA625s3Xf2nemtYgPpHdWEz79ojWnPbdG";
+    const TEST_PAYLOAD = new Uint8Array([0x47, 0x4e, 0x43, 0x32, 0x01, 0x02, 0x03, 0x04]);
+    const recorded = [];
+    const server = http.createServer((req, res) => {
+      recorded.push({ method: req.method, url: req.url });
+      if (req.method === "POST" && req.url === "/api/v0/upload") {
+        const chunks = [];
+        req.on("data", (c) => chunks.push(c));
+        req.on("end", () => {
+          const total = Buffer.concat(chunks).length;
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ cid: TEST_CID, size: total }));
+        });
+        return;
+      }
+      if (req.method === "GET" && req.url === `/ipfs/${TEST_CID}`) {
+        res.writeHead(200, { "Content-Type": "application/octet-stream" });
+        res.end(Buffer.from(TEST_PAYLOAD));
+        return;
+      }
+      res.writeHead(404, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ error: `unexpected route ${req.method} ${req.url}` }));
+    });
+    await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const { port } = server.address();
+    try {
+      const [signer] = await ethers.getSigners();
+      const dummyReg = "0x" + "55".repeat(20);
+      for (const suffix of ["/ipfs", "/ipfs/", "/v1/ipfs", "/v1/ipfs/"]) {
+        const gwUrl = `http://127.0.0.1:${port}${suffix}`;
+        const upRes = await uploadToPrivateGateway(TEST_PAYLOAD, "sample.enc", "application/octet-stream", {
+          customGateway: gwUrl,
+          signer,
+          registryAddress: dummyReg,
+          chainId: 31337,
+        });
+        expect(upRes, `upload failed for ${gwUrl}`).to.not.equal(null);
+        expect(upRes.cid).to.equal(TEST_CID);
+        expect(upRes.pinnedOn).to.equal("private-gateway");
+
+        const fetched = await fetchFromKuboGateway(TEST_CID, gwUrl);
+        expect(fetched, `fetch failed for ${gwUrl}`).to.be.instanceOf(Uint8Array);
+        expect(Buffer.from(fetched).equals(Buffer.from(TEST_PAYLOAD))).to.equal(true);
+      }
+      expect(recorded).to.have.lengthOf(8);
+      for (let i = 0; i < recorded.length; i += 2) {
+        expect(recorded[i]).to.deep.equal({ method: "POST", url: "/api/v0/upload" });
+        expect(recorded[i + 1]).to.deep.equal({ method: "GET", url: `/ipfs/${TEST_CID}` });
+      }
+    } finally {
+      await new Promise((resolve) => server.close(resolve));
+    }
+  });
+
+  // =========================================================================
+  // R4-04 [L-I18N-01]: Complete EN/VI Localization Across vcfParser, PRESET_CATALOG & DragDropMintingStudio
+  // =========================================================================
+  it("R4-04: parseVcfMetadata(en) emits 0 Vietnamese diacritics across all formats/cohorts and DragDropMintingStudio localizes default trait, presets & royalty option", async function () {
+    const { PRESET_CATALOG } = await import("../frontend/src/services/vcf/presetCatalog.js");
+    const viDiacriticRe = /[ÀÁÂÃÈÉÊÌÍÒÓÔÕÙÚĂĐĨŨƠàáâãèéêìíòóôõùúăđĩũơƯĂẠẢẤẦẨẪẬẮẰẲẴẶẸẺẼỀỀỂưăạảấầẩẫậắằẳẵặẹẻẽềềểỄỆỈỊỌỎỐỒỔỖỘỚỜỞỠỢỤỦỨỪễệỉịọỏốồổỗộớờởỡợụủứừỬỮỰỲỴÝỶỸửữựỳỵỷỹ]/;
+
+    const parserFixtures = [
+      ["fastq", "@SEQ1\nACGTACGT\n+\nIIIIIIII\n", "reads.fastq"],
+      ["fasta_mito", ">chrM Homo sapiens mitochondrion\nACGTACGT\n", "chrM.fa"],
+      ["fasta_contig", ">chr12 Homo sapiens\nACGTACGT\n", "chr12.fasta"],
+      ["khv", "##fileformat=VCFv4.2\n##source=1000Genomes_Phase3_KHV_WGS\n", "KHV_chr12.vcf"],
+      ["actn3", "##fileformat=VCFv4.2\nchr11\t66560624\trs1815739\tC\tT\n", "actn3.vcf"],
+      ["herc2", "##fileformat=VCFv4.2\nchr15\t28120472\trs12913832\tA\tG\n", "herc2.vcf"],
+      ["tas2r38", "##fileformat=VCFv4.2\nchr7\t141972905\trs713598\tG\tC\n", "tas2r38.vcf"],
+      ["edar", "##fileformat=VCFv4.2\nchr2\t108897145\trs3827760\tT\tC\n", "edar.vcf"],
+      ["aldh2", "##fileformat=VCFv4.2\nchr12\t111803962\trs671\tG\tA\n", "aldh2.vcf"],
+      ["lct", "##fileformat=VCFv4.2\nchr2\t135851076\trs4988235\tC\tT\n", "lct.vcf"],
+      ["abcc11", "##fileformat=VCFv4.2\nchr16\t48224287\trs17822931\tG\tA\n", "abcc11.vcf"],
+      ["cyp1a2", "##fileformat=VCFv4.2\nchr15\t74749576\trs762551\tA\tC\n", "cyp1a2.vcf"],
+      ["na12878", "##fileformat=VCFv4.2\nchr20\t10000\t.\tA\tG\n", "NA12878_chr20.vcf"],
+      ["gvcf", "##fileformat=VCFv4.2\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\nchr1\t100\t.\tA\t<NON_REF>\t.\t.\tEND=200\n", "sample.gvcf"],
+      ["generic_vcf", "##fileformat=VCFv4.2\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\nchr7\t55249071\trs999999\tC\tT\t99\tPASS\t.\n", "generic.vcf"],
+    ];
+
+    for (const [label, content, filename] of parserFixtures) {
+      const enRes = parseVcfMetadata(content, filename, "en");
+      const viRes = parseVcfMetadata(content, filename, "vi");
+      expect(enRes.detectedGene, `${label} EN detectedGene`).to.be.a("string").and.not.empty;
+      expect(enRes.detectedTrait, `${label} EN detectedTrait`).to.be.a("string").and.not.empty;
+      expect(viDiacriticRe.test(enRes.detectedGene), `${label} EN detectedGene leaked Vietnamese: ${enRes.detectedGene}`).to.equal(false);
+      expect(viDiacriticRe.test(enRes.detectedTrait), `${label} EN detectedTrait leaked Vietnamese: ${enRes.detectedTrait}`).to.equal(false);
+      expect(viDiacriticRe.test(`${viRes.detectedGene} ${viRes.detectedTrait}`), `${label} VI must return Vietnamese`).to.equal(true);
+    }
+
+    // All 13 presets must have clean EN traitEn (0 Vietnamese diacritics) and non-empty VI traitVi
+    const presets = Object.values(PRESET_CATALOG);
+    expect(presets).to.have.lengthOf(13);
+    for (const p of presets) {
+      expect(p.traitEn, `preset ${p.id} missing traitEn`).to.be.a("string").and.not.empty;
+      expect(p.traitVi, `preset ${p.id} missing traitVi`).to.be.a("string").and.not.empty;
+      expect(viDiacriticRe.test(p.traitEn), `preset ${p.id} traitEn leaked Vietnamese: ${p.traitEn}`).to.equal(false);
+    }
+
+    // DragDropMintingStudio source assertions for all 3 sites
+    const studioSrc = fs.readFileSync(path.resolve("frontend/src/features/donor/DragDropMintingStudio.jsx"), "utf8");
+    expect(studioSrc).to.include("DEFAULT_TRAIT_EN");
+    expect(studioSrc).to.include("DEFAULT_TRAIT_VI");
+    expect(studioSrc).to.include('lang === "en" ? DEFAULT_TRAIT_EN : DEFAULT_TRAIT_VI');
+    expect(studioSrc).to.include("parseVcfMetadata(content, filename, lang)");
+    expect(studioSrc).to.include('parseVcfMetadata("", file.name, lang)');
+    expect(studioSrc).to.include("preset.traitEn || preset.titleEn");
+    expect(studioSrc).to.include('t("royaltyDefaultLabel")');
+    expect(studioSrc).to.not.include("1000 bps — Default");
+    expect(enLocale.royaltyDefaultLabel).to.equal("Default");
+    expect(viLocale.royaltyDefaultLabel).to.equal("Mặc định");
+  });
+
+  // =========================================================================
+  // R4-05 [B3-I1]: GenomicZkVerifier Rejects Whitespace-Only traitDescription on Live EVM
+  // =========================================================================
+  it("R4-05: GenomicZkVerifier.createZkBounty reverts on whitespace/DEL-only traitDescription while accepting valid UTF-8", async function () {
+    const [deployer, sponsor] = await ethers.getSigners();
+    const TokenF = await ethers.getContractFactory("GenomicToken");
+    const token = await TokenF.deploy(deployer.address);
+    await token.waitForDeployment();
+
+    const ZkF = await ethers.getContractFactory("GenomicZkVerifier");
+    const zk = await ZkF.deploy(token.target);
+    await zk.waitForDeployment();
+
+    const reward = ethers.parseUnits("10", 18);
+    await token.transfer(sponsor.address, ethers.parseUnits("500", 18));
+    await token.connect(sponsor).approve(zk.target, ethers.MaxUint256);
+
+    const traitId = ethers.keccak256(ethers.toUtf8Bytes("ALDH2_RS671_WS_TEST"));
+    for (const badDesc of [" ", "   ", "\t\n ", "\r\t\n", "\x7f", " \x7f\t"]) {
+      let reverted = false;
+      try {
+        await zk.connect(sponsor).createZkBounty(traitId, badDesc, reward, 1, 3600);
+      } catch (err) {
+        reverted = true;
+        expect(String(err)).to.include("InvalidBountyParameters");
+      }
+      expect(reverted, `createZkBounty MUST revert on whitespace-only ${JSON.stringify(badDesc)}`).to.equal(true);
+    }
+
+    // Valid non-whitespace ASCII & UTF-8 descriptions succeed
+    await expect(zk.connect(sponsor).createZkBounty(traitId, "  ALDH2 Alcohol Metabolism", reward, 1, 3600))
+      .to.emit(zk, "ZkBountyCreated");
+    await expect(zk.connect(sponsor).createZkBounty(traitId, "Chuyển hóa cồn ALDH2 rs671", reward, 1, 3600))
+      .to.emit(zk, "ZkBountyCreated");
+  });
 });

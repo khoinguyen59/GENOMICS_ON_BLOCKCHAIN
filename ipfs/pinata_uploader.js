@@ -24,6 +24,8 @@ import {
 import { getPinataJwt, setPinataJwt, pinFileToPinata, pinJsonToPinata } from "./pinata_client.js";
 import {
   normalizeKuboEndpoint,
+  normalizeKuboGatewayEndpoint,
+  stripTrailingIpfsGatewaySuffix,
   parseCidV1Components,
   extractSha256MultihashHex,
   getExplicitKuboRpcEndpoint,
@@ -60,7 +62,8 @@ export {
   MULTIHASH_SHA2_512,
   MULTIHASH_BLAKE2B_256,
   getPinataJwt, setPinataJwt, pinFileToPinata, pinJsonToPinata,
-  normalizeKuboEndpoint, parseCidV1Components, extractSha256MultihashHex,
+  normalizeKuboEndpoint, normalizeKuboGatewayEndpoint, stripTrailingIpfsGatewaySuffix,
+  parseCidV1Components, extractSha256MultihashHex,
   getExplicitKuboRpcEndpoint, getExplicitKuboGatewayEndpoint,
   getKuboRpcEndpoint, setKuboRpcEndpoint, getKuboGatewayEndpoint, setKuboGatewayEndpoint,
   buildSiweGatewayHeaders, uploadToPrivateGateway,

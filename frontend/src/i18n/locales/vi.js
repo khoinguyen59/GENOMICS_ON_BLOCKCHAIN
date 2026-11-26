@@ -394,6 +394,7 @@ export const vi = {
   sigUnspecified: "Chưa xác định", zygUnspecified: "Chưa xác định",
   evmStatusUnconfigured: "EVM Chưa Cấu Hình", evmStatusWalletRequired: "EVM Chờ Kết Nối Ví",
   evmUnconfiguredTitle: "Chưa Cấu Hình Mạng EVM", evmUnconfiguredDesc: "Cấu hình mạng mục tiêu (VITE_CHAIN_ID / contractAddresses.json) bị thiếu hoặc không hợp lệ. Hãy cấu hình mạng hợp lệ trước khi giao dịch.",
+  royaltyDefaultLabel: "Mặc định",
 };
 
 export default vi;

@@ -75,8 +75,8 @@ export function isNonLocalConfiguredChain() {
     if (typeof import.meta !== "undefined" && import.meta.env?.VITE_CHAIN_ID !== undefined) {
       const raw = String(import.meta.env.VITE_CHAIN_ID).trim();
       if (raw !== "") {
-        const parsed = /^\d+$/.test(raw) ? Number(raw) : NaN;
-        if (Number.isInteger(parsed) && parsed > 0) {
+        const parsed = /^[1-9]\d*$/.test(raw) ? Number(raw) : NaN;
+        if (Number.isSafeInteger(parsed) && parsed > 0) {
           return parsed !== 31337;
         }
         // Fail closed when VITE_CHAIN_ID is explicitly set to an invalid value
@@ -87,16 +87,17 @@ export function isNonLocalConfiguredChain() {
   if (typeof process !== "undefined" && process.env?.VITE_CHAIN_ID !== undefined) {
     const raw = String(process.env.VITE_CHAIN_ID).trim();
     if (raw !== "") {
-      const parsed = /^\d+$/.test(raw) ? Number(raw) : NaN;
-      if (Number.isInteger(parsed) && parsed > 0) {
+      const parsed = /^[1-9]\d*$/.test(raw) ? Number(raw) : NaN;
+      if (Number.isSafeInteger(parsed) && parsed > 0) {
         return parsed !== 31337;
       }
       // Fail closed when VITE_CHAIN_ID is explicitly set to an invalid value
       return true;
     }
   }
-  const bakedChainId = Number(contractAddresses?.chainId);
-  if (Number.isInteger(bakedChainId) && bakedChainId > 0) {
+  const bakedRaw = String(contractAddresses?.chainId ?? "").trim();
+  const bakedChainId = /^[1-9]\d*$/.test(bakedRaw) ? Number(bakedRaw) : NaN;
+  if (Number.isSafeInteger(bakedChainId) && bakedChainId > 0) {
     return bakedChainId !== 31337;
   }
   // C-03: Fail closed when chainId cannot be resolved instead of assuming localhost

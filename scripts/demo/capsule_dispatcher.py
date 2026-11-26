@@ -177,15 +177,18 @@ def load_dispatcher_vault_key(
     if env_secret:
         kdf_meta = vault_data.get("vaultKdf") if isinstance(vault_data, dict) else None
         vault_ver = int(vault_data.get("vaultVersion", 1) or 1) if isinstance(vault_data, dict) else 1
-        if isinstance(kdf_meta, dict) and (
-            kdf_meta.get("algorithm") == "PBKDF2-HMAC-SHA256" or kdf_meta.get("mode") == "env-pbkdf2"
-        ):
-            return derive_vault_key_pbkdf2(
-                env_secret,
-                kdf_meta.get("saltHex", ""),
-                int(kdf_meta.get("iterations", 0) or 0),
-                kdf_meta.get("domain", VAULT_KDF_DOMAIN),
-            )
+        if isinstance(kdf_meta, dict):
+            kdf_alg = str(kdf_meta.get("algorithm") or "").strip()
+            kdf_mode = str(kdf_meta.get("mode") or "").strip()
+            valid_pbkdf2_alg = (kdf_alg == "PBKDF2-HMAC-SHA256") or (kdf_alg == "" and kdf_mode == "env-pbkdf2")
+            valid_pbkdf2_mode = kdf_mode in ("", "env-pbkdf2")
+            if valid_pbkdf2_alg and valid_pbkdf2_mode:
+                return derive_vault_key_pbkdf2(
+                    env_secret,
+                    kdf_meta.get("saltHex", ""),
+                    int(kdf_meta.get("iterations", 0) or 0),
+                    kdf_meta.get("domain", VAULT_KDF_DOMAIN),
+                )
         if vault_ver >= 2:
             raise ValueError(f"Unsupported or missing vault v2 KDF metadata: {kdf_meta}")
         # Legacy v1 unversioned vault compatibility fallback
@@ -817,8 +820,17 @@ def _fetch_log_window(event_obj, start_blk: int, end_blk: int):
         raise
 
 
+def _sanitize_buyer_addr(value) -> str | None:
+    if not isinstance(value, str):
+        return None
+    s = value.strip()
+    if not s or not Web3.is_address(s):
+        return None
+    return Web3.to_checksum_address(s)
+
+
 def _sanitize_pending_orders(raw_pending) -> dict:
-    """Sanitize numeric checkpoint fields in pendingOrders so '' or corrupt values never raise ValueError."""
+    """Sanitize numeric and address checkpoint fields in pendingOrders so '' or corrupt values never raise ValueError."""
     if not isinstance(raw_pending, dict):
         return {}
     sanitized: dict = {}
@@ -829,6 +841,7 @@ def _sanitize_pending_orders(raw_pending) -> dict:
         "inFlightMaxPriorityFeePerGas",
         "inFlightGasPrice",
         "rbfAttempts",
+        "inFlightRbfAttempts",
         "addedAt",
         "updatedAt",
     )
@@ -841,6 +854,12 @@ def _sanitize_pending_orders(raw_pending) -> dict:
             entry["dataId"] = parsed_did
         elif "dataId" in entry:
             entry.pop("dataId", None)
+        if "buyer" in entry:
+            clean_buyer = _sanitize_buyer_addr(entry.get("buyer"))
+            if clean_buyer is not None:
+                entry["buyer"] = clean_buyer
+            else:
+                entry.pop("buyer", None)
         for f in int_fields:
             if f in entry:
                 parsed = _parse_optional_int(entry.get(f), min_value=0)
@@ -848,6 +867,31 @@ def _sanitize_pending_orders(raw_pending) -> dict:
                     entry.pop(f, None)
                 else:
                     entry[f] = parsed
+        sanitized[str(k)] = entry
+    return sanitized
+
+
+def _sanitize_order_records(raw_map, *, ts_field: str) -> dict:
+    """Sanitize dispatchedKeys / quarantined checkpoint maps so corrupt dataId, buyer, or timestamps never crash cycles."""
+    if not isinstance(raw_map, dict):
+        return {}
+    sanitized: dict = {}
+    for k, val in raw_map.items():
+        if not isinstance(val, dict):
+            continue
+        parsed_did = _parse_optional_int(val.get("dataId"), min_value=1)
+        clean_buyer = _sanitize_buyer_addr(val.get("buyer"))
+        if parsed_did is None or clean_buyer is None:
+            continue
+        entry = dict(val)
+        entry["dataId"] = parsed_did
+        entry["buyer"] = clean_buyer
+        if ts_field in entry:
+            parsed_ts = _parse_optional_int(entry.get(ts_field), min_value=0)
+            if parsed_ts is not None:
+                entry[ts_field] = parsed_ts
+            else:
+                entry.pop(ts_field, None)
         sanitized[str(k)] = entry
     return sanitized
 
@@ -939,8 +983,8 @@ def load_checkpoint(
             "initialStartBlock": saved_initial_start if effective_last == 0 else None,
             "updatedAt": _parse_optional_int(raw.get("updatedAt"), min_value=0) or 0,
             "pendingOrders": _sanitize_pending_orders(raw.get("pendingOrders")),
-            "dispatchedKeys": raw.get("dispatchedKeys") if isinstance(raw.get("dispatchedKeys"), dict) else {},
-            "quarantined": raw.get("quarantined") if isinstance(raw.get("quarantined"), dict) else {},
+            "dispatchedKeys": _sanitize_order_records(raw.get("dispatchedKeys"), ts_field="dispatchedAt"),
+            "quarantined": _sanitize_order_records(raw.get("quarantined"), ts_field="timestamp"),
             "rotationHistory": raw.get("rotationHistory") if isinstance(raw.get("rotationHistory"), dict) else {},
         }
     except Exception:
@@ -1166,12 +1210,15 @@ def mark_pending_order(
     """Persist transiently skipped order into checkpoint pendingOrders, preserving inFlight* metadata unless cleared."""
     now_ts = int(time.time())
     existing = cp_pending.get(key)
+    existing_added_at = (
+        _parse_optional_int(existing.get("addedAt"), min_value=1) if isinstance(existing, dict) else None
+    )
     entry = {
         "dataId": int(data_id),
         "buyer": buyer_addr,
         "isEscrow": bool(is_escrow_flag or (existing.get("isEscrow") if isinstance(existing, dict) else False)),
         "reason": str(reason)[:240],
-        "addedAt": int(existing.get("addedAt")) if isinstance(existing, dict) and existing.get("addedAt") else now_ts,
+        "addedAt": existing_added_at if existing_added_at is not None else now_ts,
         "updatedAt": now_ts,
     }
     if not clear_inflight and isinstance(existing, dict):
@@ -1648,14 +1695,18 @@ def reconcile_inflight_tx(
         except Exception as cancel_err:
             err_l = str(cancel_err).lower()
             if "nonce too low" in err_l or "already known" in err_l:
+                receipt_check_ok = False
+                nonce_check_ok = False
                 try:
                     rec_after = _try_get_tx_receipt(w3, tx_hash_hex)
+                    receipt_check_ok = True
                     if rec_after is not None:
                         return _finalize_mined(rec_after)
                 except Exception:
                     pass
                 try:
                     confirmed_after = int(w3.eth.get_transaction_count(worker_account, "latest"))
+                    nonce_check_ok = True
                     if confirmed_after > target_nonce:
                         clear_inflight_fields(entry)
                         entry["reason"] = "cancel_nonce_consumed_recheck"
@@ -1670,7 +1721,9 @@ def reconcile_inflight_tx(
                 except Exception:
                     pass
                 if "already known" in err_l:
-                    return _persist_rejected_rbf_fee_floor(cancel_err, f"rbf_cancel_already_known ({c_reason})")
+                    if receipt_check_ok and nonce_check_ok:
+                        return _persist_rejected_rbf_fee_floor(cancel_err, f"rbf_cancel_already_known ({c_reason})")
+                    return "waiting", f"rbf_cancel_already_known_unverified ({c_reason}): {cancel_err}"
             if "underpriced" in err_l or "fee too low" in err_l:
                 return _persist_rejected_rbf_fee_floor(cancel_err, f"rbf_cancel_underpriced ({c_reason})")
             return "waiting", f"rbf_cancel_send_error ({c_reason}): {cancel_err}"
@@ -1797,14 +1850,18 @@ def reconcile_inflight_tx(
     except Exception as send_err:
         err_l = str(send_err).lower()
         if "nonce too low" in err_l or "already known" in err_l:
+            receipt_check_ok = False
+            nonce_check_ok = False
             try:
                 rec_after = _try_get_tx_receipt(w3, tx_hash_hex)
+                receipt_check_ok = True
                 if rec_after is not None:
                     return _finalize_mined(rec_after)
             except Exception:
                 pass
             try:
                 confirmed_after = int(w3.eth.get_transaction_count(worker_account, "latest"))
+                nonce_check_ok = True
                 if confirmed_after > target_nonce:
                     clear_inflight_fields(entry)
                     entry["reason"] = "rbf_nonce_too_low_consumed"
@@ -1817,7 +1874,9 @@ def reconcile_inflight_tx(
             except Exception:
                 pass
             if "already known" in err_l:
-                return _persist_rejected_rbf_fee_floor(send_err, "rbf_already_known")
+                if receipt_check_ok and nonce_check_ok:
+                    return _persist_rejected_rbf_fee_floor(send_err, "rbf_already_known")
+                return "waiting", f"rbf_already_known_unverified: {send_err}"
             return "waiting", f"rbf_nonce_too_low_pending: {send_err}"
         if "underpriced" in err_l or "fee too low" in err_l:
             return _persist_rejected_rbf_fee_floor(send_err, "rbf_underpriced")
@@ -2274,7 +2333,7 @@ def main():
             try:
                 chain_id = int(w3.eth.chain_id)
             except Exception:
-                chain_id = None
+                chain_id = live_chain_id
             try:
                 genesis_blk = w3.eth.get_block(0)
                 genesis_hash = Web3.to_hex(genesis_blk["hash"]) if genesis_blk and genesis_blk.get("hash") else ""
@@ -2327,10 +2386,11 @@ def main():
             candidate_map = {}
 
             def add_candidate(data_id: int, buyer_addr: str, is_escrow: bool = False, confirmed_order: bool = True):
-                if not buyer_addr:
+                clean_buyer = _sanitize_buyer_addr(buyer_addr)
+                d_id = _parse_optional_int(data_id, min_value=1)
+                if clean_buyer is None or d_id is None:
                     return
-                d_id = int(data_id)
-                key = f"{d_id}:{buyer_addr.lower()}"
+                key = f"{d_id}:{clean_buyer.lower()}"
                 existing_entry = candidate_map.get(key)
                 if existing_entry:
                     existing_entry["isEscrow"] = existing_entry["isEscrow"] or is_escrow
@@ -2339,7 +2399,7 @@ def main():
                     candidate_map[key] = {
                         "orderKey": key,
                         "dataId": d_id,
-                        "buyer": Web3.to_checksum_address(buyer_addr),
+                        "buyer": clean_buyer,
                         "isEscrow": bool(is_escrow),
                         "confirmedOrder": bool(confirmed_order),
                     }

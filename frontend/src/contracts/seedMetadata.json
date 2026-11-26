@@ -21,12 +21,12 @@
       "clinvarId": "1000G:KHV",
       "priceGeno": 100,
       "durationDays": 45,
-      "rawCid": "QmWdBMZYihYkk4st7a643tpDv6G4acQbQe5raWLxssp6mM",
-      "metadataCid": "QmcvBigAhtmTsSdm5ky5ge9NXW34hRU46xBoH4sFgXgKgS",
-      "summaryCid": "QmNUnZ9PWu9PLh7D9YZVbwXjsCpzGDKj3299jjyMKGZduD",
-      "rawDataHash": "0x242545b98081516d2450758445d90c9c84a1d47b322bcabcf97822971873531b",
-      "summaryDataHash": "0x8a76d4a1409130fccdda95b088fb97f4c70bba32c728a678ca0506b0393b0048",
-      "metadataHash": "0x584bff1238fc6f0f12d3711bb5840c25dd63f25f4455b4c11ce0b2a4a323ba41"
+      "rawCid": "Qmaz57uNzpwPzNavfeqquZw7ZLXeNxgXZZQRsC72tn8gQ1",
+      "metadataCid": "Qmat2DdLyQh3CYVYAzntrzFUTjnTgvLZgyyPbo7vqH4pQb",
+      "summaryCid": "QmdnuR2scwXEGsisRbJ4GF18MULapoST2pntMvdN6MNzee",
+      "rawDataHash": "0x1a7f1940afed44590431c97379a97033448bfa7ed2f4c7d9116d4f4c0acabaa9",
+      "summaryDataHash": "0x56a88b347e083e8e132ffeae76a5a13a1637ada92f13460bf5a0f2ed8b7572e5",
+      "metadataHash": "0xcc72b4c8d5727af59f6c97843f2768f71b70ff4117945c76aec6a7ba331f66b2"
     },
     {
       "dataId": 2,
@@ -49,12 +49,12 @@
       "clinvarId": "dbSNP:rs1815739",
       "priceGeno": 85,
       "durationDays": 30,
-      "rawCid": "QmQMHfjMxTqoGHBkznAAnJfnPhY6oExfJwa8mZK7idkCtP",
-      "metadataCid": "QmQft5kgM1pPQDHQmDgrLP7ZYsEq2XpVS3Wm9r7YZMrxkN",
-      "summaryCid": "QmW9M1L2g8Bmvjs3eeQVhFJD4oXhs5CJR2zXHYivN5in5q",
-      "rawDataHash": "0x4c968cc0680d2ddf784b8991bddd029acf500a9cb2481c98cd6954ee4dd9a696",
-      "summaryDataHash": "0x305c034129760500f3ecc66b66cfa61c8021648f32b74b1e6276e92f57c4f31c",
-      "metadataHash": "0xcc348f0c77f8655c145d16c2bf1305d07c81185486a7d6d88aa99f976c739efb"
+      "rawCid": "QmNNiukyTDWsErBp9c2mUa4dkdcxCndWLr7AozH8m8zVZw",
+      "metadataCid": "QmWoqrcgvTmuKJTvMddbYzhp2BUv6oPHD1oSyMtoeADeFJ",
+      "summaryCid": "QmR7odaYEybbwARW7neqW4UeJA1zaGaCzhXHuXF9eEGpdm",
+      "rawDataHash": "0x6edec055c5828989f07e54878cee07771d034d8d483641f6fea952666dd7564b",
+      "summaryDataHash": "0xa97bf260328c3a9002cc532dfd7af107e92eecc8b1015468c437c467ce230a38",
+      "metadataHash": "0x4a1eaf6210fa468d74e4356149a31f640a552d1b436764b6d8dbad53be93d44c"
     },
     {
       "dataId": 3,
@@ -77,12 +77,12 @@
       "clinvarId": "dbSNP:rs671",
       "priceGeno": 80,
       "durationDays": 30,
-      "rawCid": "QmPeTjb9jUg2rmPTBfKVAC4uQeLRiSbythJM4H1Q86imrn",
-      "metadataCid": "Qmcy41w1Gzy4CUtCvaDdq8TusCmFGQvRLYTY7HS9K35j2r",
-      "summaryCid": "QmPgdbc4Zp8MBN5h7ukS4RwvoUWRSHrNdBH7RYeTWDuQNb",
-      "rawDataHash": "0x813c5778531518582c9206cda78718e91d84466dba0cf10093a64fb0c40301fe",
-      "summaryDataHash": "0x283bba521459a11820f298ead33556c9b226bf9ea4e39e8b745a6d1e2cc9ea4a",
-      "metadataHash": "0x944f1b2c0408260a8e1f378710ef16bf332028e1186d8ea1c01f238cd10b7bab"
+      "rawCid": "QmUpR4x8eezWRcAHdszRnTC1Km2U1c3cRshtRWURUFWG4v",
+      "metadataCid": "QmRojgYif8VUcU8vcPj3Y9CGiYd18qBU6tz5FSkapRNjKJ",
+      "summaryCid": "QmYWrjsMEZHDYZpWJMpX7uvnPgqM6mM87Swf5SKCmWMBHU",
+      "rawDataHash": "0x98b3121e44150bbd86e50902c6ead3a442ca5849587b271237a82fdcf65790ab",
+      "summaryDataHash": "0x9b1d09f5a2ee0bda076c08810fad0771b741830c8662a11ff805a9f9be28ef59",
+      "metadataHash": "0x2a0ddcdec653deb0c2e9d9ae555e1ac8d165b5c4294e41403a1d278e06a19688"
     },
     {
       "dataId": 4,
@@ -105,12 +105,12 @@
       "clinvarId": "dbSNP:rs4988235",
       "priceGeno": 75,
       "durationDays": 30,
-      "rawCid": "QmQkQt5smwbvMqsyybWQ7hnmwbZiZo39CtWwrDgsSxJHor",
-      "metadataCid": "QmRdyGLKrkSDLBwiKip5JGUUnaKBeGG6C2NnNPacq3eUX6",
-      "summaryCid": "QmTdxcmucsFuQNGUGkkGZBtt4xMLXhh7jK5gg2dnapS8X3",
-      "rawDataHash": "0x9336a701ece75a679255f4bf5197e1571ee0c277e3510a889cf68e3124e54cc8",
-      "summaryDataHash": "0x94062ac44696e4dee52ee86a23695d5222048e3058dfd2efc47917abe6d6b1f8",
-      "metadataHash": "0xaca19b52b1b2606dd7733da5df0948d66c23fd39d220f3495df9d58b6df88b3d"
+      "rawCid": "QmRHqzkgsA6D2LwSCWvkb4gk9cxrHWEx7BwghHZBj3Bm9A",
+      "metadataCid": "QmSCf4XSjRUesbHYNEXZHiXHsBuJqj5Wro74vWEQNsBuV4",
+      "summaryCid": "QmNQ5CCdSyfubkQRBwaP6nrixo1ARNCefERSj8fcz7fGFt",
+      "rawDataHash": "0x8118f3a95c1e3e68ab61a72a017b2479d1dcd50e788f5d706d15c241fd5f3a19",
+      "summaryDataHash": "0x77f0c760cf06e152bdeb91fc66f3570b027d01b91492451070569f6d5c9cce17",
+      "metadataHash": "0xd3c1288b39ea17a215b76040d6e986d4714fd8ca235adeb62a64f1ff707acaf8"
     },
     {
       "dataId": 5,
@@ -133,12 +133,12 @@
       "clinvarId": "dbSNP:rs762551",
       "priceGeno": 90,
       "durationDays": 45,
-      "rawCid": "QmSoSdSv3kZdQ9mHbmBgcNMreLwbXNPLHuMjAH6d2P5CSr",
-      "metadataCid": "Qma1N93Cw2bhLC22oftNZA45zzN62RCifmrsDtpEm5hzUc",
-      "summaryCid": "Qmbik9irbk3H84Yb2oUX9wFqx4TXA3wVPFzUxaCEDkiKbv",
-      "rawDataHash": "0x3d006af4529c6d3ccb406b7d1546859b05f6e9c03907fb3a7a3b43dfda075252",
-      "summaryDataHash": "0xd9a1ad9d4eee86eee16d6b4ac2959dd8f6a63544aa859159d04dc1ad9edd424c",
-      "metadataHash": "0x836afe6f9a82f25a89704ad52b026f2bfc0ae9b25ec42dfb116ca3ba1d040b7a"
+      "rawCid": "QmTFJD4omFgSr23aL4Ftf1DmgPxoVarAWzThNUD4Zrpaq6",
+      "metadataCid": "QmWnf1vxHhsaC6vaFyL33qjYxj1B4KmK7jUSWzxtDEWiqC",
+      "summaryCid": "Qmb9uaoCM9c1YgSHGTGZN9nvVwodYQXaJEdWDNzir83dcM",
+      "rawDataHash": "0xecc41996956f8e2da736dbad30cdabd8c75c43bef6959c144bb61973fd37097b",
+      "summaryDataHash": "0x12d85d6ed47d35ef77f04abdc2e82ee654ab8a6ee726296f99a0b91843b4c53a",
+      "metadataHash": "0x10da44972957e48746e8c1b712a0a01dc204a2be1dff64788a9bcc90cf858836"
     },
     {
       "dataId": 6,
@@ -161,12 +161,12 @@
       "clinvarId": "dbSNP:rs17822931",
       "priceGeno": 60,
       "durationDays": 30,
-      "rawCid": "QmdEqt1Qxn3oaampmfFuJF93b46pUgHJgRHBGwcVaXHiMz",
-      "metadataCid": "QmX9kyTg1mHAfWexW9x2wRPZ8tm8aPLhD5HqaEpJPfNPSW",
-      "summaryCid": "QmPtVf1ykypDvDtnAhCKwD3kDZBXw1e4aimByd9QBfghQJ",
-      "rawDataHash": "0x473f1c76f15b029de8f98c01a199f1c0ccc61ba83f967f3f1fec2889ba61a1f7",
-      "summaryDataHash": "0x55401e5c49d1362526ade81715b80c99b87211ff104864729319e380d627487b",
-      "metadataHash": "0x9df0c3ae25886dd3d7a90ce81e1cf6de53a495894c9b2f2b4cbbbebb40e56e56"
+      "rawCid": "QmS3kAiboGVYGZMmVPHa36xAYrb1x3fL9DKt7vkN914fuA",
+      "metadataCid": "Qmdj2vRC6kvanG4DQp3rUWX5UmCSfDsA9z3hc6w7MjPPUh",
+      "summaryCid": "QmUM5eBPsdFKsoBwydYjnReDeL8YahiLuSDTts3dYYwJzH",
+      "rawDataHash": "0x1de27068700eb115837f5274fed51969f9957b706bb1bea0fc2fb04845f3e18e",
+      "summaryDataHash": "0x6c9f6a71a47b3e3717625cfae0fca7f3ee0a592c17b7efa78a3d7cfaed4d7f89",
+      "metadataHash": "0xdbe670bb7cf4d09facf8ac6063ab25a098dab1afd3edb57988792f3334ed4384"
     },
     {
       "dataId": 7,
@@ -189,12 +189,12 @@
       "clinvarId": "GIAB:NA12878",
       "priceGeno": 110,
       "durationDays": 90,
-      "rawCid": "QmZX84CNf9fxnpC3E3Xvpivq2oqBntZde2sr5GwWVS2Vud",
-      "metadataCid": "QmSZReroga7QNntUpZa71RDyabdyeHpTPnSxRZbGjrsRWf",
-      "summaryCid": "QmTdDRuDcunAFqjna2TynkkXUDTc1zumtNc6jRxRFtDPN5",
-      "rawDataHash": "0x4863aa9974a85cce2c7f9110d3c006dfb35eefcb981872cde88500c45b03a9d1",
-      "summaryDataHash": "0x5c0b375f3d2bc4eacb673dbcc7f5acef6d21b1645ed535d6e2d42f327bff6508",
-      "metadataHash": "0xd0b188cae673b6be9d26d570bca9e9e4b7511fa558fb99a775bda5f72172fbaf"
+      "rawCid": "QmXsNgyjF2jiFyKndeqezt4z7sty3WLDqoLbALyTRnANQe",
+      "metadataCid": "QmWBEYjWkghss99D3TSFcGR8DLX6kp47jYgoF7z8YnYP46",
+      "summaryCid": "QmWfAsLr5VvawaQY8j8p2ZHxS3puZsPVfMwF8dkegopj7Y",
+      "rawDataHash": "0x3a52a0ba35e30d964926397eae44021bcd22795f1ad4da3bc7cb74d6a77c6313",
+      "summaryDataHash": "0x5f4eaf766cd162e8e4cbb4ca67166f4b607578178b8dc1ffa522bfbf4ddf2f25",
+      "metadataHash": "0x2d9b888c1c286a834185a19566824d5161d703a92c96385fb1d748ea61c4b0e2"
     },
     {
       "dataId": 8,
@@ -217,12 +217,12 @@
       "clinvarId": "dbSNP:rs12913832",
       "priceGeno": 70,
       "durationDays": 30,
-      "rawCid": "QmYEwq7EUFEd35jus77TosV3YmAvp4s8MvzyJGWuPgvHnj",
-      "metadataCid": "QmVGArP3Y4JSR8cmtNAFsy4PyWpn4FWUyh2LKut543zWqC",
-      "summaryCid": "QmWcSvqCFCqoZ1fiN16559okM6v3KQBAV6QftJ2bq6dbte",
-      "rawDataHash": "0xb84bac311b50ef261d4fde82f04d83b5a5d4d24baf771a0660117c60e809219e",
-      "summaryDataHash": "0x5946c9e78df93a0ded11703b323bbb81f1fb16e4f3736ec6f34294573e3948a0",
-      "metadataHash": "0x8eb6b6317c44bd97a595cbf6dff86de6ea404b7bf71c896ffdf332b2ca0f687a"
+      "rawCid": "QmeChu18jZW2EaFHZw8Grebj6jjetYNVLU1zbwRBsofhUJ",
+      "metadataCid": "QmS6ZjhH7PSDfikNa7hmdmfcWkxhdSCrihbqGWJQ4UW1Au",
+      "summaryCid": "QmaGpY4ABYqtXGFh1p2VuQMGGxrDLQqJ1TJ4Dzu9oYgtLJ",
+      "rawDataHash": "0x07b5ef04acb55a04e5717bf76ce63e35f38120ecf975b2059ae175100dcf1b51",
+      "summaryDataHash": "0x4171cca474e0d49f1e8a4a5410d1e9e102122c7b541468caecd50a59aeab33ef",
+      "metadataHash": "0xc65e486ede99b58fafd5a17810062bf25cd334cda8e817955b3c82bff0d71a8d"
     },
     {
       "dataId": 9,
@@ -245,12 +245,12 @@
       "clinvarId": "dbSNP:rs713598",
       "priceGeno": 65,
       "durationDays": 30,
-      "rawCid": "QmbtGsyrL2XHBq5pnpVMQfW7F8VC2c14D8cHW4zPuLi5wE",
-      "metadataCid": "QmetA6tsM4SZxQR23ch7JGzqez7ySnki1bi4N4vwvbz1a5",
-      "summaryCid": "QmaPtW6eqe8NzivELod6ve5r45oXsjLk8FQfTtpWtT5DWr",
-      "rawDataHash": "0x31c3b7ccadf8f49ab222d4093eae34f48a2d16a4225d37048deb55e984f7c840",
-      "summaryDataHash": "0x08ea14c25323c97afdcf4e7fbae85dd157caafe3a4d6cfa512498e64a136a19f",
-      "metadataHash": "0xc98ebe6289a3558e476e737d64fbb0496188bc6597d56b368eb9bad67f5ffc67"
+      "rawCid": "QmNXYhZfssodQfTqj5SDjBJa7cqQLgBTPTz33VhBKUhNA6",
+      "metadataCid": "Qmc3bXboAfefui9VLhDFthQCF5Kn682PGQXqSm9stRQWUL",
+      "summaryCid": "QmcYUpRsLtSWPokPkVe4uuscWnJ9YLBMuJqwJTow2XLQfx",
+      "rawDataHash": "0xf687fd8d24fd1316b980529f82438951747319f79af033c049ecc9a6caf8d3b5",
+      "summaryDataHash": "0x8f6d8915815a41b7a30ab43a3b6c2e5abd7e6ed48c9dee00c0956091a8b80239",
+      "metadataHash": "0xc06b8799eb90f8ea9a8b2105ec7d109ae399030d00ca5c8543bccc25993f4dbc"
     },
     {
       "dataId": 10,
@@ -273,12 +273,12 @@
       "clinvarId": "dbSNP:rs3827760",
       "priceGeno": 75,
       "durationDays": 30,
-      "rawCid": "QmejaFfaCugjJxrcpJXHaGoaaPav9k12dj9JF2gXHoRW6V",
-      "metadataCid": "QmZRzNoZCkRodcc6Gf6rbm7BwEkjVYLFKhxB8QRirMhvVM",
-      "summaryCid": "QmbrAzBiGHraPuSLNULbTFp9V9Q8eCzWZzJz6vtKbDGTdP",
-      "rawDataHash": "0x7fd3d6add78fea3fa276f5a72037c183bd1af3a9960961be0d3252d0cfc78d2b",
-      "summaryDataHash": "0xe1f4bda0b849440b89d5e1b63b115ef533201728aa566179bfd69ff8d6b8356e",
-      "metadataHash": "0xf2af897951fd62da31c271daf46bd45db41e888d57b0ceec30f7aac9b011cdc8"
+      "rawCid": "Qmb3ikRCRDAnmBV69wBv739UuBFe5ocHdcadSs52ftuaQ8",
+      "metadataCid": "QmeM14VQEVm85iBaqTxj1RdDLhApXa1DSturbBGTgA5xHa",
+      "summaryCid": "QmZPz83mGPPEAaDh81JANZWZWrtoXKiZdaTguf3XLN2pAT",
+      "rawDataHash": "0xf4ab3f2e15a13387ccaf2d93b1f2a957aec1a3b184fec52816dd7f45a03d2a8e",
+      "summaryDataHash": "0x0cab947ebe5ee553b151cb4a21f015aa07c9e8f5ca77862180703077f87116aa",
+      "metadataHash": "0x8ad9df048cd4887672a1f9317dba3488d68c2dea4d00a8313e06b4efc1ef15da"
     },
     {
       "dataId": 11,
@@ -301,12 +301,12 @@
       "clinvarId": "SRA:NovaSeq30x",
       "priceGeno": 120,
       "durationDays": 30,
-      "rawCid": "QmdnZWuDJwGeZWNj5dm46qSaamQ8wjEXjTpoEU4ofyV5yR",
-      "metadataCid": "Qmc5GTiF5JXRzSjorYXTm6trxAxJeJJYouGp1aaqf6Grpq",
-      "summaryCid": "Qmf3Hm29ZipJmi6hihXYuGJLroHGeoJ9H1zLdepM1FEnSD",
-      "rawDataHash": "0x1aed90388d4faf3f928f23ad683a1282cb473e226c747483317be2a23bc1b598",
-      "summaryDataHash": "0xb1d079f8440f17c4b6e3149f55642bba9a4248f532b1003be5f01ba2b489d5e7",
-      "metadataHash": "0x82634985ed11150198d9d53c2f0765d4ac8cf1190a633a8b329a35deb813e508"
+      "rawCid": "QmQiQAHfsRiNCkeZkk257sk7emJTkn95kyf1GxPykrzN71",
+      "metadataCid": "QmYTCDiunSRcXoxFgRQLny1kwihF3SbGFFqAcSU5grvq16",
+      "summaryCid": "QmfE3jrmb1GNLT2V5tYLhyx4AmjMrLtmgbSxmdNTbzq8BW",
+      "rawDataHash": "0x0cdeff85e8a2423c6f58f8c0a6265fce75a237f3b986aa2ab874a19d69f0768f",
+      "summaryDataHash": "0xa5bcab02f30c805ae11312d70517c71fb3e84c0be3afc432edbfe3e9617a4ff6",
+      "metadataHash": "0x29104b5b3dc1a35e3fc88710d62051355e5cb28ecf5394194c2089b7579d0df2"
     },
     {
       "dataId": 12,
@@ -329,12 +329,12 @@
       "clinvarId": "RefSeq:NC_012920.1",
       "priceGeno": 50,
       "durationDays": 30,
-      "rawCid": "QmPwB8mC2fNa8EJSP3k8xZSzFZZ8jgvyKQ9FU3tTwX6ujt",
-      "metadataCid": "Qmbho9fpGtM1MpxtMBLJR61F1CoxRR2snpB7yVdnFZ3pGP",
-      "summaryCid": "QmZvxmatEJdVHwYjKTWuMLftfDXskq878gDSJPZYDPJa4K",
-      "rawDataHash": "0xf02199b5772844e2c2a1e4a23358690199798c605e36f71e61406ee4ef2588c2",
-      "summaryDataHash": "0xf2eddedf8d9cbc04dd677426bdfdf7faff4501845333004074fe1c90d805f17b",
-      "metadataHash": "0x2f7485f82cad9870aaf1dec3e68523cee1b3edacfe234349383a09e1dc8815b7"
+      "rawCid": "QmYokMyqd23EZovV3hqYUsS1HFhaKgVXwdevGHqtZDbkB3",
+      "metadataCid": "QmYfthBtyUd3HZ3TY8ZWWMk5bQLByMMG48BR9bQYTci98i",
+      "summaryCid": "QmPQ9tTvbNZVPEsbspgPHiNF84c9aLrzFWt7RztqKVtbVX",
+      "rawDataHash": "0x13f6f0d2a7fb381bb599d5523375e17479dc45dd5c9ae303b7b849230fa0e1d0",
+      "summaryDataHash": "0x43f0c89e8f8b3c3be8c2d70e63c1e69777d37b314d4faa99d4a5044a8e2f0431",
+      "metadataHash": "0xeaeb2c50ee4d69381bd4e57e6274544b6bf85ca47797977c843851d30d32661a"
     },
     {
       "dataId": 13,
@@ -357,12 +357,12 @@
       "clinvarId": "1000G:NA00001",
       "priceGeno": 95,
       "durationDays": 45,
-      "rawCid": "QmXktV7ws7ue1NhrimYfvviFU23BPaehdKP9XBSxmLBMQs",
-      "metadataCid": "Qmdcn4DApA2Es3HDCWZModtHnazmT5nvZd7vSnRZdWiBez",
-      "summaryCid": "Qma5YC7EKWFm9R5EwZE9Tgb7FVLms2ofVKg8rYyJUff5hY",
-      "rawDataHash": "0xa2d08998a923f874edf5da5c404419cc81f5969ee245f28e96cccf5ecae9fbee",
-      "summaryDataHash": "0xbe6ed43caac205d7535bdc5bbf46470c9e79c96854f888efb22fe403247b1a9e",
-      "metadataHash": "0x2d5f990773937eeac1e8aa6d1633edd51872b7d8b2d37a9cd20c2fc34f4127a4"
+      "rawCid": "QmYKi5TBrKaHX1Hknfs6m7zoPQ3cGLvMHLYNq5BjjMv99N",
+      "metadataCid": "QmPsmHWuMobHENGD9659a6yGPPhLmQE1JeP5yXyt8XpzYR",
+      "summaryCid": "QmdkKaGUyUXg3Twz6UPrY8YotbK3jwyaxN55UDXP7z2uZh",
+      "rawDataHash": "0xad91722dd2aeccaefb342c85d39c5dd91eac722631664c503fd8c01861b32858",
+      "summaryDataHash": "0x1ff396bc973b00e379321e781a082342b08f25a45b8fb791c7ce3056fa09abce",
+      "metadataHash": "0xf39262e9ec1905cbd1663de7db6801f99dadd2539836b705636319b53770d665"
     }
   ]
 }

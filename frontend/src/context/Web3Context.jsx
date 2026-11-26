@@ -25,7 +25,7 @@ import {
   clearLocalIpfsCache
 } from "../../../ipfs/pinata_uploader.js";
 import { clearKuboLocalRefsCache } from "../../../ipfs/kubo_client.js";
-import { executeSerializedTx, formatConfiguredChainText } from "../utils/asyncResilience";
+import { executeSerializedTx, formatConfiguredChainText, resolveIpfsRpcProbeUrls } from "../utils/asyncResilience";
 
 const Web3Context = createContext(null);
 
@@ -1173,16 +1173,13 @@ export function Web3Provider({ children }) {
           const res = await fetchWithProbeTimeout(`${healthBase}/healthz`, { method: "GET" });
           ok = Boolean(res && res.ok);
         } else if (canProbeLocalRpc) {
-          const rpcTrimmed = kuboRpc.replace(/\/+$/, "");
-          const isProxyPath = rpcTrimmed === "/ipfs-rpc" || rpcTrimmed.endsWith("/ipfs-rpc");
           const isBrowserLocalOrigin =
             typeof window !== "undefined" &&
             (window.location?.hostname === "127.0.0.1" || window.location?.hostname === "localhost");
-          const candidates = isProxyPath
-            ? [`${rpcTrimmed}/version`]
-            : isBrowserLocalOrigin && isLocalRawKuboRpc(rpcTrimmed)
-              ? ["/ipfs-rpc/version", `${rpcTrimmed}/api/v0/version`]
-              : [`${rpcTrimmed}/api/v0/version`];
+          const candidates = resolveIpfsRpcProbeUrls(kuboRpc, {
+            isBrowserLocalOrigin,
+            isLocalRawKuboRpcFn: isLocalRawKuboRpc,
+          });
           for (const url of candidates) {
             if (!alive) break;
             try {
@@ -1197,11 +1194,11 @@ export function Web3Provider({ children }) {
           }
         } else if (canProbeLocalGw) {
           const gwBase = kuboGateway.replace(/\/(?:v1\/)?ipfs\/?$/i, "").replace(/\/+$/, "");
-          const res = await fetchWithProbeTimeout(
-            `${gwBase}/ipfs/QmUNLLsPACCz1vLxQVkXqqLX5R1X345qqfHbsf67hvA3Nn`,
-            { method: "HEAD" }
-          );
-          ok = Boolean(res && res.ok);
+          const gwUrl = `${gwBase}/ipfs/QmUNLLsPACCz1vLxQVkXqqLX5R1X345qqfHbsf67hvA3Nn`;
+          const res = await fetchWithProbeTimeout(gwUrl, { method: "HEAD" });
+          const ct = (res?.headers?.get?.("content-type") || "").toLowerCase();
+          const isHtmlFallback = gwUrl.includes("/ipfs-gw/") && ct.includes("text/html");
+          ok = Boolean(res && res.ok && !isHtmlFallback);
         }
         if (alive) setIpfsHealthStatus(ok ? "online" : "offline");
       } catch {

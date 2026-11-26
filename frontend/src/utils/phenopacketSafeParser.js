@@ -268,6 +268,7 @@ export function extractSafePhenopacketFields({
   const hancestroLabel = asSafeString(hancestroFeature?.type?.label).trim();
   const firstDiseaseLabel = asSafeString(asArray(safeMeta?.diseases)[0]?.term?.label).trim();
   const firstPhenoLabel = asSafeString(phenoFeatures[0]?.type?.label).trim();
+  const firstPhenoId = asSafeString(phenoFeatures[0]?.type?.id).trim();
   const subjectAncestry = asSafeString(safeMeta?.subject?.ancestry).trim();
   const bloodGrp =
     extractPhenopacketBloodGroup(safeMeta) ||
@@ -293,6 +294,7 @@ export function extractSafePhenopacketFields({
     hancestroLabel,
     firstDiseaseLabel,
     firstPhenoLabel,
+    firstPhenoId,
     subjectAncestry,
     bloodGrp,
     posVal,
@@ -325,6 +327,14 @@ export function resolveCatalogDisplayFields({
     extracted.firstDiseaseLabel === fallbackSeed.disease
   );
 
+  const seedHpoPrefix = asSafeString(fallbackSeed?.hpoTerm).trim().split(/\s+/)[0];
+  const livePhenoId = asSafeString(extracted.firstPhenoId).trim();
+  const livePhenoMatchesSeed = Boolean(
+    liveDiseaseMatchesSeed &&
+    extracted.firstPhenoLabel &&
+    (!seedHpoPrefix || livePhenoId === seedHpoPrefix)
+  );
+
   const liveCatVi = asSafeString(safeMeta?.categoryVi).trim();
   const liveCatEn = asSafeString(safeMeta?.categoryEn).trim();
   const liveCatGeneric = asSafeString(safeMeta?.category).trim();
@@ -353,13 +363,13 @@ export function resolveCatalogDisplayFields({
     ? (asSafeString(fallbackPreset?.titleEn) || extracted.firstDiseaseLabel || `Molecular Genomic Cohort #${dId}`)
     : (extracted.firstDiseaseLabel || asSafeString(staticBioPreset?.titleEn) || asSafeString(staticBioSeed?.disease) || `Molecular Genomic Cohort #${dId}`);
 
-  const traitVi = liveDiseaseMatchesSeed
-    ? (asSafeString(fallbackPreset?.traitVi) || extracted.firstPhenoLabel || extracted.firstDiseaseLabel || `Đặc Tính Hệ Gen #${dId}`)
-    : (extracted.firstPhenoLabel || extracted.firstDiseaseLabel || asSafeString(staticBioPreset?.traitVi) || asSafeString(staticBioSeed?.disease) || `Đặc Tính Hệ Gen #${dId}`);
+  const traitVi = livePhenoMatchesSeed
+    ? (asSafeString(fallbackPreset?.traitVi) || extracted.firstPhenoLabel || titleVi)
+    : (extracted.firstPhenoLabel || (liveDiseaseMatchesSeed ? titleVi : extracted.firstDiseaseLabel) || asSafeString(staticBioPreset?.traitVi) || asSafeString(staticBioSeed?.disease) || `Đặc Tính Hệ Gen #${dId}`);
 
-  const traitEn = liveDiseaseMatchesSeed
-    ? (asSafeString(fallbackPreset?.traitEn) || extracted.firstPhenoLabel || extracted.firstDiseaseLabel || `Genomic Trait #${dId}`)
-    : (extracted.firstPhenoLabel || extracted.firstDiseaseLabel || asSafeString(staticBioPreset?.traitEn) || asSafeString(staticBioSeed?.disease) || `Genomic Trait #${dId}`);
+  const traitEn = livePhenoMatchesSeed
+    ? (asSafeString(fallbackPreset?.traitEn) || extracted.firstPhenoLabel || titleEn)
+    : (extracted.firstPhenoLabel || (liveDiseaseMatchesSeed ? titleEn : extracted.firstDiseaseLabel) || asSafeString(staticBioPreset?.traitEn) || asSafeString(staticBioSeed?.disease) || `Genomic Trait #${dId}`);
 
   const category =
     liveCatGeneric ||

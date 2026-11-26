@@ -8872,6 +8872,87 @@ with tempfile.TemporaryDirectory() as tmpd:
     )
     assert st_b == "waiting" and "rbf_build_tx_error" in str(msg_b), f"Expected rbf_build_tx_error, got {st_b} {msg_b}"
 
+    # Second-order guard: "already known" + transient get_transaction_count RPC error MUST NOT escalate fees!
+    class _RpcBlipAlreadyKnownEth(_RejectingEth):
+        def __init__(self):
+            super().__init__("already known", max_rejects=10)
+            self.nonce_reads = 0
+        def get_transaction_count(self, addr, block="latest"):
+            self.nonce_reads += 1
+            if self.nonce_reads == 1:
+                return 9
+            raise ConnectionError("transient post-send nonce rpc timeout")
+
+    cp_blip_file = os.path.join(tmpd, "cp_blip.json")
+    cp_blip = json.loads(json.dumps(cp_b))
+    st_blip, msg_blip = disp.reconcile_inflight_tx(
+        w3=_FakeW3(_RpcBlipAlreadyKnownEth()),
+        worker_account=WORKER,
+        private_key=None,
+        order_key=ok_cap,
+        data_id=2,
+        buyer=BUYER,
+        checkpoint=cp_blip,
+        checkpoint_file=cp_blip_file,
+        saved_block=10,
+        max_gas_limit=3_000_000,
+        max_fee_wei=100_000_000_000,
+        receipt_timeout=5.0,
+        error_selector_map={},
+        max_rotations_per_hour=20,
+        build_tx_fn=lambda: _FakeTxFn(),
+        base_fee_override=1_000_000_000,
+        chain_id=31337,
+    )
+    assert st_blip == "waiting" and "unverified" in str(msg_blip), f"Expected unverified waiting, got {(st_blip, msg_blip)}"
+    assert cp_blip["pendingOrders"][ok_cap]["rbfAttempts"] == 0, "Falsely incremented rbfAttempts during RPC blip!"
+    assert cp_blip["pendingOrders"][ok_cap]["inFlightMaxFeePerGas"] == 10_000_000_000, "Falsely escalated fee floor during RPC blip!"
+
+    # Legacy gasPrice fee-floor escalation + cap guard
+    class _LegacyRejectEth:
+        chain_id = 31337
+        gas_price = 10_000_000_000
+        def __init__(self):
+            self.attempted_gp = []
+        def get_transaction_receipt(self, h): raise Exception("Transaction not found")
+        def get_transaction_count(self, a, b="latest"): return 9
+        def get_block(self, b): return {}
+        def send_transaction(self, tx):
+            self.attempted_gp.append(int(tx["gasPrice"]))
+            if len(self.attempted_gp) <= 1:
+                raise ValueError("replacement transaction underpriced")
+            return bytes.fromhex("ee" * 32)
+        def wait_for_transaction_receipt(self, h, timeout=120):
+            return {"status": 1, "transactionHash": h}
+
+    eth_leg = _LegacyRejectEth()
+    cp_leg_file = os.path.join(tmpd, "cp_leg.json")
+    cp_leg = {
+        "chainId": 31337, "registryAddress": "0x" + "11" * 20, "genesisHash": "", "lastBlock": 10,
+        "pendingOrders": {ok_cap: {
+            "dataId": 2, "buyer": BUYER, "isEscrow": False, "inFlightTxHash": TX1,
+            "inFlightNonce": 9, "inFlightGasLimit": 1_500_000, "inFlightGasPrice": 20_000_000_000,
+            "inFlightPubkeyHash": "0x" + "aa" * 32, "rbfAttempts": 0,
+        }},
+        "dispatchedKeys": {}, "quarantined": {}, "rotationHistory": {},
+    }
+    st_l1, _ = disp.reconcile_inflight_tx(
+        w3=_FakeW3(eth_leg), worker_account=WORKER, private_key=None, order_key=ok_cap,
+        data_id=2, buyer=BUYER, checkpoint=cp_leg, checkpoint_file=cp_leg_file, saved_block=10,
+        max_gas_limit=3_000_000, max_fee_wei=100_000_000_000, receipt_timeout=5.0,
+        error_selector_map={}, max_rotations_per_hour=20, build_tx_fn=lambda: _FakeTxFn(),
+        base_fee_override=None, chain_id=31337,
+    )
+    assert st_l1 == "waiting" and cp_leg["pendingOrders"][ok_cap]["inFlightGasPrice"] == eth_leg.attempted_gp[0]
+    st_l2, _ = disp.reconcile_inflight_tx(
+        w3=_FakeW3(eth_leg), worker_account=WORKER, private_key=None, order_key=ok_cap,
+        data_id=2, buyer=BUYER, checkpoint=cp_leg, checkpoint_file=cp_leg_file, saved_block=10,
+        max_gas_limit=3_000_000, max_fee_wei=100_000_000_000, receipt_timeout=5.0,
+        error_selector_map={}, max_rotations_per_hour=20, build_tx_fn=lambda: _FakeTxFn(),
+        base_fee_override=None, chain_id=31337,
+    )
+    assert st_l2 == "mined_ok" and eth_leg.attempted_gp[1] > eth_leg.attempted_gp[0]
+
 print("R2_02_OK")
 `;
     const out = execFileSync(resolvePythonBin(), ["-"], { input: pyR2C34, encoding: "utf8", timeout: 40000 });
@@ -8937,8 +9018,13 @@ with tempfile.TemporaryDirectory() as tmpd:
                 "rbfAttempts": "",
             }
         },
-        "dispatchedKeys": {},
-        "quarantined": {},
+        "dispatchedKeys": {
+            "9:0xbad": {"dataId": "not_int", "buyer": "0xNOT_AN_ADDR"},
+            okey: {"dataId": 1, "buyer": buyer.lower(), "dispatchedAt": "bad_ts"},
+        },
+        "quarantined": {
+            "8:0xbad": {"dataId": 8, "buyer": "0xNOT_AN_ADDR"},
+        },
         "rotationHistory": {buyer.lower(): ["bad", "", 9999999999]},
     }
     with open(cp_file, "w", encoding="utf-8") as f:
@@ -8947,6 +9033,12 @@ with tempfile.TemporaryDirectory() as tmpd:
     assert loaded["lastBlock"] == 0 and loaded["initialStartBlock"] == 100
     assert "inFlightNonce" not in loaded["pendingOrders"][okey]
     assert "inFlightGasLimit" not in loaded["pendingOrders"][okey]
+    assert "9:0xbad" not in loaded["dispatchedKeys"] and okey in loaded["dispatchedKeys"]
+    assert "dispatchedAt" not in loaded["dispatchedKeys"][okey]
+    assert "8:0xbad" not in loaded["quarantined"]
+    # Corrupt addedAt in mark_pending_order must never raise ValueError
+    mp_res = disp.mark_pending_order({"1:0xabc": {"addedAt": "corrupt"}}, "1:0xabc", 1, buyer, False, "test_corrupt_added_at")
+    assert isinstance(mp_res["addedAt"], int) and mp_res["addedAt"] > 0
     disp.prune_rotation_history(loaded["rotationHistory"], now_ts=1_700_000_000)
 
     # Direct call with unsanitized '' inFlightNonce still must not crash partition or reconcile
@@ -8974,7 +9066,7 @@ with tempfile.TemporaryDirectory() as tmpd:
 assert disp.b64url_decode("AQAB") == b"\\x01\\x00\\x01"
 assert disp.b64url_decode("YWI") == b"ab"
 assert disp.b64url_decode("YWI=") == b"ab"
-for bad_b64 in ["", "AQ+B", "AQ/B", "AQ AB", "AQ!B", "a", "ab=", "abc==", "AQ==="]:
+for bad_b64 in ["", "AQ+B", "AQ/B", "AQ AB", "AQ!B", "AQAB\\n", "=", "==", "====", "a", "ab=", "abc==", "AQ==="]:
     try:
         disp.b64url_decode(bad_b64)
         raise AssertionError(f"b64url_decode accepted invalid input: {bad_b64!r}")
@@ -8992,6 +9084,7 @@ try:
         {"vaultVersion": 2, "vaultKdf": {"mode": ""}},
         {"vaultVersion": 2, "vaultKdf": {"mode": "keyfile"}},
         {"vaultVersion": 2, "vaultKdf": {"mode": "none"}},
+        {"vaultVersion": 2, "vaultKdf": {"mode": "env-pbkdf2", "algorithm": "MD5", "saltHex": "11" * 16, "iterations": 600000}},
     ]:
         try:
             disp.load_dispatcher_vault_key(os.getcwd(), vault_data=bad_v2)
@@ -9137,27 +9230,32 @@ with tempfile.TemporaryDirectory() as tmpd:
             ).encode("ascii") + b"A" * 10)
             time.sleep(0.08)
 
-            sha2 = hashlib.sha256(b"B" * 100).hexdigest()
-            h2 = sign_upload(OWNER, sha2, now_ts[0], "r2l1-cap429-nonce-0002")
-            s2 = socket.create_connection(("127.0.0.1", port), timeout=5)
-            try:
-                t0 = time.monotonic()
-                s2.sendall((
-                    "POST /api/v0/upload HTTP/1.1\\r\\nHost: 127.0.0.1\\r\\nContent-Length: 100\\r\\n"
-                    + "".join(f"{k}: {v}\\r\\n" for k, v in h2.items()) + "\\r\\n"
-                ).encode("ascii"))
-                chunks = []
-                while True:
-                    c = s2.recv(2048)
-                    if not c:
-                        break
-                    chunks.append(c)
-                resp2 = b"".join(chunks)
-                elapsed_ms = (time.monotonic() - t0) * 1000.0
-                assert b"429" in resp2 and b"Too many concurrent uploads" in resp2, f"Expected concurrency-cap 429, got {resp2[:250]}"
-                assert elapsed_ms < 150.0, f"Concurrency-cap 429 stalled for {elapsed_ms:.1f}ms (expected 0ms non-blocking drain)!"
-            finally:
-                s2.close()
+            cap_latencies_ms = []
+            for idx_cap in range(3):
+                sha2 = hashlib.sha256(f"B{idx_cap}".encode("ascii") * 50).hexdigest()
+                h2 = sign_upload(OWNER, sha2, now_ts[0], f"r2l1-cap429-nonce-000{idx_cap}")
+                s2 = socket.create_connection(("127.0.0.1", port), timeout=5)
+                try:
+                    t0 = time.perf_counter()
+                    s2.sendall((
+                        "POST /api/v0/upload HTTP/1.1\\r\\nHost: 127.0.0.1\\r\\nContent-Length: 100\\r\\n"
+                        + "".join(f"{k}: {v}\\r\\n" for k, v in h2.items()) + "\\r\\n"
+                    ).encode("ascii"))
+                    chunks = []
+                    while True:
+                        c = s2.recv(2048)
+                        if not c:
+                            break
+                        chunks.append(c)
+                    resp2 = b"".join(chunks)
+                    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+                    assert b"429" in resp2 and b"Too many concurrent uploads" in resp2, f"Expected concurrency-cap 429, got {resp2[:250]}"
+                    cap_latencies_ms.append(elapsed_ms)
+                finally:
+                    s2.close()
+            assert min(cap_latencies_ms) < 15.0 and max(cap_latencies_ms) < 60.0, (
+                f"Concurrency-cap 429 stalled (expected 0ms non-blocking drain, <15ms): {cap_latencies_ms}"
+            )
         finally:
             holder.close()
     finally:
@@ -9230,6 +9328,55 @@ print("R2_04_OK")
     expect(rec.rawCiphertextCid).to.equal(cidV0_1);
     expect(rec.summaryCiphertextCid).to.equal(cidV1DagPb_2);
     expect(rec.metadataCid).to.equal(cidV1Raw_3);
+
+    // (e) Boundary fuzzing on Base58 CIDv0 (min/max/below-min/above-max) + CIDv1 BLAKE2b-256 (62c) & SHA2-512 (110c)
+    const cidV0Min = base58Encode(Uint8Array.from([0x12, 0x20, ...new Uint8Array(32).fill(0x00)]));
+    const cidV0Max = base58Encode(Uint8Array.from([0x12, 0x20, ...new Uint8Array(32).fill(0xff)]));
+    const cidV0BelowMin = base58Encode(Uint8Array.from([0x12, 0x1f, ...new Uint8Array(32).fill(0xff)]));
+    const cidV0AboveMax = base58Encode(Uint8Array.from([0x12, 0x21, ...new Uint8Array(32).fill(0x00)]));
+    expect(await nft.validateCid(cidV0Min)).to.equal(true);
+    expect(await nft.validateCid(cidV0Max)).to.equal(true);
+    expect(await nft.validateCid(cidV0BelowMin)).to.equal(false);
+    expect(await nft.validateCid(cidV0AboveMax)).to.equal(false);
+
+    const h4 = ethers.sha256(new TextEncoder().encode("GENOCHAIN-R2-BLAKE2B-UNIQUE-HASH-4"));
+    const h5 = ethers.sha256(new TextEncoder().encode("GENOCHAIN-R2-SHA512-UNIQUE-HASH-5"));
+    const h6 = ethers.sha256(new TextEncoder().encode("GENOCHAIN-R2-CROSS-ALG-UNIQUE-HASH-6"));
+
+    // BLAKE2b-256 (len=62) cross-codec aliasing MUST REVERT; non-zero trailing bit MUST fail validateCid
+    const b2DagPb = `b${base32Encode(Uint8Array.from([0x01, 0x70, 0xa0, 0xe4, 0x02, 0x20, ...dig1]))}`;
+    const b2Raw = `b${base32Encode(Uint8Array.from([0x01, 0x55, 0xa0, 0xe4, 0x02, 0x20, ...dig1]))}`;
+    expect(b2DagPb.length).to.equal(62);
+    expect(await nft.validateCid(b2DagPb)).to.equal(true);
+    expect(await nft.validateCid(b2Raw)).to.equal(true);
+    const B32_ALPH = "abcdefghijklmnopqrstuvwxyz234567";
+    const flipLowBitB32 = (cid) => {
+      const last = cid[cid.length - 1];
+      const idx = B32_ALPH.indexOf(last);
+      return cid.slice(0, -1) + B32_ALPH[idx ^ 1];
+    };
+    expect(await nft.validateCid(flipLowBitB32(b2DagPb))).to.equal(false);
+    await expect(
+      registry.connect(seller).registerGenomicData(h4, b2DagPb, b2Raw, cidV1Raw_3, URI_A, PRICE, DURATION, 1000)
+    ).to.be.revertedWithCustomError(nft, "InvalidDataHashOrCid");
+
+    // SHA2-512 (len=110) cross-codec aliasing MUST REVERT; distinct low-32B half SUCCEEDS; non-zero trailing bit MUST fail
+    const sha512A = Uint8Array.from([...dig1, ...new Uint8Array(32).fill(0xaa)]);
+    const sha512B = Uint8Array.from([...dig1, ...new Uint8Array(32).fill(0xbb)]);
+    const s512DagPbA = `b${base32Encode(Uint8Array.from([0x01, 0x70, 0x13, 0x40, ...sha512A]))}`;
+    const s512RawA = `b${base32Encode(Uint8Array.from([0x01, 0x55, 0x13, 0x40, ...sha512A]))}`;
+    const s512RawB = `b${base32Encode(Uint8Array.from([0x01, 0x55, 0x13, 0x40, ...sha512B]))}`;
+    expect(s512DagPbA.length).to.equal(110);
+    expect(await nft.validateCid(s512DagPbA)).to.equal(true);
+    expect(await nft.validateCid(flipLowBitB32(s512DagPbA))).to.equal(false);
+    await expect(
+      registry.connect(seller).registerGenomicData(h5, s512DagPbA, s512RawA, cidV1Raw_3, URI_A, PRICE, DURATION, 1000)
+    ).to.be.revertedWithCustomError(nft, "InvalidDataHashOrCid");
+
+    // Cross-hash-algorithm namespace separation (SHA2-256 vs BLAKE2b-256 with identical 32B digest + SHA2-512) -> SUCCEEDS!
+    await (await registry.connect(seller).registerGenomicData(
+      h6, cidV0_1, b2DagPb, s512RawB, URI_A, PRICE, DURATION, 1000
+    )).wait();
   });
 
   // =========================================================================
@@ -9237,6 +9384,16 @@ print("R2_04_OK")
   // =========================================================================
   it("R2-06 [R1-C2/L3/L4/L7/L9]: All 13 seeded cohorts render English titleEn in EN mode, modified live Phenopacket overrides, partial live Phenopacket has 0 static backfill, and L3/L4/L7/L9 invariants hold", async function () {
     const { PRESET_CATALOG } = await import("../frontend/src/services/vcf/presetCatalog.js");
+    const {
+      formatConfiguredChainText,
+      resolveIpfsRpcProbeUrls,
+      selectActiveIpfsEndpoint,
+    } = await import("../frontend/src/utils/asyncResilience.js");
+    const {
+      isNonLocalConfiguredChain,
+      isLocalRawKuboGateway,
+      isLocalRawKuboRpc,
+    } = await import("../ipfs/kubo_client.js");
     const PRESET_KEY_BY_DATA_ID = {
       1: "KHV_1000G", 2: "ACTN3_PERFORMANCE", 3: "ALDH2_METABOLISM", 4: "LCT_LACTASE",
       5: "CYP1A2_CAFFEINE", 6: "ABCC11_EARWAX", 7: "NA12878_GIAB", 8: "HERC2_PIGMENTATION",
@@ -9246,13 +9403,14 @@ print("R2_04_OK")
     const seedMeta = JSON.parse(fs.readFileSync(path.resolve("frontend/src/contracts/seedMetadata.json"), "utf8"));
     const VIET_DIACRITICS_RE = /[àáảãạăằắẳẵặâầấẩẫậđèéẻẽẹêềếểễệìíỉĩịòóỏõọôồốổỗộơờớởỡợùúủũụưừứửữựỳýỷỹỵ]/i;
 
-    // (i) ALL 13 seeded cohorts with live IPFS matching deploy.js Vietnamese disease -> English titleEn/traitEn, Vietnamese titleVi!
+    // (i) ALL 13 seeded cohorts with live IPFS matching deploy.js Vietnamese disease & HPO ID -> English titleEn/traitEn, Vietnamese titleVi!
     for (const seedRec of seedMeta.seeds) {
       const preset = PRESET_CATALOG[PRESET_KEY_BY_DATA_ID[Number(seedRec.dataId)]];
+      const seedHpoId = String(seedRec.hpoTerm || "SO:0000694").split(/\s+/)[0];
       const liveSeedPheno = {
         id: `pheno-seed-${seedRec.dataId}`,
-        diseases: [{ term: { id: "SO:0000694", label: seedRec.disease } }],
-        phenotypicFeatures: [{ type: { id: "SO:0000694", label: "Seed Trait Label" } }],
+        diseases: [{ term: { id: seedHpoId, label: seedRec.disease } }],
+        phenotypicFeatures: [{ type: { id: seedHpoId, label: "Seed Trait Label" } }],
         metaData: {
           externalReferences: [{ id: "GENOCHAIN_CLINICAL_SIGNIFICANCE", description: seedRec.clinicalSignificance }],
         },
@@ -9298,6 +9456,30 @@ print("R2_04_OK")
     expect(dispEdited.categoryEn).to.equal("Custom Live Category EN");
     expect(dispEdited.categoryVi).to.equal("Danh Muc Live Tuy Chinh");
 
+    // (ii-b) Live Phenopacket keeping seed disease but EDITING phenotypicFeatures -> live phenotype MUST win over preset.traitEn/Vi!
+    const editedPhenoOnly = {
+      id: "pheno-edited-trait-only",
+      diseases: [{ term: { id: "SO:0000694", label: seed1.disease } }],
+      phenotypicFeatures: [{ type: { id: "HP:0009999", label: "Custom Live Phenotype Trait" } }],
+      files: [{ uri: `ipfs://${seed1.rawCid}` }],
+    };
+    const extEditedPheno = extractSafePhenopacketFields({ ipfsMeta: editedPhenoOnly, raw: { rawCiphertextCid: seed1.rawCid }, seedMatch: seed1, preset: preset1 });
+    const dispEditedPheno = resolveCatalogDisplayFields({ ipfsMeta: editedPhenoOnly, extracted: extEditedPheno, fallbackSeed: seed1, fallbackPreset: preset1, dId: 1 });
+    expect(dispEditedPheno.titleEn).to.equal(preset1.titleEn);
+    expect(dispEditedPheno.traitEn).to.equal("Custom Live Phenotype Trait");
+    expect(dispEditedPheno.traitVi).to.equal("Custom Live Phenotype Trait");
+
+    // (ii-c) Partial live Phenopacket keeping seed disease while OMITTING phenotypicFeatures -> ZERO static preset.traitEn backfill!
+    const noPhenoPartial = {
+      id: "pheno-no-pheno",
+      diseases: [{ term: { id: "SO:0000694", label: seed1.disease } }],
+      files: [{ uri: `ipfs://${seed1.rawCid}` }],
+    };
+    const extNoPheno = extractSafePhenopacketFields({ ipfsMeta: noPhenoPartial, raw: { rawCiphertextCid: seed1.rawCid }, seedMatch: seed1, preset: preset1 });
+    const dispNoPheno = resolveCatalogDisplayFields({ ipfsMeta: noPhenoPartial, extracted: extNoPheno, fallbackSeed: seed1, fallbackPreset: preset1, dId: 1 });
+    expect(dispNoPheno.traitEn).to.equal(preset1.titleEn);
+    expect(dispNoPheno.traitEn).to.not.equal(preset1.traitEn);
+
     // (iii) Partial live Phenopacket matching a seed has ZERO static backfill of omitted disease/titleEn/categoryEn
     const partialLive = { id: "pheno-partial", files: [{ uri: `ipfs://${seed1.rawCid}` }] };
     const extPartial = extractSafePhenopacketFields({ ipfsMeta: partialLive, raw: { rawCiphertextCid: seed1.rawCid }, seedMatch: seed1, preset: preset1 });
@@ -9310,7 +9492,48 @@ print("R2_04_OK")
     expect(dispPartial.categoryEn).to.equal("On-Chain Cohort");
     expect(dispPartial.categoryVi).to.equal("Mẫu Di Truyền On-Chain");
 
-    // R1-L3, R1-L4, R1-L7 & R1-L9 invariants
+    // (iv) Behavioral R1-L3 assertions: /ipfs-rpc no duplicate /api/v0, local :5001 same-origin proxy first, Private Gateway footer precedence
+    expect(resolveIpfsRpcProbeUrls("/ipfs-rpc", { isBrowserLocalOrigin: true, isLocalRawKuboRpcFn: isLocalRawKuboRpc })).to.deep.equal([
+      "/ipfs-rpc/version",
+    ]);
+    expect(resolveIpfsRpcProbeUrls("http://127.0.0.1:5001", { isBrowserLocalOrigin: true, isLocalRawKuboRpcFn: isLocalRawKuboRpc })).to.deep.equal([
+      "/ipfs-rpc/version",
+      "http://127.0.0.1:5001/api/v0/version",
+    ]);
+    expect(resolveIpfsRpcProbeUrls("https://ipfs-rpc.example.org", { isBrowserLocalOrigin: true, isLocalRawKuboRpcFn: isLocalRawKuboRpc })).to.deep.equal([
+      "https://ipfs-rpc.example.org/api/v0/version",
+    ]);
+    expect(selectActiveIpfsEndpoint({
+      kuboGateway: "http://127.0.0.1:8090",
+      kuboRpc: "http://127.0.0.1:5001",
+      isLocalRawKuboGatewayFn: isLocalRawKuboGateway,
+    })).to.deep.equal({ isPrivateGateway: true, activeIpfsEndpoint: "http://127.0.0.1:8090" });
+    expect(selectActiveIpfsEndpoint({
+      kuboGateway: "http://127.0.0.1:8080",
+      kuboRpc: "http://127.0.0.1:5001",
+      isLocalRawKuboGatewayFn: isLocalRawKuboGateway,
+    })).to.deep.equal({ isPrivateGateway: false, activeIpfsEndpoint: "http://127.0.0.1:5001" });
+
+    // (v) Behavioral R1-L4 fail-closed parity across kubo_client.js & formatConfiguredChainText
+    const prevViteCid = process.env.VITE_CHAIN_ID;
+    try {
+      for (const badCid of ["0", "abc", "031337", "-1", "31337x"]) {
+        process.env.VITE_CHAIN_ID = badCid;
+        expect(isNonLocalConfiguredChain(), `VITE_CHAIN_ID=${badCid} must fail closed`).to.equal(true);
+      }
+      process.env.VITE_CHAIN_ID = "31337";
+      expect(isNonLocalConfiguredChain()).to.equal(false);
+      process.env.VITE_CHAIN_ID = "11155111";
+      expect(isNonLocalConfiguredChain()).to.equal(true);
+    } finally {
+      if (prevViteCid === undefined) delete process.env.VITE_CHAIN_ID;
+      else process.env.VITE_CHAIN_ID = prevViteCid;
+    }
+    const unconfText = formatConfiguredChainText("EVM 31337 Live (Hardhat)", 0, "");
+    expect(unconfText).to.not.include("31337");
+    expect(unconfText).to.not.include("Hardhat");
+
+    // R1-L3, R1-L4, R1-L7 & R1-L9 static guard invariants
     const studioSrc = fs.readFileSync(path.resolve("frontend/src/features/donor/DragDropMintingStudio.jsx"), "utf8");
     for (const ext of [".bcf", ".gvcf", ".g.vcf", ".gvcf.gz", ".fq.gz"]) {
       expect(studioSrc, `DragDropMintingStudio <input accept> missing ${ext}`).to.include(ext);
@@ -9327,9 +9550,9 @@ print("R2_04_OK")
     }
 
     const bottomBarSrc = fs.readFileSync(path.resolve("frontend/src/components/common/OpenSeaBottomBar.jsx"), "utf8");
-    expect(bottomBarSrc).to.include("isPrivateGateway ? kuboGateway :");
+    expect(bottomBarSrc).to.include("selectActiveIpfsEndpoint");
     const web3Src = fs.readFileSync(path.resolve("frontend/src/context/Web3Context.jsx"), "utf8");
-    expect(web3Src).to.include('"/ipfs-rpc/version"');
+    expect(web3Src).to.include("resolveIpfsRpcProbeUrls");
     expect(web3Src).to.include("effectAbortCtrl?.abort()");
     expect(web3Src).to.include("/^[1-9]\\d*$/");
 

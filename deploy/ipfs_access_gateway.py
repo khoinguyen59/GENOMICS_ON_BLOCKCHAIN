@@ -6488,9 +6488,6 @@ def create_gateway_server(
                 self._send_json(eligible_status, {"error": eligible_reason}, early_abort_post=True)
                 return
 
-            # Eligible caller verified: allow tightly bounded (<= 0.5s) active drain on subsequent rejections
-            self._post_eligible_for_active_drain = True
-
             cl_headers = self.headers.get_all("Content-Length") or []
             if len(cl_headers) > 1:
                 with metrics_lock:
@@ -6580,6 +6577,10 @@ def create_gateway_server(
                     metrics["requestsDenied"] += 1
                 self._send_json(429, {"error": cap_err}, early_abort_post=True)
                 return
+
+            # R1-L1: Eligible caller holds a bounded active_uploads slot; allow tightly bounded (<= 0.5s) active drain
+            # on subsequent quota-cap rejections (e.g. 4 MiB quota 429) without exposing pre-cap paths to active drain.
+            self._post_eligible_for_active_drain = True
 
             try:
                 self._handle_reserved_post_upload(

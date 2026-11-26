@@ -1,7 +1,7 @@
 import React from "react";
 import { useWeb3, CONFIGURED_CHAIN_ID, CONFIGURED_CHAIN_NAME } from "../../context/Web3Context";
 import { useLanguage } from "../../context/LanguageContext";
-import { formatConfiguredChainText } from "../../utils/asyncResilience";
+import { formatConfiguredChainText, selectActiveIpfsEndpoint } from "../../utils/asyncResilience";
 import { isLocalRawKuboGateway } from "../../../../ipfs/pinata_uploader.js";
 
 /**
@@ -28,8 +28,11 @@ export default function OpenSeaBottomBar() {
   } = useWeb3();
   const { lang, t } = useLanguage();
 
-  const isPrivateGateway = Boolean(kuboGateway && !isLocalRawKuboGateway(kuboGateway));
-  const activeIpfsEndpoint = isPrivateGateway ? kuboGateway : (kuboRpc || kuboGateway || "");
+  const { activeIpfsEndpoint } = selectActiveIpfsEndpoint({
+    kuboGateway,
+    kuboRpc,
+    isLocalRawKuboGatewayFn: isLocalRawKuboGateway,
+  });
   const kuboDisplayPort = (() => {
     if (!activeIpfsEndpoint) return "Local";
     try {

@@ -520,10 +520,15 @@ export async function runWithConcurrency(items, worker, concurrency = 6) {
 export function formatConfiguredChainText(text, chainId = 31337, chainName = "") {
   if (!text || typeof text !== "string") return "";
   const idNum = Number(chainId);
-  const idStr = Number.isInteger(idNum) && idNum > 0 ? String(idNum) : "31337";
-  if (idStr === "31337") return text;
-  const resolvedName = String(chainName || `EVM Network (${idStr})`).trim();
-  const displayLabel = resolvedName.includes(idStr) ? resolvedName : `${resolvedName} (Chain ID ${idStr})`;
+  const isValidPositive = Number.isSafeInteger(idNum) && idNum > 0;
+  if (isValidPositive && String(idNum) === "31337") return text;
+  const idStr = isValidPositive ? String(idNum) : "Unconfigured";
+  const resolvedName = String(
+    chainName || (isValidPositive ? `EVM Network (${idStr})` : "EVM Network (Unconfigured)")
+  ).trim();
+  const displayLabel = !isValidPositive || resolvedName.includes(idStr)
+    ? resolvedName
+    : `${resolvedName} (Chain ID ${idStr})`;
   return text
     .replace(/Hardhat Localhost \(Chain ID 31337\)/gi, displayLabel)
     .replace(/Local Hardhat EVM \(Chain ID 31337\)/gi, displayLabel)
@@ -531,4 +536,39 @@ export function formatConfiguredChainText(text, chainId = 31337, chainName = "")
     .replace(/cổng RPC Ethereum cục bộ \(31337\)\.\s*Vui lòng kiểm tra node Hardhat\./gi, `cổng RPC Ethereum (${displayLabel}). Vui lòng kiểm tra kết nối RPC.`)
     .replace(/\bHardhat\b/gi, resolvedName)
     .replace(/\b31337\b/g, idStr);
+}
+
+/**
+ * Resolve ordered Kubo RPC health-probe URLs (R1-L3):
+ * - `/ipfs-rpc` proxy paths probe `${rpc}/version` without duplicate `/api/v0/`.
+ * - Raw loopback `:5001` endpoints on local browser origins try same-origin `/ipfs-rpc/version` first
+ *   (avoiding CORS failures when Vite dev proxy is active), then fall back to `${rpc}/api/v0/version`.
+ */
+export function resolveIpfsRpcProbeUrls(kuboRpc, { isBrowserLocalOrigin = false, isLocalRawKuboRpcFn } = {}) {
+  const rpcTrimmed = String(kuboRpc || "").trim().replace(/\/+$/, "");
+  if (!rpcTrimmed) return [];
+  const isProxyPath = rpcTrimmed === "/ipfs-rpc" || rpcTrimmed.endsWith("/ipfs-rpc");
+  if (isProxyPath) {
+    return [`${rpcTrimmed}/version`];
+  }
+  const isRawLocal = typeof isLocalRawKuboRpcFn === "function" ? Boolean(isLocalRawKuboRpcFn(rpcTrimmed)) : false;
+  if (isBrowserLocalOrigin && isRawLocal) {
+    return ["/ipfs-rpc/version", `${rpcTrimmed}/api/v0/version`];
+  }
+  return [`${rpcTrimmed}/api/v0/version`];
+}
+
+/**
+ * Select the active IPFS endpoint for UI telemetry display (R1-L3):
+ * Private Gateway (`kuboGateway` distinct from raw local Kubo `:8080` / `/ipfs-gw`) ALWAYS takes precedence over `kuboRpc`.
+ */
+export function selectActiveIpfsEndpoint({ kuboGateway = "", kuboRpc = "", isLocalRawKuboGatewayFn } = {}) {
+  const gw = String(kuboGateway || "").trim();
+  const rpc = String(kuboRpc || "").trim();
+  const isRawLocalGw = gw && typeof isLocalRawKuboGatewayFn === "function" ? Boolean(isLocalRawKuboGatewayFn(gw)) : false;
+  const isPrivateGateway = Boolean(gw && !isRawLocalGw);
+  return {
+    isPrivateGateway,
+    activeIpfsEndpoint: isPrivateGateway ? gw : (rpc || gw || ""),
+  };
 }

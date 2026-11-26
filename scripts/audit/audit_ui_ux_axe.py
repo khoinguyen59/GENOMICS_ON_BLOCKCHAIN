@@ -1074,7 +1074,8 @@ async def run_audit():
         #    - #dev-signer-confirm-modal (Desktop & Mobile, Light & Dark)
         #    - #navbar-dev-signer-badge (Desktop Light & Dark, explicit contrast check when EVM online)
         #    - #ipfs-degraded-banner (Desktop & Mobile 390px, Light & Dark when IPFS unreachable)
-        dev_signer_badge_diag = {"tested": False, "lightRatio": 0.0, "darkRatio": 0.0, "passed": True}
+        is_online_evm = bool(non_owner_modal_diag.get("tested"))
+        dev_signer_badge_diag = {"tested": False, "lightRatio": 0.0, "darkRatio": 0.0, "passed": not is_online_evm}
         for vp_label, vp_size in [("desktop", {"width": 1440, "height": 900}), ("mobile", {"width": 390, "height": 844})]:
             ctx_ds = await browser.new_context(viewport=vp_size)
             ds_page = await ctx_ds.new_page()
@@ -1132,12 +1133,16 @@ async def run_audit():
                     if not dev_signer_badge_diag["passed"]:
                         print(f"    [FAIL LIVE WCAG] #navbar-dev-signer-badge contrast failed: {dev_signer_badge_diag}")
                         blocking_failures += 1
+                elif is_online_evm:
+                    dev_signer_badge_diag["passed"] = False
+                    print("    [FAIL LIVE WCAG] #navbar-dev-signer-badge did not render after confirming dev-signer opt-in while EVM is online!")
+                    blocking_failures += 1
             await ctx_ds.close()
 
         wcag_live_checks["devSignerBadgeContrast"] = dev_signer_badge_diag
 
         # Audit #ipfs-degraded-banner when IPFS endpoints are aborted/unreachable (Desktop & 390px Mobile, Light & Dark)
-        ipfs_banner_diag = {"tested": False, "scenarios": [], "passed": True}
+        ipfs_banner_diag = {"tested": False, "scenarios": [], "passed": not is_online_evm}
         for vp_label, vp_size in [("desktop", {"width": 1440, "height": 900}), ("mobile", {"width": 390, "height": 844})]:
             ctx_deg = await browser.new_context(viewport=vp_size)
             deg_page = await ctx_deg.new_page()
@@ -1149,10 +1154,13 @@ async def run_audit():
                 "**/ipfs/**",
                 "**/ipfs-gw/**",
                 "**/ipfs-rpc/**",
+                "**/healthz",
                 "http://127.0.0.1:5001/**",
                 "http://127.0.0.1:8080/**",
+                "http://127.0.0.1:8090/**",
                 "http://localhost:5001/**",
                 "http://localhost:8080/**",
+                "http://localhost:8090/**",
             ):
                 await deg_page.route(pattern, _abort_ipfs)
 
@@ -1164,7 +1172,9 @@ async def run_audit():
                 banner_visible = False
 
             if banner_visible:
-                ipfs_banner_diag["tested"] = True
+                if not ipfs_banner_diag["tested"]:
+                    ipfs_banner_diag["tested"] = True
+                    ipfs_banner_diag["passed"] = True
                 for theme in ("light", "dark"):
                     await ensure_theme(deg_page, theme)
                     await ensure_lang(deg_page, "en")
@@ -1179,8 +1189,15 @@ async def run_audit():
                         ipfs_banner_diag["passed"] = False
                     if res["blocking_count"] > 0:
                         ipfs_banner_diag["passed"] = False
+            elif is_online_evm:
+                ipfs_banner_diag["passed"] = False
+                print(f"    [FAIL LIVE WCAG] #ipfs-degraded-banner did not render on {vp_label} when IPFS routes were aborted!")
+                blocking_failures += 1
             await ctx_deg.close()
 
+        if is_online_evm and len(ipfs_banner_diag["scenarios"]) != 4:
+            ipfs_banner_diag["passed"] = False
+            blocking_failures += 1
         wcag_live_checks["ipfsDegradedBanner"] = ipfs_banner_diag
         await browser.close()
 

@@ -2,7 +2,7 @@ import urllib.request
 import ssl
 import json
 
-ctx = ssl._create_unverified_context()
+ctx = ssl.create_default_context()
 
 def check_github_repo(owner_repo, path=""):
     url = f"https://api.github.com/repos/{owner_repo}/contents/{path}"

@@ -15,6 +15,7 @@ export default function OpenSeaBottomBar() {
     kuboRpc,
     kuboGateway,
     rpcOnline,
+    ipfsHealthStatus = "offline",
     wrongChain,
     configuredChainId = CONFIGURED_CHAIN_ID,
     configuredChainName = CONFIGURED_CHAIN_NAME,
@@ -39,9 +40,23 @@ export default function OpenSeaBottomBar() {
     return m ? m[1] : "Local";
   })();
 
-  const ipfsEngineLabel = pinataJwt
-    ? `${t("footerPinataReady")} + ${t("footerKuboReady")}`
-    : `${t("footerKuboReady")} (${kuboDisplayPort})`;
+  const ipfsEngineLabel = (() => {
+    if (ipfsHealthStatus === "unconfigured") {
+      return t("ipfsStatusUnconfigured");
+    }
+    if (ipfsHealthStatus === "offline") {
+      return activeIpfsEndpoint ? `${t("ipfsStatusOffline")} (${kuboDisplayPort})` : t("ipfsStatusOffline");
+    }
+    return pinataJwt
+      ? `${t("footerPinataReady")} + ${t("footerKuboReady")}`
+      : `${t("footerKuboReady")} (${kuboDisplayPort})`;
+  })();
+  const ipfsDotStyle =
+    ipfsHealthStatus === "online"
+      ? { background: "#10b981", boxShadow: "0 0 6px #10b981" }
+      : ipfsHealthStatus === "unconfigured"
+        ? { background: "#f59e0b", boxShadow: "0 0 6px #f59e0b" }
+        : { background: "#ef4444", boxShadow: "0 0 6px #ef4444" };
 
   const chainIdText = String(configuredChainId);
   const evmStatusLabel = !rpcOnline
@@ -71,11 +86,9 @@ export default function OpenSeaBottomBar() {
             type="button"
             className="os2-bottom-link-btn hide-sm"
             onClick={() => setShowIpfsSettings(true)}
-            title={activeIpfsEndpoint}
+            title={activeIpfsEndpoint || t("ipfsStatusUnconfigured")}
           >
-            <svg width="12" height="12" viewBox="0 -960 960 960" fill="currentColor">
-              <path d="m422-232 207-248H469l29-227-185 267h139l-30 208ZM320-80l40-280H160l360-520h80l-40 320h240L400-80h-80Z" />
-            </svg>
+            <span className="os2-live-dot" style={ipfsDotStyle} />
             <span>{ipfsEngineLabel}</span>
           </button>
 

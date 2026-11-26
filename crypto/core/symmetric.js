@@ -183,28 +183,44 @@ const MAX_RANDOM_IV_INVOCATIONS_PER_KEY = 0x100000000; // 2^32 per NIST SP 800-3
 const cryptoKeyInvocationMap = new WeakMap();
 const keyFingerprintInvocationMap = new Map();
 
+const KEY_FINGERPRINT_PREFIX = new TextEncoder().encode("NIST_800_38D_KEY:");
+
 /**
  * Consume and enforce per-key NIST SP 800-38D §8.2.2 random-IV invocation budget (2^32 per key).
  * Tolerates non-extractable CryptoKeys via WeakMap reference tracking when exportKey is disallowed.
+ * P2-04: Hashes raw exported key Uint8Array directly (scrubbed in finally) and only allocates
+ * an immutable hex string when `options.includeKeyHex !== false`.
  * @param {CryptoKey} activeKey
  * @param {number} [invocations=1]
+ * @param {Object} [options]
+ * @param {boolean} [options.includeKeyHex=true]
  * @returns {Promise<{ invocationSequence: number, nonceBudgetRemaining: number, keyHex: string }>}
  */
-export async function consumeKeyInvocationBudget(activeKey, invocations = 1) {
+export async function consumeKeyInvocationBudget(activeKey, invocations = 1, options = {}) {
+  const includeKeyHex = options?.includeKeyHex !== false;
   let keyHex = "";
   let keyId = "";
+  let rawBytes = null;
+  let fpBytes = null;
   try {
-    keyHex = await exportKeyToHex(activeKey);
-    if (keyHex) {
-      const fpBytes = new TextEncoder().encode("NIST_800_38D_KEY:" + keyHex);
-      try {
-        keyId = await computeDataHash(fpBytes);
-      } finally {
-        fpBytes.fill(0);
+    const rawBuf = await cryptoObj.subtle.exportKey("raw", activeKey);
+    rawBytes = new Uint8Array(rawBuf);
+    if (rawBytes.length > 0) {
+      fpBytes = new Uint8Array(KEY_FINGERPRINT_PREFIX.length + rawBytes.length);
+      fpBytes.set(KEY_FINGERPRINT_PREFIX, 0);
+      fpBytes.set(rawBytes, KEY_FINGERPRINT_PREFIX.length);
+      keyId = await computeDataHash(fpBytes);
+      if (includeKeyHex) {
+        keyHex = Array.from(rawBytes)
+          .map((b) => b.toString(16).padStart(2, "0"))
+          .join("");
       }
     }
   } catch {
     keyHex = "";
+  } finally {
+    if (fpBytes instanceof Uint8Array) fpBytes.fill(0);
+    if (rawBytes instanceof Uint8Array) rawBytes.fill(0);
   }
   const prevCount = Math.max(
     cryptoKeyInvocationMap.get(activeKey) || 0,
@@ -235,10 +251,11 @@ export async function consumeKeyInvocationBudget(activeKey, invocations = 1) {
  * Computes rawDataHash on the actual CIPHERTEXT PACKAGE (IV || Ciphertext)
  * so downloaded IPFS blobs can be verified BEFORE decryption!
  * @param {Uint8Array|string} data Plaintext genomic data (VCF/FASTQ/PDF bytes)
- * @param {CryptoKey} [key] Optional existing key, otherwise a new one is generated
+ * @param {CryptoKey|string|null} [key] Optional existing key, otherwise a new one is generated
+ * @param {Object} [options] Optional controls (e.g., `{ includeKeyHex: false }`)
  * @returns {Promise<{ payload: Uint8Array, ciphertext: Uint8Array, iv: Uint8Array, ivHex: string, keyHex: string, rawDataHash: string, activeKey: CryptoKey, invocationSequence: number, nonceBudgetRemaining: number }>}
  */
-export async function encryptGenomicData(data, key = null) {
+export async function encryptGenomicData(data, key = null, options = {}) {
   let activeKey = key;
   if (typeof key === "string") {
     activeKey = await importKeyFromHex(key);
@@ -250,7 +267,9 @@ export async function encryptGenomicData(data, key = null) {
     invocationSequence,
     nonceBudgetRemaining,
     keyHex,
-  } = await consumeKeyInvocationBudget(activeKey, 1);
+  } = await consumeKeyInvocationBudget(activeKey, 1, {
+    includeKeyHex: options?.includeKeyHex !== false,
+  });
 
   const iv = cryptoObj.getRandomValues(new Uint8Array(12)); // 96-bit CSPRNG IV for AES-GCM
 

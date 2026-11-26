@@ -105,9 +105,11 @@ describe("AGENT4 / PART1 — adversarial controls that HOLD", function () {
 
   async function register(seed, price = PRICE, duration = DURATION, bps = 1000n, who = owner, reg = registry) {
     const cleanSeed = String(seed).replace(/0/g, "x").replace(/O/g, "o").replace(/I/g, "i").replace(/l/g, "1").replace(/[^1-9A-HJ-NP-Za-km-z]/g, "");
-    const cid = "QmYwAPJzv5CZsnA625s3Xf2nemtYgPpHdWEz79ojWnPbdG";
+    const cidRaw = "QmYwAPJzv5CZsnA625s3Xf2nemtYgPpHdWEz79ojWnPbdG";
+    const cidSum = "QmZ4tDuvesekSs4qM5ZBKpXiZGun7S2CYtEZRB3DYXkjGx";
+    const cidMeta = "QmT78zSuBmuS4z925WZfrqQ1qHaJ56DQaTfyMUF7F8ff5o";
     const hash = ethers.keccak256(ethers.toUtf8Bytes(`agent4-dataset-${seed}`));
-    const tx = await reg.connect(who).registerGenomicData(hash, cid, cid, cid, `ipfs://${seed}`, price, duration, bps);
+    const tx = await reg.connect(who).registerGenomicData(hash, cidRaw, cidSum, cidMeta, `ipfs://${seed}`, price, duration, bps);
     await tx.wait();
     return { dataId: await reg.dataCount(), hash, tokenId: await reg.dataCount() };
   }
@@ -241,25 +243,27 @@ describe("AGENT4 / PART1 — adversarial controls that HOLD", function () {
 
     it("registration guards revert with custom errors and leave no half-written record", async function () {
       const cid = "QmbZcuWgbypfuBPschz8S1nrT9SZc3xz88c2cdLbTDbnMY";
+      const cidSum = "QmZ4tDuvesekSs4qM5ZBKpXiZGun7S2CYtEZRB3DYXkjGx";
+      const cidMeta = "QmT78zSuBmuS4z925WZfrqQ1qHaJ56DQaTfyMUF7F8ff5o";
       const h = ethers.keccak256(ethers.toUtf8Bytes("agent4-guard"));
       await expect(
-        registry.registerGenomicData(ethers.ZeroHash, cid, cid, cid, "ipfs://x", PRICE, DURATION, 1000)
+        registry.registerGenomicData(ethers.ZeroHash, cid, cidSum, cidMeta, "ipfs://x", PRICE, DURATION, 1000)
       ).to.be.revertedWithCustomError(registry, "InvalidDataHashOrCid");
       await expect(
-        registry.registerGenomicData(h, "", cid, cid, "ipfs://x", PRICE, DURATION, 1000)
+        registry.registerGenomicData(h, "", cidSum, cidMeta, "ipfs://x", PRICE, DURATION, 1000)
       ).to.be.revertedWithCustomError(registry, "InvalidDataHashOrCid");
       await expect(
-        registry.registerGenomicData(h, cid, cid, cid, "ipfs://x", 0n, DURATION, 1000)
+        registry.registerGenomicData(h, cid, cidSum, cidMeta, "ipfs://x", 0n, DURATION, 1000)
       ).to.be.revertedWithCustomError(registry, "InvalidPrice");
       await expect(
-        registry.registerGenomicData(h, cid, cid, cid, "ipfs://x", PRICE, 0n, 1000)
+        registry.registerGenomicData(h, cid, cidSum, cidMeta, "ipfs://x", PRICE, 0n, 1000)
       ).to.be.revertedWithCustomError(registry, "InvalidDuration");
       expect(await registry.dataCount()).to.equal(0n);
       expect(await nft.nextTokenId()).to.equal(1n);
 
-      await (await registry.registerGenomicData(h, cid, cid, cid, "ipfs://x", PRICE, DURATION, 1000)).wait();
+      await (await registry.registerGenomicData(h, cid, cidSum, cidMeta, "ipfs://x", PRICE, DURATION, 1000)).wait();
       await expect(
-        registry.registerGenomicData(h, cid, cid, cid, "ipfs://x2", PRICE, DURATION, 1000)
+        registry.registerGenomicData(h, cid, cidSum, cidMeta, "ipfs://x2", PRICE, DURATION, 1000)
       ).to.be.revertedWithCustomError(registry, "DataAlreadyRegistered");
       expect(await registry.dataCount()).to.equal(1n);
       expect(await registry.registeredRawDataHashes(h)).to.equal(true);
@@ -437,10 +441,12 @@ describe("AGENT4 / PART1 — adversarial controls that HOLD", function () {
 
     it("royalty bps boundary: 5001 reverts (MAX_ROYALTY_BPS = 5000) leaving zero state, 5000 splits 50/50", async function () {
       const cid = "QmYwAPJzv5CZsnA625s3Xf2nemtYgPpHdWEz79ojWnPbdG";
+      const cidSum = "QmZ4tDuvesekSs4qM5ZBKpXiZGun7S2CYtEZRB3DYXkjGx";
+      const cidMeta = "QmT78zSuBmuS4z925WZfrqQ1qHaJ56DQaTfyMUF7F8ff5o";
       await expect(
         registry.registerGenomicData(
           ethers.keccak256(ethers.toUtf8Bytes("bps-high")),
-          cid, cid, cid, "ipfs://x", PRICE, DURATION, 5001
+          cid, cidSum, cidMeta, "ipfs://x", PRICE, DURATION, 5001
         )
       ).to.be.revertedWithCustomError(nft, "ERC2981InvalidTokenRoyalty");
       expect(await registry.dataCount()).to.equal(0n);
@@ -449,7 +455,7 @@ describe("AGENT4 / PART1 — adversarial controls that HOLD", function () {
       await (
         await registry.registerGenomicData(
           ethers.keccak256(ethers.toUtf8Bytes("bps-max")),
-          cid, cid, cid, "ipfs://x", PRICE, DURATION, 5000
+          cid, cidSum, cidMeta, "ipfs://x", PRICE, DURATION, 5000
         )
       ).wait();
       await (await nft.transferFrom(owner.address, buyerB.address, 1n)).wait();

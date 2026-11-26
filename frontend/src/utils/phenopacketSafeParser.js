@@ -57,6 +57,13 @@ function getVariationDescriptor(ipfsMeta) {
 }
 
 function extractCleanGeneSymbol(seedMatch, preset, rawPhenoGene) {
+  // C-04a: Live verified IPFS Phenopacket ALWAYS takes precedence over static seed/preset fallbacks
+  const phenoStr = asSafeString(rawPhenoGene).trim();
+  if (phenoStr) {
+    const cleaned = phenoStr.replace(/^var-/i, "").trim();
+    const sym = cleaned.split(/[\s(/,:]/)[0];
+    if (sym) return sym;
+  }
   const seedSym = asSafeString(seedMatch?.geneSymbol).trim();
   if (seedSym) {
     return seedSym === "KHV_1000G" ? "KHV-WGS" : seedSym;
@@ -65,23 +72,18 @@ function extractCleanGeneSymbol(seedMatch, preset, rawPhenoGene) {
   if (presetSym) {
     return presetSym.split(/[\s(/,:]/)[0] || "UNSPECIFIED";
   }
-  const phenoStr = asSafeString(rawPhenoGene).trim();
-  if (phenoStr) {
-    const cleaned = phenoStr.replace(/^var-/i, "").trim();
-    const sym = cleaned.split(/[\s(/,:]/)[0];
-    if (sym) return sym;
-  }
   return "UNSPECIFIED";
 }
 
 function extractCleanChromosome(seedMatch, ipfsMeta, geneSym, geneInfo, dId, hasPreset) {
-  const seedChrom = asSafeString(seedMatch?.chromosome).trim();
-  if (seedChrom) return seedChrom;
+  // C-04a: Live IPFS Phenopacket vcfRecord.chrom takes precedence over static seed/preset
   const vd = getVariationDescriptor(ipfsMeta);
   const vcfChrom = asSafeString(vd?.vcfRecord?.chrom).trim() || asSafeString(vd?.chromosome).trim();
   if (vcfChrom && vcfChrom.toUpperCase() !== "UNSPECIFIED") {
     return vcfChrom;
   }
+  const seedChrom = asSafeString(seedMatch?.chromosome).trim();
+  if (seedChrom) return seedChrom;
   const firstDiseaseLabel = asSafeString(asArray(ipfsMeta?.diseases)[0]?.term?.label);
   const vdId = asSafeString(vd?.id);
   const combined = `${asSafeString(geneSym)} ${asSafeString(geneInfo)} ${firstDiseaseLabel} ${vdId}`;
@@ -98,8 +100,7 @@ function extractCleanChromosome(seedMatch, ipfsMeta, geneSym, geneInfo, dId, has
 }
 
 function extractCleanRsId(seedMatch, ipfsMeta, geneInfo, dId, hasPreset) {
-  const seedRs = asSafeString(seedMatch?.rsId).trim();
-  if (seedRs) return seedRs;
+  // C-04a: Live IPFS Phenopacket rsID takes precedence over static seed/preset
   const vd = getVariationDescriptor(ipfsMeta);
   const rawId = asSafeString(vd?.id).trim();
   const vcfId = asSafeString(vd?.vcfRecord?.id).trim();
@@ -107,6 +108,9 @@ function extractCleanRsId(seedMatch, ipfsMeta, geneInfo, dId, hasPreset) {
   if (rsFromVcf) return rsFromVcf[1];
   const rsFromVar = rawId.match(/\b(rs\d+)\b/i);
   if (rsFromVar) return rsFromVar[1];
+  if (rawId && !/^var-/i.test(rawId) && !/-LOCUS$/i.test(rawId)) return rawId;
+  const seedRs = asSafeString(seedMatch?.rsId).trim();
+  if (seedRs) return seedRs;
   const rsFromGene = asSafeString(geneInfo).match(/\b(rs\d+)\b/i);
   if (rsFromGene) return rsFromGene[1];
   if (rawId && !/^var-/i.test(rawId)) return rawId;
@@ -138,8 +142,8 @@ export function extractSafePhenopacketFields({
   const metaFiles = asArray(safeMeta?.files);
   const summaryCidStr = asSafeString(raw?.summaryCiphertextCid);
   const rawCidStr = asSafeString(raw?.rawCiphertextCid);
-  let extractedSummaryHash = asSafeString(seedMatch?.summaryDataHash) || null;
-  if (!extractedSummaryHash && metaFiles.length > 0) {
+  let extractedSummaryHash = null;
+  if (metaFiles.length > 0) {
     const sumFile = metaFiles.find((f) => {
       if (!f || typeof f !== "object") return false;
       const fmt = asSafeString(f.fileAttributes?.fileFormat);
@@ -151,14 +155,28 @@ export function extractSafePhenopacketFields({
       asSafeString(sumFile?.fileAttributes?.rawDataHash) ||
       null;
   }
+  if (!extractedSummaryHash) {
+    extractedSummaryHash = asSafeString(seedMatch?.summaryDataHash) || null;
+  }
 
   const vd = getVariationDescriptor(safeMeta);
   const phenoGene = asSafeString(vd?.geneContext?.symbol).trim();
   const geneSym = extractCleanGeneSymbol(seedMatch, preset, phenoGene);
-  const geneInfo =
-    asSafeString(preset?.geneSymbol) ||
-    asSafeString(seedMatch?.gene) ||
-    (phenoGene ? phenoGene.replace(/^var-/i, "") : `Target Locus: ${rawCidStr.substring(0, 8)}...`);
+  const phenoGeneClean = phenoGene ? phenoGene.replace(/^var-/i, "").trim() : "";
+  const seedGeneSym = asSafeString(seedMatch?.geneSymbol).trim();
+  const liveGeneOverridesSeed = Boolean(
+    phenoGeneClean &&
+    seedGeneSym &&
+    phenoGeneClean.toUpperCase() !== seedGeneSym.toUpperCase() &&
+    !(seedGeneSym === "KHV_1000G" && phenoGeneClean.toUpperCase() === "ALDH2") &&
+    !(seedGeneSym === "NA12878" && phenoGeneClean.toUpperCase() === "ZNF343")
+  );
+  const geneInfo = liveGeneOverridesSeed
+    ? phenoGeneClean
+    : asSafeString(preset?.geneSymbol) ||
+      asSafeString(seedMatch?.gene) ||
+      phenoGeneClean ||
+      (rawCidStr ? `Target Locus: ${rawCidStr.substring(0, 8)}...` : "UNSPECIFIED");
   const chrom = extractCleanChromosome(seedMatch, safeMeta, geneSym, geneInfo, dId, Boolean(preset));
   const cleanRsId = extractCleanRsId(seedMatch, safeMeta, geneInfo, dId, Boolean(preset));
 
@@ -166,28 +184,29 @@ export function extractSafePhenopacketFields({
   const phenoSigRef = asSafeString(
     extRefs.find((r) => r && typeof r === "object" && asSafeString(r.id) === "GENOCHAIN_CLINICAL_SIGNIFICANCE")?.description
   ).trim();
+  // C-04a + C-04b: Live IPFS metadata overrides static seed/preset; unknown fields default to "UNSPECIFIED" (never fabricated biology)
   const sig =
-    asSafeString(seedMatch?.clinicalSignificance) ||
     phenoSigRef ||
-    asSafeString(safeMeta?.clinicalSignificance) ||
-    (preset
-      ? (dId === 1
-          ? "Population Genetics"
-          : [2, 6, 8, 10].includes(dId)
-            ? "Physical Traits & Performance"
-            : [3, 4, 9].includes(dId)
-              ? "Sensory & Metabolism"
-              : dId === 5
-                ? "Pharmacogenomics"
-                : "Reference Benchmark")
-      : "Physiological Traits");
+    asSafeString(safeMeta?.clinicalSignificance).trim() ||
+    asSafeString(seedMatch?.clinicalSignificance).trim() ||
+    asSafeString(preset?.clinicalSignificance).trim() ||
+    "UNSPECIFIED";
+
+  const firstFile = metaFiles[0] && typeof metaFiles[0] === "object" ? metaFiles[0] : null;
+  const phenoCons =
+    asSafeString(firstFile?.fileAttributes?.variantConsequence).trim() ||
+    asSafeString(vd?.variantConsequence).trim() ||
+    asSafeString(safeMeta?.consequence).trim();
   const cons =
-    asSafeString(seedMatch?.consequence) ||
-    (preset ? ([4, 5, 8].includes(dId) ? "regulatory_variant" : dId === 2 ? "stop_gained" : dId === 7 ? "synonymous_variant" : "missense_variant") : "missense_variant");
+    phenoCons ||
+    asSafeString(seedMatch?.consequence).trim() ||
+    (preset ? ([4, 5, 8].includes(dId) ? "regulatory_variant" : dId === 2 ? "stop_gained" : dId === 7 ? "synonymous_variant" : "missense_variant") : "") ||
+    "UNSPECIFIED";
+
   const rawPhenoZyg = asSafeString(vd?.allelicState?.label).trim();
   const normalizedPhenoZyg = (() => {
     const s = rawPhenoZyg;
-    if (!s || s.toLowerCase() === "unspecified") return "";
+    if (!s || s.toLowerCase() === "unspecified" || s.toLowerCase() === "n/a") return "";
     if (s.includes("0/1") || s.includes("1/1") || s.includes("0/0")) return s;
     if (s.includes("1/0") || s.includes("0|1") || s.includes("1|0")) return "0/1 Heterozygous";
     if (s.includes("1|1")) return "1/1 Homozygous Alt";
@@ -199,34 +218,49 @@ export function extractSafePhenopacketFields({
     return s;
   })();
   const zyg =
-    asSafeString(seedMatch?.zygosity) ||
     normalizedPhenoZyg ||
-    (preset ? ([4, 6, 10].includes(dId) ? "1/1 (Homozygous Alt)" : "0/1 (Heterozygous)") : "0/1 Heterozygous");
+    asSafeString(seedMatch?.zygosity).trim() ||
+    asSafeString(preset?.zygosity).trim() ||
+    "UNSPECIFIED";
+
   const refAssembly =
-    asSafeString(seedMatch?.assembly) ||
-    asSafeString(vd?.vcfRecord?.genomeAssembly) ||
-    (preset && dId === 7 ? "GRCh37" : chrom === "chrM" ? "rCRS" : "GRCh38");
-  const firstFile = metaFiles[0] && typeof metaFiles[0] === "object" ? metaFiles[0] : null;
-  const metaMime = asSafeString(firstFile?.fileAttributes?.fileFormat) || asSafeString(safeMeta?.format);
+    asSafeString(vd?.vcfRecord?.genomeAssembly).trim() ||
+    asSafeString(firstFile?.fileAttributes?.genomeAssembly).trim() ||
+    asSafeString(seedMatch?.assembly).trim() ||
+    (preset ? (dId === 7 ? "GRCh37" : chrom === "chrM" ? "rCRS" : "GRCh38") : "") ||
+    "UNSPECIFIED";
+
+  const metaMime = (
+    asSafeString(firstFile?.fileAttributes?.fileFormat).trim() ||
+    asSafeString(safeMeta?.format).trim()
+  );
   const metaMimeLower = metaMime.toLowerCase();
+  const parsedLiveFormat = (() => {
+    if (!metaMime || metaMimeLower === "unspecified" || metaMimeLower === "n/a") return "";
+    if (metaMimeLower.includes("fastq")) return "FASTQ (Reads)";
+    if (metaMimeLower.includes("bam")) return "BAM (Binary)";
+    if (metaMimeLower.includes("bcf")) return "BCF (Binary)";
+    if (metaMimeLower.includes("c4gh") || metaMimeLower.includes("crypt4gh")) return "Crypt4GH";
+    if (metaMimeLower.includes("gvcf") || metaMimeLower.includes("g.vcf")) return "gVCF";
+    if (metaMimeLower.includes("gz") || metaMimeLower.includes("bgzf")) return "VCF.GZ (BGZF)";
+    if (metaMimeLower.includes("fasta")) return "FASTA (Sequence)";
+    if (metaMimeLower.includes("json") || metaMimeLower.includes("phenopacket")) return "GA4GH JSON";
+    return metaMime;
+  })();
   const dataFormat =
-    asSafeString(seedMatch?.format) ||
-    (metaMimeLower.includes("fastq") || geneSym === "FASTQ" || geneInfo.includes("FASTQ")
-      ? "FASTQ (Reads)"
-      : metaMimeLower.includes("bam")
-        ? "BAM (Binary)"
-        : metaMimeLower.includes("c4gh") || metaMimeLower.includes("crypt4gh")
-          ? "Crypt4GH"
-          : metaMimeLower.includes("gz")
-            ? "VCF.GZ"
-            : geneSym === "FASTA" || geneInfo.includes("FASTA") || chrom === "chrM"
-              ? "FASTA (Sequence)"
-              : geneSym === "JSON" || geneInfo.includes("Phenopacket")
-                ? "GA4GH JSON"
-                : (metaMime || "VCF"));
+    parsedLiveFormat ||
+    asSafeString(seedMatch?.format).trim() ||
+    asSafeString(preset?.format).trim() ||
+    "UNSPECIFIED";
+
+  const phenoPlatform =
+    asSafeString(firstFile?.fileAttributes?.sequencingPlatform).trim() ||
+    asSafeString(safeMeta?.platform).trim();
   const seqPlatform =
-    asSafeString(seedMatch?.platform) ||
-    (preset ? (dId === 1 ? "1000 Genomes WGS" : dId === 7 ? "GATK Pipeline" : "Illumina NovaSeq") : geneInfo.includes("SAMtools") ? "SAMtools Panel" : "Illumina NovaSeq");
+    phenoPlatform ||
+    asSafeString(seedMatch?.platform).trim() ||
+    (preset ? (dId === 1 ? "1000 Genomes WGS" : dId === 7 ? "GATK Pipeline" : "Illumina NovaSeq") : "") ||
+    "UNSPECIFIED";
 
   const phenoFeatures = asArray(safeMeta?.phenotypicFeatures);
   const hancestroFeature = phenoFeatures.find(
@@ -237,13 +271,13 @@ export function extractSafePhenopacketFields({
   const firstPhenoLabel = asSafeString(phenoFeatures[0]?.type?.label).trim();
   const subjectAncestry = asSafeString(safeMeta?.subject?.ancestry).trim();
   const bloodGrp =
+    extractPhenopacketBloodGroup(safeMeta) ||
     asSafeString(seedMatch?.bloodGroup).trim() ||
     asSafeString(seedMatch?.bloodType).trim() ||
-    extractPhenopacketBloodGroup(safeMeta) ||
     asSafeString(preset?.bloodGroup).trim() ||
     asSafeString(preset?.bloodType).trim() ||
     "N/A";
-  const posVal = asSafeNumber(seedMatch?.pos, 0) || asSafeNumber(vd?.vcfRecord?.pos, 0);
+  const posVal = asSafeNumber(vd?.vcfRecord?.pos, 0) || asSafeNumber(seedMatch?.pos, 0);
 
   return {
     extractedSummaryHash,

@@ -114,7 +114,7 @@ export default function DatasetCatalogTable({ onPurchase }) {
                         fontFamily: "var(--font-mono)"
                       }}
                     >
-                      {ds.assembly || "GRCh38"} • {ds.pos ? Number(ds.pos).toLocaleString() : ""}
+                      {ds.assembly || "N/A"} • {ds.pos ? Number(ds.pos).toLocaleString() : ""}
                     </span>
                   </div>
                 </td>
@@ -134,10 +134,10 @@ export default function DatasetCatalogTable({ onPurchase }) {
                   >
                     {getLocalizedSignificance
                       ? getLocalizedSignificance(ds.clinicalSignificance, language)
-                      : (ds.clinicalSignificance || "Physiological Traits")}
+                      : (ds.clinicalSignificance || "UNSPECIFIED")}
                   </span>
                   <div style={{ fontSize: "11px", color: "var(--text-muted, #94a3b8)", marginTop: "3px" }}>
-                    {ds.hpoTerm ? ds.hpoTerm.split(" ")[0] : ""} • {ds.ancestry || ds.region || "Global"}
+                    {ds.hpoTerm ? ds.hpoTerm.split(" ")[0] : ""} • {ds.ancestry || ds.region || "N/A"}
                   </div>
                 </td>
                 <td>
@@ -145,13 +145,13 @@ export default function DatasetCatalogTable({ onPurchase }) {
                     <span className="consequence-chip">
                       {getLocalizedConsequence
                         ? getLocalizedConsequence(ds.consequence, language)
-                        : (ds.consequence || "missense_variant")}
+                        : (ds.consequence || "UNSPECIFIED")}
                     </span>
                     <div>
                       <span className="zyg-chip">
                         {getLocalizedZygosity
                           ? getLocalizedZygosity(ds.zygosity, language)
-                          : (ds.zygosity || "0/1 (Het)")}
+                          : (ds.zygosity || "UNSPECIFIED")}
                       </span>
                     </div>
                   </div>

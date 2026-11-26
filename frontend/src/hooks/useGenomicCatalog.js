@@ -244,6 +244,7 @@ export function useGenomicCatalog({ account, getContracts, lang }) {
           const hasAnchorHash = Boolean(resolvedMetadataHash && resolvedMetadataHash !== ethers.ZeroHash);
           let ipfsMeta = null;
           let metadataVerificationStatus = hasAnchorHash ? "unverified" : "unanchored";
+          let metadataSource = "unavailable";
           if (raw.metadataCid) {
             try {
               const bytes = await retrieveFromIpfs(raw.metadataCid, undefined, { fastCatalog: true });
@@ -269,17 +270,25 @@ export function useGenomicCatalog({ account, getContracts, lang }) {
                 const parsedRaw = JSON.parse(new TextDecoder().decode(bytes));
                 if (parsedRaw && typeof parsedRaw === "object" && !Array.isArray(parsedRaw)) {
                   ipfsMeta = sanitizeMetaTree(parsedRaw);
+                  metadataSource = "live_ipfs";
                 } else {
                   metadataVerificationStatus = "malformed";
                 }
+              } else {
+                metadataVerificationStatus = "ipfs_unreachable";
+                metadataSource = seedMatch ? "offline_fallback" : "unavailable";
               }
             } catch (e) {
-              if (metadataVerificationStatus !== "tampered" && e instanceof SyntaxError) {
-                metadataVerificationStatus = "malformed";
+              if (metadataVerificationStatus !== "tampered") {
+                if (e instanceof SyntaxError) {
+                  metadataVerificationStatus = "malformed";
+                } else {
+                  metadataVerificationStatus = "ipfs_unreachable";
+                  metadataSource = seedMatch ? "offline_fallback" : "unavailable";
+                }
               }
-              if (metadataVerificationStatus === "tampered" || metadataVerificationStatus === "malformed" || !seedMatch) {
-                console.warn(`Failed to fetch or verify IPFS metadata for dataset #${dId}:`, e);
-              }
+              // C-04a: Never suppress IPFS fetch or verification failure warnings
+              console.warn(`Failed to fetch or verify IPFS metadata for dataset #${dId}:`, e);
             }
           }
           const metadataTampered = metadataVerificationStatus === "tampered";
@@ -294,23 +303,30 @@ export function useGenomicCatalog({ account, getContracts, lang }) {
           const artifactHashCount = [raw.rawDataHash, resolvedSummaryHash, resolvedMetadataHash]
             .filter((h) => h && h !== ethers.ZeroHash).length;
 
+          const liveDiseaseOverridesSeed = Boolean(
+            ipfsMeta &&
+            extracted.firstDiseaseLabel &&
+            seedMatch?.disease &&
+            extracted.firstDiseaseLabel !== seedMatch.disease
+          );
+
           return {
-            dataId: dId, tokenId: tId, owner: dynamicOwner, originalCreator, metadataTampered, metadataVerificationStatus,
-            disease: asSafeString(p?.titleVi) || asSafeString(seedMatch?.disease) || extracted.firstDiseaseLabel || `Molecular Genomic Cohort #${dId}`,
-            titleVi: asSafeString(p?.titleVi) || asSafeString(seedMatch?.disease) || extracted.firstDiseaseLabel || `Mẫu Hệ Gen Phân Tử #${dId}`,
-            titleEn: asSafeString(p?.titleEn) || extracted.firstDiseaseLabel || `Molecular Genomic Cohort #${dId}`,
-            traitVi: asSafeString(p?.traitVi) || asSafeString(seedMatch?.disease) || extracted.firstPhenoLabel || `Đặc Tính Hệ Gen #${dId}`,
-            traitEn: asSafeString(p?.traitEn) || extracted.firstPhenoLabel || `Genomic Trait #${dId}`,
-            category: asSafeString(p?.category) || extracted.sig,
+            dataId: dId, tokenId: tId, owner: dynamicOwner, originalCreator, metadataTampered, metadataVerificationStatus, metadataSource,
+            disease: (liveDiseaseOverridesSeed ? extracted.firstDiseaseLabel : (extracted.firstDiseaseLabel || asSafeString(p?.titleVi) || asSafeString(seedMatch?.disease))) || `Molecular Genomic Cohort #${dId}`,
+            titleVi: (liveDiseaseOverridesSeed ? extracted.firstDiseaseLabel : (asSafeString(p?.titleVi) || extracted.firstDiseaseLabel || asSafeString(seedMatch?.disease))) || `Mẫu Hệ Gen Phân Tử #${dId}`,
+            titleEn: (liveDiseaseOverridesSeed ? extracted.firstDiseaseLabel : (extracted.firstDiseaseLabel || asSafeString(p?.titleEn))) || `Molecular Genomic Cohort #${dId}`,
+            traitVi: (liveDiseaseOverridesSeed ? (extracted.firstPhenoLabel || extracted.firstDiseaseLabel) : (asSafeString(p?.traitVi) || extracted.firstPhenoLabel || asSafeString(seedMatch?.disease))) || `Đặc Tính Hệ Gen #${dId}`,
+            traitEn: (liveDiseaseOverridesSeed ? (extracted.firstPhenoLabel || extracted.firstDiseaseLabel) : (extracted.firstPhenoLabel || asSafeString(p?.traitEn))) || `Genomic Trait #${dId}`,
+            category: (ipfsMeta && extracted.sig !== "UNSPECIFIED" ? extracted.sig : "") || asSafeString(p?.category) || extracted.sig,
             categoryVi: asSafeString(p?.categoryVi) || "Mẫu Di Truyền On-Chain",
             categoryEn: asSafeString(p?.categoryEn) || "On-Chain Cohort",
             gene: extracted.geneInfo, geneSymbol: extracted.geneSym, chromosome: extracted.chrom, pos: extracted.posVal,
             rsId: extracted.cleanRsId,
             clinicalSignificance: extracted.sig, consequence: extracted.cons, zygosity: extracted.zyg, assembly: extracted.refAssembly, format: extracted.dataFormat, platform: extracted.seqPlatform,
-            hpoTerm: asSafeString(p?.variantClass) || asSafeString(seedMatch?.hpoTerm) || extracted.firstPhenoLabel || "SO:0000694 (Genomic Variant)",
-            region: asSafeString(p?.ancestryRegion) || asSafeString(seedMatch?.region) || extracted.hancestroLabel || extracted.subjectAncestry || "On-Chain Verified Cohort",
-            ancestry: asSafeString(seedMatch?.ancestry) || extracted.hancestroLabel || asSafeString(p?.ancestryRegion) || extracted.subjectAncestry || "On-Chain Verified Cohort",
-            clinvarId: asSafeString(seedMatch?.clinvarId) || (extracted.cleanRsId && extracted.cleanRsId !== "N/A" ? `dbSNP:${extracted.cleanRsId}` : "N/A"),
+            hpoTerm: extracted.firstPhenoLabel || asSafeString(p?.variantClass) || asSafeString(seedMatch?.hpoTerm) || "N/A",
+            region: extracted.hancestroLabel || extracted.subjectAncestry || asSafeString(p?.ancestryRegion) || asSafeString(seedMatch?.region) || "N/A",
+            ancestry: extracted.hancestroLabel || extracted.subjectAncestry || asSafeString(seedMatch?.ancestry) || asSafeString(p?.ancestryRegion) || "N/A",
+            clinvarId: (extracted.cleanRsId && extracted.cleanRsId !== "N/A" ? `dbSNP:${extracted.cleanRsId}` : "") || asSafeString(seedMatch?.clinvarId) || "N/A",
             bloodGroup: extracted.bloodGrp, bloodType: extracted.bloodGrp,
             price: priceFmt, priceWei: priceWeiStr, priceFormatted, durationDays: durationDay, accessDurationSec: asSafeNumber(raw.accessDuration, durationDay * 86400), accessCount,
             accumulatedRoyalty: asSafeNumber(ethers.formatUnits(royaltyWeiByDataId.get(dId) || 0n, 18), 0), royaltyBps, status: statusStr, statusNum,
@@ -322,26 +338,26 @@ export function useGenomicCatalog({ account, getContracts, lang }) {
             registeredAt: new Date(asSafeNumber(raw.registeredAt, 0) * 1000).toLocaleDateString()
           };
         } catch (itemErr) {
-          // H-02: Isolate per-dataset malformed payload errors so 1 bad dataset NEVER wipes the entire catalog
+          // H-02 / C-04b: Isolate per-dataset malformed payload errors with honest neutral defaults (zero fabricated biology)
           console.warn(`Catalog item #${dId} degraded due to malformed metadata:`, itemErr);
           const safePriceWei = raw?.price !== undefined && raw?.price !== null ? String(raw.price) : "0";
           let safePriceFmt = 0;
           try { safePriceFmt = asSafeNumber(ethers.formatUnits(raw?.price || 0n, 18), 0); } catch {}
           return {
             dataId: dId, tokenId: tId, owner: dynamicOwner, originalCreator: dynamicOwner,
-            metadataTampered: false, metadataVerificationStatus: "malformed",
+            metadataTampered: false, metadataVerificationStatus: "malformed", metadataSource: "unavailable",
             disease: `Molecular Genomic Cohort #${dId}`,
             titleVi: `Mẫu Hệ Gen Phân Tử #${dId}`,
             titleEn: `Molecular Genomic Cohort #${dId}`,
             traitVi: `Đặc Tính Hệ Gen #${dId}`,
             traitEn: `Genomic Trait #${dId}`,
-            category: "Physiological Traits", categoryVi: "Mẫu Di Truyền On-Chain", categoryEn: "On-Chain Cohort",
+            category: "UNSPECIFIED", categoryVi: "Mẫu Di Truyền On-Chain", categoryEn: "On-Chain Cohort",
             gene: "UNSPECIFIED", geneSymbol: "UNSPECIFIED", chromosome: "UNSPECIFIED", pos: 0,
             rsId: "N/A",
-            clinicalSignificance: "Physiological Traits", consequence: "missense_variant",
-            zygosity: "0/1 Heterozygous", assembly: "GRCh38", format: "VCF", platform: "Illumina NovaSeq",
-            hpoTerm: "SO:0000694 (Genomic Variant)", region: "On-Chain Verified Cohort",
-            ancestry: "On-Chain Verified Cohort", clinvarId: "N/A",
+            clinicalSignificance: "UNSPECIFIED", consequence: "UNSPECIFIED",
+            zygosity: "UNSPECIFIED", assembly: "UNSPECIFIED", format: "UNSPECIFIED", platform: "UNSPECIFIED",
+            hpoTerm: "N/A", region: "N/A",
+            ancestry: "N/A", clinvarId: "N/A",
             bloodGroup: "N/A", bloodType: "N/A",
             price: safePriceFmt, priceWei: safePriceWei, priceFormatted: String(safePriceFmt),
             durationDays: asSafeNumber(raw?.accessDuration, 0) / 86400,
@@ -580,9 +596,17 @@ export function useGenomicCatalog({ account, getContracts, lang }) {
     return datasets.find((d) => d.dataId === selectedAssetModal.dataId) || selectedAssetModal;
   }, [selectedAssetModal, datasets]);
 
+  const ipfsUnreachableCount = useMemo(
+    () => (datasets || []).filter((d) => d?.metadataVerificationStatus === "ipfs_unreachable").length,
+    [datasets]
+  );
+  const ipfsDegraded = ipfsUnreachableCount > 0;
+
   return {
     datasets, setDatasets: setRawDatasets,
     catalogError,
+    ipfsDegraded,
+    ipfsUnreachableCount,
     purchasedData, setPurchasedData: setRawPurchasedData,
     loadingChain, fetchOnChainDatasets,
     selectedAssetModal: syncedSelectedAssetModal, setSelectedAssetModal,

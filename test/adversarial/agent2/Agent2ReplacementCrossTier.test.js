@@ -22,6 +22,8 @@ const E18 = 10n ** 18n;
 const price = 100n * E18;
 const DISPUTE = 86400;
 const CID_OK = "QmYwAPJzv5CZsnA625s3Xf2nemtYgPpHdWEz79ojWnPbdG";
+const CID_SUM = "QmZ4tDuvesekSs4qM5ZBKpXiZGun7S2CYtEZRB3DYXkjGx";
+const CID_META = "QmT78zSuBmuS4z925WZfrqQ1qHaJ56DQaTfyMUF7F8ff5o";
 const REAL_CAPSULE =
   '{"version":"GENO-PRE-v1","keyCipher":"' + "cd".repeat(512) + '"}';
 
@@ -73,7 +75,7 @@ describe("AGENT2X :: Custody, boundary and spec-conformance adversarial layer (r
 
     const reg = await registry.connect(seller).registerGenomicData(
       ethers.keccak256(ethers.toUtf8Bytes("A2X-DS")),
-      CID_OK, CID_OK, CID_OK, "ipfs://a2x", price, 86400 * 30, 1000
+      CID_OK, CID_SUM, CID_META, "ipfs://a2x", price, 86400 * 30, 1000
     );
     expect((await reg.wait()).status).to.equal(1);
   });
@@ -183,7 +185,7 @@ describe("AGENT2X :: Custody, boundary and spec-conformance adversarial layer (r
     expect(await token.balanceOf(registry.target), "no custody may be taken by a rejected deposit").to.equal(0n);
 
     const over = await capture(() => registry.connect(seller).registerGenomicData(
-      ethers.keccak256(ethers.toUtf8Bytes("A2X-BPS")), CID_OK, CID_OK, CID_OK, "ipfs://x",
+      ethers.keccak256(ethers.toUtf8Bytes("A2X-BPS")), CID_OK, CID_SUM, CID_META, "ipfs://x",
       price, 86400, 10001
     ));
     expect(over.ok, "royaltyBps above 100% must be impossible").to.equal(false);
@@ -285,10 +287,10 @@ describe("AGENT2X :: Custody, boundary and spec-conformance adversarial layer (r
 
   it("A2X-R01 REQUIRED: registry must reject non-multihash CID strings (INVARIANT-02)", async function () {
     const garbage = [
-      ["hello-world-no-cid", CID_OK, CID_OK],
-      [CID_OK, "0xdeadbeef", CID_OK],
-      [CID_OK, CID_OK, "ipfs://just-a-string"],
-      ["Qm" + "0".repeat(44), CID_OK, CID_OK], // base58 alphabet excludes '0'; must not pass
+      ["hello-world-no-cid", CID_SUM, CID_META],
+      [CID_OK, "0xdeadbeef", CID_META],
+      [CID_OK, CID_SUM, "ipfs://just-a-string"],
+      ["Qm" + "0".repeat(44), CID_SUM, CID_META], // base58 alphabet excludes '0'; must not pass
     ];
     const offenders = [];
     for (const [raw, sum, meta] of garbage) {
@@ -362,7 +364,7 @@ describe("AGENT2X :: Custody, boundary and spec-conformance adversarial layer (r
   it("A2X-R04 REQUIRED: royalty must respect MAX_ROYALTY_BPS ceiling (<= 5000 bps = 50%)", async function () {
     const expectedTokenId = await nft.nextTokenId();
     const r = await capture(() => registry.connect(seller).registerGenomicData(
-      ethers.keccak256(ethers.toUtf8Bytes("A2X-50PCT")), CID_OK, CID_OK, CID_OK,
+      ethers.keccak256(ethers.toUtf8Bytes("A2X-50PCT")), CID_OK, CID_SUM, CID_META,
       "ipfs://x", price, 86400, 5000 // MAX_ROYALTY_BPS = 50% ceiling
     ));
     const info = r.ok ? await nft.royaltyInfo(expectedTokenId, price) : { receiver: null, amount: 0n };

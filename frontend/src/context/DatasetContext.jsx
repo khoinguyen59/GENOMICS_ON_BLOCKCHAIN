@@ -48,6 +48,8 @@ export function DatasetProvider({ children }) {
       datasets: catalog.datasets,
       setDatasets: catalog.setDatasets,
       catalogError: catalog.catalogError,
+      ipfsDegraded: catalog.ipfsDegraded,
+      ipfsUnreachableCount: catalog.ipfsUnreachableCount,
       purchasedData: catalog.purchasedData,
       setPurchasedData: catalog.setPurchasedData,
       loadingChain: catalog.loadingChain,

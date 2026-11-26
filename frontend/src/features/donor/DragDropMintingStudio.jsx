@@ -80,7 +80,7 @@ export default function DragDropMintingStudio({ onPublishSuccess }) {
     const initSeq = uploadSeqRef.current;
     (async () => {
       try {
-        const encPreview = await encryptGenomicData(rawFileText);
+        const encPreview = await encryptGenomicData(rawFileText, null, { includeKeyHex: false });
         if (!isMounted || uploadSeqRef.current !== initSeq) return;
         const ivHex = encPreview.ivHex;
         const tagBytes = encPreview.ciphertext.slice(encPreview.ciphertext.length - 16);
@@ -133,17 +133,18 @@ export default function DragDropMintingStudio({ onPublishSuccess }) {
     setGeneSymbol(parsed.detectedGene);
     setDisease(parsed.detectedTrait || parsed.detectedDisease);
     setHpoCode(parsed.detectedVariantClass || parsed.detectedHpo);
-    if (parsed.detectedFormat) setFileFormat(parsed.detectedFormat);
+    setFileFormat(parsed.detectedFormat || "VCF v4.2");
     setAncestryRegion(parsed.detectedRegion);
     setSubjectId(parsed.detectedSubject);
     setBloodGroup(parsed.detectedBloodGroup || "N/A");
-    if (parsed.detectedClinicalSignificance) setClinicalSignificance(parsed.detectedClinicalSignificance);
-    if (parsed.detectedZygosity) setZygosity(parsed.detectedZygosity);
+    setClinicalSignificance(parsed.detectedClinicalSignificance || "UNSPECIFIED");
+    setZygosity(parsed.detectedZygosity || "UNSPECIFIED");
 
     if (isLargeFile) {
       try {
         const chunkRes = await encryptGenomicDataChunked(content, {
           chunkSize: 64 * 1024,
+          includeKeyHex: false,
           onProgress: (fraction) => {
             if (uploadSeqRef.current !== seq) return;
             setChunkProgress({
@@ -182,7 +183,7 @@ export default function DragDropMintingStudio({ onPublishSuccess }) {
     } else {
       // Compute live client-side WebCrypto encryption preview to demonstrate Zero Plaintext Leakage
       try {
-        const encPreview = await encryptGenomicData(content);
+        const encPreview = await encryptGenomicData(content, null, { includeKeyHex: false });
         if (uploadSeqRef.current !== seq) return;
         const ivHex = encPreview.ivHex;
         const tagBytes = encPreview.ciphertext.slice(encPreview.ciphertext.length - 16);
@@ -244,12 +245,12 @@ export default function DragDropMintingStudio({ onPublishSuccess }) {
       setGeneSymbol(parsed.detectedGene);
       setDisease(parsed.detectedTrait || parsed.detectedDisease);
       setHpoCode(parsed.detectedVariantClass || parsed.detectedHpo);
-      if (parsed.detectedFormat) setFileFormat(parsed.detectedFormat);
+      setFileFormat(parsed.detectedFormat || "VCF v4.2");
       setAncestryRegion(parsed.detectedRegion);
       setSubjectId(parsed.detectedSubject);
       setBloodGroup(parsed.detectedBloodGroup || "N/A");
-      if (parsed.detectedClinicalSignificance) setClinicalSignificance(parsed.detectedClinicalSignificance);
-      if (parsed.detectedZygosity) setZygosity(parsed.detectedZygosity);
+      setClinicalSignificance(parsed.detectedClinicalSignificance || "UNSPECIFIED");
+      setZygosity(parsed.detectedZygosity || "UNSPECIFIED");
       setRawFileText(
         `##binary_container=${parsed.detectedFormat || "BINARY"}\n` +
         `##file_name=${file.name}\n` +
@@ -259,7 +260,7 @@ export default function DragDropMintingStudio({ onPublishSuccess }) {
       try {
         const isLargeBinary = file.size > MAX_PREVIEW_SIZE;
         const previewTarget = isLargeBinary ? file.slice(0, 256 * 1024) : file;
-        const chunkRes = await encryptGenomicDataChunked(previewTarget, { chunkSize: 64 * 1024 });
+        const chunkRes = await encryptGenomicDataChunked(previewTarget, { chunkSize: 64 * 1024, includeKeyHex: false });
         if (uploadSeqRef.current !== seq) return;
         const ivBytes = chunkRes.payload.subarray(24, 36);
         const ivHex = Array.from(ivBytes).map((b) => b.toString(16).padStart(2, "0")).join("");
@@ -653,9 +654,10 @@ export default function DragDropMintingStudio({ onPublishSuccess }) {
                   <option value="VCF v4.2">VCF v4.2 (Variant Call Format)</option>
                   <option value="VCF.GZ (BGZF)">VCF.GZ (BGZF Compressed Variant Call Format)</option>
                   <option value="gVCF">gVCF (Genomic VCF with Reference Blocks)</option>
-                  <option value="FASTQ">FASTQ (Raw Next-Gen Sequencing Reads)</option>
-                  <option value="FASTA">FASTA (Reference Assembly Sequence)</option>
-                  <option value="BAM">BAM (Binary Aligned SAM Format)</option>
+                  <option value="BCF (Binary)">BCF (Binary Variant Call Format)</option>
+                  <option value="FASTQ (Reads)">FASTQ (Raw Next-Gen Sequencing Reads)</option>
+                  <option value="FASTA (Sequence)">FASTA (Reference Assembly Sequence)</option>
+                  <option value="BAM (Binary)">BAM (Binary Aligned SAM Format)</option>
                   <option value="GA4GH JSON">GA4GH JSON (Phenopacket v2 Metadata)</option>
                   <option value="Crypt4GH">Crypt4GH (GA4GH Encrypted Container)</option>
                 </select>
@@ -760,6 +762,7 @@ export default function DragDropMintingStudio({ onPublishSuccess }) {
                   onChange={(e) => setClinicalSignificance(e.target.value)}
                   aria-label={t("formClinicalSignificance")}
                 >
+                  <option value="UNSPECIFIED">{t("sigUnspecified")}</option>
                   <option value="Physiological Traits">{t("sigTrait")}</option>
                   <option value="Pharmacogenomics">{t("sigPharmaco")}</option>
                   <option value="Carrier Screening">{t("sigCarrier")}</option>
@@ -781,6 +784,7 @@ export default function DragDropMintingStudio({ onPublishSuccess }) {
                   onChange={(e) => setZygosity(e.target.value)}
                   aria-label={t("formZygosity")}
                 >
+                  <option value="UNSPECIFIED">{t("zygUnspecified")}</option>
                   <option value="0/1 Heterozygous">{t("zygHet")}</option>
                   <option value="1/1 Homozygous Alt">{t("zygHomAlt")}</option>
                   <option value="0/0 Homozygous Ref">{t("zygHomRef")}</option>

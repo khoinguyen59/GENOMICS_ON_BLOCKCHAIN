@@ -31,9 +31,10 @@ describe("AGENT2 :: dataId Boundary & Cross-Function State Symmetry (INV-16)", f
   const price = 50n * 10n ** 18n;
 
   async function register(signer, seed) {
+    const idx = Math.abs([...String(seed)].reduce((a, c) => a + c.charCodeAt(0), 0)) % CID_POOL.length;
     const tx = await registry.connect(signer).registerGenomicData(
       ethers.keccak256(ethers.toUtf8Bytes(seed)),
-      CID(seed), CID(`${seed}-sum`), CID(`${seed}-meta`),
+      CID_POOL[idx], CID_POOL[(idx + 1) % CID_POOL.length], CID_POOL[(idx + 2) % CID_POOL.length],
       `ipfs://${seed}-uri`,
       price, 86400 * 30, 1000
     );

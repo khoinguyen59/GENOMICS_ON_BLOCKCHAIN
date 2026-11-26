@@ -925,10 +925,10 @@ export default function PatientSovereignVault({
                 <td>
                   <div>
                     <span className="chrom-chip" style={{ fontSize: "11px", padding: "2px 6px" }}>
-                      {d.format || "VCF v4.2"}
+                      {d.format || "N/A"}
                     </span>
                     <span style={{ fontSize: "11px", color: "var(--text-secondary)", marginLeft: "6px" }}>
-                      {d.ancestry || d.region || "Global"}
+                      {d.ancestry || d.region || "N/A"}
                     </span>
                   </div>
                 </td>

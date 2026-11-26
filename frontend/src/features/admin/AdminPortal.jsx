@@ -35,6 +35,7 @@ export default function AdminPortal() {
     pinataJwt,
     kuboRpc,
     kuboGateway,
+    ipfsHealthStatus = "offline",
     showToast,
     refreshBalance,
     refreshFaucetPolicy
@@ -1274,7 +1275,16 @@ export default function AdminPortal() {
             <div className="admin-kv-row">
               <span className="admin-kv-key">{t("adminLabelIpfs")}</span>
               <span className="admin-kv-val">
-                {pinataJwt ? "Pinata JWT" : t("adminPinataUnset")} | {kuboRpc || kuboGateway}
+                {pinataJwt ? "Pinata JWT" : t("adminPinataUnset")} |{" "}
+                {kuboRpc || kuboGateway
+                  ? `${kuboRpc || kuboGateway} (${
+                      ipfsHealthStatus === "online"
+                        ? t("ipfsStatusOnline")
+                        : ipfsHealthStatus === "unconfigured"
+                          ? t("ipfsStatusUnconfigured")
+                          : t("ipfsStatusOffline")
+                    })`
+                  : t("ipfsStatusUnconfigured")}
               </span>
             </div>
           </div>

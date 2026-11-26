@@ -127,7 +127,7 @@ export default function AssetDetailModal({ onPurchase }) {
   const displayTitle = getLocalizedTitle ? getLocalizedTitle(selectedAssetModal, lang) : selectedAssetModal.disease;
   const displayCategory = getLocalizedSignificance
     ? getLocalizedSignificance(selectedAssetModal.clinicalSignificance, lang)
-    : (selectedAssetModal.clinicalSignificance || "Physiological Traits");
+    : (selectedAssetModal.clinicalSignificance || "UNSPECIFIED");
 
   const copyText = (text, key) => {
     if (navigator.clipboard?.writeText) {
@@ -154,12 +154,12 @@ export default function AssetDetailModal({ onPurchase }) {
     {
       type: t("propertyChrom") || "CHROMOSOME",
       value: selectedAssetModal.chromosome || "UNSPECIFIED",
-      rarity: selectedAssetModal.assembly || "GRCh38"
+      rarity: selectedAssetModal.assembly || "N/A"
     },
     {
       type: t("propertyRsid") || "dbSNP rsID",
       value: selectedAssetModal.rsId || selectedAssetModal.clinvarId || "N/A",
-      rarity: selectedAssetModal.clinvarId || "dbSNP v156"
+      rarity: selectedAssetModal.clinvarId || "N/A"
     },
     {
       type: t("propertySignificance") || "FUNCTIONAL TRAIT",
@@ -168,22 +168,22 @@ export default function AssetDetailModal({ onPurchase }) {
     },
     {
       type: t("propertyConsequence") || "CONSEQUENCE",
-      value: getLocalizedConsequence ? getLocalizedConsequence(selectedAssetModal.consequence, lang) : (selectedAssetModal.consequence || "missense_variant"),
+      value: getLocalizedConsequence ? getLocalizedConsequence(selectedAssetModal.consequence, lang) : (selectedAssetModal.consequence || "UNSPECIFIED"),
       rarity: t("traitSubImpact")
     },
     {
       type: t("propertyZygosity") || "ZYGOSITY",
-      value: getLocalizedZygosity ? getLocalizedZygosity(selectedAssetModal.zygosity, lang) : (selectedAssetModal.zygosity || "0/1 (Het)"),
+      value: getLocalizedZygosity ? getLocalizedZygosity(selectedAssetModal.zygosity, lang) : (selectedAssetModal.zygosity || "UNSPECIFIED"),
       rarity: t("traitSubCall")
     },
     {
       type: t("propertyAncestry") || "COHORT",
-      value: selectedAssetModal.ancestry || selectedAssetModal.region || "On-Chain Cohort",
-      rarity: is1000G ? t("traitSubProject") : (selectedAssetModal.platform || "On-Chain Verified")
+      value: selectedAssetModal.ancestry || selectedAssetModal.region || "N/A",
+      rarity: is1000G ? t("traitSubProject") : (selectedAssetModal.platform || "N/A")
     },
     {
       type: t("propertyFormat") || "FORMAT",
-      value: selectedAssetModal.format || "VCF v4.2",
+      value: selectedAssetModal.format || "N/A",
       rarity: isCrypt4gh ? t("traitSubContainer") : "AES-256-GCM"
     }
   ];
@@ -375,12 +375,12 @@ export default function AssetDetailModal({ onPurchase }) {
                       (getLocalizedSignificance
                         ? getLocalizedSignificance(selectedAssetModal.category || selectedAssetModal.clinicalSignificance, "vi")
                         : selectedAssetModal.category) ||
-                      "Ngân hàng Dữ liệu 1000 Genomes")
+                      "Mẫu Di Truyền On-Chain")
                   : (selectedAssetModal.categoryEn ||
                       (getLocalizedSignificance
                         ? getLocalizedSignificance(selectedAssetModal.category || selectedAssetModal.clinicalSignificance, "en")
                         : selectedAssetModal.category) ||
-                      "1000 Genomes Project Bio-Bank")}
+                      "On-Chain Cohort")}
               </span>
               {verificationStatus === "verified" ? (
                 <span data-verification-badge="verified" title={t("evmSha256Match") || "EVM SHA-256 MATCH"} style={{ display: "inline-flex", alignItems: "center" }}>
@@ -396,9 +396,11 @@ export default function AssetDetailModal({ onPurchase }) {
                   title={
                     verificationStatus === "malformed"
                       ? t("evmMetadataMalformedBadge")
-                      : verificationStatus === "unanchored"
-                        ? t("evmMetadataUnanchoredBadge")
-                        : t("evmMetadataUnverifiedBadge")
+                      : verificationStatus === "ipfs_unreachable"
+                        ? t("evmMetadataUnreachableBadge")
+                        : verificationStatus === "unanchored"
+                          ? t("evmMetadataUnanchoredBadge")
+                          : t("evmMetadataUnverifiedBadge")
                   }
                   style={{ display: "inline-flex", alignItems: "center" }}
                 >

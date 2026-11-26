@@ -267,67 +267,46 @@ export async function retrieveFromIpfs(cid, gatewayUrl = "https://gateway.pinata
     throw privateErr;
   }
 
-  // Teamwork L3-F3: On non-local builds (__GENOCHAIN_NON_LOCAL_CHAIN__ or VITE_CHAIN_ID != 31337)
-  // when VITE_KUBO_GATEWAY is omitted, fail closed on private/ciphertext fetches (and non-opted-in
-  // fetches) so private CIDs NEVER leak to public third-party gateways (pinata.cloud/dweb.link/ipfs.io/w3s.link).
-  if (isNonLocalConfiguredChain()) {
-    const isPublicMetadataOptIn =
-      Boolean(options?.allowPublicGatewayFallback) &&
-      Boolean(fastCatalog) &&
-      !options?.privatePayload &&
-      (options?.dataId === undefined || options?.dataId === null) &&
-      !options?.signer &&
-      !options?.account &&
-      !options?.address &&
-      !options?.headers;
-    if (!isPublicMetadataOptIn) {
-      const nonLocalErr = new Error(
-        `Non-local build requires a configured Private IPFS Gateway (VITE_KUBO_GATEWAY) for CID ${cid}; public-gateway fallback is strictly disabled.`
-      );
-      nonLocalErr.privateGatewayFailClosed = true;
-      throw nonLocalErr;
-    }
+  // C-03 / Teamwork L3-F3: Fail closed on ALL chains (including 31337) with ZERO third-party
+  // public gateway fallbacks (Pinata/dweb/ipfs.io/w3s) by default.
+  // Only allow an explicit caller-opt-in public metadata fetch when ALL of these hold:
+  //   - allowPublicGatewayFallback === true
+  //   - fastCatalog === true
+  //   - NOT privatePayload, no dataId, no signer/account/address/headers, and no Private IPFS Gateway configured.
+  const isPublicMetadataOptIn =
+    Boolean(options?.allowPublicGatewayFallback) &&
+    Boolean(fastCatalog) &&
+    !options?.privatePayload &&
+    (options?.dataId === undefined || options?.dataId === null) &&
+    !options?.signer &&
+    !options?.account &&
+    !options?.address &&
+    !options?.headers;
+
+  if (!isPublicMetadataOptIn) {
+    const failClosedErr = new Error(
+      `IPFS retrieval failed closed for CID ${cid} (Kubo/Private Gateway unavailable); third-party public gateway fallback is strictly disabled.`
+    );
+    failClosedErr.privateGatewayFailClosed = true;
+    throw failClosedErr;
   }
 
   const encodedCid = encodeURIComponent(cid);
 
-  if (fastCatalog) {
-    if (typeof fetch !== "undefined") {
-      try {
-        const res = await fetch(`${gatewayUrl}/${encodedCid}`, { signal: AbortSignal.timeout(fastTimeoutMs) });
-        if (res.ok && !isHtmlGatewayResponse(res)) {
-          const bytes = new Uint8Array(await res.arrayBuffer());
-          if (!isHtmlGatewayResponse(res, bytes)) {
-            cacheLocalIpfsContent(cid, bytes);
-            return bytes;
-          }
-        }
-      } catch (_) {}
-    }
-    throw new Error(`Metadata CID ${cid} not available on IPFS Kubo/Pinata gateway.`);
-  }
-
   if (typeof fetch !== "undefined") {
-    const urls = [
-      `${gatewayUrl}/${encodedCid}`,
-      `https://dweb.link/ipfs/${encodedCid}`,
-      `https://ipfs.io/ipfs/${encodedCid}`,
-      `https://w3s.link/ipfs/${encodedCid}`,
-    ];
-    for (const url of urls) {
-      try {
-        const res = await fetch(url, { signal: AbortSignal.timeout(payloadTimeoutMs) });
-        if (res.ok && !isHtmlGatewayResponse(res)) {
-          const bytes = new Uint8Array(await res.arrayBuffer());
-          if (!isHtmlGatewayResponse(res, bytes)) {
-            return bytes;
-          }
+    try {
+      const res = await fetch(`${gatewayUrl}/${encodedCid}`, { signal: AbortSignal.timeout(fastTimeoutMs) });
+      if (res.ok && !isHtmlGatewayResponse(res)) {
+        const bytes = new Uint8Array(await res.arrayBuffer());
+        if (!isHtmlGatewayResponse(res, bytes)) {
+          cacheLocalIpfsContent(cid, bytes);
+          return bytes;
         }
-      } catch (_) {}
-    }
+      }
+    } catch (_) {}
   }
 
-  throw new Error(`Unable to retrieve CID ${cid} from live IPFS Kubo node or public gateways.`);
+  throw new Error(`Metadata CID ${cid} not available on opted-in public gateway.`);
 }
 
 async function computeDigestHex(data, algorithm = "SHA-256") {

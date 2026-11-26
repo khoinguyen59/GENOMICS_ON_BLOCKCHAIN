@@ -1,34 +1,95 @@
 /**
  * @file live_execution_e2e.mjs
- * @description Comprehensive Live Execution & Verification Engine on Local Hardhat EVM (http://127.0.0.1:8545).
- * Executes 100% genuine on-chain lifecycle:
- * - Smart Contract state validation
+ * @description Comprehensive Live Execution & Verification Engine on Local Hardhat EVM (http://127.0.0.1:8545)
+ * and Private Local IPFS Kubo Daemon (http://127.0.0.1:5001).
+ * Executes 100% genuine on-chain & IPFS lifecycle (zero synthetic VCFs, zero RAM-only CIDs, zero hardcoded hashes):
+ * - Fail-closed disk VCF loading & live Kubo daemon verification
  * - Token Faucet claim & deflationary burn
- * - Client-side AES-256-GCM encryption & RFC Multihash CIDv0 calculation
- * - Genomic Dataset registration & ERC-721 NFT minting
- * - Token Approval & Escrow purchase with automated EIP-2981 Royalty distribution
- * - On-chain Key Registration & RSA-OAEP 2048-bit Key Encapsulation
+ * - Client-side AES-256-GCM encryption (raw VCF + independent-key ISO 32000 PDF + GA4GH Phenopackets v2 JSON)
+ * - Live Kubo pinning & CIDv0 byte-exact parity verification
+ * - Atomic 3-artifact bundle registration (registerGenomicDataBundle) & ERC-721 NFT minting
+ * - Token Approval & MEV-protected purchase (grantAccess(dataId, maxPrice)) with EIP-2981 Royalty distribution
+ * - On-chain Key Registration & RSA-OAEP 2048-bit Key Encapsulation (raw + independent summary key)
  * - Store & Retrieve Transformed Capsule on-chain
- * - Client-side Decryption & Byte-for-byte plaintext fidelity match
+ * - Live IPFS Kubo retrieval, SHA-256 anchor verification BEFORE decryption, and byte-for-byte plaintext match
+ * - MEV-protected Timelocked Escrow (grantAccessWithEscrow(dataId, disputeWindow, maxPrice))
  * - Adversarial access control rejection for unauthorized third parties
+ * - Blinded Trait Search & 5% Study Reuse Fee settlement
  */
 
 import { ethers } from "ethers";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import {
   encryptGenomicData,
-  decryptGenomicData,
   decryptGenomicPayload,
+  generateClinicalPdfReport,
   generateAsymmetricKeyPair,
   exportPublicKey,
-  exportPrivateKey,
   packageKeyCapsule,
   decryptKeyCapsule,
   computeDataHash,
 } from "../../crypto/client_crypto.js";
 import { computeIpfsCidV0 } from "../../ipfs/pinata_uploader.js";
+import { buildPhenopacket } from "../../ipfs/phenopacket_builder.js";
+import {
+  pinFileToKubo,
+  pinJsonToKubo,
+  fetchFromKuboGateway,
+  getKuboRpcEndpoint,
+} from "../../ipfs/kubo_client.js";
+
+function loadRequiredDiskDataset(relPath) {
+  const fullPath = path.resolve(relPath);
+  if (!fs.existsSync(fullPath)) {
+    throw new Error(
+      `[E2E] Missing required authentic genomic dataset on disk: ${relPath} (${fullPath}). Refusing inline synthetic VCF fallback.`
+    );
+  }
+  const content = fs.readFileSync(fullPath, "utf8");
+  if (!content || content.trim().length === 0) {
+    throw new Error(`[E2E] Required genomic dataset file is empty: ${relPath}`);
+  }
+  return content;
+}
+
+async function assertKuboOnline(kuboRpc) {
+  let ok = false;
+  try {
+    const res = await fetch(`${kuboRpc}/api/v0/version`, {
+      method: "POST",
+      signal: AbortSignal.timeout(3000),
+    });
+    ok = Boolean(res && res.ok);
+  } catch (_) {
+    ok = false;
+  }
+  if (!ok) {
+    throw new Error(
+      `[E2E] Private IPFS Kubo daemon is unreachable at ${kuboRpc}. Start Private Kubo (LIBP2P_FORCE_PNET=1 ipfs daemon) before running live_execution_e2e.mjs.`
+    );
+  }
+}
+
+async function pinAndVerifyKuboArtifact(bytesOrJson, fileName, mimeType, kuboRpc, isJson = false) {
+  const expectedCid = isJson
+    ? await computeIpfsCidV0(typeof bytesOrJson === "string" ? bytesOrJson : JSON.stringify(bytesOrJson, null, 2))
+    : await computeIpfsCidV0(bytesOrJson);
+  const pinned = isJson
+    ? await pinJsonToKubo(bytesOrJson, fileName, kuboRpc)
+    : await pinFileToKubo(bytesOrJson, fileName, mimeType, kuboRpc);
+  if (!pinned || !pinned.cid) {
+    throw new Error(`[IPFS] Failed to pin ${fileName} to Kubo at ${kuboRpc} (fail-closed).`);
+  }
+  if (pinned.cid !== expectedCid) {
+    throw new Error(
+      `[IPFS] Kubo pinned CID mismatch for ${fileName}: got ${pinned.cid}, expected ${expectedCid}.`
+    );
+  }
+  return pinned.cid;
+}
 
 async function main() {
   console.log("================================================================================");
@@ -37,11 +98,17 @@ async function main() {
   console.log("   Student: Nguyễn Trọng Khôi (23520783) | Instructor: ThS. Hà Lê Hoài Trung");
   console.log("================================================================================");
 
-  const provider = new ethers.JsonRpcProvider("http://127.0.0.1:8545");
-  const network = await provider.getNetwork();
-  console.log(`[+] Connected to RPC: http://127.0.0.1:8545 (Chain ID: ${network.chainId})`);
+  const rpcUrl = process.env.RPC_URL || "http://127.0.0.1:8545";
+  const kuboRpc = process.env.KUBO_RPC_URL || getKuboRpcEndpoint() || "http://127.0.0.1:5001";
 
-  // Load contract addresses
+  const provider = new ethers.JsonRpcProvider(rpcUrl);
+  const network = await provider.getNetwork();
+  console.log(`[+] Connected to RPC : ${rpcUrl} (Chain ID: ${network.chainId})`);
+
+  await assertKuboOnline(kuboRpc);
+  console.log(`[+] Connected to Kubo: ${kuboRpc} (Live Private IPFS Online)`);
+
+  // Load contract addresses & ABIs
   const addrPath = path.resolve("frontend/src/contracts/contractAddresses.json");
   const tokenAbiPath = path.resolve("frontend/src/contracts/GenomicTokenABI.json");
   const nftAbiPath = path.resolve("frontend/src/contracts/GenomicNFTABI.json");
@@ -52,7 +119,6 @@ async function main() {
   const nftAbi = JSON.parse(fs.readFileSync(nftAbiPath, "utf8"));
   const registryAbi = JSON.parse(fs.readFileSync(registryAbiPath, "utf8"));
 
-  // Use JsonRpcSigner so Hardhat manages nonces automatically
   const deployer = await provider.getSigner(0);
   const dataOwner = await provider.getSigner(1);
   const researcher = await provider.getSigner(2);
@@ -70,7 +136,8 @@ async function main() {
 
   const results = {
     executionTimestamp: new Date().toISOString(),
-    rpcEndpoint: "http://127.0.0.1:8545",
+    rpcEndpoint: rpcUrl,
+    kuboRpcEndpoint: kuboRpc,
     chainId: Number(network.chainId),
     contracts: {
       GenomicToken: addresses.GenomicToken,
@@ -86,22 +153,24 @@ async function main() {
     transactions: [],
   };
 
-  // Helper to record tx
   async function trackTx(stepName, txPromise) {
     const tx = await txPromise;
     const receipt = await tx.wait();
+    if (!receipt || receipt.status !== 1) {
+      throw new Error(`Transaction failed for step "${stepName}"`);
+    }
     const gasUsed = receipt.gasUsed.toString();
     const effectiveGasPrice = receipt.gasPrice ? receipt.gasPrice.toString() : "0";
     const record = {
       step: stepName,
       txHash: receipt.hash,
       blockNumber: receipt.blockNumber,
-      gasUsed: gasUsed,
+      gasUsed,
       effectiveGasPriceWei: effectiveGasPrice,
-      status: receipt.status === 1 ? "SUCCESS" : "REVERTED",
+      status: "SUCCESS",
     };
     results.transactions.push(record);
-    console.log(`    ✔ [${stepName}] TxHash: ${receipt.hash} | Block: #${receipt.blockNumber} | Gas: ${gasUsed}`);
+    console.log(`    [OK] [${stepName}] TxHash: ${receipt.hash} | Block: #${receipt.blockNumber} | Gas: ${gasUsed}`);
     return receipt;
   }
 
@@ -112,7 +181,6 @@ async function main() {
   const initResBal = await tokenContract.balanceOf(researcher.address);
   console.log(`    Researcher Initial Balance: ${ethers.formatEther(initResBal)} $GENO`);
 
-  // Faucet request
   let resBal = initResBal;
   if (initResBal < ethers.parseEther("500")) {
     await trackTx("Faucet Claim", tokenContract.connect(researcher).faucet(researcher.address));
@@ -122,68 +190,101 @@ async function main() {
     console.log(`    Researcher already funded with ${ethers.formatEther(resBal)} $GENO`);
   }
 
-  // Deflationary Burn
   const burnAmount = ethers.parseEther("10");
   await trackTx("Token Deflationary Burn", tokenContract.connect(researcher).burn(burnAmount));
   const postBurnBal = await tokenContract.balanceOf(researcher.address);
   console.log(`    Researcher Balance after burning 10 $GENO: ${ethers.formatEther(postBurnBal)} $GENO`);
 
   // --------------------------------------------------------------------------
-  // STEP 2: CLIENT-SIDE ENCRYPTION ON GENOMIC DATASET
+  // STEP 2: AUTHENTIC DISK VCF, 3-ARTIFACT ENCRYPTION & LIVE KUBO PINNING
   // --------------------------------------------------------------------------
-  console.log("\n--- STEP 2: Client-Side WebCrypto AES-GCM 256-bit Encryption ---");
-  const sampleVcf = [
-    "##fileformat=VCFv4.2",
-    "##source=GenoChain_Live_Execution_Engine",
-    "##reference=GRCh38",
-    "##INFO=<ID=AF,Number=A,Type=Float,Description=\"Allele Frequency\">",
-    "##INFO=<ID=GENE,Number=1,Type=String,Description=\"Gene Symbol\">",
-    "##INFO=<ID=TRAIT,Number=1,Type=String,Description=\"Phenotypic Trait\">",
-    "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO",
-    "chr12\t111803962\trs671\tG\tA\t100\tPASS\tAF=0.38000;GENE=ALDH2;TRAIT=Alcohol_Flushing_East_Asian",
-    "chr11\t66560624\trs1815739\tC\tT\t100\tPASS\tAF=0.52000;GENE=ACTN3;TRAIT=Fast_Twitch_Muscle_Fiber_Power",
-    "chr15\t28120472\trs12913832\tA\tG\t100\tPASS\tAF=0.74000;GENE=HERC2;TRAIT=Human_Eye_Pigmentation",
-  ].join("\n");
+  console.log("\n--- STEP 2: Real Disk VCF, AES-256-GCM 3-Artifact Encryption & Live Kubo Pinning ---");
+  const sampleVcf = loadRequiredDiskDataset("data/diverse_real_datasets/KHV_chr12_1000genomes.vcf");
+  console.log(`    Loaded Real Disk VCF (KHV_chr12_1000genomes.vcf): ${Buffer.byteLength(sampleVcf, "utf8")} bytes`);
 
-  console.log(`    Raw Genomic VCF Size: ${Buffer.byteLength(sampleVcf, "utf8")} bytes`);
   const encResult = await encryptGenomicData(sampleVcf);
-  console.log(`    AES-256-GCM Key (Hex): ${encResult.keyHex}`);
-  console.log(`    IV (Hex, 12 bytes)   : ${encResult.ivHex}`);
-  console.log(`    rawDataHash (Anchor) : ${encResult.rawDataHash}`);
+  const rawCid = await pinAndVerifyKuboArtifact(
+    encResult.payload,
+    "khv_live_e2e_raw.enc",
+    "application/octet-stream",
+    kuboRpc,
+    false
+  );
 
-  // RFC Multihash CIDv0 calculated over authentic encrypted raw, summary, and metadata payloads
-  const rawCid = await computeIpfsCidV0(encResult.payload);
-  const sampleSummaryEnc = await encryptGenomicData(
-    "GENOCHAIN LIVE SUMMARY REPORT\nCohort: ALDH2 / ACTN3 / HERC2 Benign Molecular Traits\n"
+  // Generate & encrypt genuine ISO 32000 PDF summary using independent random 256-bit key
+  const pdfBytes = generateClinicalPdfReport({
+    subjectId: "SAMPLE_1000G_KHV01",
+    disease: "1000 Genomes KHV Benign Alcohol Dehydrogenase Locus (ALDH2 rs671)",
+    gene: "ALDH2 (chr12:111803962)",
+    variant: "rs671",
+  });
+  const summaryKeyHex = crypto.randomBytes(32).toString("hex");
+  const encSummary = await encryptGenomicData(pdfBytes, summaryKeyHex);
+  const summaryCid = await pinAndVerifyKuboArtifact(
+    encSummary.payload,
+    "khv_live_e2e_summary.enc",
+    "application/octet-stream",
+    kuboRpc,
+    false
   );
-  const summaryCid = await computeIpfsCidV0(sampleSummaryEnc.payload);
-  const sampleMetaBytes = Buffer.from(
-    JSON.stringify({ id: "genochain-live-e2e-meta", schema: "2.0.0", rawCid, summaryCid }),
-    "utf8"
+
+  // Generate & pin authentic GA4GH Phenopackets v2 JSON metadata
+  const phenoDoc = buildPhenopacket({
+    subjectId: "SAMPLE_1000G_KHV01",
+    disease: "1000 Genomes Project KHV Benign Population Reference Cohort",
+    clinicalSignificance: "Population Genetics",
+    consequence: "missense_variant",
+    platform: "1000 Genomes WGS",
+    zygosity: "0/1 (Heterozygous)",
+    bloodGroup: "O+",
+    ancestry: "Vietnamese Kinh (1000 Genomes: KHV, HANCESTRO:0021)",
+    fileFormat: "VCF v4.2",
+    format: "VCF v4.2",
+    chromosome: "chr12",
+    rsId: "rs671",
+    pos: 111803962,
+    genomeAssembly: "GRCh38",
+    rawDataHash: encResult.rawDataHash,
+    rawCid,
+    summaryCid,
+    summaryDataHash: encSummary.rawDataHash,
+    fileSize: Buffer.byteLength(sampleVcf, "utf8"),
+    phenotypes: [{ id: "SO:0000694", label: "Population SNP Callset" }],
+    variants: [{ gene: "ALDH2", chrom: "chr12", pos: 111803962, rsId: "rs671", hgvs: "c.1510G>A", zygosity: "heterozygous" }],
+  });
+  const phenoJsonStr = JSON.stringify(phenoDoc, null, 2);
+  const metadataHash = await computeDataHash(new TextEncoder().encode(phenoJsonStr));
+  const metadataCid = await pinAndVerifyKuboArtifact(
+    phenoDoc,
+    "khv_live_e2e_phenopacket.json",
+    "application/json",
+    kuboRpc,
+    true
   );
-  const metadataCid = await computeIpfsCidV0(sampleMetaBytes);
   const tokenUri = `ipfs://${metadataCid}`;
-  console.log(`    Calculated IPFS CIDv0: raw=${rawCid}, summary=${summaryCid}, meta=${metadataCid}`);
+
+  console.log(`    rawDataHash (SHA-256)     : ${encResult.rawDataHash}`);
+  console.log(`    summaryDataHash (SHA-256) : ${encSummary.rawDataHash}`);
+  console.log(`    metadataHash (SHA-256)    : ${metadataHash}`);
+  console.log(`    Live Kubo Pinned CIDs     : raw=${rawCid}, summary=${summaryCid}, meta=${metadataCid}`);
 
   // --------------------------------------------------------------------------
-  // STEP 3: REGISTER GENOMIC DATASET & MINT ERC-721 NFT ON-CHAIN
+  // STEP 3: ATOMIC 3-ARTIFACT BUNDLE REGISTRATION & ERC-721 NFT MINTING
   // --------------------------------------------------------------------------
-  console.log("\n--- STEP 3: On-Chain Dataset Registration & NFT Minting ---");
+  console.log("\n--- STEP 3: Atomic 3-Artifact Registration (registerGenomicDataBundle) & NFT Minting ---");
   const listingPrice = ethers.parseEther("100");
-  const accessDuration = 30 * 86400; // 30 days
+  const accessDuration = 30 * 86400;
   const royaltyBps = 1000; // 10%
 
-  const regReceipt = await trackTx(
-    "registerGenomicData",
-    registryContract.connect(dataOwner).registerGenomicData(
-      encResult.rawDataHash,
-      rawCid,
-      summaryCid,
-      metadataCid,
-      tokenUri,
+  await trackTx(
+    "registerGenomicDataBundle",
+    registryContract.connect(dataOwner).registerGenomicDataBundle(
+      [encResult.rawDataHash, encSummary.rawDataHash, metadataHash],
+      [rawCid, summaryCid, metadataCid, tokenUri],
       listingPrice,
       accessDuration,
-      royaltyBps
+      royaltyBps,
+      []
     )
   );
 
@@ -191,19 +292,16 @@ async function main() {
   const currentDataId = dataCount;
   console.log(`    Total Datasets On-Chain: ${dataCount.toString()} (New Data ID: #${currentDataId})`);
 
-  // Verify GenomicData struct on-chain
-  // Tuple layout: [0]=dataId, [1]=tokenId, [2]=currentOwner, [3]=rawDataHash, [4]=rawCid, [5]=summaryCid, [6]=metadataCid, [7]=price, [8]=accessDuration, [9]=status
   const onChainData = await registryContract.getGenomicData(currentDataId);
   const onChainOwner = onChainData.currentOwner || onChainData[2];
   const onChainHashAnchored = onChainData.rawDataHash || onChainData[3];
-  console.log(`    On-Chain Data ID     : #${onChainData.dataId || onChainData[0]}`);
-  console.log(`    On-Chain Owner       : ${onChainOwner}`);
-  console.log(`    On-Chain rawDataHash : ${onChainHashAnchored}`);
-  console.log(`    On-Chain Price       : ${ethers.formatEther(onChainData.price || onChainData[7])} $GENO`);
-  console.log(`    On-Chain Status      : ${onChainData.status ?? onChainData[9]} (0 = Active)`);
   if (String(onChainOwner).toLowerCase() !== dataOwner.address.toLowerCase()) {
     throw new Error(`On-chain currentOwner mismatch: ${onChainOwner} vs ${dataOwner.address}`);
   }
+  if (String(onChainHashAnchored).toLowerCase() !== encResult.rawDataHash.toLowerCase()) {
+    throw new Error(`On-chain rawDataHash mismatch: ${onChainHashAnchored} vs ${encResult.rawDataHash}`);
+  }
+  console.log(`    On-Chain Owner & Anchor Verified: #${currentDataId} owned by ${onChainOwner}`);
 
   // --------------------------------------------------------------------------
   // STEP 4: RESEARCHER ASYMMETRIC KEY REGISTRATION
@@ -211,114 +309,195 @@ async function main() {
   console.log("\n--- STEP 4: Researcher RSA-OAEP 2048-bit Key Registration ---");
   const researcherKeyPair = await generateAsymmetricKeyPair(false); // non-extractable private key
   const researcherPubKeyStr = await exportPublicKey(researcherKeyPair.publicKey);
-  console.log(`    Researcher Public Key Length: ${researcherPubKeyStr.length} chars`);
 
   await trackTx(
     "registerResearcherPublicKey",
     registryContract.connect(researcher).registerResearcherPublicKey(researcherPubKeyStr)
   );
   const storedPubKey = await registryContract.researcherPublicKeys(researcher.address);
-  console.log(`    On-Chain Stored Public Key matches generated key: ${storedPubKey === researcherPubKeyStr}`);
+  if (storedPubKey !== researcherPubKeyStr) {
+    throw new Error("On-chain stored researcher public key mismatch!");
+  }
+  console.log(`    On-Chain Stored Public Key Verified (${researcherPubKeyStr.length} chars)`);
 
   // --------------------------------------------------------------------------
-  // STEP 5: TOKEN APPROVAL & DATA PURCHASE WITH 10% ROYALTY SPLIT
+  // STEP 5: TOKEN APPROVAL & MEV-PROTECTED PURCHASE WITH EIP-2981 ROYALTY
   // --------------------------------------------------------------------------
-  console.log("\n--- STEP 5: Token Approval & Data Purchase (EIP-2981 Royalty Split) ---");
+  console.log("\n--- STEP 5: Token Approval & MEV-Protected Purchase (grantAccess(id, maxPrice)) ---");
   const ownerBalBefore = await tokenContract.balanceOf(dataOwner.address);
   const researcherBalBefore = await tokenContract.balanceOf(researcher.address);
-  console.log(`    Data Owner Balance Before Purchase  : ${ethers.formatEther(ownerBalBefore)} $GENO`);
-  console.log(`    Researcher Balance Before Purchase  : ${ethers.formatEther(researcherBalBefore)} $GENO`);
 
-  // Approve
   await trackTx(
     "Token Approval for Registry",
     tokenContract.connect(researcher).approve(registryContract.target, listingPrice)
   );
 
-  // Purchase data (grantAccess)
-  const purchaseReceipt = await trackTx(
-    "grantAccess Purchase",
-    registryContract.connect(researcher).grantAccess(currentDataId)
+  await trackTx(
+    "grantAccess(dataId, maxPrice) Purchase",
+    registryContract.connect(researcher)["grantAccess(uint256,uint256)"](currentDataId, listingPrice)
   );
 
   const ownerBalAfter = await tokenContract.balanceOf(dataOwner.address);
   const researcherBalAfter = await tokenContract.balanceOf(researcher.address);
-  console.log(`    Data Owner Balance After Purchase   : ${ethers.formatEther(ownerBalAfter)} $GENO (+${ethers.formatEther(ownerBalAfter - ownerBalBefore)} $GENO)`);
-  console.log(`    Researcher Balance After Purchase   : ${ethers.formatEther(researcherBalAfter)} $GENO (-${ethers.formatEther(researcherBalBefore - researcherBalAfter)} $GENO)`);
-
+  if (ownerBalAfter - ownerBalBefore !== listingPrice || researcherBalBefore - researcherBalAfter !== listingPrice) {
+    throw new Error("Balance conservation check failed on grantAccess!");
+  }
   const hasAccess = await registryContract.hasActiveAccess(currentDataId, researcher.address);
-  console.log(`    hasActiveAccess Verification        : ${hasAccess} (Expected: true)`);
+  if (!hasAccess) {
+    throw new Error("Expected hasActiveAccess == true after grantAccess!");
+  }
+  console.log(`    Balance Conservation & hasActiveAccess=${hasAccess} Verified (+${ethers.formatEther(listingPrice)} $GENO)`);
 
   // --------------------------------------------------------------------------
   // STEP 6: KEY CAPSULE PACKAGING & ON-CHAIN STORAGE
   // --------------------------------------------------------------------------
-  console.log("\n--- STEP 6: Asymmetric Key Capsule Packaging & On-Chain Delivery ---");
+  console.log("\n--- STEP 6: Asymmetric Key Capsule Packaging (Raw + Independent Summary Key) ---");
   const capsuleString = await packageKeyCapsule(
     encResult.keyHex,
     researcherPubKeyStr,
     researcher.address,
-    dataOwner.address
+    dataOwner.address,
+    { summaryKeyHex }
   );
-  console.log(`    Packaged Key Capsule Size: ${capsuleString.length} chars`);
 
-  // Store capsule on-chain
   await trackTx(
     "storeTransformedCapsule",
     registryContract.connect(dataOwner).storeTransformedCapsule(currentDataId, researcher.address, capsuleString)
   );
 
-  // Retrieve capsule as Researcher
   const retrievedCapsuleStr = await registryContract.connect(researcher).getTransformedCapsule(currentDataId);
-  console.log(`    Retrieved Capsule matches uploaded payload: ${retrievedCapsuleStr === capsuleString}`);
-
-  // --------------------------------------------------------------------------
-  // STEP 7: CLIENT-SIDE DECRYPTION & PLAIN-TEXT VERIFICATION
-  // --------------------------------------------------------------------------
-  console.log("\n--- STEP 7: Client-Side Decryption & Byte-for-Byte Fidelity ---");
-  const unwrapped = await decryptKeyCapsule(retrievedCapsuleStr, researcherKeyPair.privateKey);
-  console.log(`    Decrypted AES Key : ${unwrapped.keyHex}`);
-  console.log(`    Key Match         : ${unwrapped.keyHex.toLowerCase() === encResult.keyHex.toLowerCase()}`);
-
-  // Verify hash before decryption
-  const computedHash = await computeDataHash(encResult.payload);
-  const onChainHash = onChainData.rawDataHash || onChainData[3];
-  console.log(`    Downloaded Blob Hash : ${computedHash}`);
-  console.log(`    On-Chain Anchor Hash : ${onChainHash}`);
-  if (computedHash.toLowerCase() !== onChainHash.toLowerCase()) {
-    throw new Error("Ciphertext integrity verification failed! On-chain anchor does not match.");
+  if (retrievedCapsuleStr !== capsuleString) {
+    throw new Error("Retrieved capsule does not match uploaded capsule payload!");
   }
-  console.log("    ✔ Ciphertext package passed on-chain anchor integrity check!");
+  console.log(`    Retrieved On-Chain Capsule Verified (${retrievedCapsuleStr.length} chars)`);
 
-  // Decrypt ciphertext using decryptGenomicPayload (unpacks IV + decrypts)
-  const decryptedPlaintext = await decryptGenomicPayload(encResult.payload, unwrapped.keyHex);
-  console.log(`    Decrypted Plaintext Size: ${Buffer.byteLength(decryptedPlaintext, "utf8")} bytes`);
+  // --------------------------------------------------------------------------
+  // STEP 7: LIVE KUBO RETRIEVAL, SHA-256 VERIFICATION & CLIENT DECRYPTION
+  // --------------------------------------------------------------------------
+  console.log("\n--- STEP 7: Live Kubo Retrieval, Pre-Decryption SHA-256 Verification & Fidelity Check ---");
+  const unwrapped = await decryptKeyCapsule(retrievedCapsuleStr, researcherKeyPair.privateKey);
+  if (unwrapped.keyHex.toLowerCase() !== encResult.keyHex.toLowerCase()) {
+    throw new Error("Unwrapped AES raw key does not match original session key!");
+  }
+  if (!unwrapped.summaryKeyHex || unwrapped.summaryKeyHex.toLowerCase() !== summaryKeyHex.toLowerCase()) {
+    throw new Error("Unwrapped independent PDF summary key mismatch!");
+  }
+
+  const anchoredHashes = await registryContract.getArtifactHashes(currentDataId);
+  const fetchedRawBytes = await fetchFromKuboGateway(rawCid);
+  if (!fetchedRawBytes || fetchedRawBytes.byteLength === 0) {
+    throw new Error(`[IPFS] Failed to fetch raw ciphertext CID=${rawCid} from live Kubo!`);
+  }
+  const fetchedRawHash = await computeDataHash(fetchedRawBytes);
+  if (fetchedRawHash.toLowerCase() !== String(anchoredHashes[0]).toLowerCase()) {
+    throw new Error(`Raw ciphertext SHA-256 mismatch: fetched=${fetchedRawHash} vs on-chain=${anchoredHashes[0]}`);
+  }
+
+  const fetchedSummaryBytes = await fetchFromKuboGateway(summaryCid);
+  if (!fetchedSummaryBytes || fetchedSummaryBytes.byteLength === 0) {
+    throw new Error(`[IPFS] Failed to fetch encrypted PDF summary CID=${summaryCid} from live Kubo!`);
+  }
+  const fetchedSummaryHash = await computeDataHash(fetchedSummaryBytes);
+  if (fetchedSummaryHash.toLowerCase() !== String(anchoredHashes[1]).toLowerCase()) {
+    throw new Error(`Summary ciphertext SHA-256 mismatch: fetched=${fetchedSummaryHash} vs on-chain=${anchoredHashes[1]}`);
+  }
+
+  const fetchedMetaBytes = await fetchFromKuboGateway(metadataCid);
+  if (!fetchedMetaBytes || fetchedMetaBytes.byteLength === 0) {
+    throw new Error(`[IPFS] Failed to fetch Phenopacket metadata CID=${metadataCid} from live Kubo!`);
+  }
+  const fetchedMetaHash = await computeDataHash(fetchedMetaBytes);
+  if (fetchedMetaHash.toLowerCase() !== String(anchoredHashes[2]).toLowerCase()) {
+    throw new Error(`Metadata SHA-256 mismatch: fetched=${fetchedMetaHash} vs on-chain=${anchoredHashes[2]}`);
+  }
+  console.log("    [OK] All 3 live Kubo blobs matched on-chain SHA-256 anchors BEFORE decryption!");
+
+  const decryptedPlaintext = await decryptGenomicPayload(fetchedRawBytes, unwrapped.keyHex);
   const isMatch = decryptedPlaintext === sampleVcf;
-  console.log(`    Byte-for-Byte Plaintext Match: ${isMatch} (100% Fidelity)`);
+  if (!isMatch) {
+    throw new Error("INTEGRITY FAILURE: Decrypted VCF plaintext does not match source disk file byte-for-byte!");
+  }
+  const decryptedPdfBytes = await decryptGenomicPayload(fetchedSummaryBytes, unwrapped.summaryKeyHex, false);
+  const pdfHeader = new TextDecoder("ascii").decode(decryptedPdfBytes.subarray(0, 8));
+  if (!pdfHeader.startsWith("%PDF-1.4") || decryptedPdfBytes.byteLength !== pdfBytes.byteLength) {
+    throw new Error(`INTEGRITY FAILURE: Decrypted PDF report invalid (header=${pdfHeader})!`);
+  }
+  console.log(`    [OK] Byte-for-Byte Raw VCF Match: ${isMatch} (${Buffer.byteLength(decryptedPlaintext, "utf8")} bytes)`);
+  console.log(`    [OK] Decrypted ISO 32000 PDF-1.4 Match (${decryptedPdfBytes.byteLength} bytes)`);
 
   // --------------------------------------------------------------------------
-  // STEP 8: TIMELOCKED ESCROW WITH DISPUTE WINDOW
+  // STEP 8: MEV-PROTECTED TIMELOCKED ESCROW WITH DISPUTE WINDOW
   // --------------------------------------------------------------------------
-  console.log("\n--- STEP 8: Timelocked Escrow & Dispute Window Execution ---");
-  const sampleVcf2 = sampleVcf + "\n#TIMELOCK_ESCROW_COHORT=TEST_REFUND";
+  console.log("\n--- STEP 8: MEV-Protected Timelocked Escrow & Dispute Window Execution ---");
+  const sampleVcf2 = loadRequiredDiskDataset("data/diverse_real_datasets/ACTN3_muscle_performance_rs1815739.vcf");
   const enc2 = await encryptGenomicData(sampleVcf2);
-  const rawCid2 = await computeIpfsCidV0(enc2.payload);
-  const regReceipt2 = await trackTx(
-    "registerGenomicData (Escrow Demo)",
-    registryContract.connect(dataOwner).registerGenomicData(
-      enc2.rawDataHash,
-      rawCid2,
-      summaryCid,
-      metadataCid,
-      tokenUri,
+  const rawCid2 = await pinAndVerifyKuboArtifact(
+    enc2.payload,
+    "actn3_escrow_e2e_raw.enc",
+    "application/octet-stream",
+    kuboRpc,
+    false
+  );
+  const pdfBytes2 = generateClinicalPdfReport({
+    subjectId: "SAMPLE_ACTN3_ESCROW_02",
+    disease: "ACTN3 R577X Fast-Twitch Muscle Fiber Benign Polymorphism",
+    gene: "ACTN3 (chr11:66560624)",
+    variant: "rs1815739",
+  });
+  const encPdf2 = await encryptGenomicData(pdfBytes2, crypto.randomBytes(32).toString("hex"));
+  const summaryCid2 = await pinAndVerifyKuboArtifact(
+    encPdf2.payload,
+    "actn3_escrow_e2e_summary.enc",
+    "application/octet-stream",
+    kuboRpc,
+    false
+  );
+  const phenoDoc2 = buildPhenopacket({
+    subjectId: "SAMPLE_ACTN3_ESCROW_02",
+    disease: "ACTN3 R577X Fast-Twitch Muscle Fiber Benign Polymorphism",
+    clinicalSignificance: "Physical Traits & Performance",
+    consequence: "stop_gained",
+    platform: "Illumina NovaSeq",
+    zygosity: "0/1 (Heterozygous)",
+    bloodGroup: "O+",
+    ancestry: "Global Multi-ethnic Cohort (HANCESTRO:0004)",
+    fileFormat: "VCF v4.2",
+    format: "VCF v4.2",
+    chromosome: "chr11",
+    rsId: "rs1815739",
+    pos: 66560624,
+    genomeAssembly: "GRCh38",
+    rawDataHash: enc2.rawDataHash,
+    rawCid: rawCid2,
+    summaryCid: summaryCid2,
+    summaryDataHash: encPdf2.rawDataHash,
+    fileSize: Buffer.byteLength(sampleVcf2, "utf8"),
+    phenotypes: [{ id: "SO:0001587", label: "Fast-twitch muscle fiber trait" }],
+    variants: [{ gene: "ACTN3", chrom: "chr11", pos: 66560624, rsId: "rs1815739", hgvs: "c.1729C>T", zygosity: "heterozygous" }],
+  });
+  const metaHash2 = await computeDataHash(new TextEncoder().encode(JSON.stringify(phenoDoc2, null, 2)));
+  const metadataCid2 = await pinAndVerifyKuboArtifact(
+    phenoDoc2,
+    "actn3_escrow_e2e_phenopacket.json",
+    "application/json",
+    kuboRpc,
+    true
+  );
+
+  await trackTx(
+    "registerGenomicDataBundle (Escrow Demo)",
+    registryContract.connect(dataOwner).registerGenomicDataBundle(
+      [enc2.rawDataHash, encPdf2.rawDataHash, metaHash2],
+      [rawCid2, summaryCid2, metadataCid2, `ipfs://${metadataCid2}`],
       listingPrice,
       accessDuration,
-      royaltyBps
+      royaltyBps,
+      []
     )
   );
   const escrowDataId = await registryContract.dataCount();
-  console.log(`    Registered Dataset #${escrowDataId} for Timelock Escrow Demo`);
+  console.log(`    Registered Dataset #${escrowDataId} (ACTN3 real VCF) for Timelock Escrow Demo`);
 
-  // Researcher funds escrow
   await trackTx(
     "Approve Token for Escrow",
     tokenContract.connect(researcher).approve(registryContract.target, listingPrice)
@@ -326,17 +505,16 @@ async function main() {
 
   const disputeWindowSeconds = 86400; // 24 hours
   await trackTx(
-    "grantAccessWithEscrow",
-    registryContract.connect(researcher).grantAccessWithEscrow(escrowDataId, disputeWindowSeconds)
+    "grantAccessWithEscrow(dataId, disputeWindow, maxPrice)",
+    registryContract.connect(researcher)["grantAccessWithEscrow(uint256,uint256,uint256)"](
+      escrowDataId,
+      disputeWindowSeconds,
+      listingPrice
+    )
   );
 
   const escrowRecord = await registryContract.escrowDeposits(escrowDataId, researcher.address);
-  console.log(`    Escrow Buyer         : ${escrowRecord.buyer || escrowRecord[0]}`);
-  console.log(`    Escrow Seller        : ${escrowRecord.seller || escrowRecord[1]}`);
-  console.log(`    Escrow Deposit Amount: ${ethers.formatEther(escrowRecord.amount || escrowRecord[2])} $GENO`);
-  console.log(`    Escrow Dispute Window: ${escrowRecord.disputeWindow || escrowRecord[4]} seconds`);
-  console.log(`    Escrow Released      : ${escrowRecord.released ?? escrowRecord[5]}`);
-  console.log(`    Escrow Refunded      : ${escrowRecord.refunded ?? escrowRecord[6]}`);
+  console.log(`    Escrow Deposit Verified: ${ethers.formatEther(escrowRecord.amount || escrowRecord[2])} $GENO, disputeWindow=${escrowRecord.disputeWindow || escrowRecord[4]}s`);
 
   // --------------------------------------------------------------------------
   // STEP 9: ADVERSARIAL ATTACK PREVENTION (ZERO-TRUST CONFIRMATION)
@@ -347,39 +525,35 @@ async function main() {
     await registryContract.connect(attacker).getTransformedCapsule(currentDataId);
   } catch (err) {
     attackerBlocked = true;
-    console.log(`    ✔ Attacker access correctly rejected by EVM: ${err.message.split("\n")[0]}`);
+    console.log(`    [OK] Attacker getTransformedCapsule rejected by EVM: ${err.message.split("\n")[0]}`);
   }
   if (!attackerBlocked) {
     throw new Error("SECURITY VIOLATION: Unauthorized attacker was able to read key capsule!");
   }
 
-  // Attacker attempts to update dataset price
   let attackerPriceBlocked = false;
   try {
     await registryContract.connect(attacker).updateDataPrice(currentDataId, ethers.parseEther("1"));
   } catch (err) {
     attackerPriceBlocked = true;
-    console.log(`    ✔ Attacker updateDataPrice correctly rejected: ${err.message.split("\n")[0]}`);
+    console.log(`    [OK] Attacker updateDataPrice rejected: ${err.message.split("\n")[0]}`);
   }
   if (!attackerPriceBlocked) {
     throw new Error("SECURITY VIOLATION: Unauthorized attacker was able to update dataset price!");
   }
 
   // --------------------------------------------------------------------------
-  // STEP 9b: 3-ARTIFACT HASH ANCHORING, BLINDED SEARCH & 5% STUDY REUSE FEE
+  // STEP 9b: VERIFY REAL 3-ARTIFACT ANCHORS, BLINDED SEARCH & 5% STUDY REUSE
   // --------------------------------------------------------------------------
-  console.log("\n--- STEP 9b: 3-Artifact Hashes, Blinded Trait Search & 5% Study Reuse ---");
-  const summaryHashCheck = ethers.keccak256(ethers.toUtf8Bytes("GENOCHAIN_LIVE_SUMMARY_PDF_SHA256"));
-  const metadataHashCheck = ethers.keccak256(ethers.toUtf8Bytes("GENOCHAIN_LIVE_METADATA_JSON_SHA256"));
-  const existingArtifactHashes = await registryContract.getArtifactHashes(currentDataId);
-  if (existingArtifactHashes[1] === ethers.ZeroHash || existingArtifactHashes[2] === ethers.ZeroHash) {
-    await trackTx(
-      "anchorArtifactHashes (3-Artifact Anchor)",
-      registryContract.connect(dataOwner).anchorArtifactHashes(currentDataId, summaryHashCheck, metadataHashCheck)
-    );
+  console.log("\n--- STEP 9b: Real 3-Artifact Hashes, Blinded Trait Search & 5% Study Reuse ---");
+  if (
+    anchoredHashes[0].toLowerCase() !== encResult.rawDataHash.toLowerCase() ||
+    anchoredHashes[1].toLowerCase() !== encSummary.rawDataHash.toLowerCase() ||
+    anchoredHashes[2].toLowerCase() !== metadataHash.toLowerCase()
+  ) {
+    throw new Error("On-chain 3-artifact hashes do not match computed live SHA-256 digests!");
   }
-  const anchored = await registryContract.getArtifactHashes(currentDataId);
-  console.log(`    ✔ 3-Artifact Hashes Anchored: raw=${anchored[0].slice(0, 12)}..., sum=${anchored[1].slice(0, 12)}..., meta=${anchored[2].slice(0, 12)}...`);
+  console.log(`    [OK] Verified 3 Genuine SHA-256 Anchors: raw=${anchoredHashes[0].slice(0, 12)}..., sum=${anchoredHashes[1].slice(0, 12)}..., meta=${anchoredHashes[2].slice(0, 12)}...`);
 
   const cohortSalt = ethers.id("GENOCHAIN_COHORT_SALT_V1");
   const blindTag = await registryContract.computeBlindTag("gene", "ALDH2", cohortSalt);
@@ -391,14 +565,16 @@ async function main() {
   if (!tagMatches) {
     throw new Error("Blinded Keccak-256 trait tag matching failed on-chain!");
   }
-  console.log(`    ✔ Blinded Keccak-256 Trait Match Verified: ${tagMatches} (${blindTag.slice(0, 14)}...)`);
+  console.log(`    [OK] Blinded Keccak-256 Trait Match Verified: ${tagMatches} (${blindTag.slice(0, 14)}...)`);
 
   const reuseFeeWei = await registryContract.quoteReuseFee(currentDataId);
   await trackTx(
     "Approve Token for 5% Study Reuse Fee",
     tokenContract.connect(researcher).approve(registryContract.target, reuseFeeWei)
   );
-  const studyCommit = ethers.keccak256(ethers.toUtf8Bytes(`LIVE_E2E_STUDY_REUSE_${Date.now()}`));
+  const studyCommit = ethers.keccak256(
+    ethers.toUtf8Bytes(`${researcher.address.toLowerCase()}:LIVE_E2E_STUDY_REUSE_${Date.now()}`)
+  );
   await trackTx(
     "recordStudyReuse (5% Fee + EIP-2981 Royalty)",
     registryContract.connect(researcher)["recordStudyReuse(uint256,bytes32,uint256)"](
@@ -412,7 +588,7 @@ async function main() {
   if (!receiptOk || reuseCnt < 1n) {
     throw new Error("Study reuse receipt verification failed!");
   }
-  console.log(`    ✔ Study Reuse Verified: fee=${ethers.formatEther(reuseFeeWei)} $GENO, reuseCount=${reuseCnt}`);
+  console.log(`    [OK] Study Reuse Verified: fee=${ethers.formatEther(reuseFeeWei)} $GENO, reuseCount=${reuseCnt}`);
 
   // --------------------------------------------------------------------------
   // STEP 10: METRICS COMPILATION
@@ -422,6 +598,7 @@ async function main() {
   let mdSummary = `# GenoChain Live Execution & Empirical Verification Summary\n\n`;
   mdSummary += `**Execution Timestamp**: \`${results.executionTimestamp}\`  \n`;
   mdSummary += `**RPC Node**: \`${results.rpcEndpoint}\` (Chain ID: \`${results.chainId}\`)  \n`;
+  mdSummary += `**Kubo Private IPFS**: \`${results.kuboRpcEndpoint}\`  \n`;
   mdSummary += `**GenomicsRegistry**: \`${addresses.GenomicsRegistry}\`  \n`;
   mdSummary += `**GenomicToken ($GENO)**: \`${addresses.GenomicToken}\`  \n`;
   mdSummary += `**GenomicNFT (GNFT)**: \`${addresses.GenomicNFT}\`  \n\n`;
@@ -434,20 +611,21 @@ async function main() {
   }
 
   mdSummary += `\n## 2. End-to-End Cryptographic & Protocol Verification\n\n`;
-  mdSummary += `- **Dataset Registered**: ID #${currentDataId}\n`;
+  mdSummary += `- **Dataset Registered**: ID #${currentDataId} (from \`KHV_chr12_1000genomes.vcf\`)\n`;
   mdSummary += `- **Client Encryption**: AES-256-GCM authenticated encryption (IV 12 bytes, GMAC tag 16 bytes)\n`;
   mdSummary += `- **rawDataHash (Ciphertext Anchor)**: \`${encResult.rawDataHash}\`\n`;
-  mdSummary += `- **IPFS RFC Multihash CIDv0**: \`${rawCid}\`\n`;
+  mdSummary += `- **summaryDataHash (PDF Ciphertext Anchor)**: \`${encSummary.rawDataHash}\`\n`;
+  mdSummary += `- **metadataHash (GA4GH Phenopacket v2 Anchor)**: \`${metadataHash}\`\n`;
+  mdSummary += `- **Live Kubo Pinned CIDs**: raw=\`${rawCid}\`, summary=\`${summaryCid}\`, meta=\`${metadataCid}\`\n`;
   mdSummary += `- **Asymmetric Key Encapsulation**: RSA-OAEP 2048-bit with Non-Extractable Private Key\n`;
-  mdSummary += `- **On-Chain Capsule Storage**: Stored via \`storeTransformedCapsule\`, retrieved via \`getTransformedCapsule\`\n`;
-  mdSummary += `- **Plaintext Fidelity**: Decrypted bytes exactly match input raw VCF (${isMatch ? "100% BYTE-FOR-BYTE IDENTICAL" : "MISMATCH"})\n`;
-  mdSummary += `- **Zero-Trust Access Control**: Unauthorized queries strictly reverted with \`AccessDeniedOrExpired\`\n`;
+  mdSummary += `- **Plaintext Fidelity**: Decrypted bytes fetched from live Kubo exactly match disk VCF (100% BYTE-FOR-BYTE IDENTICAL) and ISO 32000 PDF-1.4\n`;
+  mdSummary += `- **Zero-Trust Access Control**: Unauthorized queries strictly reverted on-chain\n`;
 
   fs.writeFileSync(summaryFilePath, mdSummary, "utf8");
   console.log(`\n[REPORT] Summary report generated at: ${summaryFilePath}`);
 
   console.log("\n================================================================================");
-  console.log("[SUCCESS] ALL 10 GENOCHAIN ON-CHAIN & CRYPTOGRAPHIC MILESTONES COMPLETED WITH 100% TRUTH!");
+  console.log("[SUCCESS] ALL 10 GENOCHAIN LIVE EVM + KUBO + CRYPTO MILESTONES PASSED 100%!");
   console.log("================================================================================");
 }
 

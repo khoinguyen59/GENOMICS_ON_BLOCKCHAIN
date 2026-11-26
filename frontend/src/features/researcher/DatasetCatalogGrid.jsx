@@ -45,7 +45,7 @@ export default function DatasetCatalogGrid({ onPurchase }) {
         const displayTitle = getLocalizedTitle ? getLocalizedTitle(ds, lang) : ds.disease;
         const displayCategory = getLocalizedSignificance
           ? getLocalizedSignificance(ds.clinicalSignificance, lang)
-          : (ds.clinicalSignificance || "Physiological Traits");
+          : (ds.clinicalSignificance || "UNSPECIFIED");
 
         return (
           <article
@@ -70,7 +70,7 @@ export default function DatasetCatalogGrid({ onPurchase }) {
                   <span className="gene-chrom">{ds.chromosome || "—"}</span>
                 </div>
                 <div className="nft-format-badge">
-                  <span>{ds.format || "VCF v4.2"}</span>
+                  <span>{ds.format || "N/A"}</span>
                 </div>
               </div>
 

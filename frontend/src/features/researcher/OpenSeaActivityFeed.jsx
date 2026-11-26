@@ -701,9 +701,11 @@ export default function OpenSeaActivityFeed() {
                                 title={
                                   dataset.metadataVerificationStatus === "malformed"
                                     ? t("evmMetadataMalformedBadge")
-                                    : dataset.metadataVerificationStatus === "unanchored"
-                                      ? t("evmMetadataUnanchoredBadge")
-                                      : t("evmMetadataUnverifiedBadge")
+                                    : dataset.metadataVerificationStatus === "ipfs_unreachable"
+                                      ? t("evmMetadataUnreachableBadge")
+                                      : dataset.metadataVerificationStatus === "unanchored"
+                                        ? t("evmMetadataUnanchoredBadge")
+                                        : t("evmMetadataUnverifiedBadge")
                                 }
                                 style={{ display: "inline-flex", alignItems: "center" }}
                               >
@@ -716,7 +718,7 @@ export default function OpenSeaActivityFeed() {
                             <span className="meta-sep">•</span>
                             <span>{dataset.geneSymbol?.split(" ")?.[0] || dataset.gene || dataset.chromosome || "N/A"}</span>
                             <span className="meta-sep">•</span>
-                            <span>{dataset.format || "VCF v4.2"}</span>
+                            <span>{dataset.format || "N/A"}</span>
                           </div>
                         </div>
                       </div>

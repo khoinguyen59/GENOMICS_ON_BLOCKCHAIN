@@ -791,18 +791,49 @@ export async function importSovereignKeyVault({ signer, account, backupData, pas
   };
 }
 export async function savePersistentKeyPair(account, keyPair) {
-  const norm = account.toLowerCase();
+  if (!account || typeof account !== "string" || !account.trim()) {
+    throw new Error("Account address is required to persist key pair.");
+  }
+  const norm = account.trim().toLowerCase();
   activeVaultAccount = norm;
-  await withStore("keypairs", "readwrite", (s) => s.put(keyPair, norm));
+  const db = await openKeyDatabase();
+  if (db) {
+    try {
+      await new Promise((resolve, reject) => {
+        const tx = db.transaction("keypairs", "readwrite");
+        const req = tx.objectStore("keypairs").put(keyPair, norm);
+        req.onsuccess = () => resolve(req.result);
+        req.onerror = () => reject(req.error);
+      });
+    } finally {
+      if (typeof db.close === "function") db.close();
+    }
+  }
   memKeyStore.set(norm, keyPair);
   return true;
 }
 export async function loadPersistentKeyPair(account) {
-  const norm = account.toLowerCase();
-  // L-FE-01: Read path must NEVER mutate module-global activeVaultAccount
-  const res = await withStore("keypairs", "readonly", (s) => s.get(norm));
+  if (!account || typeof account !== "string" || !account.trim()) return null;
+  const norm = account.trim().toLowerCase();
+  // L-FE-01: Read path must NEVER mutate module-global activeVaultAccount.
+  // P2-10: Only fall back to memKeyStore when IndexedDB is unavailable (openKeyDatabase() === null).
+  const db = await openKeyDatabase();
+  if (!db) {
+    return memKeyStore.get(norm) || null;
+  }
+  let res = null;
+  try {
+    res = await new Promise((resolve, reject) => {
+      const tx = db.transaction("keypairs", "readonly");
+      const req = tx.objectStore("keypairs").get(norm);
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => reject(req.error);
+    });
+  } finally {
+    if (typeof db.close === "function") db.close();
+  }
   if (res && typeof res === "object" && res.publicKey && res.privateKey) return res;
-  return memKeyStore.get(norm) || null;
+  return null;
 }
 async function deriveSigAesKeyLegacyV1(signer, account) {
   const sig = await signer.signMessage(`GENOMICS_IDENTITY_KEY_BACKUP:${account.toLowerCase()}:v1`);

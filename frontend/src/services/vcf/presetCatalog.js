@@ -7,7 +7,7 @@
 export const PRESET_CATALOG = {
   // 1. 1000 Genomes Project - Vietnamese Kinh Cohort
   KHV_1000G: {
-    id: "KHV_1000G", file: "KHV_chr12_1000genomes.vcf", url: "/datasets/KHV_chr12_1000genomes.vcf", subjectId: "1000G_KHV_VN_01",
+    id: "KHV_1000G", file: "KHV_chr12_1000genomes.vcf", format: "VCF v4.2", url: "/datasets/KHV_chr12_1000genomes.vcf", subjectId: "1000G_KHV_VN_01",
     titleVi: "1000 Genomes Project - Quần thể Người Kinh TP.HCM", titleEn: "1000 Genomes Project - Ho Chi Minh City Kinh Cohort",
     traitVi: "Quần thể Hệ Gen Người Kinh TP.HCM (KHV Cohort WGS)", traitEn: "Ho Chi Minh City Kinh Population WGS Cohort",
     genomicTrait: "1000 Genomes Project - Quần thể Hệ Gen Người Kinh TP.HCM (KHV Cohort WGS)",
@@ -21,7 +21,7 @@ export const PRESET_CATALOG = {
 
   // 2. NIST / GIAB High-Confidence Benchmark Reference Genome
   NA12878_GIAB: {
-    id: "NA12878_GIAB", file: "NA12878_chr20_sample.vcf", url: "/datasets/NA12878_chr20_sample.vcf", subjectId: "NIST_GIAB_NA12878",
+    id: "NA12878_GIAB", file: "NA12878_chr20_sample.vcf", format: "VCF v4.2", url: "/datasets/NA12878_chr20_sample.vcf", subjectId: "NIST_GIAB_NA12878",
     titleVi: "Chuẩn Đối Chứng Hệ Gen Vàng NIST GIAB NA12878", titleEn: "NIST GIAB Golden Reference Benchmark NA12878",
     traitVi: "Bộ Chuẩn Đối Chứng Hệ Gen Vàng NIST GIAB (High-Confidence)", traitEn: "NIST GIAB High-Confidence Benchmark Callset",
     genomicTrait: "Bộ Chuẩn Đối Chứng Hệ Gen Vàng NIST GIAB (High-Confidence Benchmark Callset)",
@@ -35,7 +35,7 @@ export const PRESET_CATALOG = {
 
   // 3. ACTN3 Muscle Fiber Composition & Athletic Performance (rs1815739)
   ACTN3_PERFORMANCE: {
-    id: "ACTN3_PERFORMANCE", file: "ACTN3_muscle_performance_rs1815739.vcf", url: "/datasets/ACTN3_muscle_performance_rs1815739.vcf", subjectId: "SUBJECT_VN_ACTN3",
+    id: "ACTN3_PERFORMANCE", file: "ACTN3_muscle_performance_rs1815739.vcf", format: "VCF v4.2", url: "/datasets/ACTN3_muscle_performance_rs1815739.vcf", subjectId: "SUBJECT_VN_ACTN3",
     titleVi: "Cấu Trúc Sợi Cơ Co Nhanh & Tốc Độ Điền Kinh (ACTN3)", titleEn: "Fast-Twitch Muscle Fiber & Athletic Sprint Power (ACTN3)",
     traitVi: "Đặc Tính Cấu Trúc Sợi Cơ Nhanh & Sức Bền Thể Thao (R577X)", traitEn: "Fast-Twitch Muscle Fiber & Sprint Performance (R577X)",
     genomicTrait: "Đặc Tính Cấu Trúc Sợi Cơ Nhanh & Sức Bền Thể Thao (R577X Polymorphism)",
@@ -49,7 +49,7 @@ export const PRESET_CATALOG = {
 
   // 4. HERC2 / OCA2 Eye & Skin Pigmentation (rs12913832)
   HERC2_PIGMENTATION: {
-    id: "HERC2_PIGMENTATION", file: "HERC2_eye_color_rs12913832.vcf", url: "/datasets/HERC2_eye_color_rs12913832.vcf", subjectId: "SUBJECT_HERC2_01",
+    id: "HERC2_PIGMENTATION", file: "HERC2_eye_color_rs12913832.vcf", format: "VCF v4.2", url: "/datasets/HERC2_eye_color_rs12913832.vcf", subjectId: "SUBJECT_HERC2_01",
     titleVi: "Sắc Tố Màu Mắt & Tóc / Da (HERC2/OCA2 Locus)", titleEn: "Eye & Skin Melanin Pigmentation (HERC2/OCA2 Locus)",
     traitVi: "Đặc Tính Đa Hình Sắc Tố Màu Mắt & Da", traitEn: "Eye & Skin Melanin Pigmentation Variation",
     genomicTrait: "Đặc Tính Đa Hình Sắc Tố Màu Mắt & Da (Human Eye Color Variation)",
@@ -63,12 +63,12 @@ export const PRESET_CATALOG = {
 
   // 5. TAS2R38 Bitter Taste Receptor Sensitivity (rs713598)
   TAS2R38_TASTE: {
-    id: "TAS2R38_TASTE", file: "TAS2R38_bitter_taste_rs713598.vcf", url: "/datasets/TAS2R38_bitter_taste_rs713598.vcf", subjectId: "SUBJECT_TAS2R38_VN",
+    id: "TAS2R38_TASTE", file: "TAS2R38_bitter_taste_rs713598.vcf", format: "VCF v4.2", url: "/datasets/TAS2R38_bitter_taste_rs713598.vcf", subjectId: "SUBJECT_TAS2R38_VN",
     titleVi: "Cảm Nhận Vị Giác Đắng Hợp Chất PTC / Rau Xanh (TAS2R38)", titleEn: "Bitter Taste Perception & PTC Sensitivity (TAS2R38)",
     traitVi: "Khả Năng Cảm Nhận Vị Giác Đắng PTC / Rau Xanh", traitEn: "Bitter Taste Receptor Sensitivity (PTC Perception)",
     genomicTrait: "Đặc Tính Cảm Nhận Vị Giác Đắng PTC / Rau Xanh (Phenylthiocarbamide Perception)",
     geneSymbol: "TAS2R38 (c.145G>C, rs713598, p.Pro49Ala)", variantClass: "SO:0001583 - Missense Variant (Sensory Receptor)",
-    ancestryRegion: "East Asian & Southeast Asian", bloodGroup: "O-", clinicalSignificance: "Sensory & Metabolism", zygosity: "0/1 Heterozygous",
+    ancestryRegion: "East Asian & Southeast Asian", bloodGroup: "B+", clinicalSignificance: "Sensory & Metabolism", zygosity: "0/1 Heterozygous",
     priceGeno: 65, durationDays: 30,
     category: "Sensory & Metabolism", categoryVi: "Chuyển Hóa & Vị Giác", categoryEn: "Metabolism & Sensory",
     toastVi: "Đã nạp dữ liệu gen: TAS2R38 Thụ thể cảm nhận vị giác đắng PTC (rs713598)",
@@ -77,12 +77,12 @@ export const PRESET_CATALOG = {
 
   // 6. EDAR East Asian Hair Thickness & Tooth Morphology (rs3827760)
   EDAR_MORPHOLOGY: {
-    id: "EDAR_MORPHOLOGY", file: "EDAR_hair_thickness_rs3827760.vcf", url: "/datasets/EDAR_hair_thickness_rs3827760.vcf", subjectId: "SUBJECT_EA_EDAR",
+    id: "EDAR_MORPHOLOGY", file: "EDAR_hair_thickness_rs3827760.vcf", format: "VCF v4.2", url: "/datasets/EDAR_hair_thickness_rs3827760.vcf", subjectId: "SUBJECT_EA_EDAR",
     titleVi: "Độ Dày Sợi Tóc & Hình Thái Răng Đông Á (EDAR)", titleEn: "East Asian Hair Thickness & Tooth Morphology (EDAR)",
     traitVi: "Độ Dày Sợi Tóc & Hình Thái Răng Đặc Trưng Đông Á (Val370Ala)", traitEn: "Hair Thickness & Tooth Morphology Variation (Val370Ala)",
     genomicTrait: "Đặc Tính Độ Dày Sợi Tóc & Hình Thái Răng Đặc Trưng Đông Á (Val370Ala)",
     geneSymbol: "EDAR (c.1109T>C, rs3827760, p.Val370Ala)", variantClass: "SO:0001583 - Adaptive Missense Variant",
-    ancestryRegion: "East Asian & Southeast Asian", bloodGroup: "B+", clinicalSignificance: "Physical Traits & Performance", zygosity: "1/1 Homozygous Alt",
+    ancestryRegion: "East Asian & Southeast Asian", bloodGroup: "AB-", clinicalSignificance: "Physical Traits & Performance", zygosity: "1/1 Homozygous Alt",
     priceGeno: 75, durationDays: 30,
     category: "Morphological Traits", categoryVi: "Hình Thái Học", categoryEn: "Morphological Traits",
     toastVi: "Đã nạp dữ liệu gen: EDAR Độ dày sợi tóc & hình thái răng Đông Á (rs3827760)",
@@ -91,7 +91,7 @@ export const PRESET_CATALOG = {
 
   // 7. MCM6 / LCT Lactase Persistence Regulatory Locus (rs4988235)
   LCT_LACTASE: {
-    id: "LCT_LACTASE", file: "LCT_lactose_intolerance_rs4988235.vcf", url: "/samples/LCT_lactose_intolerance_rs4988235.vcf", subjectId: "DONOR_VN_KINH_02",
+    id: "LCT_LACTASE", file: "LCT_lactose_intolerance_rs4988235.vcf", format: "VCF v4.2", url: "/samples/LCT_lactose_intolerance_rs4988235.vcf", subjectId: "DONOR_VN_KINH_02",
     titleVi: "Khả Năng Dung Nạp Đường Sữa & Enzyme Lactase (MCM6/LCT)", titleEn: "Adult Lactase Persistence & Dairy Tolerance (MCM6/LCT)",
     traitVi: "Duy Trì Enzyme Lactase Ở Người Trưởng Thành", traitEn: "Lactase Persistence in Adulthood",
     genomicTrait: "Duy Trì Enzyme Lactase Ở Người Trưởng Thành (Lactase Persistence Locus)",
@@ -105,7 +105,7 @@ export const PRESET_CATALOG = {
 
   // 8. ALDH2 Alcohol Dehydrogenase Metabolic Locus (rs671)
   ALDH2_METABOLISM: {
-    id: "ALDH2_METABOLISM", file: "ALDH2_alcohol_flush_rs671.vcf", url: "/samples/ALDH2_alcohol_flush_rs671.vcf", subjectId: "DONOR_VN_KINH_01",
+    id: "ALDH2_METABOLISM", file: "ALDH2_alcohol_flush_rs671.vcf", format: "VCF v4.2", url: "/samples/ALDH2_alcohol_flush_rs671.vcf", subjectId: "DONOR_VN_KINH_01",
     titleVi: "Đỏ Mặt Khi Uống Rượu & Tốc Độ Chuyển Hóa Cồn (ALDH2)", titleEn: "Alcohol Flushing & Acetaldehyde Clearance (ALDH2)",
     traitVi: "Tốc Độ Chuyển Hóa Acetaldehyde & Cồn", traitEn: "Acetaldehyde & Alcohol Metabolic Clearance Rate",
     genomicTrait: "Tốc Độ Chuyển Hóa Acetaldehyde & Cồn (Alcohol Dehydrogenase Locus)",
@@ -119,7 +119,7 @@ export const PRESET_CATALOG = {
 
   // 9. ABCC11 Apocrine Secretion & Earwax Morphology (rs17822931)
   ABCC11_EARWAX: {
-    id: "ABCC11_EARWAX", file: "ABCC11_earwax_type_rs17822931.vcf", url: "/samples/ABCC11_earwax_type_rs17822931.vcf", subjectId: "DONOR_VN_KINH_04",
+    id: "ABCC11_EARWAX", file: "ABCC11_earwax_type_rs17822931.vcf", format: "VCF v4.2", url: "/samples/ABCC11_earwax_type_rs17822931.vcf", subjectId: "DONOR_VN_KINH_04",
     titleVi: "Đặc Tính Ráy Tai Khô & Tuyến Mồ Hôi Nách (ABCC11)", titleEn: "Dry Earwax Type & Apocrine Gland Secretion (ABCC11)",
     traitVi: "Đặc Tính Ráy Tai Khô & Tuyến Tiết Mồ Hôi Apocrine", traitEn: "Dry Earwax Type & Apocrine Gland Activity",
     genomicTrait: "Đặc Tính Ráy Tai Khô & Tuyến Tiết Mồ Hôi Apocrine Đông Á",
@@ -133,12 +133,12 @@ export const PRESET_CATALOG = {
 
   // 10. CYP1A2 Hepatic Caffeine Clearance Rate (rs762551)
   CYP1A2_CAFFEINE: {
-    id: "CYP1A2_CAFFEINE", file: "CYP1A2_caffeine_metabolism_rs762551.vcf", url: "/samples/CYP1A2_caffeine_metabolism_rs762551.vcf", subjectId: "DONOR_EA_03",
+    id: "CYP1A2_CAFFEINE", file: "CYP1A2_caffeine_metabolism_rs762551.vcf", format: "VCF v4.2", url: "/samples/CYP1A2_caffeine_metabolism_rs762551.vcf", subjectId: "DONOR_EA_03",
     titleVi: "Dược Di Truyền: Tốc Độ Thanh Thải Cafein Ở Gan (CYP1A2)", titleEn: "Pharmacogenomics: Hepatic Caffeine Clearance Rate (CYP1A2)",
     traitVi: "Dược Di Truyền: Tốc Độ Thanh Thải Cafein Ở Gan", traitEn: "Pharmacogenomics: Hepatic Caffeine Clearance Rate",
     genomicTrait: "Dược Di Truyền: Tốc Độ Thanh Thải Cafein Ở Gan (CYP1A2*1F Inducibility)",
     geneSymbol: "CYP1A2 (c.-163A>C, rs762551)", variantClass: "SO:0001627 - Intronic Regulatory Variant",
-    ancestryRegion: "East Asian Panel", bloodGroup: "B+", clinicalSignificance: "Pharmacogenomics", zygosity: "0/1 Heterozygous",
+    ancestryRegion: "East Asian Panel", bloodGroup: "O-", clinicalSignificance: "Pharmacogenomics", zygosity: "0/1 Heterozygous",
     priceGeno: 90, durationDays: 45,
     category: "Sensory & Metabolism", categoryVi: "Chuyển Hóa & Vị Giác", categoryEn: "Metabolism & Sensory",
     toastVi: "Đã nạp dữ liệu gen: CYP1A2 Tốc độ thanh thải Cafein qua gan (rs762551)",
@@ -147,12 +147,12 @@ export const PRESET_CATALOG = {
 
   // 11. Whole Genome Sequencing Reads (Illumina NovaSeq FASTQ)
   WGS_FASTQ_READS: {
-    id: "WGS_FASTQ_READS", file: "Illumina_WGS_reads_sample.fastq", url: "/datasets/Illumina_WGS_reads_sample.fastq", subjectId: "RUN_NOVASEQ_WGS",
+    id: "WGS_FASTQ_READS", file: "Illumina_WGS_reads_sample.fastq", format: "FASTQ (Reads)", url: "/datasets/Illumina_WGS_reads_sample.fastq", subjectId: "RUN_NOVASEQ_WGS",
     titleVi: "Đọc Trình Tự Toàn Bộ Hệ Gen Người 30x (NovaSeq FASTQ)", titleEn: "Human Whole Genome 30x Reads (NovaSeq FASTQ)",
     traitVi: "Giải Trình Tự Toàn Bộ Hệ Gen Người Đọc Thô 30x", traitEn: "Human Whole Genome High-Throughput 30x Reads",
     genomicTrait: "Giải Trình Tự Toàn Bộ Hệ Gen Người Đọc Thô 30x (Illumina NovaSeq WGS Reads)",
     geneSymbol: "Whole Human Genome 30x WGS Reads", variantClass: "SO:0001483 - snv_sequencing_read (FASTQ Q30)",
-    ancestryRegion: "Illumina Sequencing Platform", bloodGroup: "N/A", clinicalSignificance: "Reference Benchmark", zygosity: "0/1 Heterozygous",
+    ancestryRegion: "Illumina Sequencing Platform", bloodGroup: "O+", clinicalSignificance: "Reference Benchmark", zygosity: "0/1 Heterozygous",
     priceGeno: 120, durationDays: 30,
     category: "NGS Sequencing Reads", categoryVi: "Giải Trình Tự", categoryEn: "Sequencing",
     toastVi: "Đã nạp dữ liệu giải trình tự thô: Illumina NovaSeq WGS FASTQ Reads",
@@ -161,12 +161,12 @@ export const PRESET_CATALOG = {
 
   // 12. Complete Mitochondrial Genome (chrM FASTA)
   CHRM_MITOCHONDRIAL: {
-    id: "CHRM_MITOCHONDRIAL", file: "GRCh38_chrM_mitochondrial.fa", url: "/datasets/GRCh38_chrM_mitochondrial.fa", subjectId: "REF_GRCH38_CHRM",
+    id: "CHRM_MITOCHONDRIAL", file: "GRCh38_chrM_mitochondrial.fa", format: "FASTA (Sequence)", url: "/datasets/GRCh38_chrM_mitochondrial.fa", subjectId: "REF_GRCH38_CHRM",
     titleVi: "Hệ Gen Ty Thể Toàn Phần Tham Chiếu (chrM Circular FASTA)", titleEn: "Human Mitochondrial Reference Genome (chrM FASTA)",
     traitVi: "Trình Tự Tham Chiếu Toàn Bộ Hệ Gen Ty Thể Người", traitEn: "Human Mitochondrial Reference Genome Sequence",
     genomicTrait: "Trình Tự Tham Chiếu Toàn Bộ Hệ Gen Ty Thể Người (chrM Circular Genome)",
     geneSymbol: "Mitochondrial Genome (16,569 bp Circular)", variantClass: "SO:0000340 - Circular Chromosome Contig",
-    ancestryRegion: "GRCh38 / NC_012920.1 Reference", bloodGroup: "N/A", clinicalSignificance: "Reference Benchmark", zygosity: "0/0 Homozygous Ref",
+    ancestryRegion: "GRCh38 / NC_012920.1 Reference", bloodGroup: "O+", clinicalSignificance: "Reference Benchmark", zygosity: "0/0 Homozygous Ref",
     priceGeno: 50, durationDays: 30,
     category: "Reference Genomes", categoryVi: "Chuẩn Đối Chứng", categoryEn: "Benchmarks",
     toastVi: "Đã nạp dữ liệu hệ gen tham chiếu: Human Mitochondrial Genome chrM (FASTA)",
@@ -175,12 +175,12 @@ export const PRESET_CATALOG = {
 
   // 13. SAMtools Multi-sample Reference Panel (VCF)
   SAMTOOLS_REF_PANEL: {
-    id: "SAMTOOLS_REF_PANEL", file: "SAMtools_bcftools_view.vcf", url: "/datasets/SAMtools_bcftools_view.vcf", subjectId: "NA00001_1000G_TRIO",
+    id: "SAMTOOLS_REF_PANEL", file: "SAMtools_bcftools_view.vcf", format: "VCF v4.2", url: "/datasets/SAMtools_bcftools_view.vcf", subjectId: "NA00001_1000G_TRIO",
     titleVi: "Tập Biến Dị Đối Chứng Đa Mẫu Nhiễm Sắc Thể (SAMtools)", titleEn: "Multi-Sample Autosome & Sex Chromosome Panel (SAMtools)",
     traitVi: "Bộ Gọi Biến Dị Đa Mẫu Nhiễm Sắc Thể Thường & Giới Tính", traitEn: "Multi-Sample Autosome & Sex Chromosome Callset",
     genomicTrait: "Bộ Gọi Biến Dị Đa Mẫu Nhiễm Sắc Thể Thường & Giới Tính (chr11, chr20, chrX, chrY)",
     geneSymbol: "SAMtools / BCFtools Multi-sample Panel", variantClass: "SO:0000694 - Multi-sample Variant Callset",
-    ancestryRegion: "1000 Genomes Reference Panel", bloodGroup: "N/A", clinicalSignificance: "Reference Benchmark", zygosity: "0/1 Heterozygous",
+    ancestryRegion: "1000 Genomes Reference Panel", bloodGroup: "A+", clinicalSignificance: "Reference Benchmark", zygosity: "0/1 Heterozygous",
     priceGeno: 95, durationDays: 45,
     category: "Reference Genomes", categoryVi: "Chuẩn Đối Chứng", categoryEn: "Benchmarks",
     toastVi: "Đã nạp tập biến dị đối chứng: SAMtools Multi-sample Panel",

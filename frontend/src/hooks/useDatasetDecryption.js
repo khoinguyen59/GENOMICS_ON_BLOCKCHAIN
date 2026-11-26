@@ -51,6 +51,10 @@ export function useDatasetDecryption({
         return false;
       };
 
+      let decryptedPlaintext = null;
+      let decryptedPdfBytes = null;
+      let committed = false;
+
       try {
         const ds = (datasets || []).find((d) => d.dataId === dataId);
         if (!ds) return;
@@ -64,7 +68,7 @@ export function useDatasetDecryption({
           "info"
         );
 
-        const decryptedPlaintext = await decryptDatasetPayload({
+        decryptedPlaintext = await decryptDatasetPayload({
           dataset: ds,
           account: activeAccount,
           contracts: activeContracts,
@@ -76,11 +80,9 @@ export function useDatasetDecryption({
         });
 
         if (isStale()) {
-          if (decryptedPlaintext instanceof Uint8Array) decryptedPlaintext.fill(0);
           return;
         }
 
-        let decryptedPdfBytes = null;
         const partialWarnings = [];
         if (ds.summaryCid) {
           showToast(
@@ -188,6 +190,7 @@ export function useDatasetDecryption({
                 : p
             )
           );
+          committed = true;
         }
 
         const verifiedParts = [lang === "vi" ? "Chuỗi gốc" : "Raw Sequence"];
@@ -212,6 +215,10 @@ export function useDatasetDecryption({
           showToast((lang === "vi" ? "Lỗi giải mã: " : "Decryption error: ") + err.message, "error");
         }
       } finally {
+        if (!committed) {
+          if (decryptedPlaintext instanceof Uint8Array) decryptedPlaintext.fill(0);
+          if (decryptedPdfBytes instanceof Uint8Array) decryptedPdfBytes.fill(0);
+        }
         if (decryptSeqRef.current === mySeq) {
           setDecryptingDataId(null);
           setDecryptionProgress(0);

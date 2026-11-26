@@ -513,7 +513,14 @@ contract GenomicsMetadataStore is IGenomicsMetadataErrors {
         bytes32 metadataHash,
         bool requireUnanchored
     ) external onlyRegistry {
-        if (summaryHash == bytes32(0) || metadataHash == bytes32(0)) revert InvalidDataHashOrCid();
+        bytes32 rawHash = _items[dataId].rawDataHash;
+        if (
+            summaryHash == bytes32(0) ||
+            metadataHash == bytes32(0) ||
+            summaryHash == metadataHash ||
+            summaryHash == rawHash ||
+            metadataHash == rawHash
+        ) revert InvalidDataHashOrCid();
         ArtifactHashes storage ah = _artifactHashes[dataId];
         if (requireUnanchored && (ah.summaryHash != bytes32(0) || ah.metadataHash != bytes32(0))) {
             revert ArtifactHashesAlreadyAnchored();

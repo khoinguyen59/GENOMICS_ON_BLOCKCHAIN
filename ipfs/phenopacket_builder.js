@@ -258,6 +258,8 @@ export function buildPhenopacket({
   rsId = "",
   pos = 0,
   genomeAssembly = "GRCh38",
+  consequence = "",
+  platform = "",
 }) {
   const rawClinicalSig =
     typeof clinicalSignificance === "string" ? clinicalSignificance.trim() : "";
@@ -289,6 +291,12 @@ export function buildPhenopacket({
     };
     if (fileSize && Number(fileSize) > 0) {
       rawFileAttributes.fileSize = String(Number(fileSize));
+    }
+    if (typeof platform === "string" && platform.trim()) {
+      rawFileAttributes.sequencingPlatform = platform.trim();
+    }
+    if (typeof consequence === "string" && consequence.trim()) {
+      rawFileAttributes.variantConsequence = consequence.trim();
     }
     files.push({
       uri: `ipfs://${rawCid}`,

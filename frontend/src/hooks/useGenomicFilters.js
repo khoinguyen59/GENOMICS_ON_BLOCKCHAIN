@@ -16,9 +16,11 @@ export function matchesBloodTypeFilter(dataset, filterBloodType) {
 }
 
 export function localizeZygosity(zyg, lang = "vi") {
-  const str = asFilterSafeString(zyg);
-  if (!str) return "";
+  const str = asFilterSafeString(zyg).trim();
   const activeLang = lang === "en" ? "en" : "vi";
+  if (!str || str.toUpperCase() === "UNSPECIFIED" || str.toUpperCase() === "N/A") {
+    return activeLang === "en" ? "Unspecified" : "Chưa xác định";
+  }
   const low = str.toLowerCase();
   if (str.includes("0/1") || str.includes("1/0") || str.includes("0|1") || str.includes("1|0") || low.includes("het")) {
     return activeLang === "en" ? "0/1 (Heterozygous)" : "Dị hợp tử (0/1)";
@@ -162,7 +164,10 @@ export function useGenomicFilters({ datasets = [] } = {}) {
 
   const getLocalizedSignificance = useCallback((sig, lang) => {
     const activeLang = getActiveLang(lang);
-    if (!sig) return activeLang === "en" ? "Physiological Traits" : "Tính Trạng Thể Chất";
+    const clean = asFilterSafeString(sig).trim();
+    if (!clean || clean.toUpperCase() === "UNSPECIFIED" || clean.toUpperCase() === "N/A") {
+      return activeLang === "en" ? "Unspecified" : "Chưa xác định";
+    }
     const mapVi = {
       "Physiological Traits": "Tính Trạng Thể Chất",
       "Physical Traits & Performance": "Tính Trạng Thể Chất & Hiệu Suất",
@@ -187,12 +192,15 @@ export function useGenomicFilters({ datasets = [] } = {}) {
       "Population Genetics": "Population Genetics", "Morphological Traits": "Morphological Traits",
       "NGS Sequencing Reads": "NGS Sequencing Reads", "Functional Variation": "Functional Variation", "Pathogenic Risk": "Functional Variation"
     };
-    return activeLang === "en" ? (mapEn[sig] || sig) : (mapVi[sig] || sig);
+    return activeLang === "en" ? (mapEn[clean] || clean) : (mapVi[clean] || clean);
   }, []);
 
   const getLocalizedConsequence = useCallback((cons, lang) => {
-    if (!cons) return cons;
     const activeLang = getActiveLang(lang);
+    const clean = asFilterSafeString(cons).trim();
+    if (!clean || clean.toUpperCase() === "UNSPECIFIED" || clean.toUpperCase() === "N/A") {
+      return activeLang === "en" ? "Unspecified" : "Chưa xác định";
+    }
     const mapVi = {
       "missense_variant": "Biến dị sai nghĩa", "regulatory_variant": "Biến dị điều hòa",
       "stop_gained": "Đột biến kết thúc", "synonymous_variant": "Biến dị đồng nghĩa",
@@ -203,7 +211,7 @@ export function useGenomicFilters({ datasets = [] } = {}) {
       "stop_gained": "Stop Gained", "synonymous_variant": "Synonymous Variant",
       "intron_variant": "Intron Variant"
     };
-    return activeLang === "en" ? (mapEn[cons] || cons) : (mapVi[cons] || cons);
+    return activeLang === "en" ? (mapEn[clean] || clean) : (mapVi[clean] || clean);
   }, []);
 
   const getLocalizedZygosity = useCallback((zyg, lang) => {

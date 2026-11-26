@@ -16,7 +16,7 @@ This index links strictly to verified documents and artifacts currently present 
 | **03. Evaluation Checklist** | 26-item verification checklist, Web3 STLC & OWASP Smart Contract Top 10 (2026) RTM | [`03_evaluation_checklist.md`](specs/03_evaluation_checklist.md) |
 | **04. Dataset Specifications** | Biological formats (`VCF`, `VCF.GZ`, `FASTQ`, `FASTA`, `BAM`, `Crypt4GH`) & benign cohort policy (`INV-11`) | [`04_dataset_specifications.md`](specs/04_dataset_specifications.md) |
 | **05. Technical Architecture & Stack** | Layered architecture & component technology rationale | [`05_technical_architecture_and_stack_selection.md`](specs/05_technical_architecture_and_stack_selection.md) |
-| **06. Enterprise Production Readiness Rubric (Scale B /40)** | 4-pillar (`40/40`) engineering & security readiness rubric with severity-band deductions | [`06_production_readiness_rubric.md`](specs/06_production_readiness_rubric.md) |
+| **06. Enterprise Production Readiness Rubric (Scale B /40)** | 4-pillar (`40/40`) engineering & security readiness rubric with bespoke per-defect deductions | [`06_production_readiness_rubric.md`](specs/06_production_readiness_rubric.md) |
 
 ---
 

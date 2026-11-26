@@ -95,7 +95,8 @@ export function isNonLocalConfiguredChain() {
   if (Number.isInteger(bakedChainId) && bakedChainId > 0) {
     return bakedChainId !== 31337;
   }
-  return false;
+  // C-03: Fail closed when chainId cannot be resolved instead of assuming localhost
+  return true;
 }
 
 function isLoopbackHostname(hostname) {

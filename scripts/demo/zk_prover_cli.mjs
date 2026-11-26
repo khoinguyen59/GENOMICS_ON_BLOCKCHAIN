@@ -32,8 +32,9 @@ function printUsage() {
       "  --trait <nameOrHash>     Trait identifier string or bytes32 hex (default: ALDH2_rs671)",
       "  --commitment <0xHash>    Optional expected variantCommitment (must match witness preimage)",
       "  --verifier <0xAddress>   Optional GenomicZkVerifier address override",
-      "  --chain-id <number>      Chain ID (default: 31337)",
-      "  --vk-epoch <number>      Verification key epoch (default: 1)",
+      "  --rpc-url <url>          Optional EVM RPC URL to dynamically query verifier.vkEpoch() and chainId",
+      "  --chain-id <number>      Chain ID override (auto-queried from --rpc-url if provided)",
+      "  --vk-epoch <number>      Verification key epoch override (auto-queried from --rpc-url if provided; fallback 1 with warning)",
       "  --zkey <path>            Path to Groth16 .zkey proving key (default: frontend/public/zk/genomic_variant.zkey)",
       "  --vk <path>              Path to verification_key.json for local self-check",
       "  --out <path>             Optional output file path to write proof JSON",
@@ -73,8 +74,38 @@ if (!verifierAddress || !ethers.isAddress(verifierAddress)) {
   console.error("[ERROR] Missing valid --verifier address and frontend/src/contracts/contractAddresses.json.");
   process.exit(1);
 }
-const chainId = Number(getArg("--chain-id", String(deployed.chainId || 31337)));
-const vkEpoch = Number(getArg("--vk-epoch", "1"));
+const rpcUrl = getArg("--rpc-url", null);
+const explicitChainId = getArg("--chain-id", null);
+const explicitVkEpoch = getArg("--vk-epoch", null);
+
+let chainId = explicitChainId !== null ? Number(explicitChainId) : Number(deployed.chainId || 31337);
+let vkEpoch = explicitVkEpoch !== null ? Number(explicitVkEpoch) : null;
+
+if (rpcUrl) {
+  const provider = new ethers.JsonRpcProvider(rpcUrl);
+  if (explicitChainId === null) {
+    const net = await provider.getNetwork();
+    chainId = Number(net.chainId);
+  }
+  if (vkEpoch === null) {
+    const verifier = new ethers.Contract(
+      verifierAddress,
+      ["function vkEpoch() view returns (uint256)"],
+      provider
+    );
+    const liveEpoch = await verifier.vkEpoch();
+    vkEpoch = Number(liveEpoch);
+    if (!Number.isInteger(vkEpoch) || vkEpoch <= 0) {
+      console.error(`[ERROR] Live verifier at ${verifierAddress} returned invalid vkEpoch=${liveEpoch}.`);
+      process.exit(1);
+    }
+  }
+} else if (vkEpoch === null) {
+  vkEpoch = 1;
+  console.error(
+    "[WARN] Neither --vk-epoch nor --rpc-url provided; defaulting vkEpoch=1 offline (pass --rpc-url to read live verifier.vkEpoch())."
+  );
+}
 const explicitCommitment = getArg("--commitment", null);
 
 const variantCommitment =

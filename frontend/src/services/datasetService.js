@@ -468,10 +468,10 @@ export async function publishGenomicDataset({
   }
   const blindTags = Array.from(blindTagSet);
 
-  const resolvedClinicalSig = String(clinicalSignificance || "").trim() || "Physiological Traits";
-  const resolvedZygosity = String(zygosity || "").trim() || "0/1 Heterozygous";
+  const resolvedClinicalSig = String(clinicalSignificance || "").trim() || "UNSPECIFIED";
+  const resolvedZygosity = String(zygosity || "").trim() || "UNSPECIFIED";
   const normalizedBloodGroup = bloodGroup && bloodGroup !== "N/A" ? String(bloodGroup).trim() : "";
-  const resolvedFileFormat = String(fileFormat || format || "VCF").trim() || "VCF";
+  const resolvedFileFormat = String(fileFormat || format || "").trim() || "UNSPECIFIED";
 
   // R2-M2 / L-FE-04: Compute deterministic plaintextFingerprint & metadataFingerprint BEFORE Step 1 encryption so
   // UI retry/reload resumes an already-mined commit-reveal session WITHOUT re-encrypting or re-uploading 3 IPFS
@@ -585,10 +585,11 @@ export async function publishGenomicDataset({
   if (isLargeOrChunked) {
     const inputData = rawFileBlob || rawFileText;
     encryptedRaw = await encryptGenomicDataChunked(inputData, {
-      onProgress: onChunkProgress
+      onProgress: onChunkProgress,
+      includeKeyHex: false
     });
   } else {
-    encryptedRaw = await encryptGenomicData(rawFileText);
+    encryptedRaw = await encryptGenomicData(rawFileText, null, { includeKeyHex: false });
   }
 
   const clinicalPdf = generateClinicalPdfReport({
@@ -610,7 +611,7 @@ export async function publishGenomicDataset({
     summaryKeyBytes.fill(0);
   }
   try {
-    encryptedSummary = await encryptGenomicData(clinicalPdf, summaryKeyHex);
+    encryptedSummary = await encryptGenomicData(clinicalPdf, summaryKeyHex, { includeKeyHex: false });
   } finally {
     if (clinicalPdf instanceof Uint8Array) {
       clinicalPdf.fill(0);
@@ -657,7 +658,7 @@ export async function publishGenomicDataset({
     ancestry: safeAncestryStr,
     bloodGroup: normalizedBloodGroup,
     fileFormat: resolvedFileFormat,
-    format: format || fileFormat || "VCF",
+    format: format || fileFormat || "UNSPECIFIED",
     fileSize: actualFileSize
   });
   const metaUpload = await uploadPhenopacketMetadata(phenopacket, null, uploadAuthCtx);
@@ -669,7 +670,7 @@ export async function publishGenomicDataset({
   try {
     const ownerPubJwk = await exportPublicKey(ownerKeyPair.publicKey);
     const ownerCapsule = await packageKeyCapsule(
-      encryptedRaw.keyHex,
+      encryptedRaw.activeKey,
       ownerPubJwk,
       account,
       account,
@@ -1273,14 +1274,16 @@ export async function decryptDatasetPayload({ dataset, account, contracts, signe
     onProgress,
     asString: false
   });
-  const decoded = decodeGenomicPayloadOnce(rawBytes);
-  if (decoded.isBinary) {
-    return rawBytes;
-  }
+  let returnRawBytes = false;
   try {
+    const decoded = decodeGenomicPayloadOnce(rawBytes);
+    if (decoded.isBinary) {
+      returnRawBytes = true;
+      return rawBytes;
+    }
     return decoded.text;
   } finally {
-    if (rawBytes instanceof Uint8Array) {
+    if (!returnRawBytes && rawBytes instanceof Uint8Array) {
       rawBytes.fill(0);
     }
   }

@@ -24,12 +24,29 @@ import {
   isLocalRawKuboRpc,
   clearLocalIpfsCache
 } from "../../../ipfs/pinata_uploader.js";
+import { clearKuboLocalRefsCache } from "../../../ipfs/kubo_client.js";
 import { executeSerializedTx, formatConfiguredChainText } from "../utils/asyncResilience";
 
 const Web3Context = createContext(null);
 
-// Configurable EVM RPC & Chain ID (L-10 network portability; defaults to Local Hardhat 31337 / 1337)
-export const CONFIGURED_CHAIN_ID = (() => {
+function clearBlindTagSessionStorage() {
+  try {
+    if (typeof window === "undefined" || !window.sessionStorage) return;
+    const keysToRemove = [];
+    for (let i = 0; i < window.sessionStorage.length; i += 1) {
+      const k = window.sessionStorage.key(i);
+      if (k && k.startsWith("genochain_blind_tags_session_v1_")) {
+        keysToRemove.push(k);
+      }
+    }
+    for (const k of keysToRemove) {
+      window.sessionStorage.removeItem(k);
+    }
+  } catch {}
+}
+
+// Configurable EVM RPC & Chain ID (C-07 fail-closed when both VITE_CHAIN_ID and contractAddresses.chainId are absent/invalid)
+const CHAIN_CONFIG_RESOLVED = (() => {
   const parsePositiveChainId = (val) => {
     const str = val !== undefined && val !== null ? String(val).trim() : "";
     if (!/^\d+$/.test(str)) return null;
@@ -38,25 +55,30 @@ export const CONFIGURED_CHAIN_ID = (() => {
   };
   const raw = typeof import.meta !== "undefined" ? import.meta.env?.VITE_CHAIN_ID : undefined;
   const envParsed = parsePositiveChainId(raw);
-  if (envParsed !== null) return envParsed;
+  if (envParsed !== null) return { chainId: envParsed, valid: true };
   const bakedParsed = parsePositiveChainId(contractAddresses?.chainId);
-  if (bakedParsed !== null) return bakedParsed;
-  return 31337;
+  if (bakedParsed !== null) return { chainId: bakedParsed, valid: true };
+  return { chainId: 0, valid: false };
 })();
+export const HAS_VALID_CHAIN_CONFIG = CHAIN_CONFIG_RESOLVED.valid;
+export const CONFIGURED_CHAIN_ID = CHAIN_CONFIG_RESOLVED.chainId;
 const COMPILE_TIME_NON_LOCAL =
   typeof __GENOCHAIN_NON_LOCAL_CHAIN__ !== "undefined" && __GENOCHAIN_NON_LOCAL_CHAIN__;
 export const CONFIGURED_RPC_URL = (() => {
+  if (!HAS_VALID_CHAIN_CONFIG) return "";
   const raw = typeof import.meta !== "undefined" ? String(import.meta.env?.VITE_RPC_URL || "").trim() : "";
   if (raw) return raw;
   // Never dial or bundle 127.0.0.1:8545 on non-31337 networks when VITE_RPC_URL is unset
   return !COMPILE_TIME_NON_LOCAL && CONFIGURED_CHAIN_ID === 31337 ? "http://127.0.0.1:8545" : "";
 })();
-export const CONFIGURED_CHAIN_HEX = `0x${CONFIGURED_CHAIN_ID.toString(16)}`;
-export const CONFIGURED_CHAIN_NAME =
-  (typeof import.meta !== "undefined" && import.meta.env?.VITE_CHAIN_NAME) ||
-  (CONFIGURED_CHAIN_ID === 31337 ? "Hardhat Localhost (31337)" : `EVM Network (${CONFIGURED_CHAIN_ID})`);
+export const CONFIGURED_CHAIN_HEX = HAS_VALID_CHAIN_CONFIG ? `0x${CONFIGURED_CHAIN_ID.toString(16)}` : "";
+export const CONFIGURED_CHAIN_NAME = !HAS_VALID_CHAIN_CONFIG
+  ? "Unconfigured EVM Network"
+  : (typeof import.meta !== "undefined" && import.meta.env?.VITE_CHAIN_NAME) ||
+    (CONFIGURED_CHAIN_ID === 31337 ? "Hardhat Localhost (31337)" : `EVM Network (${CONFIGURED_CHAIN_ID})`);
 
 function isSupportedTargetChain(chainIdHex) {
+  if (!HAS_VALID_CHAIN_CONFIG || CONFIGURED_CHAIN_ID <= 0) return false;
   const num = Number(chainIdHex);
   if (num === CONFIGURED_CHAIN_ID) return true;
   // On default local dev (31337), also accept Ganache/Hardhat alias 1337 (0x539)
@@ -66,13 +88,14 @@ function isSupportedTargetChain(chainIdHex) {
   return false;
 }
 
-// Singleton static-network JsonRpcProvider (null when non-31337 chain has no VITE_RPC_URL configured)
-const LOCAL_STATIC_NETWORK = ethers.Network.from(CONFIGURED_CHAIN_ID);
-const LOCAL_RPC_PROVIDER = CONFIGURED_RPC_URL
-  ? new ethers.JsonRpcProvider(CONFIGURED_RPC_URL, LOCAL_STATIC_NETWORK, {
-      staticNetwork: LOCAL_STATIC_NETWORK
-    })
-  : null;
+// Singleton static-network JsonRpcProvider (null when unconfigured or non-31337 chain has no VITE_RPC_URL configured)
+const LOCAL_STATIC_NETWORK = HAS_VALID_CHAIN_CONFIG ? ethers.Network.from(CONFIGURED_CHAIN_ID) : null;
+const LOCAL_RPC_PROVIDER =
+  HAS_VALID_CHAIN_CONFIG && CONFIGURED_RPC_URL && LOCAL_STATIC_NETWORK
+    ? new ethers.JsonRpcProvider(CONFIGURED_RPC_URL, LOCAL_STATIC_NETWORK, {
+        staticNetwork: LOCAL_STATIC_NETWORK
+      })
+    : null;
 
 export function Web3Provider({ children }) {
   const { t, lang } = useLanguage();
@@ -109,7 +132,7 @@ export function Web3Provider({ children }) {
   const [researcherKeyPair, setResearcherKeyPair] = useState(null);
   const [isPubKeyRegisteredOnChain, setIsPubKeyRegisteredOnChain] = useState(false);
 
-  // IPFS Settings State
+  // IPFS Settings & Live Health State (U-03)
   const [showIpfsSettings, setShowIpfsSettings] = useState(false);
   const [pinataJwt, setPinataJwtState] = useState(getPinataJwt() || "");
   const [kuboRpc, setKuboRpcState] = useState(getKuboRpcEndpoint() || "");
@@ -117,6 +140,13 @@ export function Web3Provider({ children }) {
   const [pinataJwtInput, setPinataJwtInput] = useState(getPinataJwt() || "");
   const [kuboRpcInput, setKuboRpcInput] = useState(getKuboRpcEndpoint() || "");
   const [kuboGatewayInput, setKuboGatewayInput] = useState(getKuboGatewayEndpoint() || "");
+  const [ipfsHealthStatus, setIpfsHealthStatus] = useState(() =>
+    getKuboGatewayEndpoint() || getKuboRpcEndpoint() || getPinataJwt() ? "offline" : "unconfigured"
+  );
+
+  // Explicit Local Dev Signer Confirmation Modal State (C-07)
+  const [showDevSignerModal, setShowDevSignerModal] = useState(false);
+  const devSignerResolverRef = useRef(null);
 
   // Faucet Policy & Voucher Modal State
   const [faucetEnabled, setFaucetEnabled] = useState(true);
@@ -146,6 +176,9 @@ export function Web3Provider({ children }) {
     }
     const normalizedRpc = setKuboRpcStorage(rpc);
     setPinataJwtStorage(jwt);
+    // U-03: Flush BOTH content cache and Kubo local refs cache when endpoint settings change
+    clearLocalIpfsCache();
+    clearKuboLocalRefsCache();
     const resolvedRpc = isPrivateGw
       ? (normalizedRpc || "")
       : (normalizedRpc || getKuboRpcEndpoint() || "");
@@ -523,17 +556,44 @@ export function Web3Provider({ children }) {
         }
         return null;
       }
-    } else if (CONFIGURED_CHAIN_ID === 31337) {
-      try {
-        return await connectLocalHardhat();
-      } catch {
-        showToast("Please install MetaMask or start local RPC node.", "error");
-      }
+    } else if (HAS_VALID_CHAIN_CONFIG && CONFIGURED_CHAIN_ID === 31337) {
+      // C-07: Gate local Hardhat dev signer behind explicit bilingual React confirmation modal (NEVER auto-connect silently)
+      return await new Promise((resolve) => {
+        if (devSignerResolverRef.current) {
+          try {
+            devSignerResolverRef.current(null);
+          } catch {}
+        }
+        devSignerResolverRef.current = resolve;
+        setShowDevSignerModal(true);
+      });
     } else {
       showToast(`Please install and unlock MetaMask to connect on ${CONFIGURED_CHAIN_NAME}.`, "error");
     }
     return null;
   }, [connectLocalAccount, getContracts, initPersistentKey, showToast]);
+
+  const confirmDevSignerConnect = useCallback(async () => {
+    setShowDevSignerModal(false);
+    const resolver = devSignerResolverRef.current;
+    devSignerResolverRef.current = null;
+    try {
+      const addr = await connectLocalAccount(1);
+      resolver?.(addr);
+      return addr;
+    } catch {
+      showToast("Please install MetaMask or start local RPC node.", "error");
+      resolver?.(null);
+      return null;
+    }
+  }, [connectLocalAccount, showToast]);
+
+  const cancelDevSignerConnect = useCallback(() => {
+    setShowDevSignerModal(false);
+    const resolver = devSignerResolverRef.current;
+    devSignerResolverRef.current = null;
+    resolver?.(null);
+  }, []);
 
   // Disconnect Wallet Action
   const disconnectWallet = useCallback(() => {
@@ -541,6 +601,7 @@ export function Web3Provider({ children }) {
     manualDisconnectRef.current = true;
     clearVaultMemoryCache();
     clearLocalIpfsCache();
+    clearBlindTagSessionStorage();
     localAccountIndexRef.current = null;
     accountRef.current = "";
     signerRef.current = null;
@@ -871,6 +932,7 @@ export function Web3Provider({ children }) {
         manualDisconnectRef.current = true;
         clearVaultMemoryCache();
         clearLocalIpfsCache();
+        clearBlindTagSessionStorage();
         accountRef.current = "";
         signerRef.current = null;
         providerRef.current = null;
@@ -890,6 +952,7 @@ export function Web3Provider({ children }) {
         manualDisconnectRef.current = false;
         clearVaultMemoryCache();
         clearLocalIpfsCache();
+        clearBlindTagSessionStorage();
         // Immediately clear prior account signer/contracts/keypair/balance BEFORE any await so Account A can never bleed into Account B
         signerRef.current = null;
         contractsRef.current = null;
@@ -912,6 +975,7 @@ export function Web3Provider({ children }) {
         // Stop immediately on unsupported chains — clear stale account/signer/keypair/balance to prevent split-brain (M-01)
         if (!onLocal || isStale()) {
           if (!isStale()) {
+            clearBlindTagSessionStorage();
             accountRef.current = "";
             signerRef.current = null;
             providerRef.current = null;
@@ -945,17 +1009,33 @@ export function Web3Provider({ children }) {
           setProvider(p);
           setSigner(s);
           c = await getContracts(s, p, myEpoch);
-        } catch {
+        } catch (signerErr) {
+          // C-07: Atomic disconnect cleanup on signer failure (never leave zombie account with signer=null + green toast)
           if (isStale()) return;
+          manualDisconnectRef.current = true;
+          clearVaultMemoryCache();
+          clearLocalIpfsCache();
+          clearBlindTagSessionStorage();
+          localAccountIndexRef.current = null;
+          accountRef.current = "";
           signerRef.current = null;
-          providerRef.current = LOCAL_RPC_PROVIDER;
-          accountRef.current = newAddr;
-          c = buildContractBundle(null, LOCAL_RPC_PROVIDER);
-          contractsRef.current = c;
+          providerRef.current = null;
+          contractsRef.current = null;
+          setLocalAccountIndex(null);
+          setWrongChain(false);
+          setAccount("");
+          setGenoBalance(0);
           setSigner(null);
-          setProvider(LOCAL_RPC_PROVIDER);
-          setContracts(c);
-          setAccount(newAddr);
+          setProvider(null);
+          setContracts(null);
+          setResearcherKeyPair(null);
+          setIsPubKeyRegisteredOnChain(false);
+          setShowFaucetVoucherModal(false);
+          showToast(
+            `${tRef.current("walletSignerErrorMsg")}: ${signerErr?.shortMessage || signerErr?.message || "Signer unavailable"}`,
+            "error"
+          );
+          return;
         }
         if (isStale()) return;
 
@@ -1013,6 +1093,64 @@ export function Web3Provider({ children }) {
     };
   }, [buildContractBundle, getContracts, initPersistentKey, showToast]);
 
+  // U-03: Non-overlapping live IPFS / Private Gateway health probe (never dials 127.0.0.1 on non-local builds)
+  useEffect(() => {
+    let alive = true;
+    let ipfsProbeInFlight = false;
+    const isPrivateGw = Boolean(kuboGateway && !isLocalRawKuboGateway(kuboGateway));
+    const canProbeLocalRpc = Boolean(kuboRpc && (!COMPILE_TIME_NON_LOCAL || !isLocalRawKuboRpc(kuboRpc)));
+    const canProbeLocalGw = Boolean(kuboGateway && (!COMPILE_TIME_NON_LOCAL || !isLocalRawKuboGateway(kuboGateway)));
+
+    const probeIpfsHealth = async () => {
+      if (ipfsProbeInFlight) return;
+      if (!isPrivateGw && !canProbeLocalRpc && !canProbeLocalGw) {
+        if (alive) setIpfsHealthStatus(pinataJwt ? "online" : "unconfigured");
+        return;
+      }
+      if (typeof fetch !== "function") {
+        if (alive) setIpfsHealthStatus("offline");
+        return;
+      }
+      ipfsProbeInFlight = true;
+      try {
+        let ok = false;
+        if (isPrivateGw) {
+          const res = await fetch(`${kuboGateway}/healthz`, {
+            method: "GET",
+            signal: AbortSignal.timeout(3500)
+          });
+          ok = Boolean(res && res.ok);
+        } else if (canProbeLocalRpc) {
+          const res = await fetch(`${kuboRpc}/api/v0/version`, {
+            method: "POST",
+            signal: AbortSignal.timeout(3500)
+          });
+          ok = Boolean(res && res.ok);
+        } else if (canProbeLocalGw) {
+          const res = await fetch(`${kuboGateway}/ipfs/QmUNLLsPACCz1vLxQVkXqqLX5R1X345qqfHbsf67hvA3Nn`, {
+            method: "HEAD",
+            signal: AbortSignal.timeout(3500)
+          });
+          ok = Boolean(res && res.ok);
+        }
+        if (alive) setIpfsHealthStatus(ok ? "online" : "offline");
+      } catch {
+        if (alive) setIpfsHealthStatus("offline");
+      } finally {
+        ipfsProbeInFlight = false;
+      }
+    };
+
+    probeIpfsHealth();
+    const ipfsHealthTimer = setInterval(probeIpfsHealth, 15000);
+    return () => {
+      alive = false;
+      clearInterval(ipfsHealthTimer);
+    };
+  }, [kuboRpc, kuboGateway, pinataJwt]);
+
+  const ipfsOnline = ipfsHealthStatus === "online";
+
   const value = useMemo(
     () => ({
       userRole,
@@ -1053,12 +1191,18 @@ export function Web3Provider({ children }) {
       showToast,
       clearToast,
       rpcOnline,
+      ipfsOnline,
+      ipfsHealthStatus,
       wrongChain,
+      hasValidChainConfig: HAS_VALID_CHAIN_CONFIG,
       configuredChainId: CONFIGURED_CHAIN_ID,
       configuredChainName: CONFIGURED_CHAIN_NAME,
       localAccountIndex,
       connectLocalAccount,
       connectWallet,
+      showDevSignerModal,
+      confirmDevSignerConnect,
+      cancelDevSignerConnect,
       disconnectWallet,
       claimFaucet,
       faucetEnabled,
@@ -1097,10 +1241,15 @@ export function Web3Provider({ children }) {
       showToast,
       clearToast,
       rpcOnline,
+      ipfsOnline,
+      ipfsHealthStatus,
       wrongChain,
       localAccountIndex,
       connectLocalAccount,
       connectWallet,
+      showDevSignerModal,
+      confirmDevSignerConnect,
+      cancelDevSignerConnect,
       disconnectWallet,
       claimFaucet,
       faucetEnabled,

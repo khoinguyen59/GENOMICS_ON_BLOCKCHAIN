@@ -11,6 +11,7 @@ import OpenSeaBottomBar from "./components/common/OpenSeaBottomBar";
 import Toast from "./components/common/Toast";
 import AssetDetailModal from "./components/modals/AssetDetailModal";
 import IpfsSettingsModal from "./components/modals/IpfsSettingsModal";
+import DevSignerConfirmModal from "./components/modals/DevSignerConfirmModal";
 import DonorPortal from "./features/donor/DonorPortal";
 import ResearcherMarketplace from "./features/researcher/ResearcherMarketplace";
 import AdminPortal from "./features/admin/AdminPortal";
@@ -47,13 +48,16 @@ function AppContent() {
     wrongChain,
     configuredChainId = CONFIGURED_CHAIN_ID,
     configuredChainName = CONFIGURED_CHAIN_NAME,
-    connectWallet
+    connectWallet,
+    setShowIpfsSettings
   } = useWeb3();
 
   const { lang, t } = useLanguage();
 
   const {
     datasets,
+    ipfsDegraded,
+    ipfsUnreachableCount,
     fetchOnChainDatasets,
     setPurchasedData,
     selectedAssetModal,
@@ -439,6 +443,69 @@ function AppContent() {
             )}
           </div>
         )}
+        {ipfsDegraded && (
+          <div
+            id="ipfs-degraded-banner"
+            role="status"
+            style={{
+              margin: "10px 16px 0",
+              padding: "10px 14px",
+              borderRadius: "8px",
+              background: "#78350f",
+              color: "#ffffff",
+              border: "1px solid #f59e0b",
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "space-between",
+              flexWrap: "wrap",
+              gap: "10px",
+              fontSize: "13px"
+            }}
+          >
+            <div style={{ minWidth: 0, flex: "1 1 240px" }}>
+              <strong style={{ display: "block", marginBottom: "2px" }}>
+                {t("ipfsDegradedTitle")} ({ipfsUnreachableCount})
+              </strong>
+              <span>{t("ipfsDegradedDesc")}</span>
+            </div>
+            <div style={{ display: "flex", alignItems: "center", gap: "8px", flexWrap: "wrap" }}>
+              <button
+                type="button"
+                onClick={() => fetchOnChainDatasets(account)}
+                style={{
+                  background: "#ffffff",
+                  color: "#78350f",
+                  border: "none",
+                  borderRadius: "6px",
+                  padding: "6px 12px",
+                  minHeight: "30px",
+                  fontWeight: 700,
+                  cursor: "pointer",
+                  whiteSpace: "nowrap"
+                }}
+              >
+                {t("ipfsRetryBtn")}
+              </button>
+              <button
+                type="button"
+                onClick={() => setShowIpfsSettings(true)}
+                style={{
+                  background: "#ffffff",
+                  color: "#78350f",
+                  border: "none",
+                  borderRadius: "6px",
+                  padding: "6px 12px",
+                  minHeight: "30px",
+                  fontWeight: 700,
+                  cursor: "pointer",
+                  whiteSpace: "nowrap"
+                }}
+              >
+                {t("ipfsOpenSettingsBtn")}
+              </button>
+            </div>
+          </div>
+        )}
         {userRole === "admin" ? (
           <AdminPortal />
         ) : userRole === "donor" ? (
@@ -473,6 +540,7 @@ function AppContent() {
       {/* Modals */}
       <AssetDetailModal onPurchase={handlePurchaseAccess} />
       <IpfsSettingsModal />
+      <DevSignerConfirmModal />
     </div>
   );
 }

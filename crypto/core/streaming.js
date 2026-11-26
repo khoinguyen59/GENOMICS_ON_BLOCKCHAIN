@@ -129,7 +129,9 @@ export async function encryptGenomicDataChunked(data, options = {}) {
       invocationSequence,
       nonceBudgetRemaining,
       keyHex,
-    } = await consumeKeyInvocationBudget(activeKey, chunkCount);
+    } = await consumeKeyInvocationBudget(activeKey, chunkCount, {
+      includeKeyHex: safeOptions.includeKeyHex !== false,
+    });
 
     // Header: MAGIC (4) "GNC2" + ChunkSize (4) + ChunkCount (4) + TotalPlaintextSize (8) = 20 bytes
     const headerSize = 20;

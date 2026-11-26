@@ -9,6 +9,7 @@ import hre from "hardhat";
 
 const CID = "QmYwAPJzv5CZsnA625s3Xf2nemtYgPpHdWEz79ojWnPbdG";
 const CID2 = "QmZ4tDuvesekSs4qM5ZBKpXiZGun7S2CYtEZRB3DYXkjGx";
+const CID3 = "QmT78zSuBmuS4z925WZfrqQ1qHaJ56DQaTfyMUF7F8ff5o";
 
 describe("AGENT6 :: royalty, escrow & reentrancy adversarial suite", function () {
   let ethers;
@@ -45,7 +46,7 @@ describe("AGENT6 :: royalty, escrow & reentrancy adversarial suite", function ()
           hash,
           CID,
           CID2,
-          CID,
+          CID3,
           `ipfs://${CID}`,
           PRICE(),
           duration,
@@ -171,7 +172,7 @@ describe("AGENT6 :: royalty, escrow & reentrancy adversarial suite", function ()
             ethers.keccak256(ethers.toUtf8Bytes("MAL_DATA")),
             CID,
             CID2,
-            CID,
+            CID3,
             "ipfs://malicious",
             PRICE(),
             86400,
@@ -205,7 +206,7 @@ describe("AGENT6 :: royalty, escrow & reentrancy adversarial suite", function ()
             ethers.keccak256(ethers.toUtf8Bytes("DNA_MAL")),
             CID,
             CID2,
-            CID,
+            CID3,
             `ipfs://${CID}`,
             PRICE(),
             86400,
@@ -249,7 +250,7 @@ describe("AGENT6 :: royalty, escrow & reentrancy adversarial suite", function ()
             ethers.keccak256(ethers.toUtf8Bytes("DNA_NST")),
             CID,
             CID2,
-            CID,
+            CID3,
             `ipfs://${CID}`,
             PRICE(),
             86400,

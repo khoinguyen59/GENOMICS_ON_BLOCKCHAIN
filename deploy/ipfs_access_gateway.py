@@ -64,6 +64,7 @@ CID_V0_RE = re.compile(r"^Qm[1-9A-HJ-NP-Za-km-z]{44}\Z")
 CID_V1_RE = re.compile(r"^(?:b[a-z2-7]{32,128}|B[A-Z2-7]{32,128})\Z")
 NONCE_RE = re.compile(r"^[A-Za-z0-9._:-]{16,128}\Z")
 SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}\Z")
+SIG_65B_HEX_RE = re.compile(r"^(?:0x)?[0-9a-fA-F]{130}\Z")
 SAFE_FILENAME_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}\Z")
 CHUNK_HEX_RE = re.compile(r"^[0-9A-Fa-f]{1,16}\Z")
 
@@ -90,6 +91,7 @@ DEFAULT_MAX_NONCES_PER_ADDRESS = 1000
 DEFAULT_UPLOAD_MAX_NONCES_PER_ADDRESS = 500
 DEFAULT_UNAUTH_GET_RATE_PER_MIN = 300
 DEFAULT_AUTH_GET_RATE_PER_MIN = 120
+DEFAULT_AUTH_GET_IP_RATE_PER_MIN = 300
 DEFAULT_BAD_AUTH_RATE_PER_MIN = 30
 DEFAULT_DENIED_GET_IP_RATE_PER_MIN = 30
 DEFAULT_UPLOAD_IP_RATE_PER_MIN = 60
@@ -2325,6 +2327,46 @@ class NonceStore:
             if row is None:
                 return False
             return int(row[0]) >= now
+
+    def check_capacity(
+        self,
+        address: str,
+        now_ts: int | None = None,
+        *,
+        namespace: str = "download",
+    ) -> str:
+        """
+        Strictly READ-ONLY check of unexpired nonce capacity for (namespace, address).
+        Returns 'ok', 'wallet_saturated', or 'saturated' without mutating SQLite or WAL state.
+        Filters `expires_at >= now` (matching `_prune_expired_locked`'s strict `< now`) so
+        expired nonces never lock out a wallet pre-ecrecover.
+        """
+        now = int(time.time() if now_ts is None else now_ts)
+        ns = str(namespace or "download").strip().lower() or "download"
+        addr_l = str(address or "").strip().lower()
+        bucket_cap = self._upload_max_entries if ns == "upload" else self._max_entries
+        raw_wallet_cap = (
+            self._upload_max_entries_per_address if ns == "upload" else self._max_entries_per_address
+        )
+        wallet_cap = min(bucket_cap, raw_wallet_cap)
+        with self._lock:
+            addr_count = int(
+                self._conn.execute(
+                    "SELECT COUNT(*) FROM nonces WHERE namespace = ? AND address = ? AND expires_at >= ?",
+                    (ns, addr_l, now),
+                ).fetchone()[0]
+            )
+            if addr_count >= wallet_cap:
+                return "wallet_saturated"
+            ns_count = int(
+                self._conn.execute(
+                    "SELECT COUNT(*) FROM nonces WHERE namespace = ? AND expires_at >= ?",
+                    (ns, now),
+                ).fetchone()[0]
+            )
+            if ns_count >= bucket_cap:
+                return "saturated"
+            return "ok"
 
     def consume_checked(
         self,
@@ -5484,6 +5526,7 @@ def create_gateway_server(
     trusted_proxy_cidrs: str | list[str] | tuple[str, ...] | None = "",
     unauth_get_rate_per_min: int = DEFAULT_UNAUTH_GET_RATE_PER_MIN,
     auth_get_rate_per_min: int = DEFAULT_AUTH_GET_RATE_PER_MIN,
+    auth_get_ip_rate_per_min: int = DEFAULT_AUTH_GET_IP_RATE_PER_MIN,
     bad_auth_rate_per_min: int = DEFAULT_BAD_AUTH_RATE_PER_MIN,
     denied_get_ip_rate_per_min: int = DEFAULT_DENIED_GET_IP_RATE_PER_MIN,
     upload_ip_rate_per_min: int = DEFAULT_UPLOAD_IP_RATE_PER_MIN,
@@ -5543,6 +5586,7 @@ def create_gateway_server(
     auth_get_wallet_limiter = SlidingWindowRateLimiter(
         auth_get_rate_per_min, 60.0, max_keys=max(16, int(auth_get_wallet_max_keys))
     )
+    auth_get_ip_limiter = SlidingWindowRateLimiter(auth_get_ip_rate_per_min, 60.0, max_keys=10_000)
     bad_auth_ip_limiter = SlidingWindowRateLimiter(bad_auth_rate_per_min, 60.0, max_keys=10_000)
     denied_get_ip_limiter = SlidingWindowRateLimiter(denied_get_ip_rate_per_min, 60.0, max_keys=10_000)
     upload_ip_limiter = SlidingWindowRateLimiter(upload_ip_rate_per_min, 60.0, max_keys=10_000)
@@ -5945,6 +5989,32 @@ def create_gateway_server(
                         sock.shutdown(socket.SHUT_WR)
                     except OSError:
                         pass
+                    # RFC 9112 §9.6 clean half-close: for tiny fixed-length bodies (<= 64 KiB) whose
+                    # second TCP segment may still be in flight on loopback, drain for at most 10ms
+                    # after SHUT_WR so closesocket() does not emit TCP RST before client reads 401/429.
+                    rem_cl = getattr(self, "_post_unread_cl", None)
+                    if isinstance(rem_cl, int) and 0 < rem_cl <= UNAUTH_KERNEL_DRAIN_MAX_BYTES:
+                        prev_to = None
+                        try:
+                            prev_to = sock.gettimeout()
+                            fin_dl = time.monotonic() + 0.015
+                            rem = rem_cl
+                            while rem > 0:
+                                left = fin_dl - time.monotonic()
+                                if left <= 0.0:
+                                    break
+                                sock.settimeout(min(0.015, left))
+                                chunk = sock.recv(min(4096, rem))
+                                if not chunk:
+                                    break
+                                rem -= len(chunk)
+                        except (BlockingIOError, socket.timeout, OSError):
+                            pass
+                        finally:
+                            try:
+                                sock.settimeout(prev_to)
+                            except Exception:
+                                pass
 
         def _handle_healthz(self, *, send_body: bool):
             rpc_ok, kubo_ok = _get_cached_health()
@@ -6236,12 +6306,78 @@ def create_gateway_server(
                 return
 
             now_val = int(clock())
+            # C-01: Fast format + skew + strictly READ-ONLY replay/capacity pre-checks BEFORE pure-Python ecrecover!
+            clean_sha_pre = str(claimed_sha or "").strip().lower()
+            if clean_sha_pre.startswith("0x"):
+                clean_sha_pre = clean_sha_pre[2:]
+            if not SHA256_HEX_RE.match(clean_sha_pre):
+                bad_auth_ip_limiter.record(client_ip)
+                with metrics_lock:
+                    metrics["requestsDenied"] += 1
+                self._send_json(
+                    401,
+                    {"error": "Invalid or missing X-GenoChain-Content-Sha256 (expected 64 hex chars)."},
+                    early_abort_post=True,
+                )
+                return
+            if not claimed_addr or not Web3.is_address(claimed_addr):
+                bad_auth_ip_limiter.record(client_ip)
+                with metrics_lock:
+                    metrics["requestsDenied"] += 1
+                self._send_json(401, {"error": "Invalid or missing X-GenoChain-Address."}, early_abort_post=True)
+                return
+            if not nonce or not NONCE_RE.match(nonce):
+                bad_auth_ip_limiter.record(client_ip)
+                with metrics_lock:
+                    metrics["requestsDenied"] += 1
+                self._send_json(
+                    401,
+                    {"error": "Invalid X-GenoChain-Nonce (must be 16-128 safe chars)."},
+                    early_abort_post=True,
+                )
+                return
+            if not SIG_65B_HEX_RE.match(sig):
+                bad_auth_ip_limiter.record(client_ip)
+                with metrics_lock:
+                    metrics["requestsDenied"] += 1
+                self._send_json(401, {"error": "Invalid EIP-191 upload signature format."}, early_abort_post=True)
+                return
+            ts_val = int(raw_ts)
+            if abs(now_val - ts_val) > MAX_AUTH_SKEW_SEC:
+                bad_auth_ip_limiter.record(client_ip)
+                with metrics_lock:
+                    metrics["requestsDenied"] += 1
+                self._send_json(
+                    401,
+                    {"error": f"Timestamp outside allowed +/-{MAX_AUTH_SKEW_SEC}s window (skew={abs(now_val - ts_val)}s)."},
+                    early_abort_post=True,
+                )
+                return
+            claimed_l = claimed_addr.lower()
+            if nonces.is_used(claimed_l, nonce, now_ts=now_val, namespace="upload"):
+                bad_auth_ip_limiter.record(client_ip)
+                with metrics_lock:
+                    metrics["requestsDenied"] += 1
+                self._send_json(401, {"error": "Nonce already used (replay rejected)."}, early_abort_post=True)
+                return
+            up_cap_pre = nonces.check_capacity(claimed_l, now_ts=now_val, namespace="upload")
+            if up_cap_pre in ("wallet_saturated", "saturated"):
+                with metrics_lock:
+                    metrics["requestsDenied"] += 1
+                err_up_sat = (
+                    "Per-wallet upload nonce ceiling reached; retry shortly."
+                    if up_cap_pre == "wallet_saturated"
+                    else "Upload nonce bucket saturated; retry shortly."
+                )
+                self._send_json(429, {"error": err_up_sat}, early_abort_post=True)
+                return
+
             ok_sig, sig_reason, recovered_addr, norm_sha = verify_siwe_upload_request(
                 chain_id=chain_id,
                 registry_address=registry_address,
                 content_sha256=claimed_sha,
                 claimed_address=claimed_addr,
-                timestamp=int(raw_ts),
+                timestamp=ts_val,
                 nonce=nonce,
                 signature=sig,
                 nonce_store=nonces,
@@ -6304,6 +6440,19 @@ def create_gateway_server(
                     {"error": "Per-IP upload request rate limit exceeded; retry shortly."},
                     early_abort_post=True,
                 )
+                return
+
+            # C-01: Read-only upload nonce capacity check BEFORE eligibility RPCs & body spooling (TOCTOU guard)
+            up_cap_post = nonces.check_capacity(recovered_addr.lower(), now_ts=now_val, namespace="upload")
+            if up_cap_post in ("wallet_saturated", "saturated"):
+                with metrics_lock:
+                    metrics["requestsDenied"] += 1
+                err_up_sat = (
+                    "Per-wallet upload nonce ceiling reached; retry shortly."
+                    if up_cap_post == "wallet_saturated"
+                    else "Upload nonce bucket saturated; retry shortly."
+                )
+                self._send_json(429, {"error": err_up_sat}, early_abort_post=True)
                 return
 
             # Anti-Sybil eligibility check BEFORE touching quota, disk spool, or NonceStore
@@ -7080,7 +7229,7 @@ def create_gateway_server(
                 self._send_json(401, {"error": "Missing X-GenoChain-Signature."})
                 return
 
-            # R2-H3 / R2-H4: Enforce per-IP failed-signature & denied-signed-GET rate limits STRICTLY BEFORE pure-Python ecrecover!
+            # C-01 / R2-H3 / R2-H4: Enforce per-IP & strictly READ-ONLY per-wallet/nonce guards STRICTLY BEFORE pure-Python ecrecover!
             # Keep decoupled from unauth_get_ip_limiter so an unauth public GET flood + 1 typo/replay
             # behind shared NAT NEVER locks out legitimate signed GETs (preserves H-07 isolation).
             if bad_auth_ip_limiter.is_exceeded(client_ip):
@@ -7095,7 +7244,73 @@ def create_gateway_server(
                 self._send_json(429, {"error": "Too many unauthorized download attempts from this IP; retry shortly."})
                 return
 
+            if auth_get_ip_limiter.is_exceeded(client_ip):
+                with metrics_lock:
+                    metrics["requestsDenied"] += 1
+                self._send_json(429, {"error": "Per-IP authenticated download rate limit exceeded; retry shortly."})
+                return
+
+            if not claimed_addr or not Web3.is_address(claimed_addr):
+                bad_auth_ip_limiter.record(client_ip)
+                with metrics_lock:
+                    metrics["requestsDenied"] += 1
+                self._send_json(401, {"error": "Invalid or missing X-GenoChain-Address."})
+                return
+
+            if not nonce or not NONCE_RE.match(nonce):
+                bad_auth_ip_limiter.record(client_ip)
+                with metrics_lock:
+                    metrics["requestsDenied"] += 1
+                self._send_json(401, {"error": "Invalid X-GenoChain-Nonce (must be 16-128 safe chars)."})
+                return
+
+            if not SIG_65B_HEX_RE.match(sig):
+                bad_auth_ip_limiter.record(client_ip)
+                with metrics_lock:
+                    metrics["requestsDenied"] += 1
+                self._send_json(401, {"error": "Invalid EIP-191 signature format."})
+                return
+
             now_val = int(clock())
+            ts_val = int(raw_ts)
+            if abs(now_val - ts_val) > MAX_AUTH_SKEW_SEC:
+                bad_auth_ip_limiter.record(client_ip)
+                with metrics_lock:
+                    metrics["requestsDenied"] += 1
+                self._send_json(
+                    401,
+                    {"error": f"Timestamp outside allowed +/-{MAX_AUTH_SKEW_SEC}s window (skew={abs(now_val - ts_val)}s)."},
+                )
+                return
+
+            # Strictly READ-ONLY per-wallet checks pre-ecrecover (NEVER mutate wallet buckets before signature proves ownership;
+            # also does NOT consume shared NAT IP's auth_get_ip_limiter -> preserves H-07 Wallet-B isolation!)
+            claimed_l = claimed_addr.lower()
+            if auth_get_wallet_limiter.is_exceeded(claimed_l):
+                with metrics_lock:
+                    metrics["requestsDenied"] += 1
+                self._send_json(429, {"error": "Per-wallet download rate limit exceeded; retry shortly."})
+                return
+
+            if nonces.is_used(claimed_l, nonce, now_ts=now_val, namespace="download"):
+                bad_auth_ip_limiter.record(client_ip)
+                with metrics_lock:
+                    metrics["requestsDenied"] += 1
+                self._send_json(401, {"error": "Nonce already used (replay rejected)."})
+                return
+
+            dl_cap_pre = nonces.check_capacity(claimed_l, now_ts=now_val, namespace="download")
+            if dl_cap_pre in ("wallet_saturated", "saturated"):
+                with metrics_lock:
+                    metrics["requestsDenied"] += 1
+                err_dl_sat = (
+                    "Per-wallet download nonce ceiling reached; retry shortly."
+                    if dl_cap_pre == "wallet_saturated"
+                    else "Download nonce bucket saturated; retry shortly."
+                )
+                self._send_json(429, {"error": err_dl_sat})
+                return
+
             # 1. Verify cryptographic SIWE signature & check replay WITHOUT consuming nonce yet
             ok_sig, sig_reason, recovered_addr = verify_siwe_request(
                 chain_id=chain_id,
@@ -7103,7 +7318,7 @@ def create_gateway_server(
                 data_id=data_id,
                 cid=cid,
                 claimed_address=claimed_addr,
-                timestamp=int(raw_ts),
+                timestamp=ts_val,
                 nonce=nonce,
                 signature=sig,
                 nonce_store=nonces,
@@ -7117,7 +7332,7 @@ def create_gateway_server(
                 self._send_json(401, {"error": sig_reason})
                 return
 
-            # R2-H1: Atomic in-flight download nonce reservation (released unconditionally in finally)
+            # R2-H1: Atomic in-flight download nonce reservation (MUST stay AFTER ecrecover; released unconditionally in finally)
             dl_nonce_flight_key = ("download", recovered_addr.lower(), nonce)
             with inflight_nonces_lock:
                 if dl_nonce_flight_key in inflight_nonces:
@@ -7143,6 +7358,26 @@ def create_gateway_server(
                     with metrics_lock:
                         metrics["requestsDenied"] += 1
                     self._send_json(429, {"error": "Too many unauthorized download attempts from this IP; retry shortly."})
+                    return
+
+                # 3b. C-01: Per-IP authenticated-GET cap consumed strictly AFTER valid SIWE sig & BEFORE EVM RPCs!
+                if not auth_get_ip_limiter.allow(client_ip):
+                    with metrics_lock:
+                        metrics["requestsDenied"] += 1
+                    self._send_json(429, {"error": "Per-IP authenticated download rate limit exceeded; retry shortly."})
+                    return
+
+                # 3c. C-01: Re-check read-only download nonce capacity BEFORE EVM RPCs (TOCTOU guard)
+                dl_cap_post = nonces.check_capacity(wallet_l, now_ts=now_val, namespace="download")
+                if dl_cap_post in ("wallet_saturated", "saturated"):
+                    with metrics_lock:
+                        metrics["requestsDenied"] += 1
+                    err_dl_sat = (
+                        "Per-wallet download nonce ceiling reached; retry shortly."
+                        if dl_cap_post == "wallet_saturated"
+                        else "Download nonce bucket saturated; retry shortly."
+                    )
+                    self._send_json(429, {"error": err_dl_sat})
                     return
 
                 # 4. Enforce on-chain dataset Active status, canonical multihash membership, Upload Provenance / First-Claimant Ownership, and owner/license BEFORE touching NonceStore or auth_get_wallet_limiter
@@ -7211,6 +7446,7 @@ def create_gateway_server(
     server.gateway_nonce_store = nonces  # type: ignore[attr-defined]
     server.gateway_upload_limiter = upload_limiter  # type: ignore[attr-defined]
     server.gateway_auth_get_wallet_limiter = auth_get_wallet_limiter  # type: ignore[attr-defined]
+    server.gateway_auth_get_ip_limiter = auth_get_ip_limiter  # type: ignore[attr-defined]
     return server
 
 
@@ -7306,6 +7542,12 @@ def main():
         type=int,
         default=int(os.getenv("GATEWAY_AUTH_GET_RATE_PER_MIN", str(DEFAULT_AUTH_GET_RATE_PER_MIN))),
         help=f"Per-wallet authenticated GET rate limit per minute (default: {DEFAULT_AUTH_GET_RATE_PER_MIN})",
+    )
+    parser.add_argument(
+        "--auth-get-ip-rate-per-min",
+        type=int,
+        default=int(os.getenv("GATEWAY_AUTH_GET_IP_RATE_PER_MIN", str(DEFAULT_AUTH_GET_IP_RATE_PER_MIN))),
+        help=f"Per-IP authenticated GET rate limit per minute (default: {DEFAULT_AUTH_GET_IP_RATE_PER_MIN})",
     )
     parser.add_argument(
         "--bad-auth-rate-per-min",
@@ -7461,6 +7703,7 @@ def main():
         trusted_proxy_cidrs=args.trusted_proxy_cidrs,
         unauth_get_rate_per_min=args.unauth_get_rate_per_min,
         auth_get_rate_per_min=args.auth_get_rate_per_min,
+        auth_get_ip_rate_per_min=args.auth_get_ip_rate_per_min,
         bad_auth_rate_per_min=args.bad_auth_rate_per_min,
         denied_get_ip_rate_per_min=args.denied_get_ip_rate_per_min,
         upload_ip_rate_per_min=args.upload_ip_rate_per_min,

@@ -27,6 +27,7 @@ import {
 
 const CID_V0 = "QmYwAPJzv5CZsnA625s3Xf2nemtYgPpHdWEz79ojWnPbdG";
 const CID_V0_B = "QmZ4tDuvesekSs4qM5ZBKpXiZGun7S2CYtEZRB3DYXkjGx";
+const CID_V0_C = "QmT78zSuBmuS4z925WZfrqQ1qHaJ56DQaTfyMUF7F8ff5o";
 const SAMPLE_VCF = "##fileformat=VCFv4.2\n#CHROM\tPOS\tID\tREF\tALT\nchr12\t111014145\trs671\tG\tA";
 const DURATION = 30 * 24 * 3600;
 const E18 = 10n ** 18n;
@@ -66,7 +67,7 @@ describe("AGENT5 :: Independent Adversarial Suite", function () {
 
   async function register(priceWei = 100n * E18, royaltyBps = 1000n, hash = HASH, who = owner) {
     const tx = await registry.connect(who).registerGenomicData(
-      hash, CID_V0, CID_V0_B, CID_V0, `ipfs://${CID_V0}`, priceWei, DURATION, royaltyBps);
+      hash, CID_V0, CID_V0_B, CID_V0_C, `ipfs://${CID_V0}`, priceWei, DURATION, royaltyBps);
     await tx.wait();
     return (await registry.dataCount()).toString();
   }
@@ -194,7 +195,7 @@ describe("AGENT5 :: Independent Adversarial Suite", function () {
       // second dataset so that 0 < offset < total is reachable
       const h2 = await computeDataHash("pkg-pagination-second");
       await registry.connect(owner).registerGenomicData(
-        h2, CID_V0, CID_V0_B, CID_V0, "u", 10n * E18, DURATION, 1000n).then((t) => t.wait());
+        h2, CID_V0, CID_V0_B, CID_V0_C, "u", 10n * E18, DURATION, 1000n).then((t) => t.wait());
       const [items, total] = await registry.getDataItemsPaginated(0, 10);
       expect(total).to.equal(2n);
       expect(items.length).to.equal(2);
@@ -429,15 +430,15 @@ describe("AGENT5 :: Independent Adversarial Suite", function () {
       let outcome = "victim-registered-ok";
       try {
         await (await registry.connect(attacker).registerGenomicData(
-          victimHash, CID_V0, CID_V0_B, CID_V0, "ipfs://attacker-grief", 1n * E18, 3600, 1000n)).wait();
+          victimHash, CID_V0, CID_V0_B, CID_V0_C, "ipfs://attacker-grief", 1n * E18, 3600, 1000n)).wait();
         await expect(
           registry.connect(owner).registerGenomicData(
-            victimHash, CID_V0_B, CID_V0, CID_V0_B, "ipfs://victim-real-data",
+            victimHash, CID_V0_B, CID_V0, CID_V0_C, "ipfs://victim-real-data",
             100n * E18, DURATION, 1000n
           )
         ).to.be.revertedWithCustomError(registry, "DataAlreadyRegistered");
         await (await registry.connect(owner).registerGenomicData(
-          victimBoundHash, CID_V0_B, CID_V0, CID_V0_B, "ipfs://victim-real-data",
+          victimBoundHash, CID_V0_B, CID_V0, CID_V0_C, "ipfs://victim-real-data",
           100n * E18, DURATION, 1000n)).wait();
       } catch (e) {
         outcome = "REVERT: " + (e.shortMessage || e.message).split("\n")[0];
@@ -489,11 +490,11 @@ describe("AGENT5 :: Independent Adversarial Suite", function () {
 
     it("E3 [DEFENCE] royaltyBps is capped at MAX_ROYALTY_BPS (5000 = 50%); >50% reverts", async function () {
       const h2 = await computeDataHash("pkg-bps-5000");
-      await registry.connect(owner).registerGenomicData(h2, CID_V0, CID_V0_B, CID_V0, "u", PRICE, DURATION, 5000n)
+      await registry.connect(owner).registerGenomicData(h2, CID_V0, CID_V0_B, CID_V0_C, "u", PRICE, DURATION, 5000n)
         .then((t) => t.wait());
       const id2 = (await registry.dataCount()).toString();
       await expect(registry.connect(owner).registerGenomicData(
-        await computeDataHash("pkg-bps-5001"), CID_V0, CID_V0_B, CID_V0, "u", PRICE, DURATION, 5001n))
+        await computeDataHash("pkg-bps-5001"), CID_V0, CID_V0_B, CID_V0_C, "u", PRICE, DURATION, 5001n))
         .to.be.revertedWithCustomError(nft, "ERC2981InvalidTokenRoyalty");
       await registry.connect(buyer1)["grantAccess(uint256)"](id2).then((t) => t.wait());
       expect(await token.balanceOf(buyer1.address)).to.equal(900n * E18);
@@ -565,7 +566,7 @@ describe("AGENT5 :: Independent Adversarial Suite", function () {
 
     it("E10 [DEFENCE] duplicate rawDataHash registration is refused", async function () {
       await expect(registry.connect(buyer2).registerGenomicData(
-        HASH, CID_V0, CID_V0_B, CID_V0, "u", 1n, DURATION, 1000n))
+        HASH, CID_V0, CID_V0_B, CID_V0_C, "u", 1n, DURATION, 1000n))
         .to.be.revertedWithCustomError(registry, "DataAlreadyRegistered");
     });
 
@@ -595,7 +596,7 @@ describe("AGENT5 :: Independent Adversarial Suite", function () {
 
       const e2 = await encryptGenomicData("alt-ciphertext-package");
       await reg2.connect(owner).registerGenomicData(
-        e2.rawDataHash, CID_V0, CID_V0_B, CID_V0, "u", 50n * E18, DURATION, 1000n).then((t) => t.wait());
+        e2.rawDataHash, CID_V0, CID_V0_B, CID_V0_C, "u", 50n * E18, DURATION, 1000n).then((t) => t.wait());
       const id = (await reg2.dataCount()).toString();
 
       await nst.connect(deployer).transfer(buyer1.address, 1000n * E18);
@@ -614,7 +615,7 @@ describe("AGENT5 :: Independent Adversarial Suite", function () {
       const mal = await M.deploy(registry.target);
       await mal.waitForDeployment();
       const e3 = await encryptGenomicData("malicious-package");
-      await mal.registerWithRegistry(e3.rawDataHash, CID_V0, CID_V0_B, CID_V0, "u", 10n * E18, DURATION, 500n)
+      await mal.registerWithRegistry(e3.rawDataHash, CID_V0, CID_V0_B, CID_V0_C, "u", 10n * E18, DURATION, 500n)
         .then((t) => t.wait());
 
       expect(await mal.attackSucceeded(), "reentrant mint must not succeed").to.equal(false);
@@ -638,7 +639,7 @@ describe("AGENT5 :: Independent Adversarial Suite", function () {
 
       const e4 = await encryptGenomicData("pkg-mt");
       await reg3.connect(owner).registerGenomicData(
-        e4.rawDataHash, CID_V0, CID_V0_B, CID_V0, "u", 10n * E18, DURATION, 1000n).then((t) => t.wait());
+        e4.rawDataHash, CID_V0, CID_V0_B, CID_V0_C, "u", 10n * E18, DURATION, 1000n).then((t) => t.wait());
       const id = (await reg3.dataCount()).toString();
       await mt.setRegistryAndTarget(reg3.target, id);
       // Fund the buyer and grant the allowance the registry pulls against (OZ ERC20 needs approve).

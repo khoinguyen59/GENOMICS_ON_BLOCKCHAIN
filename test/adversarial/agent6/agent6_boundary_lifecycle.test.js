@@ -10,6 +10,7 @@ import hre from "hardhat";
 
 const CID = "QmYwAPJzv5CZsnA625s3Xf2nemtYgPpHdWEz79ojWnPbdG";
 const CID2 = "QmZ4tDuvesekSs4qM5ZBKpXiZGun7S2CYtEZRB3DYXkjGx";
+const CID3 = "QmT78zSuBmuS4z925WZfrqQ1qHaJ56DQaTfyMUF7F8ff5o";
 
 describe("AGENT6 :: GenomicsRegistry boundary, lifecycle symmetry & revocation", function () {
   let ethers;
@@ -42,7 +43,7 @@ describe("AGENT6 :: GenomicsRegistry boundary, lifecycle symmetry & revocation",
     await (
       await registry
         .connect(owner)
-        .registerGenomicData(hash, CID, CID2, CID, `ipfs://${CID}`, PRICE, accessDuration, 1000)
+        .registerGenomicData(hash, CID, CID2, CID3, `ipfs://${CID}`, PRICE, accessDuration, 1000)
     ).wait();
     return hash;
   }
@@ -210,12 +211,12 @@ describe("AGENT6 :: GenomicsRegistry boundary, lifecycle symmetry & revocation",
       await expect(
         registry
           .connect(owner)
-          .registerGenomicData(hash, "", CID2, CID, "ipfs://x", PRICE, 86400, 1000)
+          .registerGenomicData(hash, "", CID2, CID3, "ipfs://x", PRICE, 86400, 1000)
       ).to.be.revertedWithCustomError(registry, "InvalidDataHashOrCid");
       await expect(
         registry
           .connect(owner)
-          .registerGenomicData(ethers.ZeroHash, CID, CID2, CID, "ipfs://x", PRICE, 86400, 1000)
+          .registerGenomicData(ethers.ZeroHash, CID, CID2, CID3, "ipfs://x", PRICE, 86400, 1000)
       ).to.be.revertedWithCustomError(registry, "InvalidDataHashOrCid");
     });
   });

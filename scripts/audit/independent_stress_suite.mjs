@@ -256,8 +256,9 @@ async function runIndependentStressSuite() {
 
   const patientBalBefore = await token.balanceOf(patientDonor.address);
 
-  // Execute 5 concurrent purchases
-  await Promise.all(buyers.map((b) => registry.connect(b).grantAccess(1)));
+  // Execute 5 concurrent purchases (capture receipts for live Test 2.7 single-transfer verification)
+  const primaryBuyTxs = await Promise.all(buyers.map((b) => registry.connect(b).grantAccess(1)));
+  const primaryBuyReceipt = await primaryBuyTxs[0].wait();
 
   const patientBalAfter = await token.balanceOf(patientDonor.address);
   const expectedTotalPaid = accessPrice * 5n;
@@ -331,7 +332,8 @@ async function runIndependentStressSuite() {
   const creatorBalBeforeSecondary = await token.balanceOf(patientDonor.address);
   const sellerBalBeforeSecondary = await token.balanceOf(secondarySeller.address);
 
-  await registry.connect(buyer6).grantAccess(1);
+  const secondaryBuyTx = await registry.connect(buyer6).grantAccess(1);
+  const secondaryBuyReceipt = await secondaryBuyTx.wait();
 
   const creatorBalAfterSecondary = await token.balanceOf(patientDonor.address);
   const sellerBalAfterSecondary = await token.balanceOf(secondarySeller.address);
@@ -383,16 +385,51 @@ async function runIndependentStressSuite() {
     `Dynamic NFT owner: ${secondarySeller.address.slice(0, 8)}... (Synched on ERC-721 transfer)`
   );
 
-  // Test 2.7 (VULN-BLIND-02 Fixed): Single transfer gas optimization verified
-  const registryContractCode = fs.readFileSync(path.resolve("contracts/GenomicsRegistry.sol"), "utf8");
-  const hasSingleTransferOptimization =
-    registryContractCode.includes("if (royaltyReceiver == seller || royaltyAmount == 0)") &&
-    registryContractCode.includes("_transferToken(from, seller, totalPrice)") &&
-    registryContractCode.includes("PAYMENT_TOKEN.safeTransferFrom(from, to, amount)");
+  // Test 2.7 (VULN-BLIND-02 / U-07 Fixed): Live EVM verification of single-transfer vs split-transfer logs
+  const parseTokenTransfers = (receipt) =>
+    (receipt?.logs || [])
+      .filter((log) => String(log.address).toLowerCase() === String(token.target).toLowerCase())
+      .map((log) => {
+        try {
+          return token.interface.parseLog(log);
+        } catch {
+          return null;
+        }
+      })
+      .filter((parsed) => parsed && parsed.name === "Transfer");
+
+  const parseRoyaltyPaid = (receipt) =>
+    (receipt?.logs || [])
+      .filter((log) => String(log.address).toLowerCase() === String(registry.target).toLowerCase())
+      .map((log) => {
+        try {
+          return registry.interface.parseLog(log);
+        } catch {
+          return null;
+        }
+      })
+      .filter((parsed) => parsed && parsed.name === "RoyaltyPaid");
+
+  const primaryTransfers = parseTokenTransfers(primaryBuyReceipt);
+  const primaryRoyalties = parseRoyaltyPaid(primaryBuyReceipt);
+  const secondaryTransfers = parseTokenTransfers(secondaryBuyReceipt);
+  const secondaryRoyalties = parseRoyaltyPaid(secondaryBuyReceipt);
+  const secondaryTotalTransferred = secondaryTransfers.reduce((acc, ev) => acc + ev.args.value, 0n);
+
+  const liveSingleVsSplitOk =
+    primaryTransfers.length === 1 &&
+    String(primaryTransfers[0].args.to).toLowerCase() === String(patientDonor.address).toLowerCase() &&
+    primaryTransfers[0].args.value === accessPrice &&
+    primaryRoyalties.length === 1 &&
+    secondaryTransfers.length === 2 &&
+    secondaryTotalTransferred === accessPrice &&
+    secondaryRoyalties.length === 1 &&
+    secondaryRoyalties[0].args.amount === expectedRoyalty;
+
   assertTest(
-    "Gas Optimization (VULN-BLIND-02 Fixed): Single transfer path executed when seller is original creator",
-    hasSingleTransferOptimization,
-    "Saves ~25,000 gas per direct creator purchase while preserving EIP-2981 event semantics"
+    "Gas Optimization (VULN-BLIND-02 Live EVM Proof): Primary creator sale emits 1 ERC-20 Transfer vs 2 on secondary sale with exact conservation",
+    liveSingleVsSplitOk,
+    `primaryTransfers=${primaryTransfers.length} (${ethers.formatUnits(primaryTransfers[0]?.args?.value || 0n, 18)} GENO), secondaryTransfers=${secondaryTransfers.length} (sum=${ethers.formatUnits(secondaryTotalTransferred, 18)} GENO)`
   );
 
   // Test 2.8: Permanent Consent Revocation Enforcement (DEF2-4-05 Fix Verification)

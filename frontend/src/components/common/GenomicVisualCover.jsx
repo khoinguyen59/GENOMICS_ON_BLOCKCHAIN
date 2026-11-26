@@ -279,7 +279,7 @@ function ProceduralGenomicArtwork({ dataset, dataId }) {
         letterSpacing="0.5px"
         opacity="0.8"
       >
-        {dataset?.chromosome || "chr12"}:{dataset?.rsId || "rs671"}
+        {dataset?.chromosome || "N/A"}:{dataset?.rsId || "N/A"}
       </text>
     </svg>
   );
@@ -403,7 +403,7 @@ export default function GenomicVisualCover({
                 boxShadow: "0 2px 6px rgba(0,0,0,0.3)"
               }}
             >
-              {dataset?.format || "VCF v4.2"}
+              {dataset?.format || "N/A"}
             </span>
 
             <span
@@ -420,7 +420,7 @@ export default function GenomicVisualCover({
                 border: "1px solid rgba(255, 255, 255, 0.15)"
               }}
             >
-              {dataset?.assembly || "GRCh38"}
+              {dataset?.assembly || "N/A"}
             </span>
           </div>
 

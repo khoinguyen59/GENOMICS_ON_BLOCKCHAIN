@@ -81,7 +81,8 @@ async function main() {
   console.log("[INFO] Deploying Genomics on Blockchain System...");
   console.log("==================================================");
 
-  const requireIpfs = parseEnvFlag("REQUIRE_IPFS");
+  const explicitRequireIpfs = parseEnvFlag("REQUIRE_IPFS");
+  const allowOfflineIpfs = parseEnvFlag("ALLOW_OFFLINE_IPFS") || parseEnvFlag("ALLOW_OFFLINE_SEED");
   const skipSeeding = parseEnvFlag("SKIP_SEEDING");
   const disableFaucet = parseEnvFlag("DISABLE_FAUCET");
   const allowOpenFaucet = parseEnvFlag("ALLOW_OPEN_FAUCET");
@@ -93,6 +94,15 @@ async function main() {
 
   const targetNetwork =
     process.env.DEPLOY_TARGET_NETWORK || hre.network?.name || hre.globalOptions?.network || "localhost";
+  // C-05: Fail closed on localhost seeded deployments unless ALLOW_OFFLINE_IPFS=1 is explicitly opted in
+  const requireIpfs =
+    explicitRequireIpfs || (!skipSeeding && targetNetwork === "localhost" && !allowOfflineIpfs);
+  if (!skipSeeding && allowOfflineIpfs && !explicitRequireIpfs) {
+    console.warn("==============================================================================");
+    console.warn("[WARNING: ALLOW_OFFLINE_IPFS=1 MODE — LOCAL CACHE FALLBACK PERMITTED]");
+    console.warn("[WARNING: DO NOT USE THIS MODE FOR LIVE VERIFICATION OR PRODUCTION SEEDING]");
+    console.warn("==============================================================================");
+  }
   const connection = await hre.network.connect(targetNetwork);
   const { ethers } = connection;
   const liveNetwork = await ethers.provider.getNetwork();
@@ -405,33 +415,36 @@ async function main() {
     // 5. Seed 13 Authenticated Pure Genomic & Population Reference Cohorts On-Chain
     console.log("\n5. Seeding 13 authentic pure genomic cohorts on-chain...");
 
-  // Load real NA12878 GIAB benchmark VCF if available
-  let na12878RealVcf = "";
-  const na12878Path = path.resolve("data/downloaded_real_samples/NA12878_chr20_sample.vcf");
-  if (fs.existsSync(na12878Path)) {
-    na12878RealVcf = fs.readFileSync(na12878Path, "utf8");
-    console.log(`[OK] Loaded authentic Broad Institute GIAB NA12878 VCF (${na12878RealVcf.length} bytes)`);
-  } else {
-    na12878RealVcf = "##fileformat=VCFv4.2\n##fileDate=20260919\n##source=Broad_Institute_GATK_GIAB\n##reference=GRCh38\n##contig=<ID=chr20,length=64444167,assembly=GRCh38>\n##INFO=<ID=ANN,Number=.,Type=String,Description=\"Functional annotations\">\n##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tNA12878\nchr20\t14370\trs6072048\tC\tT\t100\tPASS\tANN=ZNF343|synonymous_variant\tGT\t0/1\n";
-  }
-
-  // Helper to load real genomic sample file
-  const loadVcf = (relPath, fallback) => {
+  // C-05: Fail closed if any authentic genomic dataset file is missing on disk (zero inline synthetic VCF fallbacks)
+  const loadRequiredGenomicFile = (relPath) => {
     const fullPath = path.resolve(relPath);
-    if (fs.existsSync(fullPath)) {
-      return fs.readFileSync(fullPath, "utf8");
+    if (!fs.existsSync(fullPath)) {
+      throw new Error(
+        `[DEPLOY] Missing required authentic genomic dataset file on disk: ${relPath} (${fullPath}). Refusing synthetic VCF fallback.`
+      );
     }
-    return fallback;
+    const content = fs.readFileSync(fullPath, "utf8");
+    if (!content || content.trim().length === 0) {
+      throw new Error(`[DEPLOY] Empty required genomic dataset file on disk: ${relPath}`);
+    }
+    return content;
   };
 
-  const khvVcf = loadVcf("data/diverse_real_datasets/KHV_chr12_1000genomes.vcf", "##fileformat=VCFv4.2\n##fileDate=20260919\n##source=1000Genomes_Phase3_KHV_WGS\n##reference=GRCh38\n##contig=<ID=chr12,length=133275309,assembly=GRCh38>\n##INFO=<ID=AF,Number=A,Type=Float,Description=\"Global Allele Frequency\">\n##INFO=<ID=GENE,Number=1,Type=String,Description=\"Gene Symbol\">\n##INFO=<ID=TRAIT,Number=1,Type=String,Description=\"Genomic Trait\">\n##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tKHV01\nchr12\t111803962\trs671\tG\tA\t100\tPASS\tAF=0.38000;GENE=ALDH2;TRAIT=1000G_KHV\tGT\t0/1\n");
-  const actn3Vcf = loadVcf("data/diverse_real_datasets/ACTN3_muscle_performance_rs1815739.vcf", "##fileformat=VCFv4.2\n##fileDate=20260919\n##source=NCBI_dbSNP_Build155_ACTN3\n##reference=GRCh38\n##contig=<ID=chr11,length=135086622,assembly=GRCh38>\n##INFO=<ID=GENE,Number=1,Type=String,Description=\"Gene Symbol\">\n##INFO=<ID=TRAIT,Number=1,Type=String,Description=\"Genomic Trait\">\n##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tSUBJECT01\nchr11\t66560624\trs1815739\tC\tT\t100\tPASS\tGENE=ACTN3;TRAIT=Fast_twitch_muscle_power\tGT\t0/1\n");
-  const herc2Vcf = loadVcf("data/diverse_real_datasets/HERC2_eye_color_rs12913832.vcf", "##fileformat=VCFv4.2\n##fileDate=20260919\n##source=NCBI_dbSNP_Build155_HERC2\n##reference=GRCh38\n##contig=<ID=chr15,length=101991189,assembly=GRCh38>\n##INFO=<ID=GENE,Number=1,Type=String,Description=\"Gene Symbol\">\n##INFO=<ID=TRAIT,Number=1,Type=String,Description=\"Genomic Trait\">\n##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tSUBJECT01\nchr15\t28120472\trs12913832\tA\tG\t100\tPASS\tGENE=HERC2;TRAIT=Eye_color_pigmentation\tGT\t0/1\n");
-  const tas2r38Vcf = loadVcf("data/diverse_real_datasets/TAS2R38_bitter_taste_rs713598.vcf", "##fileformat=VCFv4.2\n##fileDate=20260919\n##source=NCBI_dbSNP_Build155_TAS2R38\n##reference=GRCh38\n##contig=<ID=chr7,length=159345973,assembly=GRCh38>\n##INFO=<ID=GENE,Number=1,Type=String,Description=\"Gene Symbol\">\n##INFO=<ID=TRAIT,Number=1,Type=String,Description=\"Genomic Trait\">\n##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tSUBJECT01\nchr7\t141972804\trs713598\tG\tC\t100\tPASS\tGENE=TAS2R38;TRAIT=Bitter_taste_perception\tGT\t0/1\n");
-  const edarVcf = loadVcf("data/diverse_real_datasets/EDAR_hair_thickness_rs3827760.vcf", "##fileformat=VCFv4.2\n##fileDate=20260919\n##source=NCBI_dbSNP_Build155_EDAR\n##reference=GRCh38\n##contig=<ID=chr2,length=242193529,assembly=GRCh38>\n##INFO=<ID=GENE,Number=1,Type=String,Description=\"Gene Symbol\">\n##INFO=<ID=TRAIT,Number=1,Type=String,Description=\"Genomic Trait\">\n##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tSUBJECT01\nchr2\t108898064\trs3827760\tT\tC\t100\tPASS\tGENE=EDAR;TRAIT=East_Asian_hair_thickness\tGT\t0/1\n");
-  const wgsFastq = loadVcf("data/diverse_real_datasets/Illumina_WGS_reads_sample.fastq", "@A00519:124:HHNJTDSXX:1:1101:1000:1120 1:N:0:GATCGT\nNATGATTCCTTTCATGACCGCTGCGATGGCCTCATGCTCACCAGCTCGTTCTTCATCACCTTCACGAACCCGCCACCGCTC\n+\n#FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF\n");
-  const chrmFasta = loadVcf("data/diverse_real_datasets/GRCh38_chrM_mitochondrial.fa", ">chrM NC_012920.1 Homo sapiens mitochondrion, complete circular genome (GRCh38 reference)\nGATCACAGGTCTATCACCCTATTAACCACTCACGGGAGCTCTCCATGCATTTGGTATTTTCGTCTGGGGGGTGTGCACG\n");
-  const samtoolsVcf = loadVcf("data/downloaded_real_samples/SAMtools_bcftools_view.vcf", "##fileformat=VCFv4.2\n##reference=GRCh37\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tNA00001\n20\t76962\trs6111385\tT\tC\t999\tPASS\tDP=911531\tGT\t0/1\n");
+  const na12878RealVcf = loadRequiredGenomicFile("data/downloaded_real_samples/NA12878_chr20_sample.vcf");
+  console.log(`[OK] Loaded authentic Broad Institute GIAB NA12878 VCF (${na12878RealVcf.length} bytes)`);
+
+  const khvVcf = loadRequiredGenomicFile("data/diverse_real_datasets/KHV_chr12_1000genomes.vcf");
+  const actn3Vcf = loadRequiredGenomicFile("data/diverse_real_datasets/ACTN3_muscle_performance_rs1815739.vcf");
+  const aldh2Vcf = loadRequiredGenomicFile("frontend/public/samples/ALDH2_alcohol_flush_rs671.vcf");
+  const lctVcf = loadRequiredGenomicFile("frontend/public/samples/LCT_lactose_intolerance_rs4988235.vcf");
+  const cyp1a2Vcf = loadRequiredGenomicFile("frontend/public/samples/CYP1A2_caffeine_metabolism_rs762551.vcf");
+  const abcc11Vcf = loadRequiredGenomicFile("frontend/public/samples/ABCC11_earwax_type_rs17822931.vcf");
+  const herc2Vcf = loadRequiredGenomicFile("data/diverse_real_datasets/HERC2_eye_color_rs12913832.vcf");
+  const tas2r38Vcf = loadRequiredGenomicFile("data/diverse_real_datasets/TAS2R38_bitter_taste_rs713598.vcf");
+  const edarVcf = loadRequiredGenomicFile("data/diverse_real_datasets/EDAR_hair_thickness_rs3827760.vcf");
+  const wgsFastq = loadRequiredGenomicFile("data/diverse_real_datasets/Illumina_WGS_reads_sample.fastq");
+  const chrmFasta = loadRequiredGenomicFile("data/diverse_real_datasets/GRCh38_chrM_mitochondrial.fa");
+  const samtoolsVcf = loadRequiredGenomicFile("data/downloaded_real_samples/SAMtools_bcftools_view.vcf");
 
   const cohortConfigs = [
     {
@@ -505,8 +518,7 @@ async function main() {
       platform: "Illumina NovaSeq",
       priceGeno: "80",
       durationDays: 30,
-      vcfContent:
-        "##fileformat=VCFv4.2\n##fileDate=20260919\n##source=NCBI_dbSNP_Build155_ALDH2\n##reference=GRCh38\n##contig=<ID=chr12,length=133275309,assembly=GRCh38>\n##INFO=<ID=AF,Number=A,Type=Float,Description=\"Global Allele Frequency\">\n##INFO=<ID=GENE,Number=1,Type=String,Description=\"Gene Symbol\">\n##INFO=<ID=TRAIT,Number=1,Type=String,Description=\"Genomic Trait\">\n##INFO=<ID=CLNSIG,Number=.,Type=String,Description=\"Clinical Significance\">\n##INFO=<ID=CLNDN,Number=.,Type=String,Description=\"ClinVar Disease Name\">\n##INFO=<ID=ANN,Number=.,Type=String,Description=\"Functional Annotations\">\n##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">\n##FORMAT=<ID=GQ,Number=1,Type=Integer,Description=\"Genotype Quality\">\n##FORMAT=<ID=DP,Number=1,Type=Integer,Description=\"Read Depth\">\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tDONOR_VN_KINH_01\nchr12\t111803962\trs671\tG\tA\t999\tPASS\tAF=0.380;GENE=ALDH2;TRAIT=Alcohol_sensitivity;CLNSIG=Affects;CLNDN=Alcohol_sensitivity;ANN=A|missense_variant|MODERATE|ALDH2|transcript|NM_000690.4|c.1510G>A|p.Glu504Lys\tGT:GQ:DP\t0/1:99:55\n",
+      vcfContent: aldh2Vcf,
       phenotypes: [
         { id: "SO:0001583", label: "Alcohol dehydrogenase variant" },
         { id: "SO:0001818", label: "Protein altering variant" },
@@ -534,8 +546,7 @@ async function main() {
       platform: "Illumina NovaSeq",
       priceGeno: "75",
       durationDays: 30,
-      vcfContent:
-        "##fileformat=VCFv4.2\n##fileDate=20260919\n##source=NCBI_dbSNP_Build155_LCT\n##reference=GRCh38\n##contig=<ID=chr2,length=242193529,assembly=GRCh38>\n##INFO=<ID=AF,Number=A,Type=Float,Description=\"Global Allele Frequency\">\n##INFO=<ID=GENE,Number=1,Type=String,Description=\"Gene Symbol\">\n##INFO=<ID=TRAIT,Number=1,Type=String,Description=\"Genomic Trait\">\n##INFO=<ID=CLNSIG,Number=.,Type=String,Description=\"Clinical Significance\">\n##INFO=<ID=CLNDN,Number=.,Type=String,Description=\"ClinVar Disease Name\">\n##INFO=<ID=ANN,Number=.,Type=String,Description=\"Functional Annotations\">\n##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">\n##FORMAT=<ID=GQ,Number=1,Type=Integer,Description=\"Genotype Quality\">\n##FORMAT=<ID=DP,Number=1,Type=Integer,Description=\"Read Depth\">\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tDONOR_VN_KINH_02\nchr2\t135851076\trs4988235\tC\tT\t999\tPASS\tAF=0.740;GENE=LCT;TRAIT=Lactase_persistence;CLNSIG=Benign/Protective;CLNDN=Lactase_persistence;ANN=T|regulatory_variant|MODIFIER|LCT|transcript|NM_002299.4|c.-13910C>T|LactasePersistence\tGT:GQ:DP\t1/1:99:70\n",
+      vcfContent: lctVcf,
       phenotypes: [
         { id: "SO:0001627", label: "Lactase persistence locus" },
       ],
@@ -562,8 +573,7 @@ async function main() {
       platform: "Illumina NovaSeq",
       priceGeno: "90",
       durationDays: 45,
-      vcfContent:
-        "##fileformat=VCFv4.2\n##fileDate=20260919\n##source=NCBI_dbSNP_Build155_CYP1A2\n##reference=GRCh38\n##contig=<ID=chr15,length=101991189,assembly=GRCh38>\n##INFO=<ID=AF,Number=A,Type=Float,Description=\"Global Allele Frequency\">\n##INFO=<ID=GENE,Number=1,Type=String,Description=\"Gene Symbol\">\n##INFO=<ID=TRAIT,Number=1,Type=String,Description=\"Genomic Trait\">\n##INFO=<ID=CLNSIG,Number=.,Type=String,Description=\"Clinical Significance\">\n##INFO=<ID=CLNDN,Number=.,Type=String,Description=\"ClinVar Disease Name\">\n##INFO=<ID=ANN,Number=.,Type=String,Description=\"Functional Annotations\">\n##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">\n##FORMAT=<ID=GQ,Number=1,Type=Integer,Description=\"Genotype Quality\">\n##FORMAT=<ID=DP,Number=1,Type=Integer,Description=\"Read Depth\">\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tDONOR_EA_03\nchr15\t74749576\trs762551\tA\tC\t999\tPASS\tAF=0.680;GENE=CYP1A2;TRAIT=Caffeine_metabolism;CLNSIG=Drug_response;CLNDN=Caffeine_metabolism;ANN=C|regulatory_variant|MODIFIER|CYP1A2|transcript|NM_000761.5|c.-163A>C|SlowCaffeineMetabolizer\tGT:GQ:DP\t0/1:99:50\n",
+      vcfContent: cyp1a2Vcf,
       phenotypes: [{ id: "SO:0001627", label: "Caffeine clearance speed" }],
       variants: [{ gene: "CYP1A2", chrom: "chr15", pos: 74749576, rsId: "rs762551", hgvs: "c.-163A>C", zygosity: "heterozygous" }],
     },
@@ -588,8 +598,7 @@ async function main() {
       platform: "Illumina NovaSeq",
       priceGeno: "60",
       durationDays: 30,
-      vcfContent:
-        "##fileformat=VCFv4.2\n##fileDate=20260919\n##source=NCBI_dbSNP_Build155_ABCC11\n##reference=GRCh38\n##contig=<ID=chr16,length=90338345,assembly=GRCh38>\n##INFO=<ID=AF,Number=A,Type=Float,Description=\"Global Allele Frequency\">\n##INFO=<ID=GENE,Number=1,Type=String,Description=\"Gene Symbol\">\n##INFO=<ID=TRAIT,Number=1,Type=String,Description=\"Genomic Trait\">\n##INFO=<ID=CLNSIG,Number=.,Type=String,Description=\"Clinical Significance\">\n##INFO=<ID=CLNDN,Number=.,Type=String,Description=\"ClinVar Disease Name\">\n##INFO=<ID=ANN,Number=.,Type=String,Description=\"Functional Annotations\">\n##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">\n##FORMAT=<ID=GQ,Number=1,Type=Integer,Description=\"Genotype Quality\">\n##FORMAT=<ID=DP,Number=1,Type=Integer,Description=\"Read Depth\">\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tDONOR_VN_KINH_04\nchr16\t48224287\trs17822931\tC\tT\t999\tPASS\tAF=0.820;GENE=ABCC11;TRAIT=Cerumen_type;CLNSIG=Benign;CLNDN=Cerumen_type;ANN=T|missense_variant|MODERATE|ABCC11|transcript|NM_033151.3|c.538G>A|p.Gly180Arg|DryEarwax\tGT:GQ:DP\t1/1:99:85\n",
+      vcfContent: abcc11Vcf,
       phenotypes: [{ id: "SO:0001583", label: "Cerumen apocrine phenotype" }],
       variants: [{ gene: "ABCC11", chrom: "chr16", pos: 48224287, rsId: "rs17822931", hgvs: "c.538G>A", zygosity: "homozygous" }],
     },
@@ -785,11 +794,11 @@ async function main() {
     console.log(`[IPFS] Local Kubo daemon detected at ${kuboRpc}; seeded cohorts will be pinned.`);
   } else if (requireIpfs) {
     throw new Error(
-      `[IPFS] REQUIRE_IPFS=1 is enabled, but local Kubo daemon is not reachable at ${kuboRpc}. Aborting deployment.`
+      `[IPFS] Fail-closed IPFS pinning is enabled (default for seeded localhost deploys; set ALLOW_OFFLINE_IPFS=1 only for offline testing), but local Kubo daemon is not reachable at ${kuboRpc}. Aborting deployment.`
     );
   } else {
     console.warn(
-      `[WARN] Local Kubo daemon not reachable at ${kuboRpc}. Running in offline local-cache mode (set REQUIRE_IPFS=1 to fail closed). Start Kubo and re-run deploy.js to pin all 13 cohort artifacts to IPFS.`
+      `[WARNING: ALLOW_OFFLINE_IPFS=1 — NO LIVE IPFS PINS EXECUTED] Local Kubo daemon not reachable at ${kuboRpc}. Running in offline local-cache mode.`
     );
   }
 
@@ -809,11 +818,13 @@ async function main() {
     const encPdf = await encryptGenomicData(pdfBytes, summaryKeyHex);
     const summaryCid = await computeIpfsCidV0(encPdf.payload);
 
-    // 3. Build Phenopacket v2 metadata (L-01: include bloodGroup, clinicalSignificance, zygosity for all 13 cohorts)
+    // 3. Build Phenopacket v2 metadata (L-01 & C-04a: include consequence & platform for complete live IPFS display)
     const pheno = buildPhenopacket({
       subjectId: `SEED_COHORT_${String(c.dataId).padStart(2, "0")}`,
       disease: c.disease,
       clinicalSignificance: c.clinicalSignificance,
+      consequence: c.consequence,
+      platform: c.platform,
       zygosity: c.zygosity,
       bloodGroup: c.bloodGroup,
       phenotypes: c.phenotypes,

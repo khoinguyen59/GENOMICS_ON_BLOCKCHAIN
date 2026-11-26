@@ -381,6 +381,17 @@ export const en = {
   ariaCopyTxHash: "Copy Tx Hash", ariaPrevSpotlight: "Previous spotlight cohort",
   ariaNextSpotlight: "Next spotlight cohort", ariaCopyRegistryAddress: "Copy GenomicsRegistry Contract Address",
   ariaSlidePrefix: "Slide",
+  ipfsDegradedTitle: "IPFS Storage Unreachable (Degraded Metadata Mode)",
+  ipfsDegradedDesc: "Live Phenopacket metadata could not be fetched from IPFS for one or more cohorts; unavailable fields are shown as unspecified or unverified fallback.",
+  ipfsRetryBtn: "Retry IPFS", ipfsOpenSettingsBtn: "IPFS Settings",
+  ipfsStatusOnline: "IPFS Online", ipfsStatusOffline: "IPFS Offline", ipfsStatusUnconfigured: "IPFS Unconfigured",
+  evmMetadataUnreachableBadge: "IPFS Unreachable — live Phenopacket metadata could not be verified",
+  devSignerModalTitle: "Connect Local Hardhat Dev Signer?",
+  devSignerModalDesc: "No injected browser wallet (MetaMask) was detected. On localhost chain 31337, you may explicitly opt in to connect the local Hardhat development signer (#1) for testing.",
+  devSignerModalWarn: "Local development signer only — never use on mainnet or with real funds.",
+  devSignerConfirmBtn: "Use Local Dev Signer (#1)", localDevSignerBadge: "Local Dev Signer",
+  walletSignerErrorMsg: "Wallet signer initialization failed; session disconnected",
+  sigUnspecified: "Unspecified", zygUnspecified: "Unspecified",
 };
 
 export default en;

@@ -877,6 +877,8 @@ def save_checkpoint(checkpoint_file: str, checkpoint: dict, latest_block: int) -
     tmp_path = f"{abs_path}.tmp"
     with open(tmp_path, "w", encoding="utf-8") as cf:
         json.dump(payload, cf, indent=2)
+        cf.flush()
+        os.fsync(cf.fileno())
     os.replace(tmp_path, abs_path)
 
 
@@ -1194,6 +1196,89 @@ def _send_signed_or_unlocked(w3: Web3, tx_dict: dict, private_key: str | None):
     return w3.eth.send_transaction(tx_dict)
 
 
+class _RbfUnrecoverableError(Exception):
+    """Deterministic unrecoverable error raised during RBF rebuild requiring same-nonce cancel (C-02)."""
+
+    def __init__(self, action: str, reason: str, pubkey_hash: str = ""):
+        super().__init__(reason)
+        self.action = str(action)
+        self.reason = str(reason)
+        self.pubkey_hash = str(pubkey_hash or "")
+
+
+def partition_inflight_tasks(tasks: list[dict], pending_orders: dict) -> tuple[list[dict], list[dict]]:
+    """
+    Partition candidate tasks into (inflight_tasks_sorted_by_nonce, regular_tasks) for Stage 0 pre-pass (U-04).
+    """
+    inflight: list[tuple[int, str, dict]] = []
+    regular: list[dict] = []
+    for task in tasks:
+        order_key = task["orderKey"]
+        entry = pending_orders.get(order_key)
+        if isinstance(entry, dict) and entry.get("inFlightTxHash"):
+            raw_nonce = entry.get("inFlightNonce")
+            sort_nonce = int(raw_nonce) if raw_nonce is not None else (1 << 62)
+            inflight.append((sort_nonce, str(order_key), task))
+        else:
+            regular.append(task)
+    inflight.sort(key=lambda item: (item[0], item[1]))
+    return [item[2] for item in inflight], regular
+
+
+def build_rbf_tx_for_order(
+    *,
+    registry,
+    registry_abi: list,
+    seed_keys: dict,
+    seed_summary_keys: dict,
+    error_selector_map: dict[str, str],
+    data_id: int,
+    buyer: str,
+    saved_inflight_pubkey_hash: str,
+):
+    """
+    Rebuild storeTransformedCapsule tx_fn for same-nonce RBF (C-02).
+    Raises _RbfUnrecoverableError ONLY for deterministic unrecoverable states that require
+    cancelling the stuck inFlightNonce via a 21,000-gas 0-value self-transfer.
+    Transient network/RPC errors propagate as normal Exceptions so reconcile_inflight_tx stays in 'waiting'.
+    """
+    if data_id not in seed_keys:
+        raise _RbfUnrecoverableError("requeue", "missing_seed_key", saved_inflight_pubkey_hash)
+    try:
+        _di = registry.functions.getGenomicData(data_id).call()
+    except Exception as gd_err:
+        if _is_contract_revert_error(gd_err, error_selector_map):
+            gd_name = decode_custom_error(gd_err, error_selector_map)
+            if gd_name == "DataNotFound":
+                raise _RbfUnrecoverableError("prune", "DataNotFound", saved_inflight_pubkey_hash) from gd_err
+            raise _RbfUnrecoverableError(
+                "requeue", gd_name or "getGenomicData_reverted", saved_inflight_pubkey_hash
+            ) from gd_err
+        raise
+    _df = unpack_abi_outputs(registry_abi, "getGenomicData", _di)
+    _st_val = int(_df.get("status", _di[9]))
+    if _st_val == 2:
+        raise _RbfUnrecoverableError("prune", "DataNotActive_revoked", saved_inflight_pubkey_hash)
+    if _st_val == 1:
+        raise _RbfUnrecoverableError("requeue", "DataNotActive_paused", saved_inflight_pubkey_hash)
+    _owner = Web3.to_checksum_address(_df.get("currentOwner", _di[2]))
+    _pk = registry.functions.researcherPublicKeys(buyer).call()
+    if not _pk or not str(_pk).strip():
+        raise _RbfUnrecoverableError("requeue", "missing_pubkey", saved_inflight_pubkey_hash)
+    _cur_pk_hash = compute_pubkey_hash(_pk)
+    try:
+        _cap_json = package_rsa_capsule(
+            seed_keys[data_id],
+            _pk,
+            buyer,
+            _owner,
+            summary_key_hex=seed_summary_keys.get(data_id),
+        )
+    except (ValueError, json.JSONDecodeError, TypeError) as pkg_err:
+        raise _RbfUnrecoverableError("quarantine", f"invalid_rsa_pubkey: {pkg_err}", _cur_pk_hash) from pkg_err
+    return registry.functions.storeTransformedCapsule(data_id, buyer, _cap_json), _cur_pk_hash
+
+
 def reconcile_inflight_tx(
     *,
     w3: Web3,
@@ -1243,18 +1328,26 @@ def reconcile_inflight_tx(
     is_escrow_flag = bool(entry.get("isEscrow", False))
 
     def _finalize_mined(receipt):
+        status = int(_receipt_field(receipt, "status", 0) or 0)
         if in_flight_cancel_action:
             clear_inflight_fields(entry)
+            if status == 1:
+                try:
+                    save_checkpoint(checkpoint_file, checkpoint, saved_block)
+                except Exception:
+                    pass
+                return "rbf_cancelled_terminal", (
+                    in_flight_cancel_action,
+                    in_flight_cancel_reason,
+                    in_flight_cancel_pk_hash,
+                )
+            entry["reason"] = f"rbf_cancel_mined_status_{status}"
+            entry["updatedAt"] = int(time.time())
             try:
                 save_checkpoint(checkpoint_file, checkpoint, saved_block)
             except Exception:
                 pass
-            return "rbf_cancelled_terminal", (
-                in_flight_cancel_action,
-                in_flight_cancel_reason,
-                in_flight_cancel_pk_hash,
-            )
-        status = int(_receipt_field(receipt, "status", 0) or 0)
+            return "cleared_reprocess", f"cancel_mined_status_{status}"
         if status == 1:
             if in_flight_is_rotation:
                 check_and_record_rotation_rate_limit(
@@ -1357,6 +1450,14 @@ def reconcile_inflight_tx(
         return "waiting_fee_cap", fee_msg
 
     def _send_same_nonce_cancel(c_action: str, c_reason: str | None, c_pk_hash: str) -> tuple[str, object]:
+        if int(max_gas_limit) < 21_000:
+            entry["reason"] = f"rbf_cancel_waiting_gas_cap (21000 > max_gas_limit={max_gas_limit})"[:240]
+            entry["updatedAt"] = int(time.time())
+            try:
+                save_checkpoint(checkpoint_file, checkpoint, saved_block)
+            except Exception:
+                pass
+            return "waiting_gas_cap", f"gas_limit_exceeded (cancel 21000 > max_gas_limit={max_gas_limit})"
         cancel_tx = {
             "from": worker_account,
             "to": worker_account,
@@ -1420,10 +1521,19 @@ def reconcile_inflight_tx(
         except Exception:
             pass
         try:
-            w3.eth.wait_for_transaction_receipt(cancel_tx_hash, timeout=receipt_timeout)
+            cancel_rcpt = w3.eth.wait_for_transaction_receipt(cancel_tx_hash, timeout=receipt_timeout)
         except Exception:
             return "timeout_pending", cancel_tx_hex
+        c_status = int(_receipt_field(cancel_rcpt, "status", 0) or 0)
         clear_inflight_fields(cancel_entry)
+        if c_status != 1:
+            cancel_entry["reason"] = f"rbf_cancel_mined_status_{c_status}"
+            cancel_entry["updatedAt"] = int(time.time())
+            try:
+                save_checkpoint(checkpoint_file, checkpoint, saved_block)
+            except Exception:
+                pass
+            return "cleared_reprocess", f"cancel_mined_status_{c_status}"
         try:
             save_checkpoint(checkpoint_file, checkpoint, saved_block)
         except Exception:
@@ -1446,14 +1556,20 @@ def reconcile_inflight_tx(
                     effective_pubkey_hash = str(built_pk_hash)
             else:
                 tx_fn = built
+        except _RbfUnrecoverableError as unrec_err:
+            return _send_same_nonce_cancel(
+                unrec_err.action,
+                unrec_err.reason,
+                unrec_err.pubkey_hash or active_pubkey_hash,
+            )
         except Exception as build_err:
             return "waiting", f"rbf_build_tx_error: {build_err}"
     if tx_fn is None:
-        return "waiting", "rbf_tx_unavailable"
+        return _send_same_nonce_cancel("requeue", "rbf_tx_unavailable", active_pubkey_hash)
 
-    # R2-M1: Always re-estimate gas on RBF rebuild when tx_fn supports estimate_gas (prevents stale
-    # inFlightGasLimit OOG on 2048 -> 4096-bit key rotation, and cancels stuck nonce cheaply with
-    # a 21,000-gas self-transfer instead of broadcasting a guaranteed-reverting storeTransformedCapsule).
+    # C-02 / R2-M1: Always re-estimate gas on RBF rebuild when tx_fn supports estimate_gas (prevents stale
+    # inFlightGasLimit OOG on 2048 -> 4096-bit rotation AND stale max() lock on 4096 -> 2048 downgrade,
+    # and cancels stuck nonce cheaply with a 21,000-gas self-transfer across ALL unrecoverable branches).
     rbf_gas_limit = in_flight_gas_limit
     est_fn = getattr(tx_fn, "estimate_gas", None)
     if callable(est_fn):
@@ -1469,18 +1585,25 @@ def reconcile_inflight_tx(
                         effective_pubkey_hash if est_action == "quarantine" else active_pubkey_hash
                     )
                     return _send_same_nonce_cancel(est_action, est_reason, term_pk_hash)
+                # Genuine contract revert classified as transient (DataNotActive, EscrowDisputedError,
+                # NotDataOwner, EnforcedPause, ReentrancyGuardReentrantCall): cancel stuck nonce at 21k gas!
+                return _send_same_nonce_cancel(
+                    "requeue", est_reason or "rbf_transient_revert", active_pubkey_hash
+                )
             return "waiting", f"rbf_estimate_gas_error: {est_err}"
         ok_g, fresh_gas_limit, g_msg = check_gas_limit_ceiling(est_g, max_gas_limit)
         if not ok_g:
-            return "waiting_gas_cap", g_msg
-        rbf_gas_limit = max(rbf_gas_limit, fresh_gas_limit)
-        if rbf_gas_limit > max_gas_limit:
-            return "waiting_gas_cap", f"gas_limit_exceeded ({rbf_gas_limit} > max_gas_limit={max_gas_limit})"
+            return _send_same_nonce_cancel("requeue", g_msg, active_pubkey_hash)
+        rbf_gas_limit = fresh_gas_limit
     else:
         if rbf_gas_limit <= 0:
-            return "waiting", "rbf_gas_limit_unavailable"
+            return _send_same_nonce_cancel("requeue", "rbf_gas_limit_unavailable", active_pubkey_hash)
         if rbf_gas_limit > max_gas_limit:
-            return "waiting_gas_cap", f"gas_limit_exceeded ({rbf_gas_limit} > max_gas_limit={max_gas_limit})"
+            return _send_same_nonce_cancel(
+                "requeue",
+                f"gas_limit_exceeded ({rbf_gas_limit} > max_gas_limit={max_gas_limit})",
+                active_pubkey_hash,
+            )
 
     tx_params = {
         "from": worker_account,
@@ -2085,12 +2208,15 @@ def main():
                                 cold_start_expansions += 1
 
             tasks_to_process = list(candidate_map.values())
+            inflight_tasks, regular_tasks = partition_inflight_tasks(tasks_to_process, pending_orders)
             emit_log(
                 json_logs,
                 "info",
                 "candidates_collected",
-                f"[+] Tim thay {len(tasks_to_process)} don hang/cap khoa can kiem tra tren Blockchain.",
+                f"[+] Tim thay {len(tasks_to_process)} don hang/cap khoa can kiem tra tren Blockchain "
+                f"(inFlight={len(inflight_tasks)}, regular={len(regular_tasks)}).",
                 candidateCount=len(tasks_to_process),
+                inflightCount=len(inflight_tasks),
             )
 
             dispatched_count = 0
@@ -2098,9 +2224,175 @@ def main():
             skipped_count = 0
             rotation_rate_limited_count = 0
             interrupted_mid_cycle = False
-            next_nonce = w3.eth.get_transaction_count(worker_account, "pending")
+            has_unresolved_inflight_nonce = False
+            reprocess_tasks: list[dict] = []
 
-            for task in tasks_to_process:
+            # Stage 0 (U-04 / M-10 / C-02): Reconcile ALL checkpointed inFlightTxHash entries FIRST,
+            # ordered ascending by inFlightNonce, BEFORE reading next_nonce or broadcasting any new TX.
+            for task in inflight_tasks:
+                if stop_event.is_set():
+                    interrupted_mid_cycle = True
+                    break
+                order_key = task["orderKey"]
+                data_id = task["dataId"]
+                buyer = task["buyer"]
+                if not (isinstance(pending_orders.get(order_key), dict) and pending_orders[order_key].get("inFlightTxHash")):
+                    reprocess_tasks.append(task)
+                    continue
+
+                saved_inflight_pubkey_hash = str(pending_orders[order_key].get("inFlightPubkeyHash") or "")
+
+                def _build_rbf_tx_fn(_d_id=data_id, _buyer=buyer, _saved_pk=saved_inflight_pubkey_hash):
+                    return build_rbf_tx_for_order(
+                        registry=registry,
+                        registry_abi=registry_abi,
+                        seed_keys=seed_keys,
+                        seed_summary_keys=seed_summary_keys,
+                        error_selector_map=error_selector_map,
+                        data_id=_d_id,
+                        buyer=_buyer,
+                        saved_inflight_pubkey_hash=_saved_pk,
+                    )
+
+                rec_status, rec_payload = reconcile_inflight_tx(
+                    w3=w3,
+                    worker_account=worker_account,
+                    private_key=resolved_private_key,
+                    order_key=order_key,
+                    data_id=data_id,
+                    buyer=buyer,
+                    checkpoint=checkpoint,
+                    checkpoint_file=checkpoint_file,
+                    saved_block=saved_block,
+                    max_gas_limit=max_gas_limit,
+                    max_fee_wei=max_fee_wei,
+                    receipt_timeout=receipt_timeout,
+                    error_selector_map=error_selector_map,
+                    max_rotations_per_hour=max_rotations_per_hour,
+                    build_tx_fn=_build_rbf_tx_fn,
+                    base_fee_override=latest_base_fee,
+                )
+                if rec_status == "mined_ok":
+                    dispatched_count += 1
+                    tx_hex_ok = Web3.to_hex(_receipt_field(rec_payload, "transactionHash"))
+                    emit_log(
+                        json_logs,
+                        "info",
+                        "inflight_capsule_mined",
+                        f"    [+] Giao dich in-flight da xac nhan thanh cong! TxHash: {tx_hex_ok}",
+                        dataId=data_id,
+                        buyer=buyer,
+                        txHash=tx_hex_ok,
+                    )
+                    continue
+                if rec_status == "rbf_cancelled_terminal":
+                    term_action, term_reason, term_pk_hash = rec_payload
+                    reconciled_term_pk = term_pk_hash or saved_inflight_pubkey_hash
+                    if term_action == "already_delivered":
+                        dispatched_keys[order_key] = {
+                            "dataId": data_id,
+                            "buyer": buyer,
+                            "isEscrow": bool(task.get("isEscrow", False)),
+                            "pubkeyHash": reconciled_term_pk,
+                            "dispatchedAt": int(time.time()),
+                        }
+                        pending_orders.pop(order_key, None)
+                        quarantined.pop(order_key, None)
+                    elif term_action == "prune":
+                        prune_order_state(pending_orders, dispatched_keys, quarantined, order_key)
+                    elif term_action == "quarantine":
+                        quarantined[order_key] = {
+                            "dataId": data_id,
+                            "buyer": buyer,
+                            "pubkeyHash": reconciled_term_pk,
+                            "reason": f"RBF preflight reverted ({term_reason or 'invalid_capsule'}); stuck nonce cancelled",
+                            "timestamp": int(time.time()),
+                        }
+                        pending_orders.pop(order_key, None)
+                        quarantined_count += 1
+                    elif term_action == "requeue":
+                        mark_pending_order(
+                            pending_orders,
+                            order_key,
+                            data_id,
+                            buyer,
+                            bool(task.get("isEscrow", False)),
+                            f"rbf_cancelled_requeued ({term_reason or 'requeue'})",
+                            clear_inflight=True,
+                        )
+                    try:
+                        save_checkpoint(checkpoint_file, checkpoint, saved_block)
+                    except Exception:
+                        pass
+                    skipped_count += 1
+                    continue
+                if rec_status == "mined_revert":
+                    if isinstance(rec_payload, tuple) and len(rec_payload) >= 4:
+                        rev_rcpt, rev_action, rev_reason, rev_pk_hash = rec_payload[:4]
+                    else:
+                        rev_rcpt, rev_action, rev_reason = rec_payload
+                        rev_pk_hash = saved_inflight_pubkey_hash
+                    reconciled_pk_hash = rev_pk_hash or saved_inflight_pubkey_hash
+                    tx_hex_rev = Web3.to_hex(_receipt_field(rev_rcpt, "transactionHash"))
+                    if rev_action == "already_delivered":
+                        dispatched_keys[order_key] = {
+                            "dataId": data_id,
+                            "buyer": buyer,
+                            "isEscrow": bool(task.get("isEscrow", False)),
+                            "pubkeyHash": reconciled_pk_hash,
+                            "dispatchedAt": int(time.time()),
+                        }
+                        pending_orders.pop(order_key, None)
+                        quarantined.pop(order_key, None)
+                    elif rev_action == "prune":
+                        prune_order_state(pending_orders, dispatched_keys, quarantined, order_key)
+                    elif rev_action == "quarantine":
+                        quarantined[order_key] = {
+                            "dataId": data_id,
+                            "buyer": buyer,
+                            "pubkeyHash": reconciled_pk_hash,
+                            "reason": f"In-flight tx reverted ({rev_reason or 'invalid_capsule'}, tx={tx_hex_rev})",
+                            "timestamp": int(time.time()),
+                        }
+                        pending_orders.pop(order_key, None)
+                        quarantined_count += 1
+                    else:
+                        mark_pending_order(
+                            pending_orders,
+                            order_key,
+                            data_id,
+                            buyer,
+                            bool(task.get("isEscrow", False)),
+                            f"inflight_mined_revert ({rev_reason or 'race'}): tx={tx_hex_rev}",
+                            clear_inflight=True,
+                        )
+                    try:
+                        save_checkpoint(checkpoint_file, checkpoint, saved_block)
+                    except Exception:
+                        pass
+                    skipped_count += 1
+                    continue
+                if rec_status in ("waiting", "waiting_fee_cap", "waiting_gas_cap", "timeout_pending"):
+                    has_unresolved_inflight_nonce = True
+                    emit_log(
+                        json_logs,
+                        "warn",
+                        f"inflight_{rec_status}",
+                        f"    [!] Giu nguyen giao dich in-flight dataId={data_id}, buyer={buyer[:10]}... ({rec_status}: {rec_payload})",
+                        dataId=data_id,
+                        buyer=buyer,
+                        status=rec_status,
+                        detail=str(rec_payload)[:200],
+                    )
+                    skipped_count += 1
+                    continue
+                # rec_status == "cleared_reprocess": evaluate in Stage 1
+                reprocess_tasks.append(task)
+
+            stage1_tasks = reprocess_tasks + regular_tasks
+            next_nonce = w3.eth.get_transaction_count(worker_account, "pending") if not interrupted_mid_cycle else 0
+
+            for task in stage1_tasks:
                 if stop_event.is_set():
                     interrupted_mid_cycle = True
                     break
@@ -2108,151 +2400,21 @@ def main():
                 data_id = task["dataId"]
                 buyer = task["buyer"]
 
-                # M-10: Reconcile any checkpointed inFlightTxHash FIRST (BEFORE estimate_gas / sending N+1)
-                if isinstance(pending_orders.get(order_key), dict) and pending_orders[order_key].get("inFlightTxHash"):
-                    saved_inflight_pubkey_hash = str(pending_orders[order_key].get("inFlightPubkeyHash") or "")
-
-                    def _build_rbf_tx_fn(_d_id=data_id, _buyer=buyer):
-                        if _d_id not in seed_keys:
-                            return None
-                        _di = registry.functions.getGenomicData(_d_id).call()
-                        _df = unpack_abi_outputs(registry_abi, "getGenomicData", _di)
-                        _owner = Web3.to_checksum_address(_df.get("currentOwner", _di[2]))
-                        _pk = registry.functions.researcherPublicKeys(_buyer).call()
-                        if not _pk or not _pk.strip():
-                            return None
-                        _cur_pk_hash = compute_pubkey_hash(_pk)
-                        _cap_json = package_rsa_capsule(
-                            seed_keys[_d_id],
-                            _pk,
-                            _buyer,
-                            _owner,
-                            summary_key_hex=seed_summary_keys.get(_d_id),
+                # U-04: Never broadcast N+1 transactions while an earlier inFlightNonce remains unresolved;
+                # persist confirmed orders to pendingOrders at 0 gas so no order is lost across restarts.
+                if has_unresolved_inflight_nonce:
+                    if task.get("confirmedOrder") or order_key in pending_orders:
+                        mark_pending_order(
+                            pending_orders,
+                            order_key,
+                            data_id,
+                            buyer,
+                            bool(task.get("isEscrow", False)),
+                            "deferred_unresolved_inflight_nonce",
+                            clear_inflight=False,
                         )
-                        return registry.functions.storeTransformedCapsule(_d_id, _buyer, _cap_json), _cur_pk_hash
-
-                    rec_status, rec_payload = reconcile_inflight_tx(
-                        w3=w3,
-                        worker_account=worker_account,
-                        private_key=resolved_private_key,
-                        order_key=order_key,
-                        data_id=data_id,
-                        buyer=buyer,
-                        checkpoint=checkpoint,
-                        checkpoint_file=checkpoint_file,
-                        saved_block=saved_block,
-                        max_gas_limit=max_gas_limit,
-                        max_fee_wei=max_fee_wei,
-                        receipt_timeout=receipt_timeout,
-                        error_selector_map=error_selector_map,
-                        max_rotations_per_hour=max_rotations_per_hour,
-                        build_tx_fn=_build_rbf_tx_fn,
-                        base_fee_override=latest_base_fee,
-                    )
-                    if rec_status == "mined_ok":
-                        dispatched_count += 1
-                        tx_hex_ok = Web3.to_hex(_receipt_field(rec_payload, "transactionHash"))
-                        emit_log(
-                            json_logs,
-                            "info",
-                            "inflight_capsule_mined",
-                            f"    [+] Giao dich in-flight da xac nhan thanh cong! TxHash: {tx_hex_ok}",
-                            dataId=data_id,
-                            buyer=buyer,
-                            txHash=tx_hex_ok,
-                        )
-                        continue
-                    if rec_status == "rbf_cancelled_terminal":
-                        term_action, term_reason, term_pk_hash = rec_payload
-                        reconciled_term_pk = term_pk_hash or saved_inflight_pubkey_hash
-                        if term_action == "already_delivered":
-                            dispatched_keys[order_key] = {
-                                "dataId": data_id,
-                                "buyer": buyer,
-                                "isEscrow": bool(task.get("isEscrow", False)),
-                                "pubkeyHash": reconciled_term_pk,
-                                "dispatchedAt": int(time.time()),
-                            }
-                            pending_orders.pop(order_key, None)
-                            quarantined.pop(order_key, None)
-                        elif term_action == "prune":
-                            prune_order_state(pending_orders, dispatched_keys, quarantined, order_key)
-                        elif term_action == "quarantine":
-                            quarantined[order_key] = {
-                                "dataId": data_id,
-                                "buyer": buyer,
-                                "pubkeyHash": reconciled_term_pk,
-                                "reason": f"RBF preflight reverted ({term_reason or 'invalid_capsule'}); stuck nonce cancelled",
-                                "timestamp": int(time.time()),
-                            }
-                            pending_orders.pop(order_key, None)
-                            quarantined_count += 1
-                        try:
-                            save_checkpoint(checkpoint_file, checkpoint, saved_block)
-                        except Exception:
-                            pass
-                        skipped_count += 1
-                        continue
-                    if rec_status == "mined_revert":
-                        if isinstance(rec_payload, tuple) and len(rec_payload) >= 4:
-                            rev_rcpt, rev_action, rev_reason, rev_pk_hash = rec_payload[:4]
-                        else:
-                            rev_rcpt, rev_action, rev_reason = rec_payload
-                            rev_pk_hash = saved_inflight_pubkey_hash
-                        reconciled_pk_hash = rev_pk_hash or saved_inflight_pubkey_hash
-                        tx_hex_rev = Web3.to_hex(_receipt_field(rev_rcpt, "transactionHash"))
-                        if rev_action == "already_delivered":
-                            dispatched_keys[order_key] = {
-                                "dataId": data_id,
-                                "buyer": buyer,
-                                "isEscrow": bool(task.get("isEscrow", False)),
-                                "pubkeyHash": reconciled_pk_hash,
-                                "dispatchedAt": int(time.time()),
-                            }
-                            pending_orders.pop(order_key, None)
-                            quarantined.pop(order_key, None)
-                        elif rev_action == "prune":
-                            prune_order_state(pending_orders, dispatched_keys, quarantined, order_key)
-                        elif rev_action == "quarantine":
-                            quarantined[order_key] = {
-                                "dataId": data_id,
-                                "buyer": buyer,
-                                "pubkeyHash": reconciled_pk_hash,
-                                "reason": f"In-flight tx reverted ({rev_reason or 'invalid_capsule'}, tx={tx_hex_rev})",
-                                "timestamp": int(time.time()),
-                            }
-                            pending_orders.pop(order_key, None)
-                            quarantined_count += 1
-                        else:
-                            mark_pending_order(
-                                pending_orders,
-                                order_key,
-                                data_id,
-                                buyer,
-                                bool(task.get("isEscrow", False)),
-                                f"inflight_mined_revert ({rev_reason or 'race'}): tx={tx_hex_rev}",
-                                clear_inflight=True,
-                            )
-                        try:
-                            save_checkpoint(checkpoint_file, checkpoint, saved_block)
-                        except Exception:
-                            pass
-                        skipped_count += 1
-                        continue
-                    if rec_status in ("waiting", "waiting_fee_cap", "waiting_gas_cap", "timeout_pending"):
-                        emit_log(
-                            json_logs,
-                            "warn",
-                            f"inflight_{rec_status}",
-                            f"    [!] Giu nguyen giao dich in-flight dataId={data_id}, buyer={buyer[:10]}... ({rec_status}: {rec_payload})",
-                            dataId=data_id,
-                            buyer=buyer,
-                            status=rec_status,
-                            detail=str(rec_payload)[:200],
-                        )
-                        skipped_count += 1
-                        continue
-                    # rec_status == "cleared_reprocess": fall through to normal on-chain evaluation!
+                    skipped_count += 1
+                    continue
 
                 if data_id not in seed_keys:
                     has_tracked_state = (
@@ -2995,6 +3157,7 @@ def main():
                         except Exception:
                             pass
                         # Keep inFlightTxHash + inFlightNonce persisted for next cycle's same-nonce RBF!
+                        has_unresolved_inflight_nonce = True
                         mark_pending_order(
                             pending_orders,
                             order_key,
@@ -3135,7 +3298,7 @@ def main():
                         )
                     skipped_count += 1
 
-            checkpoint_block = saved_block if interrupted_mid_cycle else latest_block
+            checkpoint_block = saved_block if (interrupted_mid_cycle or has_unresolved_inflight_nonce) else latest_block
             emit_log(
                 json_logs,
                 "info",

@@ -1,5 +1,5 @@
 # GenoChain Protocol - Immutable Non-Root Caddy Reverse Proxy Image (L-INFRA-01 / NEW-S6-01)
-FROM caddy:2.8-alpine
+FROM caddy:2.8.4-alpine
 
 RUN mkdir -p /data /config \
     && chown -R 10001:10001 /data /config

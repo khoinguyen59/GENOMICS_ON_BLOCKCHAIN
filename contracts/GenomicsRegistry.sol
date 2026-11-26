@@ -406,6 +406,7 @@ contract GenomicsRegistry is GenomicsRegistryStorage {
 
     /**
      * @notice Reveal salted commitment in a later block and register encrypted genomic dataset.
+     * @dev Deprecated: prefer `revealAndRegisterGenomicDataBundle` to anchor all 3 artifact hashes atomically.
      * @param rawDataHash SHA-256 hash of encrypted raw package (`IV || Ciphertext`).
      * @param salt Random 32-byte blinding salt used during commitment.
      * @param cidsAndUri Array `[rawCid, summaryCid, metadataCid, tokenUri]`.
@@ -461,6 +462,7 @@ contract GenomicsRegistry is GenomicsRegistryStorage {
 
     /**
      * @notice Register an encrypted genomic dataset on-chain and mint its GenomicNFT.
+     * @dev Deprecated: prefer `registerGenomicDataBundle` to anchor all 3 artifact hashes atomically.
      * @param rawDataHash SHA-256 hash of encrypted raw package (`IV || Ciphertext`).
      * @param rawCid IPFS CID of encrypted raw sequence file.
      * @param summaryCid IPFS CID of encrypted clinical summary PDF.
@@ -515,7 +517,13 @@ contract GenomicsRegistry is GenomicsRegistryStorage {
         uint96 royaltyBps,
         bytes32[] calldata blindTags
     ) internal returns (uint256 newDataId) {
-        if (hashes[1] == bytes32(0) || hashes[2] == bytes32(0)) revert InvalidDataHashOrCid();
+        if (
+            hashes[1] == bytes32(0) ||
+            hashes[2] == bytes32(0) ||
+            hashes[0] == hashes[1] ||
+            hashes[0] == hashes[2] ||
+            hashes[1] == hashes[2]
+        ) revert InvalidDataHashOrCid();
         uint256 expectedTokenId;
         (newDataId, expectedTokenId) = _initData(hashes[0], cidsAndUri[3], priceInGeno, accessDurationSeconds);
         METADATA_STORE.anchorArtifactHashes(newDataId, hashes[1], hashes[2], false);

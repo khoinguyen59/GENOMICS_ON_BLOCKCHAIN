@@ -7559,7 +7559,7 @@ print("R18_08B_OK")
       "##fileformat=VCFv4.2\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tPATIENT_ALICE\n" +
       "PATIENT_JOHN_DOE_MRN123\t999888\tSECRET_VAR_999\tACGTACGT\tTGCATGCA\t99\tPASS\t.\tGT\t0/1\n";
     const genRes1 = parseVcfMetadata(piiGenericVcf, "custom_donor.vcf");
-    expect(genRes1.detectedGene).to.equal("Đa Alen Hệ Gen (Custom VCF Callset)");
+    expect(genRes1.detectedGene).to.equal("Đa Alen Hệ Gen (Unannotated VCF Callset)");
     expect(JSON.stringify(genRes1)).to.not.include("ACGT");
     expect(JSON.stringify(genRes1)).to.not.include("JOHN_DOE");
     expect(JSON.stringify(genRes1)).to.not.include("SECRET_VAR");
@@ -7629,9 +7629,10 @@ print("R18_08B_OK")
     expect(enLocale.purchaseBlockedMalformedErr).to.be.a("string");
     expect(viLocale.purchaseBlockedMalformedErr).to.be.a("string");
 
-    // 5b. Second-order BUG-7: vcfParser handles null/non-string & CRLF FASTQ safely
+    // 5b. Second-order BUG-7 + U-01/C-04b: vcfParser handles null/non-string cleanly (never mislabels null as VCF) & CRLF FASTQ safely
     const nullVcf = parseVcfMetadata(null, null);
-    expect(nullVcf.detectedGene).to.equal("Đa Alen Hệ Gen (Custom VCF Callset)");
+    expect(nullVcf.detectedGene).to.equal("Unrecognized Genomic File");
+    expect(nullVcf.detectedFormat).to.equal("UNSPECIFIED");
     const crlfFq = parseVcfMetadata("@SEQ1\r\nACGT\r\n+\r\nIIII\r\n", "reads.txt");
     expect(crlfFq.detectedSubject).to.equal("RUN_FASTQ_LOCAL_01");
 
@@ -7653,5 +7654,631 @@ print("R18_08B_OK")
     expect(composeSrc).to.include("10001:10001");
     expect(caddySrc).to.include("SINGLE CIDR token");
     expect(secCiSrc).to.include("Setup Python 3.12 (for VITE_CHAIN_ID-unset build-drift probe)");
+  });
+
+  // =========================================================================
+  // R18-09a [Round 1/6 — U-02 On-Chain 3-Artifact Distinct CIDs & Hashes]
+  // =========================================================================
+  it("R18-09a [U-02]: Enforces pairwise distinct CIDs in mintGenomicNFT/registerGenomicData and pairwise distinct SHA-256 hashes in registerGenomicDataBundle/anchorArtifactHashes", async function () {
+    const h1 = ethers.keccak256(ethers.toUtf8Bytes("U02_RAW_HASH_1"));
+    const h2 = ethers.keccak256(ethers.toUtf8Bytes("U02_SUM_HASH_1"));
+    const h3 = ethers.keccak256(ethers.toUtf8Bytes("U02_META_HASH_1"));
+
+    // 1. Duplicate CIDs revert InvalidDataHashOrCid
+    for (const [c1, c2, c3] of [
+      [CID_A, CID_A, CID_C],
+      [CID_A, CID_B, CID_A],
+      [CID_A, CID_B, CID_B],
+    ]) {
+      let reverted = false;
+      try {
+        await registry.connect(seller).registerGenomicData(h1, c1, c2, c3, URI_A, PRICE, DURATION, 1000);
+      } catch (err) {
+        reverted = String(err.message).includes("InvalidDataHashOrCid");
+      }
+      expect(reverted, `Expected InvalidDataHashOrCid for duplicate CIDs (${c1}, ${c2}, ${c3})`).to.equal(true);
+    }
+
+    // 2. Duplicate artifact hashes in registerGenomicDataBundle revert InvalidDataHashOrCid
+    for (const [rh, sh, mh] of [
+      [h1, h1, h3],
+      [h1, h2, h1],
+      [h1, h2, h2],
+    ]) {
+      let reverted = false;
+      try {
+        await registry
+          .connect(seller)
+          .registerGenomicDataBundle([rh, sh, mh], [CID_A, CID_B, CID_C, URI_A], PRICE, DURATION, 1000, []);
+      } catch (err) {
+        reverted = String(err.message).includes("InvalidDataHashOrCid");
+      }
+      expect(reverted, "Expected InvalidDataHashOrCid for duplicate bundle hashes").to.equal(true);
+    }
+
+    // 3. Valid legacy registration + anchorArtifactHashes rejects duplicate hashes
+    await registry.connect(seller).registerGenomicData(h1, CID_A, CID_B, CID_C, URI_A, PRICE, DURATION, 1000);
+    for (const [sh, mh] of [
+      [h1, h3],
+      [h2, h1],
+      [h2, h2],
+    ]) {
+      let reverted = false;
+      try {
+        await registry.connect(seller).anchorArtifactHashes(1, sh, mh);
+      } catch (err) {
+        reverted = String(err.message).includes("InvalidDataHashOrCid");
+      }
+      expect(reverted, "Expected InvalidDataHashOrCid in anchorArtifactHashes for duplicate hashes").to.equal(true);
+    }
+
+    // 4. Valid 3 distinct hashes succeed
+    await registry.connect(seller).anchorArtifactHashes(1, h2, h3);
+    const anchored = await registry.getArtifactHashes(1);
+    expect(anchored[0]).to.equal(h1);
+    expect(anchored[1]).to.equal(h2);
+    expect(anchored[2]).to.equal(h3);
+  });
+
+  // =========================================================================
+  // R18-09b [Round 1/6 — C-01 Gate 20 Pre-ecrecover DoS, Per-IP GET Cap & Pre-RPC wallet_saturated]
+  // =========================================================================
+  it("R18-09b [C-01 / Gate 20]: Blocks over-quota signed-GET replay at 0 ecrecover, protects victims from spoofed-address bad-sig floods, enforces per-IP signed-GET cap at 0 ecrecover/0 RPCs, and enforces pre-RPC wallet_saturated with TTL-expiry recovery", async function () {
+    this.timeout(40000);
+    const pyScript = `
+import http.client, json, os, sys, tempfile, threading, time
+from eth_account import Account
+from eth_account.messages import encode_defunct
+
+sys.path.insert(0, os.path.abspath("deploy"))
+import ipfs_access_gateway as gw
+
+CID_PRIV = "QmYwAPJzv5CZsnA625s3Xf2nemtYgPpHdWEz79ojWnPbdG"
+CID_PUB = "QmZ4tDuvesekSs4qM5ZBKpXiZGun7S2CYtEZRB3DYXkjGx"
+CHAIN_ID = 84532
+REG = "0x5555555555555555555555555555555555555555"
+
+OWNER = Account.create()
+WALLET_A = Account.create()
+VICTIM = Account.create()
+SYBIL_WALLETS = [Account.create() for _ in range(7)]
+SAT_WALLET = Account.create()
+ALL_ALLOWED = {a.address.lower() for a in ([OWNER, WALLET_A, VICTIM, SAT_WALLET] + SYBIL_WALLETS)}
+
+ecrecover_calls = [0]
+orig_recover = gw.Account.recover_message
+
+def counting_recover(*args, **kwargs):
+    ecrecover_calls[0] += 1
+    return orig_recover(*args, **kwargs)
+
+gw.Account.recover_message = staticmethod(counting_recover)
+
+class C01Reg:
+    def __init__(self):
+        self.rpc_auth_calls = 0
+        self.datasets = [{
+            "dataId": 1, "tokenId": 1, "currentOwner": OWNER.address, "originalCreator": OWNER.address,
+            "rawCid": CID_PRIV, "summaryCid": "", "metadataCid": CID_PUB, "status": 0,
+        }]
+    def is_connected(self): return True
+    def get_all_datasets(self): return list(self.datasets)
+    def get_genomic_data(self, d):
+        self.rpc_auth_calls += 1
+        return dict(self.datasets[0])
+    def has_active_access(self, d, buyer):
+        self.rpc_auth_calls += 1
+        return buyer.lower() in ALL_ALLOWED
+
+class C01Kubo:
+    def health_check(self): return True
+    def cat_cid(self, cid): return b"ENCRYPTED_GENOMIC_CIPHERTEXT_C01"
+
+def sign_get(acct, cid, data_id, nonce, ts=None, bad_sig=False):
+    ts = int(time.time()) if ts is None else int(ts)
+    msg = gw.build_siwe_auth_message(CHAIN_ID, REG, data_id, cid, acct.address, ts, nonce)
+    sig = "0x" + ("11" * 64) + "1b" if bad_sig else Account.sign_message(encode_defunct(text=msg), acct.key).signature.hex()
+    return {
+        "X-GenoChain-Address": acct.address,
+        "X-GenoChain-Timestamp": str(ts),
+        "X-GenoChain-Nonce": nonce,
+        "X-GenoChain-Signature": sig,
+        "X-GenoChain-Data-Id": str(data_id),
+    }
+
+def do_get(port, cid, headers, xff=None):
+    hdrs = dict(headers)
+    if xff:
+        hdrs["X-Forwarded-For"] = xff
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+    conn.request("GET", f"/ipfs/{cid}", headers=hdrs)
+    resp = conn.getresponse()
+    body = resp.read()
+    conn.close()
+    return resp.status, body
+
+with tempfile.TemporaryDirectory() as td:
+    db_path = os.path.join(td, "c01_state.sqlite")
+    now_box = [int(time.time())]
+    reg = C01Reg()
+    nonces = gw.NonceStore(db_path=db_path, ttl_sec=5, max_entries_per_address=4, max_entries=500)
+    srv = gw.create_gateway_server(
+        host="127.0.0.1", port=0, chain_id=CHAIN_ID, registry_address=REG,
+        registry_adapter=reg, kubo_adapter=C01Kubo(), nonce_store=nonces,
+        state_db_path=db_path, now_fn=lambda: now_box[0],
+        trusted_proxy_cidrs=["127.0.0.0/8"],
+        auth_get_rate_per_min=2,
+        auth_get_ip_rate_per_min=6,
+    )
+    port = srv.server_address[1]
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    try:
+        # (i) Over-quota signed-GET replay: 2 ok, then 40 fresh-nonce signed GETs -> ALL 429 at 0 ecrecover & 0 RPCs!
+        for idx in range(2):
+            st, body = do_get(port, CID_PRIV, sign_get(WALLET_A, CID_PRIV, 1, f"c01-wa-ok-nonce-{idx:04d}", ts=now_box[0]), xff="10.1.1.1")
+            assert st == 200, f"Expected 200 on initial GET {idx}, got {st} ({body})"
+        ec_before = ecrecover_calls[0]
+        rpc_before = reg.rpc_auth_calls
+        for idx in range(40):
+            st, _ = do_get(port, CID_PRIV, sign_get(WALLET_A, CID_PRIV, 1, f"c01-wa-burst-n-{idx:04d}", ts=now_box[0]), xff="10.1.1.2")
+            assert st == 429, f"Expected 429 on over-quota burst {idx}, got {st}"
+        assert ecrecover_calls[0] == ec_before, f"Expected 0 ecrecover during over-quota burst, delta={ecrecover_calls[0] - ec_before}"
+        assert reg.rpc_auth_calls == rpc_before, f"Expected 0 RPCs during over-quota burst, delta={reg.rpc_auth_calls - rpc_before}"
+
+        # (ii) Spoofed X-GenoChain-Address: <VICTIM> with bad signature flood MUST NOT lock out Victim
+        for idx in range(12):
+            bad_hdrs = sign_get(VICTIM, CID_PRIV, 1, f"c01-spoof-nonce-{idx:04d}", ts=now_box[0], bad_sig=True)
+            st, _ = do_get(port, CID_PRIV, bad_hdrs, xff="10.2.2.99")
+            assert st in (401, 429), f"Expected 401/429 on spoofed sig, got {st}"
+        st_vic, body_vic = do_get(port, CID_PRIV, sign_get(VICTIM, CID_PRIV, 1, "c01-victim-legit-0001", ts=now_box[0]), xff="10.2.2.1")
+        assert st_vic == 200 and body_vic == b"ENCRYPTED_GENOMIC_CIPHERTEXT_C01", f"Victim was locked out! status={st_vic}"
+
+        # (iii) Per-IP signed-GET multi-wallet Sybil cap (auth_get_ip_rate_per_min=6): 6 distinct wallets 200, 7th -> 429 at 0 ecrecover & 0 RPCs
+        for idx in range(6):
+            st, _ = do_get(port, CID_PRIV, sign_get(SYBIL_WALLETS[idx], CID_PRIV, 1, f"c01-sybil-nonce-{idx:04d}", ts=now_box[0]), xff="10.3.3.3")
+            assert st == 200, f"Expected 200 on sybil wallet {idx}, got {st}"
+        ec_before = ecrecover_calls[0]
+        rpc_before = reg.rpc_auth_calls
+        st7, _ = do_get(port, CID_PRIV, sign_get(SYBIL_WALLETS[6], CID_PRIV, 1, "c01-sybil-nonce-0006", ts=now_box[0]), xff="10.3.3.3")
+        assert st7 == 429, f"Expected 429 on 7th wallet from same IP, got {st7}"
+        assert ecrecover_calls[0] == ec_before, f"Expected 0 ecrecover on IP cap, delta={ecrecover_calls[0] - ec_before}"
+        assert reg.rpc_auth_calls == rpc_before, f"Expected 0 RPCs on IP cap, delta={reg.rpc_auth_calls - rpc_before}"
+
+        # (iv) Pre-RPC wallet_saturated (0 ecrecover, 0 RPCs) + TTL-expiry recovery (AND expires_at >= ?)
+        srv.gateway_auth_get_wallet_limiter = gw.SlidingWindowRateLimiter(max_requests=50, window_sec=60, now_fn=lambda: now_box[0])
+        srv.gateway_auth_get_ip_limiter = gw.SlidingWindowRateLimiter(max_requests=50, window_sec=60, now_fn=lambda: now_box[0])
+        now0 = now_box[0]
+        for idx in range(4):
+            res = nonces.consume_checked(SAT_WALLET.address.lower(), f"c01-sat-seed-n-{idx:04d}", now_ts=now0, namespace="download")
+            assert res == "ok", f"Expected ok seeding nonce {idx}, got {res}"
+        ec_before = ecrecover_calls[0]
+        rpc_before = reg.rpc_auth_calls
+        st_sat, _ = do_get(port, CID_PRIV, sign_get(SAT_WALLET, CID_PRIV, 1, "c01-sat-extra-n-0001", ts=now0), xff="10.4.4.4")
+        assert st_sat == 429, f"Expected 429 when wallet_saturated, got {st_sat}"
+        assert ecrecover_calls[0] == ec_before, f"Expected 0 ecrecover when wallet_saturated, delta={ecrecover_calls[0] - ec_before}"
+        assert reg.rpc_auth_calls == rpc_before, f"Expected 0 RPCs when wallet_saturated, delta={reg.rpc_auth_calls - rpc_before}"
+
+        # Verify read-only check_capacity recovers strictly after TTL expiry without any DB writes/prunes!
+        # NonceStore clamps ttl_sec to >= 60s -> expires_at == now0 + 60 -> saturated at now0+60, ok at now0+61
+        assert nonces.check_capacity(SAT_WALLET.address.lower(), now_ts=now0 + 60, namespace="download") == "wallet_saturated"
+        assert nonces.check_capacity(SAT_WALLET.address.lower(), now_ts=now0 + 61, namespace="download") == "ok"
+        now_box[0] = now0 + 61
+        st_rec, _ = do_get(port, CID_PRIV, sign_get(SAT_WALLET, CID_PRIV, 1, "c01-sat-recov-n-0001", ts=now_box[0]), xff="10.4.4.4")
+        assert st_rec == 200, f"Expected 200 recovery after TTL expiry, got {st_rec}"
+        print("C01_GATE20_ALL_PASS")
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        nonces.close()
+        gw.Account.recover_message = orig_recover
+`;
+    const out = execFileSync(resolvePythonBin(), ["-c", pyScript], { encoding: "utf8" });
+    expect(out).to.include("C01_GATE20_ALL_PASS");
+  });
+
+  // =========================================================================
+  // R18-09c [Round 1/6 — C-02, U-04 & U-05 Gate 21 Complete Same-Nonce Cancel, Stage 0 Pre-Pass & fsync]
+  // =========================================================================
+  it("R18-09c [C-02 / U-04 / U-05 / Gate 21]: Cancels stuck inFlightNonce across all 8+ unrecoverable RBF branches, auto-unquarantines on RSA rotation H2->H3, preserves waiting on network errors, orders Stage 0 ascending by nonce, and fsyncs checkpoints", async function () {
+    this.timeout(30000);
+    const pyScript = `
+import inspect, json, os, sys, tempfile, time
+from cryptography.hazmat.primitives.asymmetric import rsa
+from cryptography.hazmat.primitives import serialization
+from eth_account import Account
+
+sys.path.insert(0, os.path.abspath("scripts/demo"))
+import capsule_dispatcher as cd
+
+# 1. Verify os.fsync in save_checkpoint (U-05)
+save_src = inspect.getsource(cd.save_checkpoint)
+assert "os.fsync" in save_src and "cf.flush()" in save_src, "save_checkpoint missing flush+os.fsync"
+
+# 2. Verify partition_inflight_tasks Stage-0 ascending nonce ordering (U-04)
+tasks = [
+    {"orderKey": "1:0xaaa", "dataId": 1, "buyer": "0xaaa", "isEscrow": True},
+    {"orderKey": "2:0xbbb", "dataId": 2, "buyer": "0xbbb", "isEscrow": True},
+    {"orderKey": "3:0xccc", "dataId": 3, "buyer": "0xccc", "isEscrow": False},
+    {"orderKey": "4:0xddd", "dataId": 4, "buyer": "0xddd", "isEscrow": True},
+]
+pending = {
+    "2:0xbbb": {"inFlightTxHash": "0x" + "22"*32, "inFlightNonce": 12},
+    "4:0xddd": {"inFlightTxHash": "0x" + "44"*32, "inFlightNonce": 9},
+    "3:0xccc": {"reason": "missing_seed_key"},
+}
+inf, reg = cd.partition_inflight_tasks(tasks, pending)
+assert [t["dataId"] for t in inf] == [4, 2], f"Expected Stage 0 ascending nonce [4, 2], got {[t['dataId'] for t in inf]}"
+assert [t["dataId"] for t in reg] == [1, 3], f"Expected Stage 1 regular [1, 3], got {[t['dataId'] for t in reg]}"
+
+# Generate valid 2048-bit & invalid keys
+priv_valid = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+pem_valid = priv_valid.public_key().public_bytes(
+    serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo
+).decode("utf-8")
+pem_bad = "-----BEGIN PUBLIC KEY-----\\nNOT_VALID_DER_KEY\\n-----END PUBLIC KEY-----"
+h_bad = cd.compute_pubkey_hash(pem_bad)
+h_valid = cd.compute_pubkey_hash(pem_valid)
+assert h_bad != h_valid
+
+DISPATCHER_ACCT = Account.create()
+BUYER = "0x1111111111111111111111111111111111111111"
+SEED_HEX = "aa" * 32
+ORDER_KEY = f"1:{BUYER.lower()}"
+REG_ABI = json.load(open("frontend/src/contracts/GenomicsRegistryABI.json", encoding="utf-8"))
+ERR_MAP = cd.build_error_selector_map(REG_ABI)
+
+class MockEth:
+    def __init__(self, gas_price=10**9):
+        self.chain_id = 31337
+        self.gas_price = gas_price
+        self.max_priority_fee = 10**9
+        self.account = Account
+        self.sent_txs = []
+        self._block_gas = 30_000_000
+    def get_transaction_receipt(self, tx_hash):
+        from web3.exceptions import TransactionNotFound
+        raise TransactionNotFound(tx_hash)
+    def get_transaction_count(self, addr, block="latest"):
+        return 7
+    def get_block(self, tag):
+        return {"baseFeePerGas": 10**9, "gasLimit": self._block_gas}
+    def send_raw_transaction(self, raw_tx):
+        tx_hash = b"\\x99" * 32
+        self.sent_txs.append(raw_tx)
+        return tx_hash
+    def wait_for_transaction_receipt(self, tx_hash, timeout=120):
+        return {"status": 1, "transactionHash": tx_hash}
+
+class MockW3:
+    def __init__(self):
+        self.eth = MockEth()
+    def to_hex(self, b):
+        return "0x" + b.hex() if isinstance(b, (bytes, bytearray)) else str(b)
+    def to_wei(self, val, unit):
+        return int(val) * (10**9 if unit == "gwei" else 1)
+
+class MockCall:
+    def __init__(self, fn):
+        self._fn = fn
+    def call(self):
+        return self._fn()
+
+class MockTxBuilder:
+    def __init__(self, est_fn):
+        self._est_fn = est_fn
+    def estimate_gas(self, params):
+        return self._est_fn(params)
+    def build_transaction(self, params):
+        return {"to": "0x2222222222222222222222222222222222222222", "value": 0, "data": "0x1234", **params}
+
+class MockRegistry:
+    def __init__(self, status=0, pubkey=pem_valid, data_err=None, est_fn=None):
+        self._status = status
+        self._pubkey = pubkey
+        self._data_err = data_err
+        self._est_fn = est_fn or (lambda p: 180_000)
+        self.functions = self
+    def getGenomicData(self, data_id):
+        def _run():
+            if self._data_err:
+                raise self._data_err
+            return (data_id, 1, DISPATCHER_ACCT.address, b"\\x01"*32, "QmA", "QmB", "QmC", 100, 86400, self._status, 0, 0)
+        return MockCall(_run)
+    def researcherPublicKeys(self, buyer):
+        return MockCall(lambda: self._pubkey)
+    def hasActiveAccess(self, data_id, buyer):
+        return MockCall(lambda: True)
+    def storeTransformedCapsule(self, data_id, buyer, capsule):
+        return MockTxBuilder(self._est_fn)
+
+def make_ckpt(nonce=7, gas=1_500_000):
+    return {
+        "lastProcessedBlock": 10,
+        "dispatchedKeys": {},
+        "pendingOrders": {
+            ORDER_KEY: {
+                "dataId": 1,
+                "buyer": BUYER,
+                "isEscrow": True,
+                "inFlightTxHash": "0x" + "11"*32,
+                "inFlightNonce": nonce,
+                "inFlightGasLimit": gas,
+                "inFlightMaxFee": 2 * 10**9,
+                "inFlightPriorityFee": 10**9,
+                "inFlightSentAt": int(time.time()) - 300,
+                "inFlightRbfCount": 0,
+                "inFlightPubKeyHash": "old_h1",
+            }
+        },
+        "quarantined": {},
+        "rotationHistory": {},
+    }
+
+with tempfile.TemporaryDirectory() as td:
+    ckpt_path = os.path.join(td, "ckpt.json")
+    def run_reconcile(reg, seed_keys=None, max_gas_limit=3_000_000, build_override=None):
+        w3 = MockW3()
+        ckpt = make_ckpt()
+        if build_override is None:
+            build_fn = lambda: cd.build_rbf_tx_for_order(
+                registry=reg, registry_abi=REG_ABI,
+                seed_keys=seed_keys if seed_keys is not None else {1: SEED_HEX},
+                seed_summary_keys={}, error_selector_map=ERR_MAP,
+                data_id=1, buyer=BUYER, saved_inflight_pubkey_hash="old_h1",
+            )
+        else:
+            build_fn = build_override
+        st, detail = cd.reconcile_inflight_tx(
+            w3=w3, worker_account=DISPATCHER_ACCT.address, private_key=DISPATCHER_ACCT.key.hex(),
+            order_key=ORDER_KEY, data_id=1, buyer=BUYER,
+            checkpoint=ckpt, checkpoint_file=ckpt_path, saved_block=10,
+            max_gas_limit=max_gas_limit, max_fee_wei=100 * 10**9,
+            receipt_timeout=1.0, error_selector_map=ERR_MAP,
+            max_rotations_per_hour=20, build_tx_fn=build_fn,
+        )
+        return st, detail, len(w3.eth.sent_txs)
+
+    # Test all 8+ unrecoverable RBF branches -> ALL emit same-nonce cancel (sent_txs == 1)
+    # (1) missing_seed_key -> cancel + requeue
+    st, d, sent = run_reconcile(MockRegistry(), seed_keys={})
+    assert st == "rbf_cancelled_terminal" and d[0] == "requeue" and sent == 1, f"Branch 1 failed: {st}, {d}, sent={sent}"
+
+    # (2) DataNotFound -> cancel + prune
+    st, d, sent = run_reconcile(MockRegistry(data_err=Exception("execution reverted: custom error DataNotFound()")))
+    assert st == "rbf_cancelled_terminal" and d[0] == "prune" and sent == 1, f"Branch 2 failed: {st}, {d}, sent={sent}"
+
+    # (3a) Revoked (status=2) -> cancel + prune; (3b) Paused (status=1) -> cancel + requeue
+    st, d, sent = run_reconcile(MockRegistry(status=2))
+    assert st == "rbf_cancelled_terminal" and d[0] == "prune" and sent == 1, f"Branch 3a failed: {st}, {d}, sent={sent}"
+    st, d, sent = run_reconcile(MockRegistry(status=1))
+    assert st == "rbf_cancelled_terminal" and d[0] == "requeue" and sent == 1, f"Branch 3b failed: {st}, {d}, sent={sent}"
+
+    # (4) Empty researcherPublicKeys -> cancel + requeue
+    st, d, sent = run_reconcile(MockRegistry(pubkey=""))
+    assert st == "rbf_cancelled_terminal" and d[0] == "requeue" and sent == 1, f"Branch 4 failed: {st}, {d}, sent={sent}"
+
+    # (5) Invalid RSA key -> cancel + quarantine keyed on NEW broken key hash h_bad (NOT old_h1)
+    st, d, sent = run_reconcile(MockRegistry(pubkey=pem_bad))
+    assert st == "rbf_cancelled_terminal" and d[0] == "quarantine" and d[2] == h_bad and sent == 1, f"Branch 5 failed: {st}, {d}, sent={sent}"
+
+    # (6) build_tx_fn returns None -> cancel + requeue
+    st, d, sent = run_reconcile(MockRegistry(), build_override=lambda: None)
+    assert st == "rbf_cancelled_terminal" and d[0] == "requeue" and sent == 1, f"Branch 6 failed: {st}, {d}, sent={sent}"
+
+    # (7) estimate_gas() reverts with TRANSIENT_REVERT_ERRORS (EnforcedPause) -> cancel + requeue
+    def est_paused(params):
+        raise Exception("execution reverted: custom error EnforcedPause()")
+    st, d, sent = run_reconcile(MockRegistry(est_fn=est_paused))
+    assert st == "rbf_cancelled_terminal" and d[0] == "requeue" and sent == 1, f"Branch 7 failed: {st}, {d}, sent={sent}"
+
+    # (8a) Fresh gas cap exceeded -> cancel + requeue
+    st, d, sent = run_reconcile(MockRegistry(est_fn=lambda p: 5_000_000), max_gas_limit=500_000)
+    assert st == "rbf_cancelled_terminal" and d[0] == "requeue" and sent == 1, f"Branch 8a failed: {st}, {d}, sent={sent}"
+
+    # (8b) Downgrade 4096->2048 under tight gas cap (prev inFlightGasLimit=1_500_000, fresh_est=180_000, cap=500_000) -> succeeds RBF!
+    st, d, sent = run_reconcile(MockRegistry(est_fn=lambda p: 180_000), max_gas_limit=500_000)
+    assert st == "mined_ok" and sent == 1, f"Branch 8b (downgrade gas cap) failed: {st}, {d}, sent={sent}"
+
+    # (9) _send_same_nonce_cancel guard when max_gas_limit < 21_000 -> waiting_gas_cap (0 broadcast)
+    st, d, sent = run_reconcile(MockRegistry(), seed_keys={}, max_gas_limit=10_000)
+    assert st == "waiting_gas_cap" and sent == 0, f"Branch 9 (max_gas_limit < 21000) failed: {st}, {d}, sent={sent}"
+
+    # (10) Transient network ConnectionError in build_tx_fn -> stays in 'waiting' (NEVER spurious cancel!)
+    def net_err():
+        raise ConnectionError("RPC 502 temporary gateway hiccup")
+    st, d, sent = run_reconcile(MockRegistry(), build_override=net_err)
+    assert st == "waiting" and sent == 0, f"Branch 10 (transient RPC error) failed: {st}, {d}, sent={sent}"
+
+print("C02_U04_U05_GATE21_ALL_PASS")
+`;
+    const out = execFileSync(resolvePythonBin(), ["-c", pyScript], { encoding: "utf8" });
+    expect(out).to.include("C02_U04_U05_GATE21_ALL_PASS");
+  });
+
+  // =========================================================================
+  // R18-09d [Round 1/6 — C-03 Fail-Closed IPFS on 31337, C-04a/b Truthfulness, U-01 Formats, P2-04/P2-10/P3-01 & C-05..U-07]
+  // =========================================================================
+  it("R18-09d [C-03..U-07 / DiD]: Enforces fail-closed IPFS on 31337, live IPFS precedence & zero fabricated defaults, binary format detection, keyHex opt-out, key_vault IDB guard, and demo/CI/infra hygiene", async function () {
+    // 1. C-03: retrieveFromIpfs on 31337 NEVER dials public gateways (pinata.cloud, dweb.link, ipfs.io, w3s.link)
+    const origFetch = globalThis.fetch;
+    const fetchedUrls = [];
+    const prevChain = process.env.VITE_CHAIN_ID;
+    const prevGw = process.env.VITE_KUBO_GATEWAY;
+    const prevRpc = process.env.VITE_KUBO_RPC;
+    try {
+      process.env.VITE_CHAIN_ID = "31337";
+      process.env.VITE_KUBO_GATEWAY = "";
+      process.env.VITE_KUBO_RPC = "http://127.0.0.1:59998";
+      setKuboRpcEndpoint("");
+      setKuboGatewayEndpoint("");
+      clearLocalIpfsCache();
+      clearKuboLocalRefsCache();
+
+      globalThis.fetch = async (url) => {
+        fetchedUrls.push(String(url));
+        throw new Error("ECONNREFUSED");
+      };
+
+      for (const opts of [{ privatePayload: true }, { fastCatalog: true }]) {
+        let caughtErr = null;
+        try {
+          await retrieveFromIpfs(CID_A, opts);
+        } catch (err) {
+          caughtErr = err;
+        }
+        expect(caughtErr, `Expected fail-closed throw for ${JSON.stringify(opts)}`).to.not.equal(null);
+        expect(caughtErr.privateGatewayFailClosed).to.equal(true);
+      }
+
+      const publicLeaks = fetchedUrls.filter((u) =>
+        /gateway\.pinata\.cloud|dweb\.link|ipfs\.io|w3s\.link/i.test(u)
+      );
+      expect(publicLeaks, `Public gateway leak detected on 31337: ${publicLeaks.join(", ")}`).to.deep.equal([]);
+    } finally {
+      globalThis.fetch = origFetch;
+      if (prevChain === undefined) delete process.env.VITE_CHAIN_ID;
+      else process.env.VITE_CHAIN_ID = prevChain;
+      if (prevGw === undefined) delete process.env.VITE_KUBO_GATEWAY;
+      else process.env.VITE_KUBO_GATEWAY = prevGw;
+      if (prevRpc === undefined) delete process.env.VITE_KUBO_RPC;
+      else process.env.VITE_KUBO_RPC = prevRpc;
+      clearKuboLocalRefsCache();
+    }
+
+    // 2. C-04a & C-04b: Live ipfsMeta overrides seedMatch/preset; null/malformed injects ZERO fabricated biological defaults
+    const livePheno = buildPhenopacket({
+      subjectId: "SEED_COHORT_01",
+      disease: "Live IPFS Disease Label",
+      clinicalSignificance: "Pharmacogenomics",
+      consequence: "stop_gained",
+      platform: "PacBio HiFi",
+      zygosity: "1/1 (Homozygous Alt)",
+      bloodGroup: "B-",
+      ancestry: "East Asian (HANCESTRO:0009)",
+      fileFormat: "BAM (Binary)",
+      rawCid: CID_A,
+      rawDataHash: "0x" + "11".repeat(32),
+      chromosome: "chr7",
+      rsId: "rs713598",
+      pos: 141972804,
+      genomeAssembly: "GRCh38",
+      variants: [{ gene: "TAS2R38", chrom: "chr7", pos: 141972804, rsId: "rs713598", hgvs: "c.145G>C", zygosity: "homozygous" }],
+    });
+    expect(livePheno.files[0].fileAttributes.variantConsequence).to.equal("stop_gained");
+    expect(livePheno.files[0].fileAttributes.sequencingPlatform).to.equal("PacBio HiFi");
+
+    const parsedLive = extractSafePhenopacketFields({
+      ipfsMeta: livePheno,
+      raw: { rawCiphertextCid: CID_A, summaryCiphertextCid: CID_B },
+      seedMatch: {
+        geneSymbol: "STALE_SEED",
+        gene: "STALE_SEED_GENE",
+        disease: "STALE_SEED_DISEASE",
+        consequence: "synonymous_variant",
+        platform: "OldPlatform",
+        bloodGroup: "O+",
+        format: "VCF v4.2",
+      },
+      preset: { gene: "STALE_PRESET_GENE", format: "VCF v4.2", bloodGroup: "A+" },
+      dId: 1,
+    });
+    expect(parsedLive.firstDiseaseLabel).to.equal("Live IPFS Disease Label");
+    expect(parsedLive.cons).to.equal("stop_gained");
+    expect(parsedLive.seqPlatform).to.equal("PacBio HiFi");
+    expect(parsedLive.bloodGrp).to.equal("B-");
+    expect(parsedLive.dataFormat).to.equal("BAM (Binary)");
+
+    const parsedEmpty = extractSafePhenopacketFields({ ipfsMeta: null, raw: {}, seedMatch: null, preset: null, dId: 99 });
+    for (const forbidden of ["missense_variant", "GRCh38", "Illumina NovaSeq", "0/1 Heterozygous", "Physiological Traits", "1000 Genomes"]) {
+      expect(JSON.stringify(parsedEmpty)).to.not.include(forbidden);
+    }
+
+    // 3. U-01 & P2-03: Binary/compressed genomic format detection + strict ANON_<32hex> col-10 guard
+    expect(parseVcfMetadata("binary-bam", "cohort.bam").detectedFormat).to.equal("BAM (Binary)");
+    expect(parseVcfMetadata("binary-bcf", "cohort.bcf").detectedFormat).to.equal("BCF (Binary)");
+    expect(parseVcfMetadata("crypt4gh", "vault.c4gh").detectedFormat).to.equal("Crypt4GH");
+    expect(parseVcfMetadata("gzipped", "calls.vcf.gz").detectedFormat).to.equal("VCF.GZ (BGZF)");
+    expect(parseVcfMetadata("gzipped", "reads.fastq.gz").detectedFormat).to.equal("FASTQ (Reads)");
+    expect(parseVcfMetadata("##fileformat=VCFv4.2\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n", "calls.g.vcf").detectedFormat).to.equal("gVCF");
+
+    const vcfUnsafeAnon =
+      "##fileformat=VCFv4.2\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tANON_JOHN_DOE\n" +
+      "chr12\t111803962\trs999999\tG\tA\t99\tPASS\t.\tGT\t0/1\n";
+    expect(parseVcfMetadata(vcfUnsafeAnon, "test.vcf").detectedSubject).to.equal("SAMPLE_LOCAL_01");
+    const validAnon = "ANON_" + "a1b2c3d4".repeat(4);
+    const vcfValidAnon =
+      `##fileformat=VCFv4.2\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\t${validAnon}\n` +
+      "chr12\t111803962\trs999999\tG\tA\t99\tPASS\t.\tGT\t0/1\n";
+    expect(parseVcfMetadata(vcfValidAnon, "test.vcf").detectedSubject).to.equal(validAnon);
+
+    // 4. P2-04: includeKeyHex: false avoids hex materialization while returning activeKey
+    const encNoHex = await encryptGenomicData("GENOMIC_PAYLOAD_P204", null, { includeKeyHex: false });
+    expect(encNoHex.keyHex).to.equal("");
+    expect(encNoHex.activeKey).to.not.equal(undefined);
+    const encChunkNoHex = await encryptGenomicDataChunked(new TextEncoder().encode("CHUNKED_P204"), { includeKeyHex: false });
+    expect(encChunkNoHex.keyHex).to.equal("");
+    expect(encChunkNoHex.activeKey).to.not.equal(undefined);
+
+    // 5. U-06: presetCatalog 13/13 format + bloodGroup parity with seedMetadata.json
+    const { PRESET_CATALOG } = await import("../frontend/src/services/vcf/presetCatalog.js");
+    const presetEntries = Object.values(PRESET_CATALOG);
+    const seedMeta = JSON.parse(fs.readFileSync(path.resolve("frontend/src/contracts/seedMetadata.json"), "utf8"));
+    expect(presetEntries.length).to.equal(13);
+    for (let i = 0; i < presetEntries.length; i++) {
+      expect(presetEntries[i].format, `Missing format on preset #${i + 1}`).to.be.a("string").and.not.equal("");
+      const seedRec = seedMeta[String(i + 1)];
+      if (seedRec && seedRec.bloodGroup) {
+        expect(presetEntries[i].bloodGroup, `BloodGroup mismatch on preset #${i + 1}`).to.equal(seedRec.bloodGroup);
+      }
+    }
+
+    // 6. C-05, C-06, C-07, U-03, U-05, U-07 & P2-01/P3-01 source hygiene assertions
+    const pkgJson = JSON.parse(fs.readFileSync(path.resolve("package.json"), "utf8"));
+    expect(pkgJson.scripts["demo:web3"]).to.not.include("--offline");
+    expect(pkgJson.scripts["demo:web3:offline"]).to.include("--offline-demo");
+    expect(pkgJson.scripts["deploy:localhost:offline"]).to.include("ALLOW_OFFLINE_IPFS");
+
+    const deploySrc = fs.readFileSync(path.resolve("scripts/deploy/deploy.js"), "utf8");
+    expect(deploySrc).to.include("loadRequiredGenomicFile");
+    expect(deploySrc).to.include("consequence: c.consequence");
+    expect(deploySrc).to.include("platform: c.platform");
+
+    const liveE2eSrc = fs.readFileSync(path.resolve("scripts/demo/live_execution_e2e.mjs"), "utf8");
+    expect(liveE2eSrc).to.not.include("GENOCHAIN_LIVE_SUMMARY_PDF_SHA256");
+    expect(liveE2eSrc).to.include("registerGenomicDataBundle");
+    expect(liveE2eSrc).to.include("pinFileToKubo");
+
+    const web3CtxSrc = fs.readFileSync(path.resolve("frontend/src/context/Web3Context.jsx"), "utf8");
+    expect(web3CtxSrc).to.include("HAS_VALID_CHAIN_CONFIG");
+    expect(web3CtxSrc).to.include("clearBlindTagSessionStorage");
+    expect(web3CtxSrc).to.include("clearKuboLocalRefsCache");
+    expect(fs.existsSync(path.resolve("frontend/src/components/modals/DevSignerConfirmModal.jsx"))).to.equal(true);
+
+    const ipfsModalSrc = fs.readFileSync(path.resolve("frontend/src/components/modals/IpfsSettingsModal.jsx"), "utf8");
+    expect(ipfsModalSrc).to.include("const handleClose");
+    const decryptHookSrc = fs.readFileSync(path.resolve("frontend/src/hooks/useDatasetDecryption.js"), "utf8");
+    expect(decryptHookSrc).to.include("let committed = false;");
+
+    for (const wf of [".github/workflows/ci.yml", ".github/workflows/security_ci.yml"]) {
+      const wfSrc = fs.readFileSync(path.resolve(wf), "utf8");
+      expect(wfSrc, `${wf} still uses floating @v4/@v5`).to.not.match(/uses:\s+actions\/(checkout|setup-node|setup-python)@v[0-9]+(\s|$)/);
+    }
+    const envExample = fs.readFileSync(path.resolve("deploy/.env.production.example"), "utf8");
+    expect(envExample).to.include("GATEWAY_AUTH_GET_IP_RATE_PER_MIN=300");
+    expect(envExample).to.not.match(/^DISPATCHER_PRIVATE_KEY=/m);
+    expect(envExample).to.not.match(/^AWS_SECRET_ACCESS_KEY=/m);
+    expect(fs.existsSync(path.resolve("FULL_REPO_SECURITY_AND_LOGIC_AUDIT.md"))).to.equal(false);
+    expect(fs.existsSync(path.resolve("docs/FULL_REPO_SECURITY_AND_LOGIC_AUDIT.md"))).to.equal(true);
+
+    for (const pyDs of [
+      "scripts/datasets/download_real_sample.py",
+      "scripts/datasets/discover_genomic_samples.py",
+      "scripts/datasets/discover_phenopackets.py",
+    ]) {
+      const dsSrc = fs.readFileSync(path.resolve(pyDs), "utf8");
+      expect(dsSrc, `${pyDs} uses unverified SSL context`).to.not.include("_create_unverified_context");
+      expect(dsSrc, `${pyDs} missing ssl.create_default_context`).to.include("ssl.create_default_context()");
+    }
   });
 });

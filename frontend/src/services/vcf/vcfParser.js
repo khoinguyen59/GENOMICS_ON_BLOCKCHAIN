@@ -8,19 +8,65 @@
  * Parses VCF, FASTQ, FASTA, and JSON files to extract pure genomic parameters:
  * Gene Locus, Genomic Trait, Variant Classification, Coordinates, and Subject ID.
  */
-export function parseVcfMetadata(content, filename = "genomic_specimen.vcf") {
+export function parseVcfMetadata(content, filename = "") {
   const safeContent = typeof content === "string" ? content : "";
-  const cleanFilename = String(filename || "genomic_specimen.vcf").toLowerCase();
+  const cleanFilename = typeof filename === "string" ? filename.trim().toLowerCase() : "";
 
   const formatResult = (res) => ({
     ...res,
+    detectedFormat: res.detectedFormat || "VCF v4.2",
     detectedDisease: res.detectedTrait,
     detectedHpo: res.detectedVariantClass
   });
 
   const safeStr = (val) => (typeof val === "string" && val.trim().length > 0 ? val.trim() : "");
 
-  // 0. GA4GH PHENOPACKET JSON
+  // 0a. BINARY / COMPRESSED / SPECIALIZED GENOMIC CONTAINERS (detected strictly BEFORE generic VCF fallback — U-01)
+  if (cleanFilename.endsWith(".c4gh")) {
+    return formatResult({
+      detectedFormat: "Crypt4GH",
+      detectedGene: "GA4GH Crypt4GH Encrypted Container",
+      detectedTrait: "GA4GH Crypt4GH Encrypted Genomic Container",
+      detectedVariantClass: "SO:0000694 - Crypt4GH Encrypted Container",
+      detectedRegion: "GA4GH Crypt4GH Standard",
+      detectedSubject: "CONTAINER_C4GH_01"
+    });
+  }
+
+  if (cleanFilename.endsWith(".bam")) {
+    return formatResult({
+      detectedFormat: "BAM (Binary)",
+      detectedGene: "Binary Alignment Map (BAM Aligned Reads)",
+      detectedTrait: "Aligned Sequencing Reads Container (BAM Binary)",
+      detectedVariantClass: "SO:0001483 - Binary Alignment Map (BAM)",
+      detectedRegion: "SAM/BAM Alignment Standard",
+      detectedSubject: "ALIGN_BAM_LOCAL_01"
+    });
+  }
+
+  if (cleanFilename.endsWith(".bcf")) {
+    return formatResult({
+      detectedFormat: "BCF (Binary)",
+      detectedGene: "Binary Variant Call Format (BCF Callset)",
+      detectedTrait: "Binary Compressed Variant Callset (BCF)",
+      detectedVariantClass: "SO:0000694 - Binary Variant Call Format (BCF)",
+      detectedRegion: "HTSlib BCF Standard",
+      detectedSubject: "CALLSET_BCF_LOCAL_01"
+    });
+  }
+
+  if (cleanFilename.endsWith(".vcf.gz")) {
+    return formatResult({
+      detectedFormat: "VCF.GZ (BGZF)",
+      detectedGene: "Compressed Variant Callset (BGZF VCF.GZ)",
+      detectedTrait: "BGZF Compressed Genomic Variant Callset (VCF.GZ)",
+      detectedVariantClass: "SO:0000694 - Compressed Variant Call Format (VCF.GZ)",
+      detectedRegion: "HTSlib BGZF Standard",
+      detectedSubject: "CALLSET_VCFGZ_01"
+    });
+  }
+
+  // 0b. GA4GH PHENOPACKET JSON
   if (cleanFilename.endsWith(".json") || safeContent.trim().startsWith("{")) {
     try {
       const obj = JSON.parse(safeContent);
@@ -37,6 +83,7 @@ export function parseVcfMetadata(content, filename = "genomic_specimen.vcf") {
       const candidateSubj = safeStr(obj?.subject?.id);
       const subj = /^ANON_[0-9a-f]{32}$/.test(candidateSubj) ? candidateSubj : "SUBJECT_PHENOPACKET";
       return formatResult({
+        detectedFormat: "GA4GH JSON",
         detectedGene: gene,
         detectedTrait: trait,
         detectedVariantClass: "SO:0000694 - GA4GH Phenopacket v2",
@@ -46,9 +93,16 @@ export function parseVcfMetadata(content, filename = "genomic_specimen.vcf") {
     } catch {}
   }
 
-  // 1. FASTQ RAW HIGH-THROUGHPUT SEQUENCING READS
-  if (cleanFilename.endsWith(".fastq") || cleanFilename.endsWith(".fq") || (safeContent.startsWith("@") && /\r?\n\+\r?\n/.test(safeContent))) {
+  // 1. FASTQ RAW HIGH-THROUGHPUT SEQUENCING READS (incl. gzipped .fastq.gz / .fq.gz)
+  if (
+    cleanFilename.endsWith(".fastq") ||
+    cleanFilename.endsWith(".fq") ||
+    cleanFilename.endsWith(".fastq.gz") ||
+    cleanFilename.endsWith(".fq.gz") ||
+    (safeContent.startsWith("@") && /\r?\n\+\r?\n/.test(safeContent))
+  ) {
     return formatResult({
+      detectedFormat: "FASTQ (Reads)",
       detectedGene: "Toàn Bộ Hệ Gen Người (Whole Genome Sequencing Reads)",
       detectedTrait: "Giải Trình Tự Toàn Bộ Hệ Gen Người Đọc Thô 30x (Illumina NovaSeq FASTQ)",
       detectedVariantClass: "SO:0001483 - snv_sequencing_read (Q30 Quality)",
@@ -70,6 +124,7 @@ export function parseVcfMetadata(content, filename = "genomic_specimen.vcf") {
       ? rawContigToken
       : "CONTIG_LOCAL_01";
     return formatResult({
+      detectedFormat: "FASTA (Sequence)",
       detectedGene: isMito ? "Hệ Gen Ty Thể Người (16,569 bp chrM)" : `Trình Tự Contig Tham Chiếu: ${safeContigId}`,
       detectedTrait: isMito ? "Hệ Gen Ty Thể Toàn Vẹn (Human Mitochondrial Genome)" : `Trình Tự Đồng Thuận Nhiễm Sắc Thể ${safeContigId}`,
       detectedVariantClass: "SO:0000340 - chromosome_contig",
@@ -78,9 +133,13 @@ export function parseVcfMetadata(content, filename = "genomic_specimen.vcf") {
     });
   }
 
+  const isGvcf = cleanFilename.endsWith(".gvcf") || cleanFilename.endsWith(".g.vcf");
+  const vcfFormatLabel = isGvcf ? "gVCF" : "VCF v4.2";
+
   // 3. 1000 GENOMES PROJECT VIETNAMESE (KHV) COHORT
   if (cleanFilename.includes("khv") || safeContent.includes("1000Genomes_Phase3_KHV") || safeContent.includes("KHV_AF")) {
     return formatResult({
+      detectedFormat: vcfFormatLabel,
       detectedGene: "ALDH2 / ADH1B Multi-locus Loci (chr12)",
       detectedTrait: "1000 Genomes Project - Quần thể Hệ Gen Người Kinh TP.HCM (KHV Cohort WGS)",
       detectedVariantClass: "SO:0000694 - Population Genomic SNP Callset",
@@ -92,6 +151,7 @@ export function parseVcfMetadata(content, filename = "genomic_specimen.vcf") {
   // 4. ACTN3 (Muscle Performance / rs1815739)
   if (/\b(ACTN3|rs1815739)\b/i.test(safeContent) || cleanFilename.includes("actn3")) {
     return formatResult({
+      detectedFormat: vcfFormatLabel,
       detectedGene: "ACTN3 (c.1729C>T, rs1815739, p.Arg577Ter)",
       detectedTrait: "Đặc Tính Cấu Trúc Sợi Cơ Nhanh & Sức Bền Thể Thao (R577X Polymorphism)",
       detectedVariantClass: "SO:0001587 - Stop-Gained Nonsense Polymorphism",
@@ -103,6 +163,7 @@ export function parseVcfMetadata(content, filename = "genomic_specimen.vcf") {
   // 5. HERC2 / OCA2 (Eye Color & Skin Pigmentation / rs12913832)
   if (/\b(HERC2|OCA2|rs12913832)\b/i.test(safeContent) || cleanFilename.includes("herc2")) {
     return formatResult({
+      detectedFormat: vcfFormatLabel,
       detectedGene: "HERC2 / OCA2 (c.72+208A>G, rs12913832)",
       detectedTrait: "Đặc Tính Đa Hình Sắc Tố Màu Mắt & Da (Human Eye Color Variation)",
       detectedVariantClass: "SO:0001627 - Regulatory Intronic Variant",
@@ -114,6 +175,7 @@ export function parseVcfMetadata(content, filename = "genomic_specimen.vcf") {
   // 6. TAS2R38 (Bitter Taste Perception / rs713598)
   if (/\b(TAS2R38|rs713598)\b/i.test(safeContent) || cleanFilename.includes("tas2r38")) {
     return formatResult({
+      detectedFormat: vcfFormatLabel,
       detectedGene: "TAS2R38 (c.145G>C, rs713598, p.Pro49Ala)",
       detectedTrait: "Đặc Tính Cảm Nhận Vị Giác Đắng PTC / Rau Xanh (Phenylthiocarbamide Perception)",
       detectedVariantClass: "SO:0001583 - Missense Variant (Sensory Receptor)",
@@ -125,6 +187,7 @@ export function parseVcfMetadata(content, filename = "genomic_specimen.vcf") {
   // 7. EDAR (East Asian Hair Thickness / rs3827760)
   if (/\b(EDAR|rs3827760)\b/i.test(safeContent) || cleanFilename.includes("edar")) {
     return formatResult({
+      detectedFormat: vcfFormatLabel,
       detectedGene: "EDAR (c.1109T>C, rs3827760, p.Val370Ala)",
       detectedTrait: "Đặc Tính Độ Dày Sợi Tóc & Hình Thái Răng Đặc Trưng Đông Á (Val370Ala)",
       detectedVariantClass: "SO:0001583 - Adaptive Missense Variant",
@@ -136,6 +199,7 @@ export function parseVcfMetadata(content, filename = "genomic_specimen.vcf") {
   // 8. ALDH2 (Alcohol Flush Reaction / rs671)
   if (/\b(ALDH2|rs671)\b/i.test(safeContent) || cleanFilename.includes("aldh2")) {
     return formatResult({
+      detectedFormat: vcfFormatLabel,
       detectedGene: "ALDH2 (c.1510G>A, rs671, p.Glu504Lys)",
       detectedTrait: "Tốc Độ Chuyển Hóa Acetaldehyde & Cồn (Alcohol Dehydrogenase Locus)",
       detectedVariantClass: "SO:0001583 - Missense Polymorphism",
@@ -147,6 +211,7 @@ export function parseVcfMetadata(content, filename = "genomic_specimen.vcf") {
   // 9. MCM6 / LCT (Lactase Persistence / rs4988235)
   if (/\b(MCM6|rs4988235)\b/i.test(safeContent) || cleanFilename.includes("lct")) {
     return formatResult({
+      detectedFormat: vcfFormatLabel,
       detectedGene: "MCM6 / LCT (c.-13910C>T, rs4988235)",
       detectedTrait: "Duy Trì Enzyme Lactase Ở Người Trưởng Thành (Lactase Persistence Locus)",
       detectedVariantClass: "SO:0001627 - Intronic Enhancer Polymorphism",
@@ -158,6 +223,7 @@ export function parseVcfMetadata(content, filename = "genomic_specimen.vcf") {
   // 10. ABCC11 (Dry Earwax Trait / rs17822931)
   if (/\b(ABCC11|rs17822931)\b/i.test(safeContent) || cleanFilename.includes("abcc11")) {
     return formatResult({
+      detectedFormat: vcfFormatLabel,
       detectedGene: "ABCC11 (c.538G>A, rs17822931, p.Gly180Arg)",
       detectedTrait: "Đặc Tính Ráy Tai Khô & Tuyến Tiết Mồ Hôi Apocrine Đông Á",
       detectedVariantClass: "SO:0001583 - Missense Variant",
@@ -169,6 +235,7 @@ export function parseVcfMetadata(content, filename = "genomic_specimen.vcf") {
   // 11. CYP1A2 (Caffeine Metabolism / rs762551)
   if (/\b(CYP1A2|rs762551)\b/i.test(safeContent) || cleanFilename.includes("cyp1a2")) {
     return formatResult({
+      detectedFormat: vcfFormatLabel,
       detectedGene: "CYP1A2 (c.-163A>C, rs762551)",
       detectedTrait: "Dược Di Truyền: Tốc Độ Thanh Thải Cafein Ở Gan (CYP1A2*1F Inducibility)",
       detectedVariantClass: "SO:0001627 - Intronic Regulatory Variant",
@@ -180,6 +247,7 @@ export function parseVcfMetadata(content, filename = "genomic_specimen.vcf") {
   // 12. NA12878 GIAB Benchmark
   if (cleanFilename.includes("na12878")) {
     return formatResult({
+      detectedFormat: vcfFormatLabel,
       detectedGene: "CHR20 RNA-seq Non-Ref Variant Cohort",
       detectedTrait: "Bộ Chuẩn Đối Chứng Hệ Gen Vàng NIST GIAB (High-Confidence Benchmark Callset)",
       detectedVariantClass: "SO:0001483 - Benchmark Truth Callset (GIAB)",
@@ -188,12 +256,29 @@ export function parseVcfMetadata(content, filename = "genomic_specimen.vcf") {
     });
   }
 
-  // Generic VCF parsing by inspection of #CHROM line and first variant locus
-  // H-04 / R2-M4 / INV-01: Never copy raw filename, un-pseudonymized VCF col-10 PII, raw REF>ALT nucleotide alleles,
-  // or arbitrary freeform CHROM/ID into public metadata fields.
+  // Generic VCF / gVCF parsing by inspection of #CHROM line and first variant locus
+  // H-04 / R2-M4 / P2-03 / INV-01: Only accept strictly pre-hashed ANON_<32hex> col-10 IDs;
+  // never copy raw filename, un-pseudonymized VCF col-10 PII, raw REF>ALT alleles, or freeform CHROM/ID.
   const CANONICAL_CHROM_RE = /^(?:chr)?(?:[1-9]|1\d|2[0-2]|X|Y|M|MT)$/i;
   const CANONICAL_RSID_RE = /^rs\d{1,12}$/i;
-  let firstLocus = "Custom VCF Callset";
+  const looksLikeVcf =
+    isGvcf ||
+    cleanFilename.endsWith(".vcf") ||
+    safeContent.includes("##fileformat=VCF") ||
+    safeContent.includes("#CHROM\t");
+
+  if (!looksLikeVcf) {
+    return formatResult({
+      detectedFormat: "UNSPECIFIED",
+      detectedGene: "Unrecognized Genomic File",
+      detectedTrait: "Custom Genomic Sequence Dataset",
+      detectedVariantClass: "SO:0000694 - Genomic Sequence Asset",
+      detectedRegion: "UNSPECIFIED",
+      detectedSubject: "SAMPLE_LOCAL_01"
+    });
+  }
+
+  let firstLocus = isGvcf ? "gVCF Reference Blocks" : "Unannotated VCF Callset";
   let sampleId = "SAMPLE_LOCAL_01";
 
   const lines = safeContent.split("\n");
@@ -221,8 +306,6 @@ export function parseVcfMetadata(content, filename = "genomic_specimen.vcf") {
           firstLocus = safeChrom;
         } else if (safeRsId) {
           firstLocus = safeRsId;
-        } else {
-          firstLocus = "Custom VCF Callset";
         }
         break;
       }
@@ -230,8 +313,11 @@ export function parseVcfMetadata(content, filename = "genomic_specimen.vcf") {
   }
 
   return formatResult({
+    detectedFormat: vcfFormatLabel,
     detectedGene: `Đa Alen Hệ Gen (${firstLocus})`,
-    detectedTrait: "Dữ Liệu Biến Dị Hệ Gen dbSNP & Quần Thể (Genomic Variant Callset)",
+    detectedTrait: isGvcf
+      ? "Bộ Gọi Biến Dị Tham Chiếu Genomic VCF (gVCF Reference Blocks)"
+      : "Dữ Liệu Biến Dị Hệ Gen dbSNP & Quần Thể (Genomic Variant Callset)",
     detectedVariantClass: "SO:0000694 - Single Nucleotide Polymorphism (SNP)",
     detectedRegion: "1000 Genomes Reference Panel",
     detectedSubject: sampleId

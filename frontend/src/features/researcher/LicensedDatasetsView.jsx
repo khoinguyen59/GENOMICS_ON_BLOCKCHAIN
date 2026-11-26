@@ -334,7 +334,7 @@ export default function LicensedDatasetsView({
                         color: "var(--text-secondary)"
                       }}
                     >
-                      {t("cohortPrefix")}{item.dataId} • {item.format || "VCF v4.2"} • {item.ancestry || item.region || "Global"}
+                      {t("cohortPrefix")}{item.dataId} • {item.format || "N/A"} • {item.ancestry || item.region || "N/A"}
                     </span>
                     {item.isEscrowPending || item.escrowInfo?.isPending ? (
                       <span

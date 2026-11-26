@@ -2,6 +2,7 @@ import urllib.request
 import ssl
 import json
 import os
+import sys
 
 ctx = ssl.create_default_context()
 
@@ -84,6 +85,7 @@ print(f"DOWNLOADING {len(all_downloads)} DIVERSE DATASETS FROM REPUTABLE GENOMIC
 print("=" * 75)
 
 catalog = []
+failed_downloads = []
 
 for item in all_downloads:
     out_data_path = os.path.join(DATA_DIR, item["name"])
@@ -106,7 +108,8 @@ for item in all_downloads:
                 "url": f"/datasets/{item['name']}"
             })
     except Exception as e:
-        print(f"  [ERROR] {item['name']}: {e}")
+        failed_downloads.append((item["name"], str(e)))
+        print(f"  [ERROR] {item['name']}: {e}", file=sys.stderr)
 
 # Save the FASTQ sample
 fastq_name = "Illumina_NGS_reads_sample.fastq"
@@ -151,6 +154,13 @@ for s in old_samples:
 # Write catalog JSON to data/diverse_real_datasets/ only (frontend reads presetCatalog.js + /datasets/*)
 with open(os.path.join(DATA_DIR, "datasets_catalog.json"), "w", encoding="utf-8") as f:
     json.dump(catalog, f, indent=2)
+
+if failed_downloads:
+    print(
+        f"\n[FAIL] {len(failed_downloads)} dataset download(s) failed: {[f[0] for f in failed_downloads]}",
+        file=sys.stderr,
+    )
+    sys.exit(1)
 
 print("\n" + "=" * 75)
 print(f"SUCCESS: Catalog created with {len(catalog)} diverse datasets!")

@@ -8,6 +8,9 @@ export default function IpfsSettingsModal() {
   const {
     showIpfsSettings,
     setShowIpfsSettings,
+    pinataJwt,
+    kuboRpc,
+    kuboGateway,
     pinataJwtInput,
     setPinataJwtInput,
     kuboRpcInput,
@@ -18,7 +21,16 @@ export default function IpfsSettingsModal() {
     showToast
   } = useWeb3();
   const { t } = useLanguage();
-  const modalRef = useModalFocusTrap(showIpfsSettings, () => setShowIpfsSettings(false));
+
+  // U-03: Route ALL 4 dismiss paths (Escape, backdrop, X, Cancel) through one handler resetting draft inputs
+  const handleClose = () => {
+    setPinataJwtInput(pinataJwt || "");
+    setKuboRpcInput(kuboRpc || "");
+    setKuboGatewayInput(kuboGateway || "");
+    setShowIpfsSettings(false);
+  };
+
+  const modalRef = useModalFocusTrap(showIpfsSettings, handleClose);
 
   if (!showIpfsSettings) return null;
 
@@ -33,7 +45,7 @@ export default function IpfsSettingsModal() {
   };
 
   return (
-    <div className="terminal-modal-backdrop" onClick={() => setShowIpfsSettings(false)}>
+    <div className="terminal-modal-backdrop" onClick={handleClose}>
       <div
         ref={modalRef}
         tabIndex={-1}
@@ -53,7 +65,7 @@ export default function IpfsSettingsModal() {
           <button
             type="button"
             className="modal-close-btn"
-            onClick={() => setShowIpfsSettings(false)}
+            onClick={handleClose}
             title={t("close")}
             aria-label={t("close") || "Close"}
           >
@@ -107,7 +119,7 @@ export default function IpfsSettingsModal() {
         </div>
 
         <div className="modal-footer-bar" role="region" aria-label={t("savePreferences") || "IPFS Settings Actions"}>
-          <button type="button" className="btn-terminal btn-terminal-ghost" onClick={() => setShowIpfsSettings(false)}>
+          <button type="button" className="btn-terminal btn-terminal-ghost" onClick={handleClose}>
             {t("cancel")}
           </button>
           <button type="button" className="btn-terminal btn-terminal-primary" onClick={handleSave}>

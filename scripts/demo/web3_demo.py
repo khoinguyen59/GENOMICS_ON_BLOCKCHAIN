@@ -241,7 +241,12 @@ def main():
         default=os.getenv("RPC_URL", "http://127.0.0.1:8545"),
         help="EVM RPC endpoint URL (mặc định: http://127.0.0.1:8545)"
     )
-    args, unknown = parser.parse_known_args()
+    parser.add_argument(
+        "--kubo-rpc",
+        default=os.getenv("KUBO_RPC_URL", "http://127.0.0.1:5001"),
+        help="Local Private IPFS Kubo RPC endpoint URL (mặc định: http://127.0.0.1:5001)"
+    )
+    args = parser.parse_args()
 
     print("=" * 80)
     print("  GENOCHAIN PROTOCOL - DECENTRALIZED GENOMIC DATA INFRASTRUCTURE")
@@ -253,6 +258,11 @@ def main():
 
     offline_allowed = args.offline_demo or (os.environ.get("GENOCHAIN_ALLOW_OFFLINE_DEMO") == "1")
     rpc_url = args.rpc_url
+    kubo_rpc = args.kubo_rpc.rstrip("/")
+    if offline_allowed:
+        print("=" * 80)
+        print("[WARNING: --offline-demo MODE — NO LIVE EVM TRANSACTIONS OR LIVE IPFS PINS EXECUTED]")
+        print("=" * 80)
     w3 = Web3(Web3.HTTPProvider(rpc_url))
 
     # Base path to contract artifacts
@@ -392,24 +402,9 @@ def main():
                 break
 
     if not raw_vcf_content:
-        # Authentic standard VCFv4.2 with complete headers, contigs, and variant descriptions
-        raw_vcf_content = (
-            "##fileformat=VCFv4.2\n"
-            "##fileDate=20261110\n"
-            "##source=1000Genomes_Phase3_KHV_WGS\n"
-            "##reference=GRCh38\n"
-            "##contig=<ID=chr12,length=133275309,assembly=GRCh38>\n"
-            "##INFO=<ID=AF,Number=A,Type=Float,Description=\"Global Allele Frequency\">\n"
-            "##INFO=<ID=KHV_AF,Number=A,Type=Float,Description=\"Allele Frequency in 1000 Genomes Kinh in Ho Chi Minh City, Vietnam\">\n"
-            "##INFO=<ID=GENE,Number=1,Type=String,Description=\"Gene Symbol\">\n"
-            "##INFO=<ID=TRAIT,Number=1,Type=String,Description=\"Genomic Trait or Analysis Locus\">\n"
-            "##INFO=<ID=DP,Number=1,Type=Integer,Description=\"Total Depth Across Cohort\">\n"
-            "##INFO=<ID=ANN,Number=.,Type=String,Description=\"Functional annotations\">\n"
-            "##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">\n"
-            "##FORMAT=<ID=DP,Number=1,Type=Integer,Description=\"Read Depth\">\n"
-            "##FORMAT=<ID=GQ,Number=1,Type=Integer,Description=\"Genotype Quality\">\n"
-            "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tKHV01\tKHV02\n"
-            "chr12\t111803962\trs671\tG\tA\t100\tPASS\tAF=0.380;KHV_AF=0.520;GENE=ALDH2;TRAIT=Alcohol_Dehydrogenase_Metabolism;DP=2400;ANN=A|missense_variant|MODERATE|ALDH2|transcript|NM_000690.4|c.1510G>A|p.Glu504Lys\tGT:DP:GQ\t0/1:42:99\t1/1:38:99\n"
+        raise FileNotFoundError(
+            "Không tìm thấy tệp VCF sinh học thực tế trên đĩa (refusing synthetic VCF fallback). "
+            f"Đã kiểm tra: {', '.join(os.path.relpath(p, base_dir) for p in vcf_candidate_paths)}"
         )
     raw_vcf_bytes = raw_vcf_content.encode("utf-8")
     print(f"[+] Bản rõ VCF ban đầu ({len(raw_vcf_bytes)} bytes): {raw_vcf_content.strip()[:70]}...")
@@ -428,16 +423,15 @@ def main():
     print(f"[+] rawDataHash (SHA-256 trên Ciphertext nhị phân): 0x{raw_data_hash.hex()}")
     print(f"[+] IPFS Multihash CIDv0 thực tế: {real_raw_cid}")
 
-    # Pin ciphertext to local IPFS Kubo Daemon if running (fail closed unless --offline-demo / GENOCHAIN_ALLOW_OFFLINE_DEMO=1)
-    offline_allowed = ("--offline-demo" in sys.argv) or (os.environ.get("GENOCHAIN_ALLOW_OFFLINE_DEMO") == "1")
-    kubo_cid = upload_to_kubo(encrypted_payload, "khv_encrypted.enc")
+    # Pin ciphertext to local IPFS Kubo Daemon (fail closed unless --offline-demo / GENOCHAIN_ALLOW_OFFLINE_DEMO=1)
+    kubo_cid = upload_to_kubo(encrypted_payload, "khv_encrypted.enc", kubo_rpc=kubo_rpc)
     if kubo_cid:
-        print(f"[IPFS] Đã ghim thành công ciphertext lên IPFS Kubo Daemon: {kubo_cid}")
+        print(f"[IPFS] Đã ghim thành công ciphertext lên IPFS Kubo Daemon ({kubo_rpc}): {kubo_cid}")
     elif offline_allowed:
-        print(f"[IPFS] Kubo Daemon offline (--offline-demo): sử dụng CIDv0 chuẩn UnixFS xác định cục bộ.")
+        print(f"[WARNING: --offline-demo] Kubo Daemon offline ({kubo_rpc}): sử dụng CIDv0 chuẩn UnixFS xác định cục bộ.")
     else:
         raise RuntimeError(
-            "IPFS Kubo Daemon (http://127.0.0.1:5001) không hoạt động. "
+            f"IPFS Kubo Daemon ({kubo_rpc}) không hoạt động. "
             "Khởi chạy IPFS daemon thật hoặc truyền --offline-demo / GENOCHAIN_ALLOW_OFFLINE_DEMO=1."
         )
 
@@ -559,17 +553,17 @@ def main():
     summary_key_hex = os.urandom(32).hex()
     summary_key = bytes.fromhex(summary_key_hex)
     encrypted_summary_payload = summary_iv + AESGCM(summary_key).encrypt(summary_iv, sample_summary, None)
-    summary_kubo_cid = upload_to_kubo(encrypted_summary_payload, "khv_summary_encrypted.enc")
+    summary_kubo_cid = upload_to_kubo(encrypted_summary_payload, "khv_summary_encrypted.enc", kubo_rpc=kubo_rpc)
     if not summary_kubo_cid and not offline_allowed:
         raise RuntimeError(
-            "IPFS Kubo Daemon (http://127.0.0.1:5001) không thể ghim bản mã PDF tóm tắt. "
+            f"IPFS Kubo Daemon ({kubo_rpc}) không thể ghim bản mã PDF tóm tắt. "
             "Khởi chạy IPFS daemon thật hoặc truyền --offline-demo / GENOCHAIN_ALLOW_OFFLINE_DEMO=1."
         )
     real_summary_cid = summary_kubo_cid or compute_ipfs_cidv0(encrypted_summary_payload)
-    metadata_kubo_cid = upload_to_kubo(sample_meta, "phenopacket_metadata.json")
+    metadata_kubo_cid = upload_to_kubo(sample_meta, "phenopacket_metadata.json", kubo_rpc=kubo_rpc)
     if not metadata_kubo_cid and not offline_allowed:
         raise RuntimeError(
-            "IPFS Kubo Daemon (http://127.0.0.1:5001) không thể ghim metadata Phenopacket. "
+            f"IPFS Kubo Daemon ({kubo_rpc}) không thể ghim metadata Phenopacket. "
             "Khởi chạy IPFS daemon thật hoặc truyền --offline-demo / GENOCHAIN_ALLOW_OFFLINE_DEMO=1."
         )
     real_metadata_cid = metadata_kubo_cid or compute_ipfs_cidv0(sample_meta)
@@ -708,14 +702,14 @@ def main():
     assert unwrapped_summary_key == summary_key, "Unwrapped summary key does not match independent random summary key!"
     assert unwrapped_summary_key != unwrapped_session_key, "Summary key must be cryptographically independent from raw AES key!"
     retrieved_summary_iv = bytes.fromhex(parsed_capsule["summaryIv"])
-    kubo_summary_ciphertext = fetch_from_kubo(real_summary_cid)
+    kubo_summary_ciphertext = fetch_from_kubo(real_summary_cid, kubo_rpc=kubo_rpc)
     if kubo_summary_ciphertext and len(kubo_summary_ciphertext) > 12:
         actual_summary_payload = kubo_summary_ciphertext
     elif offline_allowed:
         actual_summary_payload = encrypted_summary_payload
     else:
         raise RuntimeError(
-            f"Không thể tải summary ciphertext CID={real_summary_cid} từ IPFS Kubo Daemon (http://127.0.0.1:5001)."
+            f"Không thể tải summary ciphertext CID={real_summary_cid} từ IPFS Kubo Daemon ({kubo_rpc})."
         )
     assert actual_summary_payload[:12] == retrieved_summary_iv, "Summary IV mismatch between IPFS blob and capsule!"
     decrypted_summary_pdf = AESGCM(unwrapped_summary_key).decrypt(
@@ -723,18 +717,18 @@ def main():
     )
     assert decrypted_summary_pdf == sample_summary and decrypted_summary_pdf.startswith(b"%PDF-1.4"), "Decrypted PDF mismatch!"
 
-    # Fetch ciphertext from IPFS Kubo daemon via /api/v0/cat (with graceful fallback)
-    print(f"[IPFS] Đang tải bản mã nhị phân từ IPFS Kubo Daemon với CID: {actual_raw_cid}...")
-    kubo_ciphertext = fetch_from_kubo(actual_raw_cid)
+    # Fetch ciphertext from IPFS Kubo daemon via /api/v0/cat
+    print(f"[IPFS] Đang tải bản mã nhị phân từ IPFS Kubo Daemon ({kubo_rpc}) với CID: {actual_raw_cid}...")
+    kubo_ciphertext = fetch_from_kubo(actual_raw_cid, kubo_rpc=kubo_rpc)
     if kubo_ciphertext and len(kubo_ciphertext) > 0:
         print(f"[IPFS] Tải thành công {len(kubo_ciphertext)} bytes từ Kubo Daemon (/api/v0/cat)!")
         actual_payload_to_decrypt = kubo_ciphertext
     elif offline_allowed:
-        print(f"[IPFS] Kubo Daemon offline (--offline-demo): giải mã bản mã từ bộ nhớ cục bộ.")
+        print(f"[WARNING: --offline-demo] Kubo Daemon offline ({kubo_rpc}): giải mã bản mã từ bộ nhớ cục bộ.")
         actual_payload_to_decrypt = encrypted_payload
     else:
         raise RuntimeError(
-            f"Không thể tải ciphertext CID={actual_raw_cid} từ IPFS Kubo Daemon (http://127.0.0.1:5001)."
+            f"Không thể tải ciphertext CID={actual_raw_cid} từ IPFS Kubo Daemon ({kubo_rpc})."
         )
 
     # Cryptographic integrity check: verify SHA-256 against on-chain rawDataHash (INVARIANT-05)

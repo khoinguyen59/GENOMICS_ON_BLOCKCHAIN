@@ -24,6 +24,7 @@ export default function Navbar() {
     setDonorTab,
     setResearcherTab,
     account,
+    localAccountIndex,
     genoBalance,
     connectWallet,
     disconnectWallet,
@@ -205,6 +206,24 @@ export default function Navbar() {
             </button>
 
             <div className="os2-wallet-pill">
+              {localAccountIndex !== null && (
+                <span
+                  id="navbar-dev-signer-badge"
+                  className="hide-sm"
+                  style={{
+                    background: "#78350f",
+                    color: "#ffffff",
+                    border: "1px solid #f59e0b",
+                    borderRadius: "4px",
+                    padding: "2px 6px",
+                    fontSize: "10px",
+                    fontWeight: 700,
+                    whiteSpace: "nowrap"
+                  }}
+                >
+                  {t("localDevSignerBadge")}
+                </span>
+              )}
               <span className="os2-wallet-bal">
                 <GenoTokenIcon size={13} color="#0086FF" />
                 {genoBalance.toLocaleString()} $GENO

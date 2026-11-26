@@ -1,6 +1,9 @@
 import urllib.request
 import ssl
 import os
+import sys
+
+ctx = ssl.create_default_context()
 
 base_dir = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 out_dir = os.path.join(base_dir, "data", "downloaded_real_samples")
@@ -50,13 +53,15 @@ print("=" * 70)
 print("DOWNLOADING AUTHENTIC SCIENTIFIC VCF SAMPLES (Broad Institute & SAMtools)")
 print("=" * 70)
 
+failed = []
 for s in samples:
     out_path = os.path.join(out_dir, s["name"])
     pub_path = os.path.join(frontend_pub_dir, s["name"])
     print(f"Downloading {s['name']}...")
     try:
         req = urllib.request.Request(s["url"], headers={"User-Agent": "Mozilla/5.0"})
-        data = urllib.request.urlopen(req, context=ctx).read()
+        with urllib.request.urlopen(req, context=ctx, timeout=15) as resp:
+            data = resp.read()
         with open(out_path, "wb") as f:
             f.write(data)
         with open(pub_path, "wb") as f:
@@ -72,7 +77,12 @@ for s in samples:
             print(f"       Sample record: {variant_lines[0][:80]}...")
         print("-" * 70)
     except Exception as e:
+        failed.append((s["name"], str(e)))
         print(f"  [ERROR] {e}")
         print("-" * 70)
+
+if failed:
+    print(f"\n[FAIL] {len(failed)} sample download(s) failed: {[f[0] for f in failed]}", file=sys.stderr)
+    sys.exit(1)
 
 print("\nAll sample downloads completed successfully!")

@@ -381,6 +381,17 @@ export const vi = {
   ariaCopyTxHash: "Sao chép mã giao dịch", ariaPrevSpotlight: "Quần thể nổi bật trước",
   ariaNextSpotlight: "Quần thể nổi bật tiếp theo", ariaCopyRegistryAddress: "Sao chép địa chỉ hợp đồng GenomicsRegistry",
   ariaSlidePrefix: "Trang trình chiếu",
+  ipfsDegradedTitle: "Không Thể Kết Nối IPFS (Chế Độ Suy Giảm Siêu Dữ Liệu)",
+  ipfsDegradedDesc: "Không thể tải siêu dữ liệu Phenopacket trực tiếp từ IPFS cho một số quần thể; các trường thiếu được giữ trung lập hoặc đánh dấu chưa xác thực.",
+  ipfsRetryBtn: "Thử Lại IPFS", ipfsOpenSettingsBtn: "Cài Đặt IPFS",
+  ipfsStatusOnline: "IPFS Trực Tuyến", ipfsStatusOffline: "IPFS Ngoại Tuyến", ipfsStatusUnconfigured: "IPFS Chưa Cấu Hình",
+  evmMetadataUnreachableBadge: "IPFS không phản hồi — chưa thể đối soát Phenopacket trực tiếp",
+  devSignerModalTitle: "Kết Nối Ví Phát Triển Hardhat Cục Bộ?",
+  devSignerModalDesc: "Không phát hiện ví trình duyệt (MetaMask). Trên mạng cục bộ 31337, bạn có thể xác nhận thủ công để kết nối tài khoản phát triển Hardhat (#1) phục vụ kiểm thử.",
+  devSignerModalWarn: "Chỉ dành cho mạng phát triển cục bộ — tuyệt đối không dùng cho mainnet hoặc tài sản thật.",
+  devSignerConfirmBtn: "Dùng Ví Dev Cục Bộ (#1)", localDevSignerBadge: "Ví Dev Cục Bộ",
+  walletSignerErrorMsg: "Khởi tạo bộ ký ví thất bại; đã ngắt kết nối an toàn",
+  sigUnspecified: "Chưa xác định", zygUnspecified: "Chưa xác định",
 };
 
 export default vi;

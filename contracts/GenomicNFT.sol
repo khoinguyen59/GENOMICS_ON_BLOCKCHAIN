@@ -179,6 +179,12 @@ contract GenomicNFT is ERC721URIStorage, ERC2981, Ownable2Step, ReentrancyGuard 
         ) {
             revert InvalidDataHashOrCid();
         }
+        bytes32 rawCidHash = keccak256(bytes(rawCid));
+        bytes32 summaryCidHash = keccak256(bytes(summaryCid));
+        bytes32 metadataCidHash = keccak256(bytes(metadataCid));
+        if (rawCidHash == summaryCidHash || rawCidHash == metadataCidHash || summaryCidHash == metadataCidHash) {
+            revert InvalidDataHashOrCid();
+        }
         tokenId = ++_nextTokenId;
         if (royaltyBps > MAX_ROYALTY_BPS) {
             revert ERC2981InvalidTokenRoyalty(tokenId, royaltyBps, MAX_ROYALTY_BPS);

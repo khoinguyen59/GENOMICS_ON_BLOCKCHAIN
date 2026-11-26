@@ -1,7 +1,11 @@
 import React from "react";
 import { useWeb3, CONFIGURED_CHAIN_ID, CONFIGURED_CHAIN_NAME } from "../../context/Web3Context";
 import { useLanguage } from "../../context/LanguageContext";
-import { formatConfiguredChainText, selectActiveIpfsEndpoint } from "../../utils/asyncResilience";
+import {
+  formatConfiguredChainText,
+  selectActiveIpfsEndpoint,
+  resolveEvmTelemetryState,
+} from "../../utils/asyncResilience";
 import { isLocalRawKuboGateway } from "../../../../ipfs/pinata_uploader.js";
 
 /**
@@ -16,6 +20,8 @@ export default function OpenSeaBottomBar() {
     kuboRpc,
     kuboGateway,
     rpcOnline,
+    evmHealthStatus,
+    hasValidChainConfig = true,
     ipfsHealthStatus = "offline",
     wrongChain,
     configuredChainId = CONFIGURED_CHAIN_ID,
@@ -64,16 +70,28 @@ export default function OpenSeaBottomBar() {
         : { background: "#ef4444", boxShadow: "0 0 6px #ef4444" };
 
   const chainIdText = String(configuredChainId);
-  const evmStatusLabel = !rpcOnline
-    ? t("rpcOfflineTitle")
-    : wrongChain
-    ? (lang === "vi" ? `Sai mạng ví (Chọn ${chainIdText})` : `Wrong Chain (Switch ${chainIdText})`)
-    : formatConfiguredChainText(t("footerEvmLive") || `EVM ${chainIdText} Live`, configuredChainId, configuredChainName);
-  const evmDotStyle = !rpcOnline
-    ? { background: "#ef4444", boxShadow: "0 0 6px #ef4444" }
-    : wrongChain
-    ? { background: "#f59e0b", boxShadow: "0 0 6px #f59e0b" }
-    : undefined;
+  const resolvedEvmHealth = evmHealthStatus || (rpcOnline ? "online" : "offline");
+  const evmTelemetry = resolveEvmTelemetryState({
+    hasValidChainConfig,
+    evmHealthStatus: resolvedEvmHealth,
+    wrongChain,
+  });
+  const evmStatusLabel =
+    evmTelemetry.mode === "unconfigured"
+      ? t("evmStatusUnconfigured")
+      : evmTelemetry.mode === "wrong_chain"
+        ? (lang === "vi" ? `Sai mạng ví (Chọn ${chainIdText})` : `Wrong Chain (Switch ${chainIdText})`)
+        : evmTelemetry.mode === "wallet_required"
+          ? t("evmStatusWalletRequired")
+          : evmTelemetry.mode === "offline"
+            ? t("rpcOfflineTitle")
+            : formatConfiguredChainText(t("footerEvmLive") || `EVM ${chainIdText} Live`, configuredChainId, configuredChainName);
+  const evmDotStyle =
+    evmTelemetry.mode === "offline"
+      ? { background: "#ef4444", boxShadow: "0 0 6px #ef4444" }
+      : evmTelemetry.mode === "unconfigured" || evmTelemetry.mode === "wallet_required" || evmTelemetry.mode === "wrong_chain"
+        ? { background: "#f59e0b", boxShadow: "0 0 6px #f59e0b" }
+        : undefined;
 
   return (
     <footer className="os2-bottom-bar" aria-label={t("ariaProtocolStatusBar")}>

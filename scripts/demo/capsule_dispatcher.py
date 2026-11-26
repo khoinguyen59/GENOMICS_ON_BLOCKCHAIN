@@ -32,6 +32,7 @@ import atexit
 import hashlib
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from eth_abi import decode as abi_decode, encode as abi_encode
 from web3 import Web3
 try:
     from web3.exceptions import ContractCustomError, ContractLogicError
@@ -792,9 +793,191 @@ def package_rsa_capsule(
     return json.dumps(capsule, separators=(",", ":"))
 
 
+RESEARCHER_KEY_REGISTERED_TOPIC0 = Web3.to_hex(
+    Web3.keccak(text="ResearcherKeyRegistered(address,string)")
+)
+RESEARCHER_PUBKEY_SELECTOR = Web3.keccak(text="researcherPublicKeys(address)")[:4]
+
+
+class InvalidUtf8PubkeyError(ValueError):
+    """Raised when researcherPublicKeys[buyer] contains raw non-UTF-8 bytes (e.g. 0xff)."""
+
+    def __init__(self, raw_bytes: bytes, cause: Exception | None = None):
+        self.raw_bytes = bytes(raw_bytes) if isinstance(raw_bytes, (bytes, bytearray)) else b""
+        self.sha256_hex = hashlib.sha256(self.raw_bytes).hexdigest()
+        self.pubkey_hash = f"sha256:{self.sha256_hex}"
+        self.cause = cause
+        super().__init__(
+            f"invalid_utf8_pubkey (len={len(self.raw_bytes)}, sha256={self.sha256_hex[:16]})"
+        )
+
+
+def _extract_invalid_utf8_pubkey_hash(err: Exception) -> str:
+    if isinstance(err, InvalidUtf8PubkeyError):
+        return err.pubkey_hash
+    bad_obj = getattr(err, "object", None)
+    raw_b = (
+        bytes(bad_obj)
+        if isinstance(bad_obj, (bytes, bytearray))
+        else str(err).encode("utf-8", errors="replace")
+    )
+    return f"sha256:{hashlib.sha256(raw_b).hexdigest()}"
+
+
+def _is_underpriced_or_fee_too_low_error(err_l: str) -> bool:
+    """Match Geth, Nethermind, Erigon, Besu, and Hardhat replacement/fee-floor rejection errors (R2-L3)."""
+    s = str(err_l or "").lower()
+    return any(
+        tok in s
+        for tok in (
+            "underpriced",
+            "fee too low",
+            "feetoolow",
+            "gas price too low",
+            "gaspricetoolow",
+            "fee cap too low",
+            "less than block base fee",
+        )
+    )
+
+
 def compute_pubkey_hash(pubkey_str: str) -> str:
     """Compute canonical keccak256 hex digest matching Solidity keccak256(bytes(researcherPublicKeys[buyer]))."""
     return Web3.to_hex(Web3.keccak(text=pubkey_str or ""))
+
+
+def fetch_researcher_pubkey_safe(w3, registry, buyer_addr: str) -> str:
+    """
+    Safely read researcherPublicKeys[buyer] without letting non-UTF-8 bytes (e.g. 0xff) crash web3 ABI decode.
+    Uses raw w3.eth.call + eth_abi.decode(['bytes'], ...) on live Web3 contracts, falling back to
+    registry.functions.researcherPublicKeys(buyer).call() in unit-test mocks.
+    """
+    eff_w3 = w3 if w3 is not None else getattr(registry, "w3", None)
+    reg_addr = getattr(registry, "address", None)
+    has_mock_fn = hasattr(getattr(registry, "functions", None), "researcherPublicKeys")
+    can_raw_call = (
+        eff_w3 is not None
+        and isinstance(reg_addr, str)
+        and Web3.is_address(reg_addr)
+        and hasattr(eff_w3, "eth")
+        and callable(getattr(eff_w3.eth, "call", None))
+        and (isinstance(eff_w3, Web3) or not has_mock_fn)
+    )
+    if can_raw_call:
+        calldata = RESEARCHER_PUBKEY_SELECTOR + abi_encode(
+            ["address"], [Web3.to_checksum_address(buyer_addr)]
+        )
+        raw_ret = eff_w3.eth.call(
+            {"to": Web3.to_checksum_address(reg_addr), "data": Web3.to_hex(calldata)}
+        )
+        if isinstance(raw_ret, str):
+            raw_ret_bytes = bytes.fromhex(raw_ret[2:] if raw_ret.startswith(("0x", "0X")) else raw_ret)
+        elif isinstance(raw_ret, (bytes, bytearray)):
+            raw_ret_bytes = bytes(raw_ret)
+        else:
+            raw_ret_bytes = bytes(raw_ret)
+        if not raw_ret_bytes:
+            return ""
+        try:
+            (raw_bytes,) = abi_decode(["bytes"], raw_ret_bytes)
+        except Exception as dec_err:
+            raise InvalidUtf8PubkeyError(raw_ret_bytes, cause=dec_err) from dec_err
+        try:
+            return raw_bytes.decode("utf-8")
+        except UnicodeDecodeError as ude:
+            raise InvalidUtf8PubkeyError(raw_bytes, cause=ude) from ude
+
+    try:
+        val = registry.functions.researcherPublicKeys(buyer_addr).call()
+    except UnicodeDecodeError as ude:
+        bad_obj = getattr(ude, "object", b"")
+        raw_b = (
+            bytes(bad_obj)
+            if isinstance(bad_obj, (bytes, bytearray))
+            else str(ude).encode("utf-8", errors="replace")
+        )
+        raise InvalidUtf8PubkeyError(raw_b, cause=ude) from ude
+    if isinstance(val, (bytes, bytearray)):
+        try:
+            return bytes(val).decode("utf-8")
+        except UnicodeDecodeError as ude:
+            raise InvalidUtf8PubkeyError(bytes(val), cause=ude) from ude
+    return "" if val is None else str(val)
+
+
+def _parse_raw_log_int(val) -> int:
+    if isinstance(val, str) and val.startswith(("0x", "0X")):
+        return int(val, 16)
+    return int(val)
+
+
+def _fetch_raw_key_reg_log_window(
+    w3, registry_address: str, start_blk: int, end_blk: int
+) -> list[dict]:
+    try:
+        raw_logs = w3.eth.get_logs(
+            {
+                "fromBlock": int(start_blk),
+                "toBlock": int(end_blk),
+                "address": Web3.to_checksum_address(registry_address),
+                "topics": [RESEARCHER_KEY_REGISTERED_TOPIC0],
+            }
+        )
+    except Exception as err:
+        if is_block_range_limit_error(err) and end_blk > start_blk:
+            mid = (start_blk + end_blk) // 2
+            return _fetch_raw_key_reg_log_window(w3, registry_address, start_blk, mid) + _fetch_raw_key_reg_log_window(
+                w3, registry_address, mid + 1, end_blk
+            )
+        raise
+
+    parsed: list[dict] = []
+    for log in raw_logs or []:
+        topics = log.get("topics") if isinstance(log, dict) else getattr(log, "topics", None)
+        if not topics or len(topics) < 2:
+            continue
+        raw_t1 = topics[1]
+        if isinstance(raw_t1, (bytes, bytearray)):
+            t1_hex = raw_t1.hex()
+        else:
+            t1_hex = str(raw_t1)
+            if t1_hex.startswith(("0x", "0X")):
+                t1_hex = t1_hex[2:]
+        if len(t1_hex) < 40:
+            continue
+        try:
+            r_addr = Web3.to_checksum_address("0x" + t1_hex[-40:])
+            blk_num = _parse_raw_log_int(
+                log["blockNumber"] if isinstance(log, dict) else getattr(log, "blockNumber")
+            )
+            log_idx = _parse_raw_log_int(
+                log["logIndex"] if isinstance(log, dict) else getattr(log, "logIndex")
+            )
+        except Exception:
+            continue
+        # Deliberately NEVER UTF-8-decode log['data'] (publicKey string) so poisoned historical 0xff logs
+        # cannot crash or DoS the dispatcher watch loop (R2-C1).
+        parsed.append({"researcher": r_addr, "blockNumber": blk_num, "logIndex": log_idx})
+    return parsed
+
+
+def get_researcher_key_registered_logs_chunked(
+    w3,
+    registry_address: str,
+    from_block: int,
+    to_block: int,
+    chunk_size: int = DEFAULT_LOG_CHUNK_SIZE,
+) -> list[dict]:
+    """Scan ResearcherKeyRegistered logs via raw eth_getLogs without decoding the unused publicKey string."""
+    if from_block > to_block:
+        return []
+    logs: list[dict] = []
+    cur = from_block
+    while cur <= to_block:
+        end = min(cur + chunk_size - 1, to_block)
+        logs.extend(_fetch_raw_key_reg_log_window(w3, registry_address, cur, end))
+        cur = end + 1
+    return logs
 
 
 def get_logs_chunked(event_obj, from_block: int, to_block: int, chunk_size: int = DEFAULT_LOG_CHUNK_SIZE):
@@ -1399,6 +1582,7 @@ def build_rbf_tx_for_order(
     data_id: int,
     buyer: str,
     saved_inflight_pubkey_hash: str,
+    w3=None,
 ):
     """
     Rebuild storeTransformedCapsule tx_fn for same-nonce RBF (C-02).
@@ -1426,7 +1610,11 @@ def build_rbf_tx_for_order(
     if _st_val == 1:
         raise _RbfUnrecoverableError("requeue", "DataNotActive_paused", saved_inflight_pubkey_hash)
     _owner = Web3.to_checksum_address(_df.get("currentOwner", _di[2]))
-    _pk = registry.functions.researcherPublicKeys(buyer).call()
+    try:
+        _pk = fetch_researcher_pubkey_safe(w3, registry, buyer)
+    except (UnicodeDecodeError, InvalidUtf8PubkeyError) as pk_err:
+        bad_pk_hash = _extract_invalid_utf8_pubkey_hash(pk_err)
+        raise _RbfUnrecoverableError("quarantine", "invalid_utf8_pubkey", bad_pk_hash) from pk_err
     if not _pk or not str(_pk).strip():
         raise _RbfUnrecoverableError("requeue", "missing_pubkey", saved_inflight_pubkey_hash)
     _cur_pk_hash = compute_pubkey_hash(_pk)
@@ -1597,8 +1785,17 @@ def reconcile_inflight_tx(
     prev_prio_fee = _parse_optional_int(entry.get("inFlightMaxPriorityFeePerGas"), min_value=0)
     prev_gas_price = _parse_optional_int(entry.get("inFlightGasPrice"), min_value=0)
     if prev_max_fee is not None or prev_prio_fee is not None or "maxFeePerGas" in cur_bumped:
-        min_prio = int(int(prev_prio_fee or 0) * 1.15) + (1 if prev_prio_fee else 0)
-        min_max = int(int(prev_max_fee or 0) * 1.15) + (1 if prev_max_fee else 0)
+        if prev_max_fee is None and prev_gas_price is not None:
+            # Legacy Type-0 checkpoint reconciled on an EIP-1559 block: seed fee floor from prev_gas_price (R2-L3)
+            prev_fee_ref = prev_gas_price
+            prev_prio_ref = prev_prio_fee if prev_prio_fee is not None else prev_gas_price
+        else:
+            prev_fee_ref = prev_max_fee or 0
+            prev_prio_ref = prev_prio_fee or 0
+        min_max = (int(prev_fee_ref) * 115 + 99) // 100
+        min_prio = (int(prev_prio_ref) * 115 + 99) // 100
+        if min_max > 0:
+            min_prio = min(min_max, min_prio)
         new_prio = max(min_prio, int(cur_bumped.get("maxPriorityFeePerGas", 0) or 0), int(w3.to_wei(1, "gwei")))
         new_max = max(min_max, int(cur_bumped.get("maxFeePerGas", 0) or 0), new_prio)
         rbf_fee_params = {
@@ -1606,7 +1803,7 @@ def reconcile_inflight_tx(
             "maxFeePerGas": new_max,
         }
     else:
-        min_gp = int(int(prev_gas_price or 0) * 1.15) + (1 if prev_gas_price else 0)
+        min_gp = (int(prev_gas_price or 0) * 115 + 99) // 100
         rbf_fee_params = {
             "gasPrice": max(min_gp, int(cur_bumped.get("gasPrice", 1) or 1)),
         }
@@ -1724,7 +1921,7 @@ def reconcile_inflight_tx(
                     if receipt_check_ok and nonce_check_ok:
                         return _persist_rejected_rbf_fee_floor(cancel_err, f"rbf_cancel_already_known ({c_reason})")
                     return "waiting", f"rbf_cancel_already_known_unverified ({c_reason}): {cancel_err}"
-            if "underpriced" in err_l or "fee too low" in err_l:
+            if _is_underpriced_or_fee_too_low_error(err_l):
                 return _persist_rejected_rbf_fee_floor(cancel_err, f"rbf_cancel_underpriced ({c_reason})")
             return "waiting", f"rbf_cancel_send_error ({c_reason}): {cancel_err}"
         cancel_tx_hex = Web3.to_hex(cancel_tx_hash)
@@ -1878,7 +2075,7 @@ def reconcile_inflight_tx(
                     return _persist_rejected_rbf_fee_floor(send_err, "rbf_already_known")
                 return "waiting", f"rbf_already_known_unverified: {send_err}"
             return "waiting", f"rbf_nonce_too_low_pending: {send_err}"
-        if "underpriced" in err_l or "fee too low" in err_l:
+        if _is_underpriced_or_fee_too_low_error(err_l):
             return _persist_rejected_rbf_fee_floor(send_err, "rbf_underpriced")
         return "waiting", f"rbf_send_error: {send_err}"
 
@@ -2251,7 +2448,7 @@ def main():
         if not isinstance(prev, dict) or not prev.get("pubkeyHash"):
             return False
         try:
-            cur_pk = registry.functions.researcherPublicKeys(buyer_addr).call()
+            cur_pk = fetch_researcher_pubkey_safe(w3, registry, buyer_addr)
             return bool(cur_pk and compute_pubkey_hash(cur_pk) == prev.get("pubkeyHash"))
         except Exception:
             return False
@@ -2441,10 +2638,12 @@ def main():
             cold_start_expansions = 0
             latest_key_reg_pos: dict[str, tuple[int, int]] = {}
             if hasattr(registry.events, "ResearcherKeyRegistered"):
-                for ev in get_logs_chunked(registry.events.ResearcherKeyRegistered, start_block, latest_block, chunk_size):
-                    r_checksum = Web3.to_checksum_address(ev.args.researcher)
+                for ev in get_researcher_key_registered_logs_chunked(
+                    w3, registry_address, start_block, latest_block, chunk_size
+                ):
+                    r_checksum = Web3.to_checksum_address(ev["researcher"])
                     r_lower = r_checksum.lower()
-                    pos = (int(ev.blockNumber), int(ev.logIndex))
+                    pos = (int(ev["blockNumber"]), int(ev["logIndex"]))
                     if r_lower in known_buyers:
                         if r_lower not in latest_key_reg_pos or pos > latest_key_reg_pos[r_lower]:
                             latest_key_reg_pos[r_lower] = pos
@@ -2519,6 +2718,7 @@ def main():
                         data_id=_d_id,
                         buyer=_buyer,
                         saved_inflight_pubkey_hash=_saved_pk,
+                        w3=w3,
                     )
 
                 try:
@@ -3002,8 +3202,44 @@ def main():
                                 skipped_count += 1
                                 continue
 
-                    # Fetch buyer public key & compute hash
-                    buyer_pubkey = registry.functions.researcherPublicKeys(buyer).call()
+                    # Fetch buyer public key & compute hash safely (R2-C1: never crash on non-UTF-8 0xff pubkeys)
+                    try:
+                        buyer_pubkey = fetch_researcher_pubkey_safe(w3, registry, buyer)
+                    except (UnicodeDecodeError, InvalidUtf8PubkeyError) as pk_err:
+                        bad_pk_hash = _extract_invalid_utf8_pubkey_hash(pk_err)
+                        q_entry_bad = quarantined.get(order_key)
+                        if q_entry_bad and q_entry_bad.get("pubkeyHash") == bad_pk_hash:
+                            emit_log(
+                                json_logs,
+                                "info",
+                                "quarantined_skipped",
+                                f"    [-] Bo qua don cach ly (invalid_utf8_pubkey) dataId={data_id}, buyer={buyer[:10]}...",
+                                dataId=data_id,
+                                buyer=buyer,
+                                reason="invalid_utf8_pubkey",
+                            )
+                            skipped_count += 1
+                            continue
+                        quarantined[order_key] = {
+                            "dataId": data_id,
+                            "buyer": buyer,
+                            "pubkeyHash": bad_pk_hash,
+                            "reason": f"invalid_utf8_pubkey: {pk_err}"[:240],
+                            "timestamp": int(time.time()),
+                        }
+                        pending_orders.pop(order_key, None)
+                        quarantined_count += 1
+                        emit_log(
+                            json_logs,
+                            "warn",
+                            "invalid_utf8_pubkey_quarantined",
+                            f"    [QUARANTINE] Public key khong hop le (non-UTF-8) cho dataId={data_id}, buyer={buyer[:10]}... -> cach ly (0 gas): {pk_err}",
+                            dataId=data_id,
+                            buyer=buyer,
+                            pubkeyHash=bad_pk_hash,
+                            error=str(pk_err)[:240],
+                        )
+                        continue
                     if not buyer_pubkey or len(buyer_pubkey.strip()) == 0:
                         emit_log(
                             json_logs,
@@ -3374,7 +3610,7 @@ def main():
                     try:
                         tx_hash = _send_signed_or_unlocked(w3, tx_dict, resolved_private_key)
                     except Exception as send_err:
-                        if "underpriced" in str(send_err).lower() or "fee" in str(send_err).lower():
+                        if _is_underpriced_or_fee_too_low_error(str(send_err)):
                             bumped_fees = build_fee_params(w3, bump_factor=1.25, base_fee_override=latest_base_fee)
                             bumped_ok, bumped_msg = validate_fee_params_ceiling(bumped_fees, max_fee_wei)
                             if not bumped_ok:

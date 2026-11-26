@@ -327,12 +327,29 @@ export function resolveCatalogDisplayFields({
     extracted.firstDiseaseLabel === fallbackSeed.disease
   );
 
-  const seedHpoPrefix = asSafeString(fallbackSeed?.hpoTerm).trim().split(/\s+/)[0];
+  const seedHpoRaw = asSafeString(fallbackSeed?.hpoTerm).trim();
+  const seedHpoPrefix = seedHpoRaw.split(/\s+/)[0];
+  const seedHpoParenLabel = (seedHpoRaw.match(/\(([^)]+)\)/)?.[1] || "").trim();
+  const seedPhenoLabel = asSafeString(fallbackSeed?.phenotypeLabel).trim();
   const livePhenoId = asSafeString(extracted.firstPhenoId).trim();
+  const livePhenoLabel = asSafeString(extracted.firstPhenoLabel).trim();
+  const allowedSeedPhenoLabels = seedPhenoLabel
+    ? [seedPhenoLabel]
+    : [
+        seedHpoParenLabel,
+        asSafeString(fallbackPreset?.traitEn).trim(),
+        asSafeString(fallbackPreset?.traitVi).trim(),
+      ].filter(Boolean);
+  const livePhenoLabelMatchesSeed = Boolean(
+    livePhenoLabel &&
+    allowedSeedPhenoLabels.length > 0 &&
+    allowedSeedPhenoLabels.includes(livePhenoLabel)
+  );
   const livePhenoMatchesSeed = Boolean(
     liveDiseaseMatchesSeed &&
-    extracted.firstPhenoLabel &&
-    (!seedHpoPrefix || livePhenoId === seedHpoPrefix)
+    seedHpoPrefix &&
+    livePhenoId === seedHpoPrefix &&
+    livePhenoLabelMatchesSeed
   );
 
   const liveCatVi = asSafeString(safeMeta?.categoryVi).trim();

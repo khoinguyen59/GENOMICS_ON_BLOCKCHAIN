@@ -427,7 +427,7 @@ export default function OpenSeaSpotlightShowcase({ onPurchase }) {
               <div className="os2-hero-mosaic-bg">
                 <img
                   src={getDatasetCoverUrl(featured)}
-                  alt={featured.disease}
+                  alt={(getLocalizedTitle ? getLocalizedTitle(featured, lang) : featured?.disease) || "Genomic Dataset Cover"}
                   className="os2-hero-cover-img"
                 />
                 <div className="os2-hero-gradient-scrim" />

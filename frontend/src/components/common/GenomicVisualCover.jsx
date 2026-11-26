@@ -1,4 +1,5 @@
 import React, { useState } from "react";
+import { useLanguage } from "../../context/LanguageContext";
 import { VerifiedBadgeIcon, DnaHelixIcon } from "../icons/GenoIcons";
 
 // Pre-generated High-Resolution 3D Molecular Biotech NFT Artworks (100% Coverage)
@@ -297,10 +298,15 @@ export default function GenomicVisualCover({
   className = "",
   style = {}
 }) {
+  const { lang } = useLanguage();
   const [imgError, setImgError] = useState(false);
   const dataId = Number(dataset?.dataId || 1);
   const rawCoverUrl = getDatasetCoverUrl(dataset);
   const hasRealImage = Boolean(rawCoverUrl && !imgError);
+  const localizedCoverAlt =
+    (lang === "en"
+      ? (dataset?.titleEn || dataset?.disease)
+      : (dataset?.titleVi || dataset?.disease)) || "Genomic Dataset Cover";
 
   // Avatar initials / Symbol
   const geneRaw = dataset?.geneSymbol || dataset?.gene || "GENO";
@@ -335,7 +341,7 @@ export default function GenomicVisualCover({
         {hasRealImage ? (
           <img
             src={rawCoverUrl}
-            alt={dataset?.disease || "Genomic Dataset Cover"}
+            alt={localizedCoverAlt}
             onError={() => setImgError(true)}
             className="visual-cover-media"
             style={{

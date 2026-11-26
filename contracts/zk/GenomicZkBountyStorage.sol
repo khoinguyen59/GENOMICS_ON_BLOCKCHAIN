@@ -56,6 +56,8 @@ abstract contract GenomicZkBountyStorage {
     uint256 public constant MAX_ACTIVE_BOUNTIES = 1024;
     /// @notice Maximum simultaneously active bounties allowed per individual sponsor.
     uint256 public constant MAX_ACTIVE_BOUNTIES_PER_SPONSOR = 4;
+    /// @notice Maximum UTF-8 byte length permitted for a ZK bounty trait description.
+    uint256 public constant MAX_TRAIT_DESCRIPTION_BYTES = 512;
 
     uint256 internal constant BOUNTY_ID_MASK = (uint256(1) << 192) - 1;
     uint256 internal constant MAX_BATCH_PRUNE_STEPS = 256;

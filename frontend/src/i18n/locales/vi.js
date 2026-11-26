@@ -392,6 +392,8 @@ export const vi = {
   devSignerConfirmBtn: "Dùng Ví Dev Cục Bộ (#1)", localDevSignerBadge: "Ví Dev Cục Bộ",
   walletSignerErrorMsg: "Khởi tạo bộ ký ví thất bại; đã ngắt kết nối an toàn",
   sigUnspecified: "Chưa xác định", zygUnspecified: "Chưa xác định",
+  evmStatusUnconfigured: "EVM Chưa Cấu Hình", evmStatusWalletRequired: "EVM Chờ Kết Nối Ví",
+  evmUnconfiguredTitle: "Chưa Cấu Hình Mạng EVM", evmUnconfiguredDesc: "Cấu hình mạng mục tiêu (VITE_CHAIN_ID / contractAddresses.json) bị thiếu hoặc không hợp lệ. Hãy cấu hình mạng hợp lệ trước khi giao dịch.",
 };
 
 export default vi;

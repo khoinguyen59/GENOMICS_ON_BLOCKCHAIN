@@ -25,7 +25,12 @@ import {
   clearLocalIpfsCache
 } from "../../../ipfs/pinata_uploader.js";
 import { clearKuboLocalRefsCache } from "../../../ipfs/kubo_client.js";
-import { executeSerializedTx, formatConfiguredChainText, resolveIpfsRpcProbeUrls } from "../utils/asyncResilience";
+import {
+  executeSerializedTx,
+  formatConfiguredChainText,
+  resolveIpfsRpcProbeUrls,
+  resolveIpfsGatewayProbeUrls,
+} from "../utils/asyncResilience";
 
 const Web3Context = createContext(null);
 
@@ -137,7 +142,11 @@ export function Web3Provider({ children }) {
   const signerRef = useRef(null);
   const providerRef = useRef(null);
   const contractsRef = useRef(null);
-  const [rpcOnline, setRpcOnline] = useState(true);
+  const [evmHealthStatus, setEvmHealthStatus] = useState(() => {
+    if (!HAS_VALID_CHAIN_CONFIG) return "unconfigured";
+    return LOCAL_RPC_PROVIDER ? "online" : "wallet_required";
+  });
+  const rpcOnline = evmHealthStatus === "online";
   const [wrongChain, setWrongChain] = useState(false);
   const [genoBalance, setGenoBalance] = useState(0);
   const [contracts, setContracts] = useState(null);
@@ -452,7 +461,7 @@ export function Web3Provider({ children }) {
 
       setLocalAccountIndex(targetIdx);
       setWrongChain(false);
-      setRpcOnline(true);
+      setEvmHealthStatus("online");
       setAccount(addr);
       setSigner(s);
       setProvider(jsonRpc);
@@ -563,6 +572,7 @@ export function Web3Provider({ children }) {
           providerRef.current = p;
           setLocalAccountIndex(null);
           setWrongChain(false);
+          setEvmHealthStatus("online");
           setAccount(userAddr);
           setSigner(s);
           setProvider(p);
@@ -637,6 +647,11 @@ export function Web3Provider({ children }) {
     contractsRef.current = null;
     setLocalAccountIndex(null);
     setWrongChain(false);
+    if (!HAS_VALID_CHAIN_CONFIG) {
+      setEvmHealthStatus("unconfigured");
+    } else if (!LOCAL_RPC_PROVIDER) {
+      setEvmHealthStatus("wallet_required");
+    }
     setAccount("");
     setGenoBalance(0);
     setSigner(null);
@@ -923,17 +938,21 @@ export function Web3Provider({ children }) {
     let healthCheckInFlight = false;
     const checkRpcHealth = async () => {
       if (healthCheckInFlight) return;
+      if (!HAS_VALID_CHAIN_CONFIG) {
+        if (alive) setEvmHealthStatus("unconfigured");
+        return;
+      }
       const activeProv = providerRef.current || LOCAL_RPC_PROVIDER;
       if (!activeProv) {
-        if (alive) setRpcOnline(true);
+        if (alive) setEvmHealthStatus("wallet_required");
         return;
       }
       healthCheckInFlight = true;
       try {
         await activeProv.getBlockNumber();
-        if (alive) setRpcOnline(true);
+        if (alive) setEvmHealthStatus("online");
       } catch {
-        if (alive) setRpcOnline(false);
+        if (alive) setEvmHealthStatus("offline");
       } finally {
         healthCheckInFlight = false;
       }
@@ -966,6 +985,11 @@ export function Web3Provider({ children }) {
         providerRef.current = null;
         contractsRef.current = null;
         setWrongChain(false);
+        if (!HAS_VALID_CHAIN_CONFIG) {
+          setEvmHealthStatus("unconfigured");
+        } else if (!LOCAL_RPC_PROVIDER) {
+          setEvmHealthStatus("wallet_required");
+        }
         setAccount("");
         setGenoBalance(0);
         setSigner(null);
@@ -1033,6 +1057,7 @@ export function Web3Provider({ children }) {
           accountRef.current = newAddr;
           providerRef.current = p;
           signerRef.current = s;
+          setEvmHealthStatus("online");
           setAccount(newAddr);
           setProvider(p);
           setSigner(s);
@@ -1051,6 +1076,11 @@ export function Web3Provider({ children }) {
           contractsRef.current = null;
           setLocalAccountIndex(null);
           setWrongChain(false);
+          if (!HAS_VALID_CHAIN_CONFIG) {
+            setEvmHealthStatus("unconfigured");
+          } else if (!LOCAL_RPC_PROVIDER) {
+            setEvmHealthStatus("wallet_required");
+          }
           setAccount("");
           setGenoBalance(0);
           setSigner(null);
@@ -1171,7 +1201,20 @@ export function Web3Provider({ children }) {
         if (isPrivateGw) {
           const healthBase = kuboGateway.replace(/\/(?:v1\/)?ipfs\/?$/i, "").replace(/\/+$/, "");
           const res = await fetchWithProbeTimeout(`${healthBase}/healthz`, { method: "GET" });
-          ok = Boolean(res && res.ok);
+          const ct = (res?.headers?.get?.("content-type") || "").toLowerCase();
+          if (res && res.ok && !ct.includes("text/html")) {
+            try {
+              const payload = await res.json();
+              ok = Boolean(
+                payload &&
+                typeof payload === "object" &&
+                !Array.isArray(payload) &&
+                (payload.status === "ok" || payload.ok === true)
+              );
+            } catch {
+              ok = false;
+            }
+          }
         } else if (canProbeLocalRpc) {
           const isBrowserLocalOrigin =
             typeof window !== "undefined" &&
@@ -1185,20 +1228,31 @@ export function Web3Provider({ children }) {
             try {
               const res = await fetchWithProbeTimeout(url, { method: "POST" });
               const ct = (res?.headers?.get?.("content-type") || "").toLowerCase();
-              const isHtmlFallback = url.includes("/ipfs-rpc/") && ct.includes("text/html");
-              if (res && res.ok && !isHtmlFallback) {
+              if (res && res.ok && !ct.includes("text/html")) {
                 ok = true;
                 break;
               }
             } catch {}
           }
         } else if (canProbeLocalGw) {
-          const gwBase = kuboGateway.replace(/\/(?:v1\/)?ipfs\/?$/i, "").replace(/\/+$/, "");
-          const gwUrl = `${gwBase}/ipfs/QmUNLLsPACCz1vLxQVkXqqLX5R1X345qqfHbsf67hvA3Nn`;
-          const res = await fetchWithProbeTimeout(gwUrl, { method: "HEAD" });
-          const ct = (res?.headers?.get?.("content-type") || "").toLowerCase();
-          const isHtmlFallback = gwUrl.includes("/ipfs-gw/") && ct.includes("text/html");
-          ok = Boolean(res && res.ok && !isHtmlFallback);
+          const isBrowserLocalOrigin =
+            typeof window !== "undefined" &&
+            (window.location?.hostname === "127.0.0.1" || window.location?.hostname === "localhost");
+          const gwCandidates = resolveIpfsGatewayProbeUrls(kuboGateway, {
+            isBrowserLocalOrigin,
+            isLocalRawKuboGatewayFn: isLocalRawKuboGateway,
+          });
+          for (const gwUrl of gwCandidates) {
+            if (!alive) break;
+            try {
+              const res = await fetchWithProbeTimeout(gwUrl, { method: "HEAD" });
+              const ct = (res?.headers?.get?.("content-type") || "").toLowerCase();
+              if (res && res.ok && !ct.includes("text/html")) {
+                ok = true;
+                break;
+              }
+            } catch {}
+          }
         }
         if (alive) setIpfsHealthStatus(ok ? "online" : "offline");
       } catch {
@@ -1259,6 +1313,7 @@ export function Web3Provider({ children }) {
       showToast,
       clearToast,
       rpcOnline,
+      evmHealthStatus,
       ipfsOnline,
       ipfsHealthStatus,
       wrongChain,
@@ -1309,6 +1364,7 @@ export function Web3Provider({ children }) {
       showToast,
       clearToast,
       rpcOnline,
+      evmHealthStatus,
       ipfsOnline,
       ipfsHealthStatus,
       wrongChain,

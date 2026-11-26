@@ -392,6 +392,8 @@ export const en = {
   devSignerConfirmBtn: "Use Local Dev Signer (#1)", localDevSignerBadge: "Local Dev Signer",
   walletSignerErrorMsg: "Wallet signer initialization failed; session disconnected",
   sigUnspecified: "Unspecified", zygUnspecified: "Unspecified",
+  evmStatusUnconfigured: "EVM Unconfigured", evmStatusWalletRequired: "EVM Awaiting Wallet",
+  evmUnconfiguredTitle: "EVM Network Unconfigured", evmUnconfiguredDesc: "Target chain configuration (VITE_CHAIN_ID / contractAddresses.json) is missing or invalid. Configure a valid chain before transacting.",
 };
 
 export default en;

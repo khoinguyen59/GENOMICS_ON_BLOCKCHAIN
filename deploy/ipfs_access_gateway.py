@@ -6624,7 +6624,8 @@ def create_gateway_server(
                 recovered_addr, content_length or 0, now_val
             )
             if not allowed_quota or not res_token:
-                self._post_allow_half_close_grace = False
+                # Eligible over-quota 429 intentionally retains bounded active drain
+                # (_post_eligible_for_active_drain == True) so the client reads 429 JSON cleanly without TCP RST.
                 with metrics_lock:
                     metrics["requestsDenied"] += 1
                 self._send_json(429, {"error": quota_reason}, early_abort_post=True)

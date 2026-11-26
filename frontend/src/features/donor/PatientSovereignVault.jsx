@@ -1275,7 +1275,7 @@ export default function PatientSovereignVault({
               <div className="spec-box">
                 <div className="spec-box-label">{t("modalTargetDataset")}</div>
                 <div className="spec-box-val" style={{ color: "var(--text-primary)", fontWeight: 600 }}>
-                  {grantModalData.disease} ({grantModalData.gene})
+                  {(getLocalizedTitle ? getLocalizedTitle(grantModalData, language) : grantModalData.disease)} ({grantModalData.gene})
                 </div>
               </div>
               <div>
@@ -1333,7 +1333,7 @@ export default function PatientSovereignVault({
               <div className="spec-box">
                 <div className="spec-box-label">{t("modalTargetDataset")}</div>
                 <div className="spec-box-val" style={{ color: "var(--text-primary)", fontWeight: 600 }}>
-                  {dispatchModalData.disease} ({dispatchModalData.gene})
+                  {(getLocalizedTitle ? getLocalizedTitle(dispatchModalData, language) : dispatchModalData.disease)} ({dispatchModalData.gene})
                 </div>
               </div>
               <div>

@@ -9574,4 +9574,732 @@ print("R2_04_OK")
       /FROM\s+python:3\.12\.10-slim-bookworm@sha256:[0-9a-f]{64}/
     );
   });
+
+  // =========================================================================
+  // R3-01 [R2-C1 Layer B + Sibling Solidity Strings]: On-chain ASCII / UTF-8 Defense-in-Depth
+  // =========================================================================
+  it("R3-01: enforces printable ASCII on researcherPublicKeys and strict RFC-3629 UTF-8 + length caps on ZkVerifier & GenomicNFT", async function () {
+    const abiCoder = ethers.AbiCoder.defaultAbiCoder();
+    const selRegPk = ethers.id("registerResearcherPublicKey(string)").slice(0, 10);
+    const selValidateUri = ethers.id("validateTokenUri(string)").slice(0, 10);
+    const selValidateCap = ethers.id("validateCapsule(string)").slice(0, 10);
+    const selCreateBounty = ethers.id("createZkBounty(bytes32,string,uint256,uint256,uint256)").slice(0, 10);
+
+    // (1) GenomicsMetadataStore.setResearcherPublicKey: reject raw 0xff, NUL 0x00, control 0x01, 0x7f, non-ASCII UTF-8, whitespace-only
+    const badPubkeyPayloads = [
+      "0xff",
+      "0x610062", // a\x00b
+      "0x016162", // \x01ab
+      "0x617f62", // a\x7fb
+      "0xc3a9", // valid UTF-8 'é' (non-ASCII, rejected for JWK/PEM)
+      "0x20090a0d", // whitespace-only
+    ];
+    for (const badHex of badPubkeyPayloads) {
+      const calldata = selRegPk + abiCoder.encode(["bytes"], [badHex]).slice(2);
+      let reverted = false;
+      try {
+        await (await buyer.sendTransaction({ to: registry.target, data: calldata })).wait();
+      } catch {
+        reverted = true;
+      }
+      expect(reverted, `registerResearcherPublicKey(${badHex}) MUST revert`).to.equal(true);
+    }
+    // Valid JWK JSON & multi-line PEM with \n / \r\n / spaces succeed
+    const validPem = "-----BEGIN PUBLIC KEY-----\r\nMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8A\n-----END PUBLIC KEY-----\n";
+    await (await registry.connect(buyer).registerResearcherPublicKey(validPem)).wait();
+    expect(await registry.researcherPublicKeys(buyer.address)).to.equal(validPem);
+
+    // (2) GenomicZkVerifier: enforce 1..512 byte length + strict RFC-3629 UTF-8 on traitDescription
+    const reward = ethers.parseUnits("10", 18);
+    await (await token.connect(owner).mint(buyer.address, ethers.parseUnits("1000", 18))).wait();
+    await (await token.connect(buyer).approve(zkVerifier.target, ethers.parseUnits("1000", 18))).wait();
+    const traitId = ethers.id("R3_UTF8_BOUNTY");
+    const badUtf8HexList = [
+      "0xff", // invalid start byte
+      "0x80", // lone continuation
+      "0xc0af", // overlong 2-byte '/'
+      "0xe080af", // overlong 3-byte
+      "0xeda080", // UTF-16 high surrogate U+D800
+      "0xe282", // truncated 3-byte sequence
+      "0xf4908080", // > U+10FFFF
+      "0x410042", // NUL control char
+      "0x", // empty string
+      "0x" + "61".repeat(513), // > 512 byte cap
+    ];
+    for (const badHex of badUtf8HexList) {
+      const calldata =
+        selCreateBounty +
+        abiCoder.encode(["bytes32", "bytes", "uint256", "uint256", "uint256"], [traitId, badHex, reward, 1, 86400]).slice(2);
+      let reverted = false;
+      try {
+        await (await buyer.sendTransaction({ to: zkVerifier.target, data: calldata })).wait();
+      } catch {
+        reverted = true;
+      }
+      expect(reverted, `createZkBounty(badDesc=${badHex.slice(0, 18)}) MUST revert`).to.equal(true);
+    }
+    // Valid Vietnamese UTF-8 & exact 512-byte ASCII description succeed
+    const viDesc = "Biến thể chuyển hóa cồn ALDH2 rs671(A) — Quần thể Người Kinh TP.HCM";
+    await (await zkVerifier.connect(buyer).createZkBounty(traitId, viDesc, reward, 1, 86400)).wait();
+    const bId1 = await zkVerifier.bountyCount();
+    expect((await zkVerifier.bounties(bId1)).traitDescription).to.equal(viDesc);
+    const exact512 = "A".repeat(512);
+    await (await zkVerifier.connect(buyer).createZkBounty(ethers.id("R3_512_BOUND"), exact512, reward, 1, 86400)).wait();
+    expect(await zkVerifier.MAX_TRAIT_DESCRIPTION_BYTES()).to.equal(512n);
+
+    // (3) GenomicNFT.validateTokenUri & validateCapsule: reject invalid UTF-8 while accepting valid UTF-8
+    const callBool = async (sel, rawHex) => {
+      const data = sel + abiCoder.encode(["bytes"], [rawHex]).slice(2);
+      const ret = await ethers.provider.call({ to: nft.target, data });
+      return abiCoder.decode(["bool"], ret)[0];
+    };
+    const uriPrefix = Buffer.from("ipfs://QmTestValidPrefix_", "utf8");
+    for (const badTail of [Buffer.from([0xff]), Buffer.from([0xc0, 0xaf]), Buffer.from([0xed, 0xa0, 0x80]), Buffer.from([0xe2, 0x82])]) {
+      const rawUriHex = "0x" + Buffer.concat([uriPrefix, badTail]).toString("hex");
+      expect(await callBool(selValidateUri, rawUriHex), `validateTokenUri(${rawUriHex}) MUST return false`).to.equal(false);
+    }
+    const validUtf8UriHex = "0x" + Buffer.from("ipfs://QmTest/quần-thể-gen", "utf8").toString("hex");
+    expect(await callBool(selValidateUri, validUtf8UriHex)).to.equal(true);
+
+    const goodCipher = "ab".repeat(256); // 512 hex chars
+    const capPre = Buffer.from(`{"keyCipher":"${goodCipher}","note":"`, "utf8");
+    const capPost = Buffer.from('"}', "utf8");
+    for (const badMid of [
+      Buffer.from([0xff]),
+      Buffer.from([0xc0, 0xaf]),
+      Buffer.from([0xed, 0xa0, 0x80]),
+      Buffer.from([0xe2, 0x82]),
+      Buffer.concat([Buffer.from([0xff]), Buffer.from('\\"ok', "utf8")]), // bad UTF-8 before JSON escape!
+    ]) {
+      const rawCapHex = "0x" + Buffer.concat([capPre, badMid, capPost]).toString("hex");
+      expect(await callBool(selValidateCap, rawCapHex), `validateCapsule bad UTF-8 MUST return false`).to.equal(false);
+    }
+    const validUtf8CapHex = "0x" + Buffer.concat([capPre, Buffer.from("Người Kinh TP.HCM \\\"OK\\\"", "utf8"), capPost]).toString("hex");
+    expect(await callBool(selValidateCap, validUtf8CapHex)).to.equal(true);
+  });
+
+  // =========================================================================
+  // R3-02 [R2-C1 Layer A]: Live Subprocess + Unit Dispatcher Resilience vs 0xff Poisoned Logs & Pubkeys
+  // =========================================================================
+  it("R3-02: capsule_dispatcher survives poisoned 0xff ResearcherKeyRegistered logs & pubkeys (Stage-0 cancel + Stage-1 quarantine + innocent delivery)", async function () {
+    const pyR3C1 = String.raw`
+import http.server, json, os, socketserver, subprocess, sys, tempfile, threading, time, hashlib
+from eth_abi import encode as abi_encode
+from eth_account import Account
+from web3 import Web3
+from cryptography.hazmat.primitives.asymmetric import rsa
+from cryptography.hazmat.primitives import serialization
+
+sys.path.insert(0, os.path.abspath("scripts/demo"))
+import capsule_dispatcher as cd
+
+WORKER = Account.from_key("0x" + "11" * 32)
+OWNER_ADDR = Web3.to_checksum_address("0x" + "22" * 20)
+POISON_BUYER = Web3.to_checksum_address("0x" + "33" * 20)
+INNOCENT_BUYER = Web3.to_checksum_address("0x" + "44" * 20)
+REG_ADDR = Web3.to_checksum_address("0x" + "55" * 20)
+NFT_ADDR = Web3.to_checksum_address("0x" + "66" * 20)
+SEED_AES_HEX = "ab" * 32
+
+rsa_priv = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+INNOCENT_PEM = rsa_priv.public_key().public_bytes(
+    encoding=serialization.Encoding.PEM,
+    format=serialization.PublicFormat.SubjectPublicKeyInfo,
+).decode("ascii")
+POISON_RAW = b"\xff\xfe\xfd"
+POISON_SHA256 = "sha256:" + hashlib.sha256(POISON_RAW).hexdigest()
+
+# ------------------------------------------------------------------
+# Part A: Stage-0 RBF unit check (both raw w3.eth.call AND mocked UnicodeDecodeError)
+# ------------------------------------------------------------------
+class RawCallEth:
+    def __init__(self, raw_pk_bytes):
+        self.raw_pk_bytes = raw_pk_bytes
+        self.sent_txs = []
+        self.chain_id = 31337
+    def call(self, tx):
+        return abi_encode(["bytes"], [self.raw_pk_bytes])
+    def get_transaction_receipt(self, _h):
+        return None
+    def get_transaction_count(self, _addr, _blk="latest"):
+        return 7
+    def get_block(self, _blk):
+        return {"number": 50, "timestamp": int(time.time()), "baseFeePerGas": 1_000_000_000}
+    @property
+    def max_priority_fee(self):
+        return 1_000_000_000
+    def send_raw_transaction(self, raw_tx):
+        self.sent_txs.append(raw_tx)
+        return b"\xaa" * 32
+    def send_transaction(self, tx):
+        self.sent_txs.append(tx)
+        return b"\xaa" * 32
+    def wait_for_transaction_receipt(self, h, timeout=5):
+        return {"status": 1, "transactionHash": h, "gasUsed": 21_000}
+
+class MockW3Stage0:
+    def __init__(self, raw_pk_bytes):
+        self.eth = RawCallEth(raw_pk_bytes)
+    @staticmethod
+    def to_wei(v, u):
+        return Web3.to_wei(v, u)
+
+class MockRegStage0:
+    def __init__(self, mode="unicode_err"):
+        self.mode = mode
+        self.address = REG_ADDR
+        self.functions = self
+    def getGenomicData(self, did):
+        return type("C", (), {"call": lambda _s: (did, 1, OWNER_ADDR, OWNER_ADDR, b"\x01"*32, "QmA", "QmB", "QmC", 100, 0, 86400, 1000, 0, 0)})()
+    def researcherPublicKeys(self, _buyer):
+        def _c(_s):
+            raise UnicodeDecodeError("utf-8", POISON_RAW, 0, 1, "invalid start byte")
+        return type("C", (), {"call": _c})()
+    def storeTransformedCapsule(self, *_a):
+        raise AssertionError("MUST NOT build capsule for non-UTF-8 pubkey")
+
+with tempfile.TemporaryDirectory() as td:
+    cp_file = os.path.join(td, "s0.json")
+    w3_s0 = MockW3Stage0(POISON_RAW)
+    # (A1) Mocked UnicodeDecodeError path
+    reg_mock = MockRegStage0()
+    cp = {
+        "chainId": 31337, "registryAddress": REG_ADDR.lower(), "genesisHash": "",
+        "lastBlock": 10, "pendingOrders": {
+            f"1:{POISON_BUYER.lower()}": {
+                "dataId": 1, "buyer": POISON_BUYER, "isEscrow": True,
+                "inFlightTxHash": "0x" + "99" * 32, "inFlightNonce": 7,
+                "inFlightGasLimit": 1_500_000, "inFlightMaxFeePerGas": 10_000_000_000,
+                "inFlightMaxPriorityFeePerGas": 2_000_000_000, "inFlightPubkeyHash": "old_h",
+            }
+        }, "dispatchedKeys": {}, "quarantined": {}, "rotationHistory": {},
+    }
+    st, payload = cd.reconcile_inflight_tx(
+        w3=w3_s0, worker_account=WORKER.address, private_key=None,
+        order_key=f"1:{POISON_BUYER.lower()}", data_id=1, buyer=POISON_BUYER,
+        checkpoint=cp, checkpoint_file=cp_file, saved_block=10,
+        max_gas_limit=3_000_000, max_fee_wei=100_000_000_000, receipt_timeout=5.0,
+        error_selector_map={}, max_rotations_per_hour=20,
+        build_tx_fn=lambda: cd.build_rbf_tx_for_order(
+            registry=reg_mock, registry_abi=[], seed_keys={1: SEED_AES_HEX},
+            seed_summary_keys={}, error_selector_map={}, data_id=1,
+            buyer=POISON_BUYER, saved_inflight_pubkey_hash="old_h",
+        ),
+        base_fee_override=1_000_000_000, chain_id=31337,
+    )
+    assert st == "rbf_cancelled_terminal", f"Stage0 expected rbf_cancelled_terminal, got {st} ({payload})"
+    assert payload == ("quarantine", "invalid_utf8_pubkey", POISON_SHA256), f"Unexpected Stage0 payload: {payload}"
+    assert len(w3_s0.eth.sent_txs) == 1 and w3_s0.eth.sent_txs[0]["gas"] == 21_000 and w3_s0.eth.sent_txs[0]["nonce"] == 7
+
+    # (A2) Direct fetch_researcher_pubkey_safe raw w3.eth.call path
+    try:
+        cd.fetch_researcher_pubkey_safe(w3_s0, type("R", (), {"address": REG_ADDR})(), POISON_BUYER)
+        raise AssertionError("Expected InvalidUtf8PubkeyError")
+    except cd.InvalidUtf8PubkeyError as e:
+        assert e.pubkey_hash == POISON_SHA256
+
+# ------------------------------------------------------------------
+# Part B: LIVE subprocess capsule_dispatcher.py against real HTTP JSON-RPC server
+# serving poisoned 0xff ResearcherKeyRegistered log + 0xff researcherPublicKeys + innocent buyer
+# ------------------------------------------------------------------
+TOPIC_ACCESS_GRANTED = Web3.to_hex(Web3.keccak(text="AccessGranted(uint256,address,uint256,uint256,uint256)"))
+TOPIC_KEY_REG = Web3.to_hex(Web3.keccak(text="ResearcherKeyRegistered(address,string)"))
+SEL_CAPSULE_DISP = Web3.keccak(text="capsuleDispatcher()")[:4].hex()
+SEL_GET_DATA = Web3.keccak(text="getGenomicData(uint256)")[:4].hex()
+SEL_ESCROW = Web3.keccak(text="escrowDeposits(uint256,address)")[:4].hex()
+SEL_HAS_ACCESS = Web3.keccak(text="hasActiveAccess(uint256,address)")[:4].hex()
+SEL_PUBKEY = Web3.keccak(text="researcherPublicKeys(address)")[:4].hex()
+SEL_BUYER_CAP = Web3.keccak(text="buyerCapsules(uint256,address)")[:4].hex()
+SEL_IS_WORKER = Web3.keccak(text="isAuthorizedWorker(uint256,address)")[:4].hex()
+SEL_DISP_DIS = Web3.keccak(text="dispatcherDisabled(uint256)")[:4].hex()
+SEL_GENOMIC_NFT = Web3.keccak(text="genomicNFT()")[:4].hex()
+SEL_VALIDATE_CAP = Web3.keccak(text="validateCapsule(string)")[:4].hex()
+
+def pad_addr_topic(a):
+    return "0x" + ("0" * 24) + a[2:].lower()
+
+def pad_u256_topic(n):
+    return "0x" + hex(n)[2:].zfill(64)
+
+now_ts = int(time.time())
+delivered_txs = []
+tx_counter = [0]
+
+class PoisonRpcHandler(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *_a):
+        pass
+    def do_POST(self):
+        ln = int(self.headers.get("Content-Length", "0"))
+        req = json.loads(self.rfile.read(ln).decode("utf-8"))
+        m = req.get("method")
+        p = req.get("params") or []
+        res = None
+        if m == "web3_clientVersion":
+            res = "MockPoisonRPC/1.0"
+        elif m == "eth_chainId":
+            res = hex(31337)
+        elif m == "eth_blockNumber":
+            res = hex(25)
+        elif m == "eth_getBlockByNumber":
+            blk_num = 0 if p and p[0] in ("0x0", 0) else 25
+            res = {
+                "number": hex(blk_num),
+                "hash": "0x" + ("01" if blk_num == 0 else "25") * 32,
+                "parentHash": "0x" + "00" * 32,
+                "nonce": "0x" + "00" * 8,
+                "sha3Uncles": "0x" + "00" * 32,
+                "logsBloom": "0x" + "00" * 256,
+                "transactionsRoot": "0x" + "00" * 32,
+                "stateRoot": "0x" + "00" * 32,
+                "receiptsRoot": "0x" + "00" * 32,
+                "miner": OWNER_ADDR,
+                "difficulty": "0x0",
+                "totalDifficulty": "0x0",
+                "extraData": "0x",
+                "size": "0x100",
+                "gasLimit": hex(30_000_000),
+                "gasUsed": "0x0",
+                "timestamp": hex(now_ts),
+                "baseFeePerGas": hex(1_000_000_000),
+                "transactions": [],
+                "uncles": [],
+            }
+        elif m == "eth_getLogs":
+            flt = p[0] if p else {}
+            topics = flt.get("topics") or []
+            t0 = topics[0].lower() if topics and isinstance(topics[0], str) else ""
+            if t0 == TOPIC_ACCESS_GRANTED.lower():
+                ag_data = "0x" + abi_encode(["uint256", "uint256"], [100, 10]).hex()
+                res = [
+                    {
+                        "address": REG_ADDR, "blockHash": "0x" + "10" * 32, "blockNumber": hex(20),
+                        "transactionHash": "0x" + "a1" * 32, "transactionIndex": "0x0", "logIndex": "0x0",
+                        "removed": False,
+                        "topics": [TOPIC_ACCESS_GRANTED, pad_u256_topic(1), pad_addr_topic(POISON_BUYER), pad_u256_topic(now_ts + 86400)],
+                        "data": ag_data,
+                    },
+                    {
+                        "address": REG_ADDR, "blockHash": "0x" + "10" * 32, "blockNumber": hex(21),
+                        "transactionHash": "0x" + "a2" * 32, "transactionIndex": "0x0", "logIndex": "0x1",
+                        "removed": False,
+                        "topics": [TOPIC_ACCESS_GRANTED, pad_u256_topic(1), pad_addr_topic(INNOCENT_BUYER), pad_u256_topic(now_ts + 86400)],
+                        "data": ag_data,
+                    },
+                ]
+            elif t0 == TOPIC_KEY_REG.lower():
+                # Poisoned non-UTF-8 0xff ResearcherKeyRegistered log that previously crashed web3.py!
+                poison_data = "0x" + abi_encode(["bytes"], [POISON_RAW]).hex()
+                res = [
+                    {
+                        "address": REG_ADDR, "blockHash": "0x" + "10" * 32, "blockNumber": hex(22),
+                        "transactionHash": "0x" + "a3" * 32, "transactionIndex": "0x0", "logIndex": "0x2",
+                        "removed": False,
+                        "topics": [TOPIC_KEY_REG, pad_addr_topic(POISON_BUYER)],
+                        "data": poison_data,
+                    },
+                ]
+            else:
+                res = []
+        elif m == "eth_call":
+            tx = p[0]
+            data_hex = (tx.get("data") or tx.get("input") or "0x")[2:].lower()
+            sel = data_hex[:8]
+            if sel == SEL_CAPSULE_DISP:
+                res = "0x" + abi_encode(["address"], [WORKER.address]).hex()
+            elif sel == SEL_GENOMIC_NFT:
+                res = "0x" + abi_encode(["address"], [NFT_ADDR]).hex()
+            elif sel == SEL_VALIDATE_CAP:
+                res = "0x" + abi_encode(["bool"], [True]).hex()
+            elif sel == SEL_GET_DATA:
+                res = "0x" + abi_encode(
+                    ["(uint256,uint256,address,bytes32,string,string,string,uint256,uint256,uint8,uint256,uint256)"],
+                    [(1, 1, OWNER_ADDR, b"\x01"*32, "QmRaw", "QmSum", "QmMeta", 100, 86400, 0, 0, now_ts - 100)],
+                ).hex()
+            elif sel == SEL_ESCROW:
+                res = "0x" + abi_encode(
+                    ["address","bool","bool","bool","address","uint256","uint256","uint256"],
+                    [OWNER_ADDR, False, False, False, OWNER_ADDR, 0, 0, 0],
+                ).hex()
+            elif sel == SEL_HAS_ACCESS:
+                res = "0x" + abi_encode(["bool"], [True]).hex()
+            elif sel == SEL_IS_WORKER:
+                res = "0x" + abi_encode(["bool"], [True]).hex()
+            elif sel == SEL_DISP_DIS:
+                res = "0x" + abi_encode(["bool"], [False]).hex()
+            elif sel == SEL_PUBKEY:
+                addr_arg = Web3.to_checksum_address("0x" + data_hex[-40:])
+                if addr_arg.lower() == POISON_BUYER.lower():
+                    res = "0x" + abi_encode(["bytes"], [POISON_RAW]).hex()
+                elif addr_arg.lower() == INNOCENT_BUYER.lower():
+                    res = "0x" + abi_encode(["bytes"], [INNOCENT_PEM.encode("utf-8")]).hex()
+                else:
+                    res = "0x" + abi_encode(["bytes"], [b""]).hex()
+            elif sel == SEL_BUYER_CAP:
+                addr_arg = Web3.to_checksum_address("0x" + data_hex[-40:])
+                if addr_arg.lower() == INNOCENT_BUYER.lower() and len(delivered_txs) > 0:
+                    res = "0x" + abi_encode(["bytes"], [b'{"version":"GENO-ASYM-RSA-OAEP-v2"}']).hex()
+                else:
+                    res = "0x" + abi_encode(["bytes"], [b""]).hex()
+            else:
+                res = "0x" + ("00" * 32)
+        elif m == "eth_getTransactionCount":
+            res = hex(tx_counter[0])
+        elif m == "eth_estimateGas":
+            res = hex(400_000)
+        elif m == "eth_maxPriorityFeePerGas":
+            res = hex(1_000_000_000)
+        elif m == "eth_gasPrice":
+            res = hex(2_000_000_000)
+        elif m == "eth_sendRawTransaction":
+            tx_counter[0] += 1
+            h = "0x" + hex(tx_counter[0])[2:].zfill(64)
+            delivered_txs.append(h)
+            res = h
+        elif m == "eth_getTransactionReceipt":
+            h = p[0]
+            res = {
+                "transactionHash": h, "transactionIndex": "0x0", "blockHash": "0x" + "25" * 32,
+                "blockNumber": hex(25), "from": WORKER.address, "to": REG_ADDR,
+                "cumulativeGasUsed": hex(350_000), "gasUsed": hex(350_000),
+                "contractAddress": None, "logs": [], "logsBloom": "0x" + "00" * 256,
+                "status": "0x1", "effectiveGasPrice": hex(2_000_000_000), "type": "0x2",
+            }
+        else:
+            res = None
+        body = json.dumps({"jsonrpc": "2.0", "id": req.get("id", 1), "result": res}).encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+class ReuseServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+
+srv = ReuseServer(("127.0.0.1", 0), PoisonRpcHandler)
+port = srv.server_address[1]
+t = threading.Thread(target=srv.serve_forever, daemon=True)
+t.start()
+
+try:
+    with tempfile.TemporaryDirectory() as td:
+        from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+        vault_path = os.path.join(td, "vault.json")
+        vkey_path = os.path.join(td, "dispatcher_vault.key")
+        ckpt_path = os.path.join(td, "ckpt.json")
+        vkey = os.urandom(32)
+        with open(vkey_path, "w", encoding="utf-8") as kf:
+            kf.write(vkey.hex())
+        nonce12 = os.urandom(12)
+        env_hex = (nonce12 + AESGCM(vkey).encrypt(nonce12, bytes.fromhex(SEED_AES_HEX), None)).hex()
+        with open(vault_path, "w", encoding="utf-8") as vf:
+            json.dump({"vaultVersion": 2, "seeds": [{"dataId": 1, "encryptedKeyEnvelopeHex": env_hex}]}, vf)
+
+        cmd = [
+            sys.executable, os.path.abspath("scripts/demo/capsule_dispatcher.py"),
+            "--rpc-url", f"http://127.0.0.1:{port}",
+            "--private-key", WORKER.key.hex(),
+            "--vault-file", vault_path,
+            "--checkpoint", ckpt_path,
+            "--registry-address", REG_ADDR,
+            "--deployed-block", "1",
+            "--from-block", "1",
+            "--max-cycles", "1",
+            "--json-logs",
+        ]
+        # Cycle 1: survives 0xff log + 0xff pubkey, quarantines poisoned buyer, delivers innocent buyer!
+        proc1 = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+        assert proc1.returncode == 0, f"Cycle 1 failed rc={proc1.returncode}: {proc1.stdout}\n{proc1.stderr}"
+        with open(ckpt_path, "r", encoding="utf-8") as cf:
+            cp1 = json.load(cf)
+        assert cp1["lastBlock"] == 25, f"lastBlock did not advance past poisoned block: {cp1['lastBlock']}"
+        pk_key = f"1:{POISON_BUYER.lower()}"
+        ik_key = f"1:{INNOCENT_BUYER.lower()}"
+        assert pk_key in cp1["quarantined"], f"Poisoned buyer not quarantined: {cp1}"
+        assert cp1["quarantined"][pk_key]["pubkeyHash"] == POISON_SHA256
+        assert pk_key not in cp1["pendingOrders"], f"Poisoned buyer remained in pendingOrders: {cp1}"
+        assert ik_key in cp1["dispatchedKeys"], f"Innocent buyer was NOT delivered: {cp1}"
+        assert len(delivered_txs) == 1, f"Expected 1 delivered tx for innocent buyer, got {len(delivered_txs)}"
+
+        # Cycle 2: skips already-quarantined poisoned buyer cleanly without re-quarantining
+        proc2 = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+        assert proc2.returncode == 0, f"Cycle 2 failed rc={proc2.returncode}: {proc2.stdout}\n{proc2.stderr}"
+        assert "quarantined_skipped" in proc2.stdout, f"Cycle 2 did not deduplicate quarantine skip: {proc2.stdout}"
+        assert len(delivered_txs) == 1, f"Cycle 2 unexpectedly sent another tx: {len(delivered_txs)}"
+finally:
+    srv.shutdown()
+    srv.server_close()
+
+print("R3_02_OK")
+`;
+    const out = execFileSync(resolvePythonBin(), ["-"], { input: pyR3C1, encoding: "utf8", timeout: 60000 });
+    expect(out).to.include("R3_02_OK");
+  });
+
+  // =========================================================================
+  // R3-03 [R2-L3]: Dispatcher Nethermind/Erigon Error Variants & Legacy-to-EIP-1559 Fee Floor
+  // =========================================================================
+  it("R3-03: dispatcher matches Nethermind/Erigon fee-too-low variants and seeds EIP-1559 floor from legacy inFlightGasPrice", async function () {
+    const pyR3L3 = String.raw`
+import os, sys, tempfile, math
+from web3 import Web3
+from cryptography.hazmat.primitives.asymmetric import rsa
+from cryptography.hazmat.primitives import serialization
+
+sys.path.insert(0, os.path.abspath("scripts/demo"))
+import capsule_dispatcher as cd
+
+# (1) Error-variant matching across Geth/Nethermind/Erigon/Besu
+for msg in [
+    "replacement transaction underpriced",
+    "ReplacementNotAllowed: FeeTooLow",
+    "fee too low to replace tx",
+    "gas price too low",
+    "GasPriceTooLow: txpool",
+    "fee cap too low",
+    "max fee per gas less than block base fee",
+]:
+    assert cd._is_underpriced_or_fee_too_low_error(msg), f"Failed to match: {msg}"
+for non_msg in ["nonce too low", "insufficient funds for transfer", "execution reverted"]:
+    assert not cd._is_underpriced_or_fee_too_low_error(non_msg), f"False positive on: {non_msg}"
+
+# (2) Legacy Type-0 checkpoint (inFlightGasPrice=30 gwei) reconciled on EIP-1559 block (baseFee=1 gwei)
+# MUST bump >= ceil(30 * 1.15) = 34.5 gwei (NEVER drop to 3.45 gwei), AND persist fee floor on Nethermind FeeTooLow!
+WORKER = Web3.to_checksum_address("0x" + "11" * 20)
+BUYER = Web3.to_checksum_address("0x" + "22" * 20)
+OWNER = Web3.to_checksum_address("0x" + "33" * 20)
+SEED = "cd" * 32
+pem = rsa.generate_private_key(65537, 2048).public_key().public_bytes(
+    serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo
+).decode("ascii")
+
+class DummyTxFn:
+    def estimate_gas(self, _p):
+        return 500_000
+    def build_transaction(self, params):
+        return dict(params)
+
+class MockRegL3:
+    def __init__(self):
+        self.functions = self
+    def getGenomicData(self, did):
+        return type("C", (), {"call": lambda _s: (did, 1, OWNER, OWNER, b"\x01"*32, "QmA", "QmB", "QmC", 100, 0, 86400, 1000, 0, 0)})()
+    def researcherPublicKeys(self, _b):
+        return type("C", (), {"call": lambda _s: pem})()
+    def storeTransformedCapsule(self, *_a):
+        return DummyTxFn()
+
+class MockEthL3:
+    def __init__(self, fail_msg=None):
+        self.fail_msg = fail_msg
+        self.sent = []
+        self.chain_id = 31337
+    def get_transaction_receipt(self, _h):
+        return None
+    def get_transaction_count(self, _a, _b="latest"):
+        return 4
+    def get_block(self, _b):
+        return {"number": 100, "timestamp": 1000, "baseFeePerGas": 1_000_000_000}
+    @property
+    def max_priority_fee(self):
+        return 1_000_000_000
+    def send_transaction(self, tx):
+        self.sent.append(dict(tx))
+        if self.fail_msg:
+            raise ValueError(self.fail_msg)
+        return b"\xbb" * 32
+    def wait_for_transaction_receipt(self, h, timeout=5):
+        return {"status": 1, "transactionHash": h, "gasUsed": 400_000}
+
+class MockW3L3:
+    def __init__(self, fail_msg=None):
+        self.eth = MockEthL3(fail_msg)
+    @staticmethod
+    def to_wei(v, u):
+        return Web3.to_wei(v, u)
+
+with tempfile.TemporaryDirectory() as td:
+    cp_file = os.path.join(td, "l3.json")
+    ok = f"1:{BUYER.lower()}"
+    cp = {
+        "chainId": 31337, "registryAddress": "0x" + "55"*20, "genesisHash": "",
+        "lastBlock": 10, "pendingOrders": {
+            ok: {
+                "dataId": 1, "buyer": BUYER, "isEscrow": True,
+                "inFlightTxHash": "0x" + "12" * 32, "inFlightNonce": 4,
+                "inFlightGasLimit": 1_500_000,
+                "inFlightGasPrice": 30_000_000_000,  # Legacy Type-0 30 gwei!
+                "inFlightPubkeyHash": "h1",
+            }
+        }, "dispatchedKeys": {}, "quarantined": {}, "rotationHistory": {},
+    }
+    w3_nm = MockW3L3(fail_msg="ReplacementNotAllowed: FeeTooLow")
+    reg = MockRegL3()
+    st1, _ = cd.reconcile_inflight_tx(
+        w3=w3_nm, worker_account=WORKER, private_key=None,
+        order_key=ok, data_id=1, buyer=BUYER,
+        checkpoint=cp, checkpoint_file=cp_file, saved_block=10,
+        max_gas_limit=3_000_000, max_fee_wei=100_000_000_000, receipt_timeout=5.0,
+        error_selector_map={}, max_rotations_per_hour=20,
+        build_tx_fn=lambda: cd.build_rbf_tx_for_order(
+            registry=reg, registry_abi=[], seed_keys={1: SEED},
+            seed_summary_keys={}, error_selector_map={}, data_id=1,
+            buyer=BUYER, saved_inflight_pubkey_hash="h1",
+        ),
+        base_fee_override=1_000_000_000, chain_id=31337,
+    )
+    assert st1 == "waiting", f"Expected waiting on FeeTooLow, got {st1}"
+    first_tx = w3_nm.eth.sent[0]
+    expected_floor = (30_000_000_000 * 115 + 99) // 100  # 34.5 gwei
+    assert first_tx["maxFeePerGas"] >= expected_floor, f"Legacy->1559 dropped maxFeePerGas to {first_tx['maxFeePerGas']} < {expected_floor}"
+    assert first_tx["maxPriorityFeePerGas"] >= expected_floor, f"Legacy->1559 dropped tip to {first_tx['maxPriorityFeePerGas']} < {expected_floor}"
+    assert cp["pendingOrders"][ok]["inFlightMaxFeePerGas"] == first_tx["maxFeePerGas"], "FeeTooLow did not persist fee floor!"
+
+    # Next cycle bumps 1.15x above 34.5 gwei -> >= 39.675 gwei!
+    w3_ok = MockW3L3(fail_msg=None)
+    st2, _ = cd.reconcile_inflight_tx(
+        w3=w3_ok, worker_account=WORKER, private_key=None,
+        order_key=ok, data_id=1, buyer=BUYER,
+        checkpoint=cp, checkpoint_file=cp_file, saved_block=10,
+        max_gas_limit=3_000_000, max_fee_wei=100_000_000_000, receipt_timeout=5.0,
+        error_selector_map={}, max_rotations_per_hour=20,
+        build_tx_fn=lambda: cd.build_rbf_tx_for_order(
+            registry=reg, registry_abi=[], seed_keys={1: SEED},
+            seed_summary_keys={}, error_selector_map={}, data_id=1,
+            buyer=BUYER, saved_inflight_pubkey_hash="h1",
+        ),
+        base_fee_override=1_000_000_000, chain_id=31337,
+    )
+    assert st2 == "mined_ok", f"Expected mined_ok on 2nd cycle, got {st2}"
+    assert w3_ok.eth.sent[0]["maxFeePerGas"] >= (expected_floor * 115 + 99) // 100
+
+print("R3_03_OK")
+`;
+    const out = execFileSync(resolvePythonBin(), ["-"], { input: pyR3L3, encoding: "utf8", timeout: 40000 });
+    expect(out).to.include("R3_03_OK");
+  });
+
+  // =========================================================================
+  // R3-04 [R2-L1, R2-L2, R2-L4, R2-L5, R2-I1]: Frontend Telemetry, Kubo ?format=raw & /api/v0 Parity, Localized UI/Alt & Standalone Edited-Label Guard
+  // =========================================================================
+  it("R3-04: verifies R2-L1/L2/L4/L5/I1 endpoint normalization, truthful EVM states, localized titles/alts & edited-label authority", async function () {
+    const {
+      resolveIpfsRpcProbeUrls,
+      resolveIpfsGatewayProbeUrls,
+      resolveEvmTelemetryState,
+    } = await import("../frontend/src/utils/asyncResilience.js");
+    const { isLocalRawKuboRpc, isLocalRawKuboGateway } = await import("../ipfs/kubo_client.js");
+    const { PRESET_CATALOG } = await import("../frontend/src/services/vcf/presetCatalog.js");
+    const seedMeta = JSON.parse(fs.readFileSync(path.resolve("frontend/src/contracts/seedMetadata.json"), "utf8"));
+
+    // R2-L1: /api/v0 normalization + ?format=raw local Kubo probe + AdminPortal/Web3Context parity
+    expect(isLocalRawKuboRpc("http://127.0.0.1:5001/api/v0")).to.equal(true);
+    expect(isLocalRawKuboRpc("http://127.0.0.1:5001/api/v0/")).to.equal(true);
+    expect(
+      resolveIpfsRpcProbeUrls("http://127.0.0.1:5001/api/v0", {
+        isBrowserLocalOrigin: true,
+        isLocalRawKuboRpcFn: isLocalRawKuboRpc,
+      })
+    ).to.deep.equal(["/ipfs-rpc/version", "http://127.0.0.1:5001/api/v0/version"]);
+    expect(
+      resolveIpfsRpcProbeUrls("https://kubo.example.org/api/v0", {
+        isBrowserLocalOrigin: false,
+        isLocalRawKuboRpcFn: isLocalRawKuboRpc,
+      })
+    ).to.deep.equal(["https://kubo.example.org/api/v0/version"]);
+    expect(
+      resolveIpfsGatewayProbeUrls("http://127.0.0.1:8080", {
+        isBrowserLocalOrigin: true,
+        isLocalRawKuboGatewayFn: isLocalRawKuboGateway,
+      })
+    ).to.deep.equal([
+      "/ipfs-gw/ipfs/QmUNLLsPACCz1vLxQVkXqqLX5R1X345qqfHbsf67hvA3Nn?format=raw",
+      "http://127.0.0.1:8080/ipfs/QmUNLLsPACCz1vLxQVkXqqLX5R1X345qqfHbsf67hvA3Nn?format=raw",
+    ]);
+    expect(
+      resolveIpfsGatewayProbeUrls("/ipfs-gw", {
+        isBrowserLocalOrigin: true,
+        isLocalRawKuboGatewayFn: isLocalRawKuboGateway,
+      })
+    ).to.deep.equal(["/ipfs-gw/ipfs/QmUNLLsPACCz1vLxQVkXqqLX5R1X345qqfHbsf67hvA3Nn?format=raw"]);
+
+    const adminSrc = fs.readFileSync(path.resolve("frontend/src/features/admin/AdminPortal.jsx"), "utf8");
+    expect(adminSrc).to.include("selectActiveIpfsEndpoint");
+    const web3Src = fs.readFileSync(path.resolve("frontend/src/context/Web3Context.jsx"), "utf8");
+    expect(web3Src).to.include("resolveIpfsGatewayProbeUrls");
+    expect(web3Src).to.include('payload.status === "ok"');
+    expect(web3Src).to.include('setEvmHealthStatus("wallet_required")');
+    expect(web3Src).to.include('setEvmHealthStatus("unconfigured")');
+
+    // R2-L2: Truthful EVM telemetry states across all 5 modes
+    expect(resolveEvmTelemetryState({ hasValidChainConfig: false, evmHealthStatus: "unconfigured", wrongChain: true })).to.deep.equal({
+      mode: "unconfigured", showErrorBanner: true, allowSwitchCta: false, allowRetryCta: false,
+    });
+    expect(resolveEvmTelemetryState({ hasValidChainConfig: true, evmHealthStatus: "wallet_required", wrongChain: false })).to.deep.equal({
+      mode: "wallet_required", showErrorBanner: false, allowSwitchCta: false, allowRetryCta: false,
+    });
+    expect(resolveEvmTelemetryState({ hasValidChainConfig: true, evmHealthStatus: "offline", wrongChain: false })).to.deep.equal({
+      mode: "offline", showErrorBanner: true, allowSwitchCta: false, allowRetryCta: true,
+    });
+    expect(resolveEvmTelemetryState({ hasValidChainConfig: true, evmHealthStatus: "online", wrongChain: true })).to.deep.equal({
+      mode: "wrong_chain", showErrorBanner: true, allowSwitchCta: true, allowRetryCta: false,
+    });
+    expect(resolveEvmTelemetryState({ hasValidChainConfig: true, evmHealthStatus: "online", wrongChain: false })).to.deep.equal({
+      mode: "online", showErrorBanner: false, allowSwitchCta: false, allowRetryCta: false,
+    });
+
+    // R2-L4: Zero raw Vietnamese .disease in the 4 UI/alt sites
+    const vaultSrc = fs.readFileSync(path.resolve("frontend/src/features/donor/PatientSovereignVault.jsx"), "utf8");
+    expect(vaultSrc).to.not.include("{grantModalData.disease}");
+    expect(vaultSrc).to.not.include("{dispatchModalData.disease}");
+    const spotSrc = fs.readFileSync(path.resolve("frontend/src/features/researcher/OpenSeaSpotlightShowcase.jsx"), "utf8");
+    expect(spotSrc).to.not.include("alt={featured.disease}");
+    const coverSrc = fs.readFileSync(path.resolve("frontend/src/components/common/GenomicVisualCover.jsx"), "utf8");
+    expect(coverSrc).to.not.include("alt={dataset?.disease");
+    expect(coverSrc).to.include("useLanguage()");
+
+    // R2-L5: Standalone edited-label & empty-hpoTerm guard on resolveCatalogDisplayFields
+    const seed1 = seedMeta.seeds[0];
+    const preset1 = PRESET_CATALOG.KHV_1000G;
+    // (a) Same disease & same SO:0000694 ID, but EDITED phenotype label -> live edited label MUST win!
+    const editedSameId = {
+      id: "pheno-edited-same-id",
+      diseases: [{ term: { id: "SO:0000694", label: seed1.disease } }],
+      phenotypicFeatures: [{ type: { id: "SO:0000694", label: "Custom Edited Standalone Phenotype" } }],
+      files: [{ uri: `ipfs://${seed1.rawCid}` }],
+    };
+    const extSameId = extractSafePhenopacketFields({ ipfsMeta: editedSameId, raw: { rawCiphertextCid: seed1.rawCid }, seedMatch: seed1, preset: preset1 });
+    const dispSameId = resolveCatalogDisplayFields({ ipfsMeta: editedSameId, extracted: extSameId, fallbackSeed: seed1, fallbackPreset: preset1, dId: 1 });
+    expect(dispSameId.traitEn).to.equal("Custom Edited Standalone Phenotype");
+    expect(dispSameId.traitVi).to.equal("Custom Edited Standalone Phenotype");
+
+    // (b) Standalone call with empty fallbackSeed.hpoTerm -> MUST NOT blindly match preset trait!
+    const dispEmptyHpo = resolveCatalogDisplayFields({
+      ipfsMeta: editedSameId,
+      extracted: extSameId,
+      fallbackSeed: { disease: seed1.disease, hpoTerm: "" },
+      fallbackPreset: preset1,
+      dId: 1,
+    });
+    expect(dispEmptyHpo.traitEn).to.equal("Custom Edited Standalone Phenotype");
+
+    // (c) Unmodified seeded phenotype label (matches seed.phenotypeLabel / hpoTerm paren label) -> localized EN/VI preset trait!
+    const unmodifiedSeed1 = {
+      id: "pheno-unmod-1",
+      diseases: [{ term: { id: "SO:0000694", label: seed1.disease } }],
+      phenotypicFeatures: [{ type: { id: "SO:0000694", label: "Population SNP Callset" } }],
+      files: [{ uri: `ipfs://${seed1.rawCid}` }],
+    };
+    const extUnmod1 = extractSafePhenopacketFields({ ipfsMeta: unmodifiedSeed1, raw: { rawCiphertextCid: seed1.rawCid }, seedMatch: seed1, preset: preset1 });
+    const dispUnmod1 = resolveCatalogDisplayFields({ ipfsMeta: unmodifiedSeed1, extracted: extUnmod1, fallbackSeed: seed1, fallbackPreset: preset1, dId: 1 });
+    expect(dispUnmod1.traitEn).to.equal(preset1.traitEn);
+    expect(dispUnmod1.traitVi).to.equal(preset1.traitVi);
+
+    // R2-I1: Dead _post_allow_half_close_grace = False removed on over-quota 429
+    const gwSrc = fs.readFileSync(path.resolve("deploy/ipfs_access_gateway.py"), "utf8");
+    const quotaIdx = gwSrc.indexOf("if not allowed_quota or not res_token:");
+    expect(quotaIdx).to.be.greaterThan(0);
+    expect(gwSrc.slice(quotaIdx, quotaIdx + 360)).to.not.include("_post_allow_half_close_grace = False");
+  });
 });

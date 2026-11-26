@@ -3,7 +3,7 @@ import ErrorBoundary from "./components/common/ErrorBoundary";
 import { ThemeProvider } from "./context/ThemeContext";
 import { LanguageProvider, useLanguage } from "./context/LanguageContext";
 import { Web3Provider, useWeb3, CONFIGURED_CHAIN_ID, CONFIGURED_CHAIN_NAME } from "./context/Web3Context";
-import { formatConfiguredChainText } from "./utils/asyncResilience";
+import { formatConfiguredChainText, resolveEvmTelemetryState } from "./utils/asyncResilience";
 import { DatasetProvider, useDatasets } from "./context/DatasetContext";
 import Navbar from "./components/common/Navbar";
 import OpenSeaLeftSidebar from "./components/common/OpenSeaLeftSidebar";
@@ -45,6 +45,8 @@ function AppContent() {
     showToast,
     refreshBalance,
     rpcOnline,
+    evmHealthStatus,
+    hasValidChainConfig = true,
     wrongChain,
     configuredChainId = CONFIGURED_CHAIN_ID,
     configuredChainName = CONFIGURED_CHAIN_NAME,
@@ -388,61 +390,77 @@ function AppContent() {
 
       {/* Main Feature Layout */}
       <main className="terminal-main os2-main-content">
-        {(wrongChain || !rpcOnline || datasets?.some((d) => d.metadataTampered)) && (
-          <div
-            role="alert"
-            style={{
-              margin: "12px 16px 0",
-              padding: "10px 14px",
-              borderRadius: "8px",
-              background: "#7f1d1d",
-              color: "#ffffff",
-              border: "1px solid #ef4444",
-              display: "flex",
-              alignItems: "center",
-              justifyContent: "space-between",
-              gap: "12px",
-              fontSize: "13px"
-            }}
-          >
-            <div>
-              <strong style={{ display: "block", marginBottom: "2px" }}>
-                {wrongChain
-                  ? t("wrongChainTitle")
-                  : !rpcOnline
-                    ? t("rpcOfflineTitle")
-                    : t("metadataTamperBannerTitle")}
-              </strong>
-              <span>
-                {wrongChain
-                  ? formatConfiguredChainText(t("wrongChainDesc") || "", configuredChainId, configuredChainName)
-                  : !rpcOnline
-                    ? formatConfiguredChainText(t("rpcOfflineDesc") || "", configuredChainId, configuredChainName)
-                    : t("metadataTamperBannerDesc")}
-              </span>
+        {(() => {
+          const evmTelemetry = resolveEvmTelemetryState({
+            hasValidChainConfig,
+            evmHealthStatus: evmHealthStatus || (rpcOnline ? "online" : "offline"),
+            wrongChain,
+          });
+          const hasTamper = Boolean(datasets?.some((d) => d.metadataTampered));
+          if (!evmTelemetry.showErrorBanner && !hasTamper) return null;
+          const isUnconfiguredBanner = evmTelemetry.mode === "unconfigured";
+          const isWrongChainBanner = evmTelemetry.mode === "wrong_chain";
+          const isOfflineBanner = evmTelemetry.mode === "offline";
+          return (
+            <div
+              role="alert"
+              style={{
+                margin: "12px 16px 0",
+                padding: "10px 14px",
+                borderRadius: "8px",
+                background: isUnconfiguredBanner ? "#78350f" : "#7f1d1d",
+                color: "#ffffff",
+                border: isUnconfiguredBanner ? "1px solid #f59e0b" : "1px solid #ef4444",
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "space-between",
+                gap: "12px",
+                fontSize: "13px"
+              }}
+            >
+              <div>
+                <strong style={{ display: "block", marginBottom: "2px" }}>
+                  {isUnconfiguredBanner
+                    ? t("evmUnconfiguredTitle")
+                    : isWrongChainBanner
+                      ? t("wrongChainTitle")
+                      : isOfflineBanner
+                        ? t("rpcOfflineTitle")
+                        : t("metadataTamperBannerTitle")}
+                </strong>
+                <span>
+                  {isUnconfiguredBanner
+                    ? t("evmUnconfiguredDesc")
+                    : isWrongChainBanner
+                      ? formatConfiguredChainText(t("wrongChainDesc") || "", configuredChainId, configuredChainName)
+                      : isOfflineBanner
+                        ? formatConfiguredChainText(t("rpcOfflineDesc") || "", configuredChainId, configuredChainName)
+                        : t("metadataTamperBannerDesc")}
+                </span>
+              </div>
+              {(evmTelemetry.allowSwitchCta || evmTelemetry.allowRetryCta) && (
+                <button
+                  type="button"
+                  onClick={() => (evmTelemetry.allowSwitchCta ? connectWallet() : fetchOnChainDatasets(account))}
+                  style={{
+                    background: "#ffffff",
+                    color: "#7f1d1d",
+                    border: "none",
+                    borderRadius: "6px",
+                    padding: "6px 12px",
+                    fontWeight: 700,
+                    cursor: "pointer",
+                    whiteSpace: "nowrap"
+                  }}
+                >
+                  {evmTelemetry.allowSwitchCta
+                    ? formatConfiguredChainText(t("switchNetworkBtn") || "", configuredChainId, configuredChainName)
+                    : t("retryConnection")}
+                </button>
+              )}
             </div>
-            {(wrongChain || !rpcOnline) && (
-              <button
-                type="button"
-                onClick={() => (wrongChain ? connectWallet() : fetchOnChainDatasets(account))}
-                style={{
-                  background: "#ffffff",
-                  color: "#7f1d1d",
-                  border: "none",
-                  borderRadius: "6px",
-                  padding: "6px 12px",
-                  fontWeight: 700,
-                  cursor: "pointer",
-                  whiteSpace: "nowrap"
-                }}
-              >
-                {wrongChain
-                  ? formatConfiguredChainText(t("switchNetworkBtn") || "", configuredChainId, configuredChainName)
-                  : t("retryConnection")}
-              </button>
-            )}
-          </div>
-        )}
+          );
+        })()}
         {ipfsDegraded && (
           <div
             id="ipfs-degraded-banner"

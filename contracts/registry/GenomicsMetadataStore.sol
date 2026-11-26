@@ -413,12 +413,26 @@ contract GenomicsMetadataStore is IGenomicsMetadataErrors {
     /**
      * @notice Persist a researcher's serialized RSA-OAEP public key.
      * @param researcher Researcher wallet address.
-     * @param publicKey Serialized JWK or SPKI public key string (1..4096 bytes).
+     * @param publicKey Serialized JWK or SPKI public key string (1..4096 printable ASCII bytes).
      */
     function setResearcherPublicKey(address researcher, string calldata publicKey) external onlyRegistry {
-        uint256 len = bytes(publicKey).length;
+        bytes calldata b = bytes(publicKey);
+        uint256 len = b.length;
         if (len == 0) revert EmptyPublicKey();
         if (len > 4096) revert InvalidCapsuleFormat();
+        bool hasNonWs = false;
+        for (uint256 i = 0; i < len; ) {
+            bytes1 c = b[i];
+            if (c > 0x20 && c < 0x7f) {
+                hasNonWs = true;
+            } else if (c != 0x20 && c != 0x0a && c != 0x0d && c != 0x09) {
+                revert InvalidCapsuleFormat();
+            }
+            unchecked {
+                ++i;
+            }
+        }
+        if (!hasNonWs) revert EmptyPublicKey();
         researcherPublicKeys[researcher] = publicKey;
     }
 

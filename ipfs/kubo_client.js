@@ -124,10 +124,15 @@ export function isLocalRawKuboGateway(url) {
   }
 }
 
+function stripTrailingKuboApiV0(url) {
+  return String(url || "").trim().replace(/\/+$/, "").replace(/\/api\/v0$/i, "");
+}
+
 export function isLocalRawKuboRpc(url) {
-  if (url === "/ipfs-rpc") return true;
+  const norm = stripTrailingKuboApiV0(url);
+  if (norm === "/ipfs-rpc") return true;
   try {
-    const parsed = new URL(url);
+    const parsed = new URL(norm);
     return (
       parsed.protocol === "http:" &&
       isLoopbackHostname(parsed.hostname) &&
@@ -460,9 +465,10 @@ export async function queryKuboLocalRefs(kuboRpc, isBrowser, isLocalRpc) {
   }
 
   const fetchPromise = (async () => {
+    const rpcBase = stripTrailingKuboApiV0(kuboRpc);
     const refsUrls = isBrowser && isLocalRpc
       ? (DEFAULT_KUBO_RPC ? ["/ipfs-rpc/refs/local", `${DEFAULT_KUBO_RPC}/api/v0/refs/local`] : ["/ipfs-rpc/refs/local"])
-      : [`${kuboRpc}/api/v0/refs/local`];
+      : [`${rpcBase}/api/v0/refs/local`];
 
     for (const url of refsUrls) {
       try {
@@ -798,13 +804,14 @@ export async function pinFileToKubo(fileBytes, fileName, mimeType, customRpc = n
 
     const isBrowser = typeof window !== "undefined";
     const isLocalDefault = isLocalRawKuboRpc(kuboRpc);
+    const rpcBase = stripTrailingKuboApiV0(kuboRpc);
     const kuboUrl = (isBrowser && isLocalDefault)
       ? "/ipfs-rpc/add"
-      : `${kuboRpc}/api/v0/add`;
+      : `${rpcBase}/api/v0/add`;
 
-    const directUrl = kuboRpc === "/ipfs-rpc"
+    const directUrl = rpcBase === "/ipfs-rpc"
       ? (DEFAULT_KUBO_RPC ? `${DEFAULT_KUBO_RPC}/api/v0/add` : "/ipfs-rpc/add")
-      : `${kuboRpc}/api/v0/add`;
+      : `${rpcBase}/api/v0/add`;
     const payloadSize = fileBytes?.byteLength ?? fileBytes?.length ?? 0;
     const uploadTimeoutMs = Math.max(
       30_000,
@@ -867,13 +874,14 @@ export async function pinJsonToKubo(jsonData, fileName = "metadata.json", custom
 
     const isBrowser = typeof window !== "undefined";
     const isLocalDefault = isLocalRawKuboRpc(kuboRpc);
+    const rpcBase = stripTrailingKuboApiV0(kuboRpc);
     const kuboUrl = (isBrowser && isLocalDefault)
       ? "/ipfs-rpc/add"
-      : `${kuboRpc}/api/v0/add`;
+      : `${rpcBase}/api/v0/add`;
 
-    const directUrl = kuboRpc === "/ipfs-rpc"
+    const directUrl = rpcBase === "/ipfs-rpc"
       ? (DEFAULT_KUBO_RPC ? `${DEFAULT_KUBO_RPC}/api/v0/add` : "/ipfs-rpc/add")
-      : `${kuboRpc}/api/v0/add`;
+      : `${rpcBase}/api/v0/add`;
     let res = null;
     try {
       res = await fetch(kuboUrl, {
@@ -955,6 +963,7 @@ export async function fetchFromKuboGateway(cid, customGateway = null, options = 
     }
 
     if (!skipRpcCat) {
+      const rpcBase = stripTrailingKuboApiV0(kuboRpc);
       const rpcCandidates =
         isBrowser && isLocalRpc
           ? (DEFAULT_KUBO_RPC
@@ -963,7 +972,7 @@ export async function fetchFromKuboGateway(cid, customGateway = null, options = 
                   `${DEFAULT_KUBO_RPC}/api/v0/cat?arg=${encodeURIComponent(cleanCid)}&offline=true`,
                 ]
               : [`/ipfs-rpc/cat?arg=${encodeURIComponent(cleanCid)}&offline=true`])
-          : [`${kuboRpc}/api/v0/cat?arg=${encodeURIComponent(cleanCid)}&offline=true`];
+          : [`${rpcBase}/api/v0/cat?arg=${encodeURIComponent(cleanCid)}&offline=true`];
 
       for (const rpcUrl of rpcCandidates) {
         try {

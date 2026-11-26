@@ -398,14 +398,67 @@ contract GenomicZkVerifier is GenomicZkBountyStorage, ReentrancyGuard, Ownable2S
         emit VerificationKeyUpdated(msg.sender);
     }
 
+    function _isValidUtf8(bytes calldata b) internal pure returns (bool) {
+        uint256 len = b.length;
+        uint256 i = 0;
+        while (i < len) {
+            uint8 b0 = uint8(b[i]);
+            if (b0 < 0x80) {
+                if (b0 < 0x20 && b0 != 0x09 && b0 != 0x0a && b0 != 0x0d) return false;
+                if (b0 == 0x7f) return false;
+                unchecked { ++i; }
+            } else if (b0 > 0xc1 && b0 < 0xe0) {
+                if (!(i + 1 < len)) return false;
+                if ((uint8(b[i + 1]) & 0xc0) != 0x80) return false;
+                unchecked { i += 2; }
+            } else if (b0 > 0xdf && b0 < 0xf0) {
+                if (!(i + 2 < len)) return false;
+                uint8 b1 = uint8(b[i + 1]);
+                uint8 b2 = uint8(b[i + 2]);
+                if ((b2 & 0xc0) != 0x80) return false;
+                if (b0 == 0xe0) {
+                    if (b1 < 0xa0 || b1 > 0xbf) return false;
+                } else if (b0 == 0xed) {
+                    if (b1 < 0x80 || b1 > 0x9f) return false;
+                } else if ((b1 & 0xc0) != 0x80) {
+                    return false;
+                }
+                unchecked { i += 3; }
+            } else if (b0 > 0xef && b0 < 0xf5) {
+                if (!(i + 3 < len)) return false;
+                uint8 b1 = uint8(b[i + 1]);
+                uint8 b2 = uint8(b[i + 2]);
+                uint8 b3 = uint8(b[i + 3]);
+                if ((b2 & 0xc0) != 0x80 || (b3 & 0xc0) != 0x80) return false;
+                if (b0 == 0xf0) {
+                    if (b1 < 0x90 || b1 > 0xbf) return false;
+                } else if (b0 == 0xf4) {
+                    if (b1 < 0x80 || b1 > 0x8f) return false;
+                } else if ((b1 & 0xc0) != 0x80) {
+                    return false;
+                }
+                unchecked { i += 4; }
+            } else {
+                return false;
+            }
+        }
+        return true;
+    }
+
     function _validateBountyQuota(
         bytes32 targetTraitId,
+        string calldata traitDescription,
         uint256 rewardPerClaim,
         uint256 maxClaims,
         uint256 durationSeconds
     ) internal {
+        bytes calldata descBytes = bytes(traitDescription);
+        uint256 descLen = descBytes.length;
         if (
             targetTraitId == bytes32(0) ||
+            descLen == 0 ||
+            descLen > MAX_TRAIT_DESCRIPTION_BYTES ||
+            !_isValidUtf8(descBytes) ||
             rewardPerClaim < MIN_BOUNTY_REWARD ||
             maxClaims == 0 ||
             durationSeconds < MIN_BOUNTY_DURATION ||
@@ -431,7 +484,7 @@ contract GenomicZkVerifier is GenomicZkBountyStorage, ReentrancyGuard, Ownable2S
         uint256 durationSeconds,
         address requiredAttestor
     ) internal returns (uint256 newBountyId) {
-        _validateBountyQuota(targetTraitId, rewardPerClaim, maxClaims, durationSeconds);
+        _validateBountyQuota(targetTraitId, traitDescription, rewardPerClaim, maxClaims, durationSeconds);
 
         uint256 totalRequiredFunding = rewardPerClaim * maxClaims;
         newBountyId = ++bountyCount;

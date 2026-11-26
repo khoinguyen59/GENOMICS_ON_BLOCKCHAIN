@@ -7,7 +7,8 @@ import contractAddresses from "../../contracts/contractAddresses.json";
 import GenomicZkVerifierABI from "../../contracts/GenomicZkVerifierABI.json";
 import GenomicTimelockABI from "../../contracts/GenomicTimelockABI.json";
 import { resolveEscrowDispute, queryFilterChunked, getDeploymentStartBlock } from "../../services/datasetService";
-import { executeSerializedTx, runWithConcurrency, formatConfiguredChainText } from "../../utils/asyncResilience";
+import { executeSerializedTx, runWithConcurrency, formatConfiguredChainText, selectActiveIpfsEndpoint } from "../../utils/asyncResilience";
+import { isLocalRawKuboGateway } from "../../../../ipfs/pinata_uploader.js";
 import {
   DataOwnerShieldIcon,
   GenoTokenIcon,
@@ -1276,15 +1277,22 @@ export default function AdminPortal() {
               <span className="admin-kv-key">{t("adminLabelIpfs")}</span>
               <span className="admin-kv-val">
                 {pinataJwt ? "Pinata JWT" : t("adminPinataUnset")} |{" "}
-                {kuboRpc || kuboGateway
-                  ? `${kuboRpc || kuboGateway} (${
-                      ipfsHealthStatus === "online"
-                        ? t("ipfsStatusOnline")
-                        : ipfsHealthStatus === "unconfigured"
-                          ? t("ipfsStatusUnconfigured")
-                          : t("ipfsStatusOffline")
-                    })`
-                  : t("ipfsStatusUnconfigured")}
+                {(() => {
+                  const { activeIpfsEndpoint } = selectActiveIpfsEndpoint({
+                    kuboGateway,
+                    kuboRpc,
+                    isLocalRawKuboGatewayFn: isLocalRawKuboGateway,
+                  });
+                  return activeIpfsEndpoint
+                    ? `${activeIpfsEndpoint} (${
+                        ipfsHealthStatus === "online"
+                          ? t("ipfsStatusOnline")
+                          : ipfsHealthStatus === "unconfigured"
+                            ? t("ipfsStatusUnconfigured")
+                            : t("ipfsStatusOffline")
+                      })`
+                    : t("ipfsStatusUnconfigured");
+                })()}
               </span>
             </div>
           </div>

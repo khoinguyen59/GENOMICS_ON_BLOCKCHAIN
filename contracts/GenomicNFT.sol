@@ -277,20 +277,67 @@ contract GenomicNFT is ERC721URIStorage, ERC2981, Ownable2Step, ReentrancyGuard 
         return true;
     }
 
+    function _isValidUtf8Range(bytes calldata b, uint256 start, uint256 end) internal pure returns (bool) {
+        uint256 i = start;
+        while (i < end) {
+            uint8 b0 = uint8(b[i]);
+            if (b0 < 0x80) {
+                unchecked { ++i; }
+            } else if (b0 > 0xc1 && b0 < 0xe0) {
+                if (!(i + 1 < end)) return false;
+                if ((uint8(b[i + 1]) & 0xc0) != 0x80) return false;
+                unchecked { i += 2; }
+            } else if (b0 > 0xdf && b0 < 0xf0) {
+                if (!(i + 2 < end)) return false;
+                uint8 b1 = uint8(b[i + 1]);
+                uint8 b2 = uint8(b[i + 2]);
+                if ((b2 & 0xc0) != 0x80) return false;
+                if (b0 == 0xe0) {
+                    if (b1 < 0xa0 || b1 > 0xbf) return false;
+                } else if (b0 == 0xed) {
+                    if (b1 < 0x80 || b1 > 0x9f) return false;
+                } else if ((b1 & 0xc0) != 0x80) {
+                    return false;
+                }
+                unchecked { i += 3; }
+            } else if (b0 > 0xef && b0 < 0xf5) {
+                if (!(i + 3 < end)) return false;
+                uint8 b1 = uint8(b[i + 1]);
+                uint8 b2 = uint8(b[i + 2]);
+                uint8 b3 = uint8(b[i + 3]);
+                if ((b2 & 0xc0) != 0x80 || (b3 & 0xc0) != 0x80) return false;
+                if (b0 == 0xf0) {
+                    if (b1 < 0x90 || b1 > 0xbf) return false;
+                } else if (b0 == 0xf4) {
+                    if (b1 < 0x80 || b1 > 0x8f) return false;
+                } else if ((b1 & 0xc0) != 0x80) {
+                    return false;
+                }
+                unchecked { i += 4; }
+            } else {
+                return false;
+            }
+        }
+        return true;
+    }
+
     function _validateTokenUri(string calldata uri) internal pure returns (bool) {
         bytes calldata b = bytes(uri);
         uint256 len = b.length;
         if (len == 0 || len > MAX_TOKEN_URI_LENGTH) return false;
         uint256 firstNonSpace = len;
+        bool hasHighBit = false;
         for (uint256 i = 0; i < len; ) {
             bytes1 c = b[i];
             if (c < 0x20 || c == 0x7f) return false;
+            if (c > 0x7f) hasHighBit = true;
             if (firstNonSpace == len && c != 0x20) firstNonSpace = i;
             unchecked {
                 ++i;
             }
         }
         if (firstNonSpace == len) return false;
+        if (hasHighBit && !_isValidUtf8Range(b, 0, len)) return false;
         if (
             _matchesSchemeCI(b, firstNonSpace, "javascript:") ||
             _matchesSchemeCI(b, firstNonSpace, "data:") ||
@@ -502,16 +549,17 @@ contract GenomicNFT is ERC721URIStorage, ERC2981, Ownable2Step, ReentrancyGuard 
         return (0, false);
     }
 
-    function _scanJsonString(
-        bytes calldata b,
-        uint256 pos,
-        uint256 len,
-        bool isKey
-    ) internal pure returns (uint256 nextPos, bool ok) {
+    function _scanJsonString(bytes calldata b, uint256 pos, uint256 len, bool isKey)
+        internal
+        pure
+        returns (uint256 nextPos, bool ok)
+    {
         uint256 p = pos;
         while (p < len) {
+            uint256 segStart = p;
             uint256 hitIdx;
             uint256 hitType;
+            uint256 hasHighBit;
             assembly {
                 let base := b.offset
                 let cur := p
@@ -529,10 +577,7 @@ contract GenomicNFT is ERC721URIStorage, ERC2981, Ownable2Step, ReentrancyGuard 
                         let badQ := and(not(or(xq, sub(or(xq, m80), m01))), m80)
                         let xs := xor(word, m5c)
                         let badS := and(not(or(xs, sub(or(xs, m80), m01))), m80)
-                        if iszero(or(badCtrl, or(badQ, badS))) {
-                            cur := add(cur, 32)
-                            continue
-                        }
+                        if iszero(or(and(word, m80), or(badCtrl, or(badQ, badS)))) { cur := add(cur, 32) continue }
                     }
                     let chunk := rem
                     if gt(chunk, 32) { chunk := 32 }
@@ -541,13 +586,15 @@ contract GenomicNFT is ERC721URIStorage, ERC2981, Ownable2Step, ReentrancyGuard 
                         if lt(c, 0x20) { hitType := 3 break }
                         if eq(c, 0x22) { hitIdx := add(cur, k) hitType := 1 break }
                         if eq(c, 0x5c) { hitIdx := add(cur, k) hitType := 2 break }
+                        if gt(c, 0x7f) { hasHighBit := 1 }
                     }
                     if hitType { break }
                     cur := add(cur, chunk)
                 }
             }
+            if (hitType != 1 && (hitType != 2 || isKey)) return (0, false);
+            if (hasHighBit != 0 && !_isValidUtf8Range(b, segStart, hitIdx)) return (0, false);
             if (hitType == 1) return (hitIdx, true);
-            if (hitType != 2 || isKey) return (0, false);
             (p, ok) = _validateEscape(b, hitIdx + 1, len);
             if (!ok) return (0, false);
         }

@@ -538,24 +538,80 @@ export function formatConfiguredChainText(text, chainId = 31337, chainName = "")
     .replace(/\b31337\b/g, idStr);
 }
 
+const EMPTY_UNIXFS_DIR_CID = "QmUNLLsPACCz1vLxQVkXqqLX5R1X345qqfHbsf67hvA3Nn";
+
 /**
- * Resolve ordered Kubo RPC health-probe URLs (R1-L3):
+ * Resolve ordered Kubo RPC health-probe URLs (R1-L3 / R2-L1):
+ * - Strips any trailing `/api/v0` before matching `isLocalRawKuboRpcFn` and before appending `/api/v0/version`
+ *   so `"http://127.0.0.1:5001/api/v0"` resolves to `["/ipfs-rpc/version", "http://127.0.0.1:5001/api/v0/version"]`
+ *   (NEVER `/api/v0/api/v0/version`).
  * - `/ipfs-rpc` proxy paths probe `${rpc}/version` without duplicate `/api/v0/`.
- * - Raw loopback `:5001` endpoints on local browser origins try same-origin `/ipfs-rpc/version` first
- *   (avoiding CORS failures when Vite dev proxy is active), then fall back to `${rpc}/api/v0/version`.
  */
 export function resolveIpfsRpcProbeUrls(kuboRpc, { isBrowserLocalOrigin = false, isLocalRawKuboRpcFn } = {}) {
   const rpcTrimmed = String(kuboRpc || "").trim().replace(/\/+$/, "");
   if (!rpcTrimmed) return [];
-  const isProxyPath = rpcTrimmed === "/ipfs-rpc" || rpcTrimmed.endsWith("/ipfs-rpc");
+  const rpcBase = rpcTrimmed.replace(/\/api\/v0$/i, "");
+  const isProxyPath = rpcBase === "/ipfs-rpc" || rpcBase.endsWith("/ipfs-rpc");
   if (isProxyPath) {
-    return [`${rpcTrimmed}/version`];
+    return [`${rpcBase}/version`];
   }
-  const isRawLocal = typeof isLocalRawKuboRpcFn === "function" ? Boolean(isLocalRawKuboRpcFn(rpcTrimmed)) : false;
+  const isRawLocal =
+    typeof isLocalRawKuboRpcFn === "function"
+      ? Boolean(isLocalRawKuboRpcFn(rpcBase) || isLocalRawKuboRpcFn(rpcTrimmed))
+      : false;
   if (isBrowserLocalOrigin && isRawLocal) {
-    return ["/ipfs-rpc/version", `${rpcTrimmed}/api/v0/version`];
+    return ["/ipfs-rpc/version", `${rpcBase}/api/v0/version`];
   }
-  return [`${rpcTrimmed}/api/v0/version`];
+  return [`${rpcBase}/api/v0/version`];
+}
+
+/**
+ * Resolve ordered local Kubo Gateway health-probe URLs (R2-L1):
+ * - Appends `?format=raw` so Kubo 0.32.1 returns `200 application/vnd.ipld.raw` instead of directory HTML `text/html`.
+ * - On local browser origins with raw `:8080`, tries same-origin `/ipfs-gw/...?format=raw` first.
+ */
+export function resolveIpfsGatewayProbeUrls(kuboGateway, { isBrowserLocalOrigin = false, isLocalRawKuboGatewayFn } = {}) {
+  const gwBase = String(kuboGateway || "").trim().replace(/\/(?:v1\/)?ipfs\/?$/i, "").replace(/\/+$/, "");
+  if (!gwBase) return [];
+  const rawProbeSuffix = `/ipfs/${EMPTY_UNIXFS_DIR_CID}?format=raw`;
+  const isProxyPath = gwBase === "/ipfs-gw" || gwBase.endsWith("/ipfs-gw");
+  if (isProxyPath) {
+    return [`${gwBase}${rawProbeSuffix}`];
+  }
+  const isRawLocal =
+    typeof isLocalRawKuboGatewayFn === "function" ? Boolean(isLocalRawKuboGatewayFn(gwBase)) : false;
+  if (isBrowserLocalOrigin && isRawLocal) {
+    return [`/ipfs-gw${rawProbeSuffix}`, `${gwBase}${rawProbeSuffix}`];
+  }
+  return [`${gwBase}${rawProbeSuffix}`];
+}
+
+/**
+ * Resolve truthful EVM connection/configuration telemetry mode (R2-L2):
+ * - "unconfigured": invalid/missing chainId (NEVER shows green Live or Wrong Chain Switch 0 CTA)
+ * - "wallet_required": valid chainId without a configured read RPC or connected wallet yet
+ * - "offline": active EVM provider failed getBlockNumber()
+ * - "wrong_chain": wallet connected to unsupported chain on a valid target chain config
+ * - "online": active EVM provider verified live on the configured chain
+ */
+export function resolveEvmTelemetryState({
+  hasValidChainConfig = true,
+  evmHealthStatus = "online",
+  wrongChain = false,
+} = {}) {
+  if (!hasValidChainConfig || evmHealthStatus === "unconfigured") {
+    return { mode: "unconfigured", showErrorBanner: true, allowSwitchCta: false, allowRetryCta: false };
+  }
+  if (wrongChain) {
+    return { mode: "wrong_chain", showErrorBanner: true, allowSwitchCta: true, allowRetryCta: false };
+  }
+  if (evmHealthStatus === "wallet_required") {
+    return { mode: "wallet_required", showErrorBanner: false, allowSwitchCta: false, allowRetryCta: false };
+  }
+  if (evmHealthStatus === "offline") {
+    return { mode: "offline", showErrorBanner: true, allowSwitchCta: false, allowRetryCta: true };
+  }
+  return { mode: "online", showErrorBanner: false, allowSwitchCta: false, allowRetryCta: false };
 }
 
 /**

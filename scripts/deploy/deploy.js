@@ -938,6 +938,7 @@ async function main() {
       platform: c.platform || "Illumina NovaSeq",
       ancestry: c.ancestry,
       hpoTerm: c.hpoTerm,
+      phenotypeLabel: c.phenotypes?.[0]?.label || "",
       region: c.region,
       bloodGroup: c.bloodGroup,
       clinvarId: c.clinvarId,

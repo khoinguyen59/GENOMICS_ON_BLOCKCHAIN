@@ -37,16 +37,30 @@ contract GenomicsEscrowEngine is IGenomicsMetadataErrors {
         uint256 disputeWindow;
     }
 
-    /// @notice Active-clock grace bucket (width 300s; 8-slot ring + chain origin prevent premature overwrite & kill-pulse snaps).
+    /// @notice Active-clock grace bucket (width 300s; 8-slot ring + single-blackout tracking prevent resurrection & snaps).
     struct GraceBucket {
         uint256 bucketId;
         uint256 minPa;
-        uint256 minA;
+        uint256 minOldTotal;
         uint256 maxA;
         uint256 lastUnpausedAt;
-        uint256 bucketDur;
-        uint256 chainOriginA;
-        uint256 chainOriginUnpausedAt;
+    }
+
+    /// @notice Continuous >= 15m blackout chain anchor (address(0) = global bounded chain; owner = seller chain).
+    struct OwnerChain {
+        uint256 originA;
+        uint256 originOther;
+        uint256 originAt;
+        uint256 endA;
+    }
+
+    /// @notice Per-(bucket, actor) pause duration & single >= 15m blackout anchor (address(0) = global; owner = seller).
+    struct ActorBucket {
+        uint256 paused;
+        uint256 longMinA;
+        uint256 originA;
+        uint256 originOther;
+        uint256 originAt;
     }
 
     /// @notice Active pause, revocation, and Active-clock 8-bucket grace ring for a dataset.
@@ -58,11 +72,9 @@ contract GenomicsEscrowEngine is IGenomicsMetadataErrors {
         uint256 revokePauseDur;
         uint256 totalPausedSeconds;
         uint256 latestBucketId;
-        uint256 chainOriginA;
-        uint256 chainOriginUnpausedAt;
-        uint256 chainEndA;
         mapping(uint256 => GraceBucket) buckets;
-        mapping(uint256 => mapping(address => uint256)) bucketOwnerPaused;
+        mapping(uint256 => mapping(address => ActorBucket)) actorBuckets;
+        mapping(address => OwnerChain) ownerChains;
     }
 
     /// @notice Single-slot packed seller + global pause baselines recorded at escrow open and capsule delivery.
@@ -174,47 +186,69 @@ contract GenomicsEscrowEngine is IGenomicsMetadataErrors {
         }
     }
 
+    function _actorLongOk(
+        ActorBucket storage ab,
+        uint256 grantedAt,
+        EscrowPauseBase storage pb,
+        uint256 maxOtherCredit,
+        uint256 rawBase,
+        uint256 chainedGraceA,
+        bool isGlobal
+    ) internal view returns (bool) {
+        if (ab.longMinA == 0) return false;
+        unchecked {
+            if ((ab.longMinA - 1) < chainedGraceA) return true;
+            if (!(ab.originAt > grantedAt)) return false;
+            uint256 pbTotal = pb.totalPaused;
+            if (isGlobal) return ab.originA + pbTotal < rawBase;
+            uint256 pbSeller = pb.sellerPaused;
+            uint256 pbOther = pbTotal > pbSeller ? pbTotal - pbSeller : 0;
+            uint256 oPriorOther = ab.originOther > pbOther ? ab.originOther - pbOther : 0;
+            if (oPriorOther > maxOtherCredit) oPriorOther = maxOtherCredit;
+            return ab.originA + ab.originOther + pbSeller < rawBase + oPriorOther;
+        }
+    }
+
     function _applyActiveGraceBuckets(
         PauseState storage ps,
         uint256 grantedAt,
-        uint256 pbTotalPaused,
+        EscrowPauseBase storage pb,
         address seller,
         uint256 sellerDelta,
         uint256 maxOtherCredit,
         uint256 rawBase,
         uint256 completedDl
     ) internal view returns (uint256) {
-        // Wave 7/8 (BOOST-V6-S1-H1 + SW-W6-S1-02 / TW-S1-W6-02 / TW-S1-W7-01): Ascending 8-bucket Active-clock ring
-        // + bounded blackout grace chaining (zero resurrection, zero 1s blackout clip, zero kill-pulse backward snap).
-        uint256 endBid;
-        uint256 startBid;
         uint256 remainingSeller = 0;
         uint256 chainedGraceA = 0;
+        uint256 pbTotal = pb.totalPaused;
         unchecked {
             uint256 latestBid = ps.latestBucketId;
-            endBid = latestBid + 1;
-            startBid = latestBid > 7 ? latestBid - 7 : 0;
+            uint256 endBid = latestBid + 1;
+            uint256 startBid = latestBid > 7 ? latestBid - 7 : 0;
             for (uint256 b = startBid; b < endBid; ++b) {
-                remainingSeller += ps.bucketOwnerPaused[b][seller];
+                remainingSeller += ps.actorBuckets[b][seller].paused;
             }
             for (uint256 bid = startBid; bid < endBid; ++bid) {
-                uint256 thisSeller = ps.bucketOwnerPaused[bid][seller];
+                ActorBucket storage sb = ps.actorBuckets[bid][seller];
                 uint256 laterSeller = remainingSeller;
-                remainingSeller -= thisSeller;
+                remainingSeller -= sb.paused;
                 GraceBucket storage gb = ps.buckets[bid & 7];
                 if (!(gb.lastUnpausedAt > grantedAt) || gb.bucketId != bid) continue;
-                uint256 oldTotal = gb.minPa > gb.minA ? gb.minPa - gb.minA : 0;
-                uint256 priorTotal = oldTotal > pbTotalPaused ? oldTotal - pbTotalPaused : 0;
+                uint256 priorTotal = gb.minOldTotal > pbTotal ? gb.minOldTotal - pbTotal : 0;
                 uint256 priorSeller = sellerDelta > laterSeller ? sellerDelta - laterSeller : 0;
                 if (priorSeller > priorTotal) priorSeller = priorTotal;
                 uint256 priorOther = priorTotal - priorSeller;
                 if (priorOther > maxOtherCredit) priorOther = maxOtherCredit;
-                bool isLongBounded = gb.bucketDur > 15 minutes - 1 && priorOther < maxOtherCredit;
-                if (
-                    gb.minPa < rawBase + priorSeller + priorOther ||
-                    (gb.minA < chainedGraceA && (thisSeller > 0 || isLongBounded)) ||
-                    (isLongBounded && gb.chainOriginUnpausedAt > grantedAt && gb.chainOriginA + pbTotalPaused < rawBase)
-                ) {
+                bool ok = gb.minPa < rawBase + priorSeller + priorOther;
+                for (uint256 k = (ok ? 2 : (priorOther < maxOtherCredit ? 0 : 1)); k < 2; ++k) {
+                    ActorBucket storage ab = k == 0 ? ps.actorBuckets[bid][address(0)] : sb;
+                    if (_actorLongOk(ab, grantedAt, pb, maxOtherCredit, rawBase, chainedGraceA, k == 0)) {
+                        ok = true;
+                        break;
+                    }
+                }
+                if (ok) {
                     uint256 graceA = gb.maxA + 15 minutes;
                     if (graceA > chainedGraceA) chainedGraceA = graceA;
                     uint256 endWall = graceA + ps.totalPausedSeconds;
@@ -250,7 +284,7 @@ contract GenomicsEscrowEngine is IGenomicsMetadataErrors {
             uint256 creditedOther = otherDelta > maxOtherCredit ? maxOtherCredit : otherDelta;
             remOtherCredit = maxOtherCredit - creditedOther;
             completedDl = _applyActiveGraceBuckets(
-                ps, grantedAt, pb.totalPaused, d.seller, sellerDelta, maxOtherCredit, rawBase,
+                ps, grantedAt, pb, d.seller, sellerDelta, maxOtherCredit, rawBase,
                 rawBase + sellerDelta + creditedOther
             );
         }
@@ -658,38 +692,45 @@ contract GenomicsEscrowEngine is IGenomicsMetadataErrors {
         PauseState storage ps,
         uint256 pa,
         uint256 oldTotal,
+        uint256 oldOwnerPaused,
         address pauser,
         uint256 dur
     ) internal {
-        // Active clock `a = pa - oldTotal` freezes while Paused and advances 1s/s while Active.
-        // 8 buckets of width 300s (5m) span 2400s plus continuous blackout chain origin so neither
-        // chained >= 15m blackouts nor 1s kill-pulses can cause premature overwrite or backward snaps.
         unchecked {
             uint256 a = pa > oldTotal ? pa - oldTotal : 0;
             uint256 bid = a / 300;
-            if (!(a < ps.chainEndA)) {
-                ps.chainOriginA = a;
-                ps.chainOriginUnpausedAt = block.timestamp;
-                ps.chainEndA = a + 15 minutes;
-            } else if (dur > 15 minutes - 1) {
-                uint256 nextEnd = a + 15 minutes;
-                if (nextEnd > ps.chainEndA) ps.chainEndA = nextEnd;
+            bool isLong = dur > 15 minutes - 1;
+            uint256 oldOther = oldTotal > oldOwnerPaused ? oldTotal - oldOwnerPaused : 0;
+            for (uint256 k = 0; k < 2; ++k) {
+                address who = k == 0 ? address(0) : pauser;
+                OwnerChain storage c = ps.ownerChains[who];
+                if (!(a < c.endA)) {
+                    c.originA = a;
+                    c.originOther = k == 0 ? 0 : oldOther;
+                    c.originAt = block.timestamp;
+                    c.endA = a + 15 minutes;
+                } else if (isLong) {
+                    uint256 nextEnd = a + 15 minutes;
+                    if (nextEnd > c.endA) c.endA = nextEnd;
+                }
+                ActorBucket storage ab = ps.actorBuckets[bid][who];
+                if (k == 1) ab.paused += dur;
+                if (isLong && ab.longMinA == 0) {
+                    ab.longMinA = a + 1;
+                    ab.originA = c.originA;
+                    ab.originOther = c.originOther;
+                    ab.originAt = c.originAt;
+                }
             }
             GraceBucket storage gb = ps.buckets[bid & 7];
             if (gb.lastUnpausedAt == 0 || gb.bucketId != bid) {
                 gb.bucketId = bid;
                 gb.minPa = pa;
-                gb.minA = a;
-                gb.bucketDur = dur;
-                gb.chainOriginA = ps.chainOriginA;
-                gb.chainOriginUnpausedAt = ps.chainOriginUnpausedAt;
-            } else {
-                gb.bucketDur += dur;
+                gb.minOldTotal = oldTotal;
             }
             gb.maxA = a;
             gb.lastUnpausedAt = block.timestamp;
             ps.latestBucketId = bid;
-            ps.bucketOwnerPaused[bid][pauser] += dur;
         }
     }
 
@@ -722,9 +763,10 @@ contract GenomicsEscrowEngine is IGenomicsMetadataErrors {
                 uint256 dur = block.timestamp - pa;
                 address pauser = ps.statusActor != address(0) ? ps.statusActor : actor;
                 uint256 oldTotal = ps.totalPausedSeconds;
-                _ownerPausedSeconds[dataId][pauser] += dur;
+                uint256 oldOwnerPaused = _ownerPausedSeconds[dataId][pauser];
+                _ownerPausedSeconds[dataId][pauser] = oldOwnerPaused + dur;
                 ps.totalPausedSeconds = oldTotal + dur;
-                _recordUnpauseGrace(ps, pa, oldTotal, pauser, dur);
+                _recordUnpauseGrace(ps, pa, oldTotal, oldOwnerPaused, pauser, dur);
                 ps.pausedAt = 0;
                 ps.statusActor = address(0);
             }

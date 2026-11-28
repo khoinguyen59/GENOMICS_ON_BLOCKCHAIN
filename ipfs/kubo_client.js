@@ -847,11 +847,16 @@ function assertSafeHeaderToken(val, label) {
   return s;
 }
 
-const SAFE_UPLOAD_FILENAME_BASENAME_RE =
-  /^(?:payload|report|metadata|summary|raw|pdf|cipher|artifact|DONOR_[0-9A-Fa-f]{8,64}(?:_[A-Za-z0-9-]+)*|genochain_[A-Za-z0-9_-]+|phenopacket_(?:DONOR_[0-9A-Fa-f]{8,64}|meta|seed\d+|cohort[A-Za-z0-9_-]*)|cohort_[A-Za-z0-9_-]+|dataset_[A-Za-z0-9_-]+|sample_[A-Za-z0-9_-]+|summary_[A-Za-z0-9_-]+|raw_[A-Za-z0-9_-]+|enc_[A-Za-z0-9_-]+|cipher_[A-Za-z0-9_-]+|seed\d+_[A-Za-z0-9_-]+)$/i;
+const SAFE_UPLOAD_SUFFIX_TOKEN =
+  "(?:raw|report|summary|meta|metadata|pdf|enc|cipher|payload|artifact|phenopacket|vcf|fastq|fasta|bam|cram|json|\\d{1,6}|v\\d{1,3})";
+
+const SAFE_UPLOAD_FILENAME_BASENAME_RE = new RegExp(
+  `^(?:payload|report|metadata|summary|raw|pdf|cipher|artifact|DONOR_[0-9A-Fa-f]{8,64}(?:_${SAFE_UPLOAD_SUFFIX_TOKEN})*|genochain_artifact_[0-9a-f]{8}(?:_${SAFE_UPLOAD_SUFFIX_TOKEN})*|phenopacket_(?:DONOR_[0-9A-Fa-f]{8,64}|meta|seed\\d{1,6}|cohort(?:_${SAFE_UPLOAD_SUFFIX_TOKEN})*)|(?:genochain|cohort|dataset|sample|summary|raw|enc|cipher|seed\\d{1,6})(?:_${SAFE_UPLOAD_SUFFIX_TOKEN})+)$`,
+  "i"
+);
 
 const PROHIBITED_FILENAME_PII_RE =
-  /(?:@|\b(?:patient|mrn|ssn|dob|hospital|clinic|realname|john|jane|smith|doe|nguyen|tran|pham)\b|\b\d{3}\s+\d{2}\s+\d{4}\b|\b(?:19|20)\d{2}\s*(?:0[1-9]|1[0-2])\s*(?:0[1-9]|[12]\d|3[01])\b)/i;
+  /(?:@|\b(?:patient|mrn|ssn|dob|hospital|clinic|realname|john|jane|smith|doe|nguyen|tran|pham)\b|\b\d{3}\s+\d{2}\s+\d{4}\b|\b\d{8,11}\b|\b(?:19|20)\d{2}\s*(?:0[1-9]|1[0-2])\s*(?:0[1-9]|[12]\d|3[01])\b)/i;
 
 function fnv1a32AliasHex(str) {
   let h = 0x811c9dc5;
@@ -865,9 +870,10 @@ function fnv1a32AliasHex(str) {
 
 /**
  * Enforce INV-01 non-PII filename hygiene at the IPFS upload module boundary (Teamwork S5-01).
- * Strips directory paths, preserves strictly safe pseudonymized / generic prefixes (DONOR_<hex>,
- * payload, report, metadata, cohort_*, genochain_*, phenopacket_DONOR_*), and deterministically
- * replaces any raw personal/unpseudonymized filename with `genochain_artifact_<8hex><ext>`.
+ * Strips directory paths, preserves strictly safe pseudonymized / structural non-PII prefixes
+ * (DONOR_<hex>, payload, report, metadata, cohort_raw, seed<N>_raw, phenopacket_DONOR_*),
+ * and deterministically replaces any raw personal/unpseudonymized filename with
+ * `genochain_artifact_<8hex><ext>`. Non-string inputs fail cleanly to `${defaultBase}${requiredExt}`.
  * @param {string|null|undefined} rawFileName
  * @param {string} [defaultBase="payload"]
  * @param {string} [requiredExt=""]
@@ -876,10 +882,10 @@ function fnv1a32AliasHex(str) {
 export function sanitizeNonPiiUploadFilename(rawFileName, defaultBase = "payload", requiredExt = "") {
   const normReqExt = typeof requiredExt === "string" && requiredExt.startsWith(".") ? requiredExt.toLowerCase() : "";
   const safeFallbackBase = String(defaultBase || "payload").replace(/[^\w-]/g, "_") || "payload";
-  if (rawFileName === null || rawFileName === undefined) {
+  if (typeof rawFileName !== "string") {
     return `${safeFallbackBase}${normReqExt}`;
   }
-  const rawStr = String(rawFileName).trim();
+  const rawStr = rawFileName.trim();
   if (!rawStr) {
     return `${safeFallbackBase}${normReqExt}`;
   }

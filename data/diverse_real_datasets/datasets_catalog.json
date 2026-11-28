@@ -22,119 +22,119 @@
   },
   {
     "name": "BCFtools_annotate_multi.vcf",
-    "size": 197,
+    "size": 191,
     "category": "Variant Call Format v4.2 (Multiallelic Complex Loci)",
     "gene": "Multiallelic Reference Cohort",
     "url": "/datasets/BCFtools_annotate_multi.vcf"
   },
   {
     "name": "HTSLIB_reference_c1.fa",
-    "size": 17,
+    "size": 15,
     "category": "FASTA Genomic Reference Sequence",
     "gene": "Consensus Sequence chr1",
     "url": "/datasets/HTSLIB_reference_c1.fa"
   },
   {
     "name": "HTSLIB_reference_auxf.fa",
-    "size": 31,
+    "size": 29,
     "category": "FASTA Exome Reference Contig",
     "gene": "Exome Target Contig",
     "url": "/datasets/HTSLIB_reference_auxf.fa"
   },
   {
     "name": "Illumina_NGS_reads_sample.fastq",
-    "size": 630,
+    "size": 618,
     "category": "FASTQ Raw Sequencing Reads (Illumina NGS)",
     "gene": "SRR001666 Whole Exome Reads",
     "url": "/datasets/Illumina_NGS_reads_sample.fastq"
   },
   {
     "name": "NA12878_chr20_sample.vcf",
-    "size": 13709,
+    "size": 13582,
     "category": "Variant Call Format v4.2 (GATK / SAMtools Standard)",
     "gene": "NA12878",
     "url": "/datasets/NA12878_chr20_sample.vcf"
   },
   {
     "name": "SAMtools_bcftools_view.vcf",
-    "size": 5528,
+    "size": 5482,
     "category": "Variant Call Format v4.2 (GATK / SAMtools Standard)",
     "gene": "SAMtools",
     "url": "/datasets/SAMtools_bcftools_view.vcf"
   },
   {
     "name": "BCFtools_annotate_id.vcf",
-    "size": 315,
+    "size": 306,
     "category": "Variant Call Format v4.2 (GATK / SAMtools Standard)",
     "gene": "BCFtools",
     "url": "/datasets/BCFtools_annotate_id.vcf"
   },
   {
     "name": "BCFtools_convert.vcf",
-    "size": 8154,
+    "size": 8113,
     "category": "Variant Call Format v4.2 (GATK / SAMtools Standard)",
     "gene": "BCFtools",
     "url": "/datasets/BCFtools_convert.vcf"
   },
   {
     "name": "BCFtools_aa.vcf",
-    "size": 1221,
+    "size": 1190,
     "category": "Variant Call Format v4.2 (GATK / SAMtools Standard)",
     "gene": "BCFtools",
     "url": "/datasets/BCFtools_aa.vcf"
   },
   {
     "name": "BCFtools_ad_bias.vcf",
-    "size": 2634,
+    "size": 2591,
     "category": "Variant Call Format v4.2 (GATK / SAMtools Standard)",
     "gene": "BCFtools",
     "url": "/datasets/BCFtools_ad_bias.vcf"
   },
   {
     "name": "BCFtools_af_dist.vcf",
-    "size": 1130,
+    "size": 1111,
     "category": "Variant Call Format v4.2 (GATK / SAMtools Standard)",
     "gene": "BCFtools",
     "url": "/datasets/BCFtools_af_dist.vcf"
   },
   {
     "name": "KHV_chr12_1000genomes.vcf",
-    "size": 2048,
+    "size": 2028,
     "category": "Variant Call Format v4.2 (1000 Genomes Population Cohort)",
     "gene": "KHV_1000G",
     "url": "/datasets/KHV_chr12_1000genomes.vcf"
   },
   {
     "name": "ACTN3_muscle_performance_rs1815739.vcf",
-    "size": 1229,
+    "size": 1213,
     "category": "Variant Call Format v4.2 (Physical Traits & Performance)",
     "gene": "ACTN3",
     "url": "/datasets/ACTN3_muscle_performance_rs1815739.vcf"
   },
   {
     "name": "HERC2_eye_color_rs12913832.vcf",
-    "size": 1236,
+    "size": 1220,
     "category": "Variant Call Format v4.2 (Physical Traits & Performance)",
     "gene": "HERC2",
     "url": "/datasets/HERC2_eye_color_rs12913832.vcf"
   },
   {
     "name": "TAS2R38_bitter_taste_rs713598.vcf",
-    "size": 1208,
+    "size": 1192,
     "category": "Variant Call Format v4.2 (Sensory & Metabolism)",
     "gene": "TAS2R38",
     "url": "/datasets/TAS2R38_bitter_taste_rs713598.vcf"
   },
   {
     "name": "EDAR_hair_thickness_rs3827760.vcf",
-    "size": 1216,
+    "size": 1200,
     "category": "Variant Call Format v4.2 (Physical Traits & Performance)",
     "gene": "EDAR",
     "url": "/datasets/EDAR_hair_thickness_rs3827760.vcf"
   },
   {
     "name": "GRCh38_chrM_mitochondrial.fa",
-    "size": 1225,
+    "size": 1210,
     "category": "FASTA Mitochondrial Reference Genome (chrM)",
     "gene": "chrM",
     "url": "/datasets/GRCh38_chrM_mitochondrial.fa"

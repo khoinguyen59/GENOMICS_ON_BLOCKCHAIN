@@ -179,13 +179,15 @@ async function pinBytesToIpfsNetwork(fileBytes, fileName, mimeType, customJwt = 
 }
 
 export async function uploadEncryptedRawData(encryptedBytes, originalFileName, pinataJwt = null, uploadOptions = null) {
-  const safeName = sanitizeNonPiiUploadFilename(originalFileName, "payload", ".enc");
+  const sanitized = sanitizeNonPiiUploadFilename(originalFileName, "payload", ".enc");
+  const safeName = sanitized.endsWith(".enc") ? sanitized : `${sanitized}.enc`;
   const { cid, pinnedOn } = await pinBytesToIpfsNetwork(encryptedBytes, safeName, "application/octet-stream", pinataJwt, uploadOptions);
   return { cid, size: encryptedBytes.length, pinnedOn, timestamp: new Date().toISOString() };
 }
 
 export async function uploadEncryptedSummaryReport(encryptedPdfBytes, originalFileName, pinataJwt = null, uploadOptions = null) {
-  const safeName = sanitizeNonPiiUploadFilename(originalFileName, "report", ".enc");
+  const sanitized = sanitizeNonPiiUploadFilename(originalFileName, "report", ".enc");
+  const safeName = sanitized.endsWith(".enc") ? sanitized : `${sanitized}.enc`;
   const { cid, pinnedOn } = await pinBytesToIpfsNetwork(encryptedPdfBytes, safeName, "application/pdf", pinataJwt, uploadOptions);
   return { cid, size: encryptedPdfBytes.length, pinnedOn };
 }

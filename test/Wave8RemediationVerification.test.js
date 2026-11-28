@@ -208,6 +208,82 @@ describe("Wave 8 Final Blocker-Zeroing & Low Polish Remediation Suite", function
     await (await registry.connect(newOwner).updateDataStatus(4n, 0)).wait();
     await advanceTime(5);
     await (await registry.connect(seller).releaseEscrow(4n, buyer2.address)).wait();
+
+    // Subcase 1F (2nd-order same-bucket resurrection attack): O2 short pause pre-expiry + post-expiry 15m pause
+    // in the EXACT same 300s bucket MUST NOT resurrect an already-expired escrow (BOOST-V6-S1-H1)!
+    await (await registry.connect(seller).registerGenomicData(ethers.id("w8-s1-samebucket-res"), CID_A, CID_B, CID_C, URI_A, PRICE, DURATION_30D, 1000)).wait();
+    await (await registry.connect(buyer).grantAccessWithEscrow(5n, DURATION_24H, PRICE)).wait();
+    await (await registry.connect(seller).storeTransformedCapsule(5n, buyer.address, k1.capsule)).wait();
+    const rawBase5 = Number(await registry.getEscrowLockDeadline(5n, buyer.address));
+    await (await nft.connect(seller).transferFrom(seller.address, newOwner.address, 5n)).wait();
+    const a1_5 = rawBase5 - ((rawBase5 % 300) || 300) + 50;
+    await ethers.provider.send("evm_setNextBlockTimestamp", [a1_5]);
+    await (await registry.connect(newOwner).updateDataStatus(5n, 1)).wait();
+    await advanceTime(10);
+    const u1_5 = await (await registry.connect(newOwner).updateDataStatus(5n, 0)).wait();
+    const u1_5Ts = (await ethers.provider.getBlock(u1_5.blockNumber)).timestamp;
+    await ethers.provider.send("evm_setNextBlockTimestamp", [u1_5Ts + 850]);
+    await (await registry.connect(newOwner).updateDataStatus(5n, 1)).wait();
+    await advanceTime(10);
+    await (await registry.connect(newOwner).updateDataStatus(5n, 0)).wait();
+    const dlAfterShort5 = Number(await registry.getEscrowLockDeadline(5n, buyer.address));
+    await ethers.provider.send("evm_setNextBlockTimestamp", [dlAfterShort5 + 60]); // 60s past expiry, same 300s bucket!
+    await (await registry.connect(newOwner).updateDataStatus(5n, 1)).wait();
+    await advanceTime(900);
+    const u3_5 = await (await registry.connect(newOwner).updateDataStatus(5n, 0)).wait();
+    const u3_5Ts = BigInt((await ethers.provider.getBlock(u3_5.blockNumber)).timestamp);
+    expect(await registry.getEscrowLockDeadline(5n, buyer.address)).to.be.lt(u3_5Ts);
+    await (await registry.connect(seller).releaseEscrow(5n, buyer.address)).wait();
+
+    // Subcase 1G (2nd-order O1 4-hop blackout chain AFTER O2 burns 24h credit): MUST still give FULL 900s grace!
+    await (await registry.connect(seller).registerGenomicData(ethers.id("w8-s1-o2burn-o1chain"), CID_A, CID_B, CID_C, URI_A, PRICE, DURATION_30D, 1000)).wait();
+    await (await registry.connect(buyer).grantAccessWithEscrow(6n, DURATION_24H, PRICE)).wait();
+    await (await registry.connect(seller).storeTransformedCapsule(6n, buyer.address, k1.capsule)).wait();
+    await (await nft.connect(seller).transferFrom(seller.address, newOwner.address, 6n)).wait();
+    await advanceTime(10);
+    await (await registry.connect(newOwner).updateDataStatus(6n, 1)).wait();
+    await advanceTime(DURATION_24H);
+    await (await registry.connect(newOwner).updateDataStatus(6n, 0)).wait();
+    await (await nft.connect(newOwner).transferFrom(newOwner.address, seller.address, 6n)).wait();
+    const dlPre6 = Number(await registry.getEscrowLockDeadline(6n, buyer.address));
+    await ethers.provider.send("evm_setNextBlockTimestamp", [dlPre6 - 1]);
+    await (await registry.connect(seller).updateDataStatus(6n, 1)).wait();
+    await advanceTime(10);
+    await (await registry.connect(seller).updateDataStatus(6n, 0)).wait();
+    for (const d of [900, 900, 900, 23 * 3600]) {
+      await advanceTime(898);
+      await (await registry.connect(seller).updateDataStatus(6n, 1)).wait();
+      await advanceTime(d);
+      await (await registry.connect(seller).updateDataStatus(6n, 0)).wait();
+    }
+    const u6Ts = BigInt((await ethers.provider.getBlock("latest")).timestamp);
+    expect(await registry.getEscrowLockDeadline(6n, buyer.address)).to.equal(u6Ts + 900n);
+    await expect(registry.connect(seller).releaseEscrow(6n, buyer.address)).to.be.revertedWithCustomError(
+      registry,
+      "DisputeWindowActive"
+    );
+
+    // Subcase 1H (2nd-order Post-Wave6-25h-loop O2->O1 handoff): O1 pausing 15m post-expiry MUST NOT resurrect!
+    await (await registry.connect(seller).registerGenomicData(ethers.id("w8-s1-o2o1-nores"), CID_A, CID_B, CID_C, URI_A, PRICE, DURATION_30D, 1000)).wait();
+    await (await registry.connect(buyer2).grantAccessWithEscrow(7n, DURATION_24H, PRICE)).wait();
+    await (await registry.connect(seller).storeTransformedCapsule(7n, buyer2.address, k2.capsule)).wait();
+    await (await nft.connect(seller).transferFrom(seller.address, newOwner.address, 7n)).wait();
+    await advanceTime(10);
+    await (await registry.connect(newOwner).updateDataStatus(7n, 1)).wait();
+    await advanceTime(48 * 3600);
+    await (await registry.connect(newOwner).updateDataStatus(7n, 0)).wait();
+    await advanceTime(898);
+    await (await registry.connect(newOwner).updateDataStatus(7n, 1)).wait();
+    await advanceTime(25 * 3600);
+    await (await registry.connect(newOwner).updateDataStatus(7n, 0)).wait();
+    await advanceTime(5);
+    await (await nft.connect(newOwner).transferFrom(newOwner.address, seller.address, 7n)).wait();
+    await (await registry.connect(seller).updateDataStatus(7n, 1)).wait();
+    await advanceTime(900);
+    const u7 = await (await registry.connect(seller).updateDataStatus(7n, 0)).wait();
+    const u7Ts = BigInt((await ethers.provider.getBlock(u7.blockNumber)).timestamp);
+    expect(await registry.getEscrowLockDeadline(7n, buyer2.address)).to.be.lt(u7Ts);
+    await (await registry.connect(seller).releaseEscrow(7n, buyer2.address)).wait();
   });
 
   // =========================================================================
@@ -354,11 +430,36 @@ try:
     # AFTER catalog refresh with Alice owning ROOT_CID:
     assert r_up2.status == 403, f"Expected first-registrant 403 on pre-registered root, got {r_up2.status}"
 
-    # Now test T3b directly on invalidate_dag_refs_cache + concurrent in-flight refresh race (T3c):
+    # T3b: Verify root MH eviction end-to-end on HTTP 200 POST /api/v0/upload (e.g. stale/cached root MH in _public_metadata_mhs)
+    ROOT3_CID = "QmNrgEMcUygbKzZeZgYFosdd27VE9KnWbyUD73bKZJ3bGi"
+    ROOT3_BYTES = b"ALICE_ENCRYPTED_STALE_CACHED_ROOT3_W8"
+    root3_mh = gw.extract_canonical_multihash(ROOT3_CID)
+    orig_add_stream = kubo.add_stream
+    def add_stream_with_r3(stream, filename, length, cid_version=1, pin=True, only_hash=False):
+        data = stream.read()
+        if data == ROOT3_BYTES:
+            if not only_hash:
+                kubo.blobs[ROOT3_CID] = ROOT3_BYTES
+                if pin:
+                    kubo.pins[ROOT3_CID] = len(data)
+            return {"cid": ROOT3_CID, "size": len(data)}
+        import io
+        return orig_add_stream(io.BytesIO(data), filename, length, cid_version=cid_version, pin=pin, only_hash=only_hash)
+    kubo.add_stream = add_stream_with_r3
+    cat = srv.gateway_catalog_index
+    with cat._lock:
+        cat._public_metadata_mhs.add(root3_mh)
+    conn.request("POST", "/api/v0/upload", body=ROOT3_BYTES, headers=sign_upload(ALICE, ROOT3_BYTES, "w8-m01-t3b-alice-2"))
+    r_up3 = conn.getresponse(); body_up3 = r_up3.read()
+    assert r_up3.status == 200, f"T3b upload failed: {r_up3.status} {body_up3}"
+    conn.request("GET", f"/ipfs/{ROOT3_CID}")
+    r_leak_r3 = conn.getresponse(); r_leak_r3.read()
+    assert r_leak_r3.status == 401, f"T3b FAIL: unauth GET /ipfs/<ROOT3_CID> leaked HTTP {r_leak_r3.status}!"
+
+    # Now test concurrent in-flight refresh race (T3c):
     # Suppose a catalog refresh starts BEFORE Alice commits, sees LEAF_CID without provenance, and finishes AFTER invalidation!
     refresh_started = threading.Event()
     release_refresh = threading.Event()
-    cat = srv.gateway_catalog_index
     with cat._lock:
         cat._public_metadata_mhs.add(leaf_mh)
         cat._last_refresh_mono = 0.0
@@ -554,7 +655,55 @@ with tempfile.TemporaryDirectory() as td:
     assert lim_b.get_upload_provenance(MH_B) is None
     assert lim_b.get_upload_provenance(MH_L) is None, f"T4b FAIL: LEAF not purged after Bob's GDPR revoke: {lim_b.get_upload_provenance(MH_L)}"
 
-    for obj in (lim_a, rec_a, lim_b, rec_b):
+    # ------------------------------------------------------------------
+    # T4c: Pre-revoke shared leaf — Bob commits B_root (sharing LEAF) BEFORE Alice revokes!
+    # When Alice revokes A_root, LEAF MUST immediately re-attribute from revoked Alice to live Bob;
+    # and when Bob later GDPR-revokes B_root, LEAF MUST be cleanly purged!
+    # ------------------------------------------------------------------
+    db_c = os.path.join(td, "t4c.sqlite")
+    lim_c = gw.UploadRateLimiter(db_path=db_c)
+    ok_ca, _, t_ca = lim_c.reserve(ALICE, 100, now_ts - 30, client_ip="127.0.0.1")
+    assert ok_ca and lim_c.commit(t_ca, 100, now_ts - 30, cid=A_ROOT, multihash=MH_A, child_multihashes={MH_L}, content_sha256=SHA_A)
+    ok_cb, _, t_cb = lim_c.reserve(BOB, 100, now_ts - 20, client_ip="127.0.0.1")
+    assert ok_cb and lim_c.commit(t_cb, 100, now_ts - 20, cid=B_ROOT, multihash=MH_B, child_multihashes={MH_L}, content_sha256=SHA_B)
+    kubo_c = T4bKubo(); kubo_c.pins = {A_ROOT: 100, B_ROOT: 100}; kubo_c.gc_ok = True
+    reg_c = T4bReg()
+    # Add an unauthorized front-runner (lexicographically smaller address 0x0000...0001 < BOB) claiming metadataCid=LEAF!
+    # Neither T4c leaf transfer nor post-Bob GDPR purge may be hijacked or blocked by this front-runner!
+    FRONT_RUNNER = "0x0000000000000000000000000000000000000001"
+    reg_c.items.insert(0, {"dataId": 99, "tokenId": 99, "currentOwner": FRONT_RUNNER, "originalCreator": FRONT_RUNNER, "status": 0, "rawCid": "", "summaryCid": "", "metadataCid": LEAF})
+    reg_c.items.append({"dataId": 2, "tokenId": 2, "currentOwner": BOB, "originalCreator": BOB, "status": 0, "rawCid": B_ROOT, "summaryCid": "", "metadataCid": "", "rawDataHash": "0x" + SHA_B})
+    rec_c = gw.GdprErasureReconciler(reg_c, kubo_c, start_block=1, db_path=db_c, now_fn=lambda: now_ts)
+    rec_c.reconcile_once()
+    assert lim_c.get_upload_provenance(MH_A) is None
+    assert lim_c.get_upload_provenance(MH_L) == BOB, f"T4c FAIL: LEAF stuck on revoked Alice or hijacked by front-runner: {lim_c.get_upload_provenance(MH_L)}"
+    reg_c.block = 20
+    reg_c.items[2]["status"] = 2
+    reg_c.events.append({"dataId": 2, "newStatus": 2, "blockNumber": 20})
+    rec_c.reconcile_once()
+    assert lim_c.get_upload_provenance(MH_B) is None
+    assert lim_c.get_upload_provenance(MH_L) is None, f"T4c FAIL: LEAF leaked after both Alice and Bob revoked: {lim_c.get_upload_provenance(MH_L)}"
+
+    # ------------------------------------------------------------------
+    # T4d: Queued purge row for LEAF (owner_filter=ALICE) flushed while Bob's B_root is live ->
+    # flush MUST re-attribute LEAF to BOB instead of leaving it stuck on revoked Alice!
+    # ------------------------------------------------------------------
+    db_d = os.path.join(td, "t4d.sqlite")
+    lim_d = gw.UploadRateLimiter(db_path=db_d)
+    ok_da, _, t_da = lim_d.reserve(ALICE, 100, now_ts - 30, client_ip="127.0.0.1")
+    assert ok_da and lim_d.commit(t_da, 100, now_ts - 30, cid=A_ROOT, multihash=MH_A, child_multihashes={MH_L}, content_sha256=SHA_A)
+    ok_db, _, t_db = lim_d.reserve(BOB, 100, now_ts - 20, client_ip="127.0.0.1")
+    assert ok_db and lim_d.commit(t_db, 100, now_ts - 20, cid=B_ROOT, multihash=MH_B, child_multihashes={MH_L}, content_sha256=SHA_B)
+    kubo_d = T4bKubo(); kubo_d.pins = {B_ROOT: 100}; kubo_d.gc_ok = True
+    reg_d = T4bReg()
+    reg_d.items.append({"dataId": 2, "tokenId": 2, "currentOwner": BOB, "originalCreator": BOB, "status": 0, "rawCid": B_ROOT, "summaryCid": "", "metadataCid": "", "rawDataHash": "0x" + SHA_B})
+    rec_d = gw.GdprErasureReconciler(reg_d, kubo_d, start_block=1, db_path=db_d, now_fn=lambda: now_ts)
+    rec_d._remove_tracked_pins([A_ROOT], purge_provenance=False)
+    rec_d._queue_provenance_purges({MH_L}, default_max_ts=float(now_ts), leaf_only=True, owner_filter=ALICE)
+    rec_d._flush_pending_provenance_purges()
+    assert lim_d.get_upload_provenance(MH_L) == BOB, f"T4d FAIL: LEAF stuck on Alice after flush: {lim_d.get_upload_provenance(MH_L)}"
+
+    for obj in (lim_a, rec_a, lim_b, rec_b, lim_c, rec_c, lim_d, rec_d):
         try:
             obj._conn.close()
         except Exception:
@@ -728,6 +877,18 @@ print("W8_ITEM4_L02_S6L01_OK")
     expect(alias1.toLowerCase()).to.not.include("mrn");
     const aliasCohortPii = sanitizeNonPiiUploadFilename("cohort_patient_nguyen_19990101.enc", "payload", ".enc");
     expect(aliasCohortPii).to.match(/^genochain_artifact_[0-9a-f]{8}\.enc$/);
+    // Strict structural allowlist: arbitrary personal names & 8-11 digit IDs appended to safe prefixes MUST be pseudonymized!
+    for (const [sneakyPii, reqExt, expRe] of [
+      ["DONOR_0123456789AB_Alice_Brown.enc", ".enc", /^genochain_artifact_[0-9a-f]{8}\.enc$/],
+      ["cohort_robert_garcia_1988.enc", ".enc", /^genochain_artifact_[0-9a-f]{8}\.enc$/],
+      ["raw_le_van_minh.vcf", "", /^genochain_artifact_[0-9a-f]{8}\.vcf$/],
+      ["dataset_sarah_connor_999112233.enc", ".enc", /^genochain_artifact_[0-9a-f]{8}\.enc$/],
+      ["phenopacket_cohort_david_kim.json", ".json", /^genochain_artifact_[0-9a-f]{8}\.json$/],
+    ]) {
+      expect(sanitizeNonPiiUploadFilename(sneakyPii, "payload", reqExt)).to.match(expRe);
+    }
+    expect(sanitizeNonPiiUploadFilename({ bad: true }, "payload", ".enc")).to.equal("payload.enc");
+    expect(sanitizeNonPiiUploadFilename(12345, "payload", ".enc")).to.equal("payload.enc");
 
     // Verify live header & FormData boundary sanitization
     const origFetch = globalThis.fetch;
@@ -878,6 +1039,13 @@ print("W8_ITEM4_L02_S6L01_OK")
     const badCausPp = structuredClone(goodPp);
     badCausPp.interpretations[0].diagnosis.genomicInterpretations[0].interpretationStatus = "CAUSATIVE";
     expect(validatePhenopacketSchema(badCausPp).valid).to.equal(false);
+
+    // Recursive tree check: prohibited CURIEs hidden inside nested biosamples / medicalActions MUST also be rejected!
+    const badBiosamplePp = structuredClone(goodPp);
+    badBiosamplePp.biosamples = [{ id: "bio-1", histologicalDiagnosis: { id: "NCIT:C3262", label: "Malignant Neoplasm" } }];
+    const vBadBio = validatePhenopacketSchema(badBiosamplePp);
+    expect(vBadBio.valid).to.equal(false);
+    expect(vBadBio.errors.join(" ")).to.include("NCIT:C3262");
   });
 
   // =========================================================================

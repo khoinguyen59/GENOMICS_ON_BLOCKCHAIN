@@ -713,36 +713,32 @@ export function validatePhenopacketSchema(phenopacket) {
     }
   }
 
-  // SW-V7-S5-L01 / INV-11: Enforce prohibited pathological clinical terms & CURIEs across diseases, phenotypes, and references
-  const checkProhibitedTerm = (val, fieldPath) => {
-    if (typeof val === "string" && hasProhibitedClinicalTerm(val)) {
-      errors.push(`INV-11 prohibited pathological term/CURIE '${val.trim()}' in ${fieldPath}`);
+  // SW-V7-S5-L01 / INV-11: Recursively enforce prohibited pathological clinical terms & CURIEs across the
+  // entire Phenopacket document tree (diseases, phenotypes, interpretations, biosamples, medicalActions,
+  // measurements, files, and externalReferences) with cycle/depth guards.
+  const seenNodes = new WeakSet();
+  const scanProhibitedTree = (node, fieldPath, depth = 0) => {
+    if (depth > 24 || node === null || node === undefined) return;
+    if (typeof node === "string") {
+      if (hasProhibitedClinicalTerm(node)) {
+        errors.push(`INV-11 prohibited pathological term/CURIE '${node.trim()}' in ${fieldPath}`);
+      }
+      return;
+    }
+    if (typeof node !== "object") return;
+    if (seenNodes.has(node)) return;
+    seenNodes.add(node);
+    if (Array.isArray(node)) {
+      for (let i = 0; i < node.length; i++) {
+        scanProhibitedTree(node[i], `${fieldPath}[${i}]`, depth + 1);
+      }
+      return;
+    }
+    for (const [k, v] of Object.entries(node)) {
+      scanProhibitedTree(v, fieldPath ? `${fieldPath}.${k}` : k, depth + 1);
     }
   };
-  if (Array.isArray(phenopacket.diseases)) {
-    phenopacket.diseases.forEach((d, idx) => {
-      checkProhibitedTerm(d?.term?.id, `diseases[${idx}].term.id`);
-      checkProhibitedTerm(d?.term?.label, `diseases[${idx}].term.label`);
-    });
-  }
-  if (Array.isArray(phenopacket.phenotypicFeatures)) {
-    phenopacket.phenotypicFeatures.forEach((pf, idx) => {
-      checkProhibitedTerm(pf?.type?.id, `phenotypicFeatures[${idx}].type.id`);
-      checkProhibitedTerm(pf?.type?.label, `phenotypicFeatures[${idx}].type.label`);
-    });
-  }
-  if (Array.isArray(phenopacket.interpretations)) {
-    phenopacket.interpretations.forEach((interp, iIdx) => {
-      checkProhibitedTerm(interp?.diagnosis?.disease?.id, `interpretations[${iIdx}].diagnosis.disease.id`);
-      checkProhibitedTerm(interp?.diagnosis?.disease?.label, `interpretations[${iIdx}].diagnosis.disease.label`);
-    });
-  }
-  if (Array.isArray(phenopacket.metaData?.externalReferences)) {
-    phenopacket.metaData.externalReferences.forEach((ref, rIdx) => {
-      checkProhibitedTerm(ref?.id, `metaData.externalReferences[${rIdx}].id`);
-      checkProhibitedTerm(ref?.description, `metaData.externalReferences[${rIdx}].description`);
-    });
-  }
+  scanProhibitedTree(phenopacket, "");
 
   // Validate that every emitted ontology CURIE prefix is declared in metaData.resources
   if (phenopacket.metaData && Array.isArray(phenopacket.metaData.resources)) {

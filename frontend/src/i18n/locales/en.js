@@ -108,6 +108,8 @@ export const en = {
   btnPause: "Pause", btnResume: "Resume",
   btnRevoke: "Revoke", btnEditPrice: "Edit Price",
   purchasesCount: "Sales", earnedRoyalty: "GENO Earned",
+  vaultDatasetTotalRoyalty: "Dataset Total Royalty",
+  vaultCreatorRoyaltyStreamBadge: "Creator Royalty Stream (NFT Transferred)",
   vaultExportBtn: "Backup Vault to File", vaultImportBtn: "Restore Vault from File",
   vaultIndexedDbTitle: "SOVEREIGN KEY VAULT & OFFLINE BACKUP (INDEXEDDB v2)",
   vaultIndexedDbSub: "Decryption capsules are anchored in browser IndexedDB. Export an encrypted JSON vault to backup or migrate keys across devices.",

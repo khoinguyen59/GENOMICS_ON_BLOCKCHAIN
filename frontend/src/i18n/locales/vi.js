@@ -109,6 +109,8 @@ export const vi = {
   btnResume: "Tiếp Tục", btnRevoke: "Thu Hồi",
   btnEditPrice: "Đổi Giá", purchasesCount: "Lượt Mua",
   earnedRoyalty: "GENO Đã Nhận", vaultExportBtn: "Sao Lưu Vault Ra Tệp",
+  vaultDatasetTotalRoyalty: "Tổng Royalty Dataset",
+  vaultCreatorRoyaltyStreamBadge: "Dòng Royalty Tác Giả Gốc (Đã Chuyển NFT)",
   vaultImportBtn: "Khôi Phục Vault Từ Tệp", vaultIndexedDbTitle: "KHO KHÓA CHỦ QUYỀN & SAO LƯU NGOẠI TUYẾN (INDEXEDDB v2)",
   vaultIndexedDbSub: "Các khóa Capsule giải mã được neo giữ trong IndexedDB trình duyệt. Bạn có thể xuất file JSON đã mã hóa để sao lưu hoặc chuyển giao sang thiết bị khác.",
   vaultActivePersistence: "● Đã Kích Hoạt Lưu Trữ Độc Lập", vaultHidePassphrase: "Ẩn Mật Khẩu",

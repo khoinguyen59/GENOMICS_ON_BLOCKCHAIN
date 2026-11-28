@@ -15,6 +15,7 @@ import {
   extractSafePhenopacketFields,
   resolveCatalogDisplayFields,
 } from "../utils/phenopacketSafeParser";
+import { aggregateRoyaltyPaidEvents } from "../utils/royaltyAccounting";
 
 export {
   asSafeString,
@@ -159,8 +160,9 @@ export function useGenomicCatalog({ account, getContracts, lang, chainEpoch = 0 
           chainNowSec = Number(latestBlock.timestamp);
         }
       } catch {}
-      // Query exact on-chain EIP-2981 RoyaltyPaid events once per sync for truthful royalty accounting
-      const royaltyWeiByDataId = new Map();
+      // Query exact on-chain EIP-2981 RoyaltyPaid events once per sync, grouped by both dataId and (dataId, receiver) (ADD-01 / SC-13)
+      let royaltyWeiByDataId = new Map();
+      let royaltyReceiversByDataId = new Map();
       try {
         if (contracts.registry?.filters?.RoyaltyPaid) {
           const royaltyEvents = await queryFilterChunked(
@@ -169,13 +171,9 @@ export function useGenomicCatalog({ account, getContracts, lang, chainEpoch = 0 
             getDeploymentStartBlock(),
             "latest"
           );
-          for (const ev of royaltyEvents) {
-            const idNum = Number(ev.args?.dataId ?? ev.args?.[0] ?? 0);
-            const amtWei = BigInt(ev.args?.amount ?? ev.args?.[2] ?? 0n);
-            if (idNum > 0 && amtWei > 0n) {
-              royaltyWeiByDataId.set(idNum, (royaltyWeiByDataId.get(idNum) || 0n) + amtWei);
-            }
-          }
+          const aggregated = aggregateRoyaltyPaidEvents(royaltyEvents);
+          royaltyWeiByDataId = aggregated.totalWeiByDataId;
+          royaltyReceiversByDataId = aggregated.receiverMapByDataId;
         }
       } catch {}
       if (fetchSeqRef.current !== mySeq) return;
@@ -338,7 +336,9 @@ export function useGenomicCatalog({ account, getContracts, lang, chainEpoch = 0 
             clinvarId: (extracted.cleanRsId && extracted.cleanRsId !== "N/A" ? `dbSNP:${extracted.cleanRsId}` : "") || asSafeString(staticBioSeed?.clinvarId) || "N/A",
             bloodGroup: extracted.bloodGrp, bloodType: extracted.bloodGrp,
             price: priceFmt, priceWei: priceWeiStr, priceFormatted, durationDays: durationDay, accessDurationSec: asSafeNumber(raw.accessDuration, durationDay * 86400), accessCount,
-            accumulatedRoyalty: asSafeNumber(ethers.formatUnits(royaltyWeiByDataId.get(dId) || 0n, 18), 0), royaltyBps, status: statusStr, statusNum,
+            accumulatedRoyalty: asSafeNumber(ethers.formatUnits(royaltyWeiByDataId.get(dId) || 0n, 18), 0),
+            royaltyWeiByReceiver: royaltyReceiversByDataId.get(dId) || {},
+            royaltyBps, status: statusStr, statusNum,
             rawCid: asSafeString(raw.rawCiphertextCid), summaryCid: asSafeString(raw.summaryCiphertextCid), metadataCid: asSafeString(raw.metadataCid),
             rawDataHash: asSafeString(raw.rawDataHash), summaryDataHash: resolvedSummaryHash,
             metadataHash: resolvedMetadataHash, artifactHashCount,
@@ -373,6 +373,7 @@ export function useGenomicCatalog({ account, getContracts, lang, chainEpoch = 0 
             accessDurationSec: asSafeNumber(raw?.accessDuration, 0),
             accessCount: asSafeNumber(raw?.accessCount, 0),
             accumulatedRoyalty: asSafeNumber(ethers.formatUnits(royaltyWeiByDataId.get(dId) || 0n, 18), 0),
+            royaltyWeiByReceiver: royaltyReceiversByDataId.get(dId) || {},
             royaltyBps: 1000, status: statusStr, statusNum,
             rawCid: asSafeString(raw?.rawCiphertextCid), summaryCid: asSafeString(raw?.summaryCiphertextCid),
             metadataCid: asSafeString(raw?.metadataCid), rawDataHash: asSafeString(raw?.rawDataHash),

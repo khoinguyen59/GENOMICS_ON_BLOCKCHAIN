@@ -8,6 +8,7 @@ import {
 } from "../../components/icons/GenoIcons";
 import DragDropMintingStudio from "./DragDropMintingStudio";
 import PatientSovereignVault from "./PatientSovereignVault";
+import { selectVaultDatasetsForAccount } from "../../utils/royaltyAccounting";
 
 export default function DonorPortal({
   onPublishDataset,
@@ -24,9 +25,7 @@ export default function DonorPortal({
   const { datasets } = useDatasets();
   const { t } = useLanguage();
 
-  const myDatasetsCount = datasets.filter(
-    (d) => account && d.owner.toLowerCase() === account.toLowerCase()
-  ).length;
+  const myDatasetsCount = selectVaultDatasetsForAccount(datasets, account).vaultDatasets.length;
 
   return (
     <div>

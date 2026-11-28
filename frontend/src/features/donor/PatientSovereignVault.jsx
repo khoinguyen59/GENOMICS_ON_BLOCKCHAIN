@@ -32,6 +32,10 @@ import {
 } from "../../services/datasetService";
 import { useModalFocusTrap } from "../../hooks/useModalFocusTrap";
 import { runWithConcurrency } from "../../utils/asyncResilience";
+import {
+  computeWalletDatasetRoyalty,
+  selectVaultDatasetsForAccount
+} from "../../utils/royaltyAccounting";
 
 const DEFAULT_PUBLIC_COHORT_SALT = "GENOCHAIN_COHORT_SALT_V1";
 
@@ -331,9 +335,7 @@ export default function PatientSovereignVault({
   const tagsModalRef = useModalFocusTrap(Boolean(tagsModalData), () => setTagsModalData(null));
   const escrowModalRef = useModalFocusTrap(Boolean(escrowModalData), () => setEscrowModalData(null));
 
-  const myDatasets = datasets.filter(
-    (d) => account && d.owner.toLowerCase() === account.toLowerCase()
-  );
+  const { ownedDatasets: myDatasets, vaultDatasets } = selectVaultDatasetsForAccount(datasets, account);
 
   const myDatasetIdsKey = myDatasets.map((d) => d.dataId).join(",");
 
@@ -949,7 +951,9 @@ export default function PatientSovereignVault({
             </tr>
           </thead>
           <tbody>
-            {myDatasets.map((d) => (
+            {vaultDatasets.map((d) => {
+              const royaltyView = computeWalletDatasetRoyalty(d, account);
+              return (
               <tr key={d.dataId}>
                 <td className="col-id">#{d.tokenId}</td>
                 <td>
@@ -974,7 +978,7 @@ export default function PatientSovereignVault({
                   </div>
                 </td>
                 <td>
-                  {editingPriceDataId === d.dataId ? (
+                  {royaltyView.isCurrentNftOwner && editingPriceDataId === d.dataId ? (
                     <div style={{ display: "flex", alignItems: "center", gap: "4px" }}>
                       <input
                         type="text"
@@ -1018,7 +1022,7 @@ export default function PatientSovereignVault({
                   ) : (
                     <div style={{ display: "flex", alignItems: "center", gap: "6px" }}>
                       <span style={{ fontFamily: "var(--font-mono)", fontWeight: 700, color: "var(--text-primary)" }}>{d.price} $GENO</span>
-                      {d.status === "Active" && (
+                      {royaltyView.isCurrentNftOwner && d.status === "Active" && (
                         <button
                           type="button"
                           className="btn-terminal btn-terminal-ghost"
@@ -1038,8 +1042,13 @@ export default function PatientSovereignVault({
                     {d.accessCount} {t("purchasesCount")}
                   </div>
                   <div style={{ fontSize: "11px", color: "var(--accent-amber-text)" }}>
-                    +{d.accumulatedRoyalty.toFixed(1)} {t("earnedRoyalty")} ({Number(((d.royaltyBps ?? 1000) / 100).toFixed(2))}%)
+                    +{royaltyView.walletEarnedGeno.toFixed(1)} {t("earnedRoyalty")} ({Number(((d.royaltyBps ?? 1000) / 100).toFixed(2))}%)
                   </div>
+                  {royaltyView.datasetTotalRoyaltyGeno > 0 && !royaltyView.isOriginalCreator && (
+                    <div style={{ fontSize: "10px", color: "var(--text-muted)", fontFamily: "var(--font-mono)" }}>
+                      {t("vaultDatasetTotalRoyalty")}: {royaltyView.datasetTotalRoyaltyGeno.toFixed(1)} $GENO
+                    </div>
+                  )}
                 </td>
                 <td>
                   <span
@@ -1055,6 +1064,18 @@ export default function PatientSovereignVault({
                   </span>
                 </td>
                 <td style={{ textAlign: "right", paddingRight: "18px" }}>
+                  {!royaltyView.isCurrentNftOwner ? (
+                    <span
+                      style={{
+                        fontSize: "11px",
+                        color: "var(--accent-amber-text)",
+                        fontFamily: "var(--font-mono)",
+                        display: "inline-block"
+                      }}
+                    >
+                      {t("vaultCreatorRoyaltyStreamBadge")}
+                    </span>
+                  ) : (
                   <div className="action-cell-btns" style={{ justifyContent: "flex-end", gap: "6px", flexWrap: "wrap", maxWidth: "380px", marginLeft: "auto" }}>
                     {d.status === "Active" && (
                       <>
@@ -1286,10 +1307,12 @@ export default function PatientSovereignVault({
                       </span>
                     )}
                   </div>
+                  )}
                 </td>
               </tr>
-            ))}
-            {myDatasets.length === 0 && (
+              );
+            })}
+            {vaultDatasets.length === 0 && (
               <tr>
                 <td
                   colSpan={7}

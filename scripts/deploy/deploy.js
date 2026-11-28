@@ -327,6 +327,55 @@ async function main() {
     configuredLabAttestor = normLab;
   }
 
+  let configuredTreasury = null;
+  const rawTreasuryAddress = String(process.env.TREASURY_ADDRESS || "").trim();
+  if (rawTreasuryAddress) {
+    if (!ethers.isAddress(rawTreasuryAddress)) {
+      throw new Error(`[TOKEN] Invalid TREASURY_ADDRESS: "${rawTreasuryAddress}"`);
+    }
+    const normTreasury = ethers.getAddress(rawTreasuryAddress);
+    if (normTreasury === ethers.ZeroAddress) {
+      throw new Error(`[TOKEN] Invalid TREASURY_ADDRESS: zero address (${ethers.ZeroAddress}) is forbidden.`);
+    }
+    configuredTreasury = normTreasury;
+  }
+
+  const reuseExistingDeploy =
+    process.env.REUSE_EXISTING_DEPLOY === "1" || process.env.REUSE_EXISTING_DEPLOY === "true";
+  if (reuseExistingDeploy) {
+    const candidateDir = path.resolve(process.env.OUTPUT_CONTRACTS_DIR || "frontend/src/contracts");
+    const candidateAddrPath = path.join(candidateDir, "contractAddresses.json");
+    if (fs.existsSync(candidateAddrPath)) {
+      try {
+        const existing = JSON.parse(fs.readFileSync(candidateAddrPath, "utf8"));
+        const requiredKeys = ["GenomicToken", "GenomicNFT", "GenomicsRegistry", "GenomicZkVerifier"];
+        if (existing && BigInt(existing.chainId ?? -1) === liveChainIdBigInt) {
+          let allLive = true;
+          for (const key of requiredKeys) {
+            const addr = existing[key];
+            if (!addr || !ethers.isAddress(addr) || addr === ethers.ZeroAddress) {
+              allLive = false;
+              break;
+            }
+            const code = await ethers.provider.getCode(addr);
+            if (!code || code === "0x") {
+              allLive = false;
+              break;
+            }
+          }
+          if (allLive) {
+            console.log(
+              `[IDEMPOTENT] REUSE_EXISTING_DEPLOY=1 -> Reusing live contract suite from ${candidateAddrPath} on chainId=${liveChainId} (Registry=${existing.GenomicsRegistry}).`
+            );
+            return;
+          }
+        }
+      } catch {
+        // Proceed with fresh deployment if existing manifest is unreadable or stale
+      }
+    }
+  }
+
   // Fail-fast Timelock governance env validation BEFORE sending any deployment transactions (0 gas wasted)
   let timelockConfig = null;
   if (enableTimelock) {
@@ -1173,6 +1222,20 @@ async function main() {
     console.log("[PROD] commitRevealRequired=true enforced on GenomicsRegistry (anti-front-running & CID clone protection).");
   }
 
+  // Optional Treasury separation (SC-11): move remaining initial $GENO supply off hot deployer EOA
+  if (configuredTreasury && configuredTreasury.toLowerCase() !== deployer.address.toLowerCase()) {
+    const rawRetain = String(process.env.DEPLOYER_RETAIN_GENO || "0").trim();
+    const retainWei = ethers.parseUnits(rawRetain || "0", 18);
+    const currentDeployerGeno = await token.balanceOf(deployer.address);
+    if (currentDeployerGeno > retainWei) {
+      const treasuryTransferWei = currentDeployerGeno - retainWei;
+      await (await token.connect(deployer).transfer(configuredTreasury, treasuryTransferWei)).wait();
+      console.log(
+        `[TOKEN] Transferred ${ethers.formatEther(treasuryTransferWei)} $GENO treasury reserve to ${configuredTreasury} (deployer retained ${ethers.formatEther(retainWei)} $GENO).`
+      );
+    }
+  }
+
   // 5b. Optional Production Governance Timelock Handoff (ENABLE_TIMELOCK=1)
   let timelockAddress = null;
   let timelockHandoff = null;
@@ -1259,6 +1322,7 @@ async function main() {
     GenomicZkVerifier: zkVerifier.target,
     ...(timelockAddress ? { GenomicTimelock: timelockAddress } : {}),
     Deployer: deployer.address,
+    Treasury: configuredTreasury || deployer.address,
   };
 
   const outputContractsDir = path.resolve(process.env.OUTPUT_CONTRACTS_DIR || "frontend/src/contracts");
@@ -1266,6 +1330,25 @@ async function main() {
     fs.mkdirSync(outputContractsDir, { recursive: true });
   }
   const addressesOutPath = path.join(outputContractsDir, "contractAddresses.json");
+  const historyBaseDir = path.resolve(
+    process.env.DEPLOY_HISTORY_DIR || path.join(process.env.LOCAL_VAULT_DIR || ".local", "deploy_history")
+  );
+  if (fs.existsSync(addressesOutPath)) {
+    try {
+      const prevRaw = fs.readFileSync(addressesOutPath, "utf8");
+      const prevParsed = JSON.parse(prevRaw);
+      fs.mkdirSync(historyBaseDir, { recursive: true, mode: 0o700 });
+      const prevChainTag = String(prevParsed?.chainId ?? "unknown");
+      const archivePath = path.join(
+        historyBaseDir,
+        `contractAddresses.chain-${prevChainTag}.${Date.now()}.json`
+      );
+      fs.writeFileSync(archivePath, prevRaw);
+      console.log(`[HISTORY] Archived previous deployment manifest to ${archivePath}`);
+    } catch {
+      // Non-fatal if prior manifest was malformed
+    }
+  }
   fs.writeFileSync(
     addressesOutPath,
     JSON.stringify(addresses, null, 2)

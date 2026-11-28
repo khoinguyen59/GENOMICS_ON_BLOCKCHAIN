@@ -144,24 +144,77 @@ async function main() {
     escrowEngineAddr
   );
 
-  console.log("\n--- 2. Tokenomics & Faucet Policy ($GENO) ---");
-  const [totalSupply, maxSupply, faucetEnabled, faucetVoucherRequired] = await Promise.all([
+  console.log("\n--- 2. Tokenomics, Default Royalty & Faucet Policy ($GENO / EIP-2981) ---");
+  const [
+    totalSupply,
+    maxSupply,
+    faucetEnabled,
+    faucetVoucherRequired,
+    faucetSigner,
+    maxRoyaltyBps,
+    defaultRoyaltyInfo,
+  ] = await Promise.all([
     token.totalSupply(),
     token.MAX_TOTAL_SUPPLY(),
     token.faucetEnabled(),
     token.faucetVoucherRequired(),
+    token.faucetSigner(),
+    nft.MAX_ROYALTY_BPS(),
+    nft.royaltyInfo(0n, 10000n),
   ]);
   check(
     "GenomicToken.totalSupply() <= MAX_TOTAL_SUPPLY",
     totalSupply <= maxSupply,
     `${ethers.formatEther(totalSupply)} / ${ethers.formatEther(maxSupply)} GENO`
   );
-  console.log(`[INFO] Faucet status: faucetEnabled=${faucetEnabled}, faucetVoucherRequired=${faucetVoucherRequired}`);
+  const [defaultRoyaltyReceiver, defaultRoyaltyBps] = defaultRoyaltyInfo;
+  check(
+    "GenomicNFT default EIP-2981 royalty configured within MAX_ROYALTY_BPS",
+    defaultRoyaltyReceiver !== ethers.ZeroAddress &&
+      defaultRoyaltyBps > 0n &&
+      defaultRoyaltyBps <= BigInt(maxRoyaltyBps),
+    `receiver=${defaultRoyaltyReceiver}, defaultBps=${defaultRoyaltyBps.toString()} / max=${maxRoyaltyBps.toString()}`
+  );
+  const faucetSignerValid = faucetVoucherRequired
+    ? Boolean(faucetSigner && ethers.isAddress(faucetSigner) && faucetSigner !== ethers.ZeroAddress)
+    : Boolean(faucetSigner && ethers.isAddress(faucetSigner));
+  check(
+    "GenomicToken.faucetSigner() state consistent with voucher policy",
+    faucetSignerValid,
+    `voucherRequired=${faucetVoucherRequired}, faucetSigner=${faucetSigner}`
+  );
+  console.log(
+    `[INFO] Faucet status: faucetEnabled=${faucetEnabled}, faucetVoucherRequired=${faucetVoucherRequired}, faucetSigner=${faucetSigner}`
+  );
   if (actualChainId !== 31337n) {
     check(
       "Non-local network faucet is disabled or voucher-gated",
       !(faucetEnabled && !faucetVoucherRequired),
       `chainId=${actualChainId.toString()}, faucetEnabled=${faucetEnabled}, faucetVoucherRequired=${faucetVoucherRequired}`
+    );
+  }
+  if (addresses.Deployer && ethers.isAddress(addresses.Deployer) && addresses.Deployer !== ethers.ZeroAddress) {
+    const [deployerNativeWei, deployerGenoWei] = await Promise.all([
+      ethers.provider.getBalance(addresses.Deployer),
+      token.balanceOf(addresses.Deployer),
+    ]);
+    check(
+      "Deployer account native gas balance > 0 and GENO balance <= totalSupply",
+      deployerNativeWei > 0n && deployerGenoWei <= totalSupply,
+      `native=${ethers.formatEther(deployerNativeWei)} ETH, geno=${ethers.formatEther(deployerGenoWei)} GENO`
+    );
+  }
+  if (
+    addresses.Treasury &&
+    ethers.isAddress(addresses.Treasury) &&
+    addresses.Treasury !== ethers.ZeroAddress &&
+    !sameAddress(addresses.Treasury, addresses.Deployer)
+  ) {
+    const treasuryGenoWei = await token.balanceOf(addresses.Treasury);
+    check(
+      "Configured Treasury holds non-zero GENO reserve",
+      treasuryGenoWei > 0n && treasuryGenoWei <= totalSupply,
+      `treasury=${addresses.Treasury}, geno=${ethers.formatEther(treasuryGenoWei)} GENO`
     );
   }
 

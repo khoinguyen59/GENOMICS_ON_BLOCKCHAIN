@@ -17,17 +17,14 @@ import {
   validatePhenopacketSchema,
 } from "../ipfs/phenopacket_builder.js";
 import { sanitizeGenomicMetadata } from "../frontend/src/utils/asyncResilience.js";
+import { resolvePythonBin } from "../scripts/audit/python_bin_helper.mjs";
 
 const CID_A = "QmYwAPJzv5CZsnA625s3Xf2nemtYgPpHdWEz79ojWnPbdG";
 const CID_B = "QmZ4tDuvesekSs4qM5ZBKpXiZGun7S2CYtEZRB3DYXkjGx";
 const CID_C = "QmPZ9qBzzyAtRaQQQUZr6xHS6wVfETRR249s63UME18znJ";
 const URI_A = `ipfs://${CID_C}`;
 
-const PYTHON_BIN = fs.existsSync(path.resolve(".venv/Scripts/python.exe"))
-  ? path.resolve(".venv/Scripts/python.exe")
-  : fs.existsSync(path.resolve(".venv/bin/python"))
-    ? path.resolve(".venv/bin/python")
-    : "python";
+const PYTHON_BIN = resolvePythonBin();
 
 describe("Wave 9 Architectural Simplification (REPAUSE_COOLDOWN=15m) & Final S2/S4/S5 Remediation Suite", function () {
   this.timeout(180000);

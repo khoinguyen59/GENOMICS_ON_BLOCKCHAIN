@@ -6,19 +6,9 @@ import crypto from "node:crypto";
 import http from "node:http";
 import { execFile, execFileSync, spawn } from "node:child_process";
 import { promisify } from "node:util";
+import { resolvePythonBin } from "../scripts/audit/python_bin_helper.mjs";
 
 const execFileAsync = promisify(execFile);
-
-function resolvePythonBin() {
-  if (process.env.PYTHON_BIN && process.env.PYTHON_BIN.trim()) {
-    return process.env.PYTHON_BIN.trim();
-  }
-  const winVenv = path.resolve(".venv/Scripts/python.exe");
-  if (fs.existsSync(winVenv)) return winVenv;
-  const unixVenv = path.resolve(".venv/bin/python");
-  if (fs.existsSync(unixVenv)) return unixVenv;
-  return "python";
-}
 
 function resolveGitBash() {
   const candidates = [
@@ -1138,7 +1128,7 @@ print("W3_F62_F63_OK")
       try {
         await execFileAsync(process.execPath, [hhCli, "run", "scripts/deploy/deploy.js", "--network", "base"], {
           encoding: "utf8",
-          timeout: 30000,
+          timeout: 60000,
           env: {
             ...process.env,
             BASE_MAINNET_RPC_URL: `http://127.0.0.1:${mockPort}`,

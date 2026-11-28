@@ -254,7 +254,10 @@ describe("AGENT1 :: Independent Adversarial Matrix", function () {
         VALID_RAW_CID, VALID_SUM_CID, VALID_META_CID, "ipfs://x",
         PRICE, DURATION, ROYALTY_BPS
       )).wait();
+      const reentSelector = reg.interface.getError("ReentrancyGuardReentrantCall").selector;
+      expect(await mal.attackInitiated()).to.equal(true);
       expect(await mal.attackSucceeded()).to.equal(false);
+      expect(await mal.lastErrorSelector()).to.equal(reentSelector);
       expect(await reg.dataCount()).to.equal(1n); // only the legit outer registration committed
     });
   });
@@ -283,8 +286,11 @@ describe("AGENT1 :: Independent Adversarial Matrix", function () {
       await mal.connect(buyer1).approve(reg2.target, PRICE);
 
       const creatorBefore = await mal.balanceOf(creator.address);
+      const reentSelector = reg2.interface.getError("ReentrancyGuardReentrantCall").selector;
       await (await reg2.connect(buyer1).grantAccess(1n, PRICE)).wait();
+      expect(await mal.attackInitiated()).to.equal(true);
       expect(await mal.attackSucceeded()).to.equal(false);
+      expect(await mal.lastErrorSelector()).to.equal(reentSelector);
       // exactly one payment of PRICE reached creator (no double-disbursement)
       expect((await mal.balanceOf(creator.address)) - creatorBefore).to.equal(PRICE);
       const grant = await reg2.accessGrants(1n, buyer1.address);

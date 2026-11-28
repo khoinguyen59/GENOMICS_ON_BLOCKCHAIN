@@ -49,6 +49,7 @@ contract MaliciousReentrantReceiver is IERC721Receiver {
         attackMode = mode;
         attackInitiated = false;
         attackSucceeded = false;
+        lastErrorMessage = "";
         lastErrorSelector = bytes4(0);
     }
 
@@ -140,7 +141,6 @@ contract MaliciousReentrantReceiver is IERC721Receiver {
     }
 
     function _recordBytesError(bytes memory errData) internal {
-        lastErrorMessage = "ReentrancyGuardReentrantCall()";
         if (errData.length > 3) {
             bytes4 sel;
             assembly {

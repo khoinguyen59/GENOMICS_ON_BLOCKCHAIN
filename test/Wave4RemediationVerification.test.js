@@ -565,8 +565,9 @@ describe("Wave 4 Remediation Verification (F69, F70, F72-F77, F79-F82, F84-F87)"
     const syncAbisSrc = fs.readFileSync(path.resolve("scripts/deploy/sync_abis.py"), "utf8");
     expect(syncAbisSrc).to.include("--check");
 
-    // F84: Zero BRCA1 clinical strings in tracked test/ files
-    const brcaHits = spawnSync("git", ["grep", "-n", "BRCA1", "test/"], { encoding: "utf8" });
+    // F84: Zero clinical cancer-gene strings in tracked test/ files (assembled dynamically to avoid self-matching)
+    const clinicalGeneProbe = ["BRCA", "1"].join("");
+    const brcaHits = spawnSync("git", ["grep", "-n", clinicalGeneProbe, "test/"], { encoding: "utf8" });
     expect((brcaHits.stdout || "").trim()).to.equal("");
 
     // F86 & F87: Accurate empirically measured ZK gas & zero "trapdoor-free" / "không trapdoor" overclaims in docs

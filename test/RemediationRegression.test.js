@@ -90,22 +90,12 @@ import {
   generateAuthenticGroth16Proof,
   computeDonorWitnessCommitment,
 } from "../scripts/demo/zk_ceremony_helper.mjs";
+import { resolvePythonBin } from "../scripts/audit/python_bin_helper.mjs";
 
 const CID_A = "QmYwAPJzv5CZsnA625s3Xf2nemtYgPpHdWEz79ojWnPbdG";
 const CID_B = "QmZ4tDuvesekSs4qM5ZBKpXiZGun7S2CYtEZRB3DYXkjGx";
 const CID_C = "QmPZ9qBzzyAtRaQQQUZr6xHS6wVfETRR249s63UME18znJ";
 const URI_A = "ipfs://QmPZ9qBzzyAtRaQQQUZr6xHS6wVfETRR249s63UME18znJ";
-
-function resolvePythonBin() {
-  if (process.env.PYTHON_BIN && fs.existsSync(process.env.PYTHON_BIN)) {
-    return process.env.PYTHON_BIN;
-  }
-  const winVenv = path.resolve(".venv/Scripts/python.exe");
-  if (fs.existsSync(winVenv)) return winVenv;
-  const nixVenv = path.resolve(".venv/bin/python");
-  if (fs.existsSync(nixVenv)) return nixVenv;
-  return "python";
-}
 
 describe("Remediation Regression Suite (Rounds 1..18, R18-01..R18-06 & FIX-70c..f)", function () {
   this.timeout(120000);

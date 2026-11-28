@@ -97,10 +97,11 @@ describe("Authoritative Security Suite: DeFiHackLabs, Damn Vulnerable DeFi & Asy
       await (await malToken.connect(owner).setRegistryAndTarget(malRegistry.target, 1n)).wait();
 
       // Outer grantAccess completes, while nested reentrant grantAccess MUST be rejected by EIP-1153 ReentrancyGuard
+      const reentSelector = malRegistry.interface.getError("ReentrancyGuardReentrantCall").selector;
       await expect(malRegistry.connect(buyer).grantAccess(1n, price)).to.emit(malRegistry, "AccessGranted");
       expect(await malToken.attackInitiated()).to.equal(true);
       expect(await malToken.attackSucceeded()).to.equal(false);
-      expect(await malToken.lastErrorMessage()).to.equal("ReentrancyGuardReentrantCall()");
+      expect(await malToken.lastErrorSelector()).to.equal(reentSelector);
       expect(await malRegistry.hasActiveAccess(1n, buyer.address)).to.equal(true);
     });
   });

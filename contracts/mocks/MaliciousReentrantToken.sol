@@ -17,8 +17,10 @@ contract MaliciousReentrantToken is ERC20 {
     bool public attackInitiated;
     /// @notice True if the nested reentrant call unexpectedly succeeded.
     bool public attackSucceeded;
-    /// @notice Captured revert message from the blocked reentrant call.
+    /// @notice Captured revert string reason if the target reverted via Error(string).
     string public lastErrorMessage;
+    /// @notice Captured low-level custom error selector from the blocked reentrant call.
+    bytes4 public lastErrorSelector;
     /// @notice Dataset identifier targeted by the reentrant call.
     uint256 public targetDataId;
 
@@ -38,6 +40,10 @@ contract MaliciousReentrantToken is ERC20 {
     function setRegistryAndTarget(address _registry, uint256 _dataId) external {
         registry = GenomicsRegistry(_registry);
         targetDataId = _dataId;
+        attackInitiated = false;
+        attackSucceeded = false;
+        lastErrorMessage = "";
+        lastErrorSelector = bytes4(0);
     }
 
     /**
@@ -54,8 +60,14 @@ contract MaliciousReentrantToken is ERC20 {
                 attackSucceeded = true;
             } catch Error(string memory reason) {
                 lastErrorMessage = reason;
-            } catch (bytes memory) {
-                lastErrorMessage = "ReentrancyGuardReentrantCall()";
+            } catch (bytes memory errData) {
+                if (errData.length > 3) {
+                    bytes4 sel;
+                    assembly {
+                        sel := mload(add(errData, 32))
+                    }
+                    lastErrorSelector = sel;
+                }
             }
         }
         return super.transferFrom(from, to, amount);

@@ -240,7 +240,7 @@ describe("Genomics on Blockchain System (Production Hardened & Adversarial)", fu
     });
   });
 
-  describe("3. Access Settlement: grantAccess() with Escrow & Auto-Royalty", function () {
+  describe("3. Access Settlement: Direct grantAccess() & Auto-Royalty", function () {
     beforeEach(async function () {
       // Data owner registers dataset
       await genomicsRegistry.connect(dataOwner).registerGenomicData(
@@ -258,7 +258,7 @@ describe("Genomics on Blockchain System (Production Hardened & Adversarial)", fu
       await genomicToken.connect(researcher).faucet(researcher.address);
     });
 
-    it("Should execute Escrow payment, automatically disburse 10% Royalty to data owner, and grant access", async function () {
+    it("Should execute direct grantAccess payment, automatically disburse 10% Royalty to data owner, and grant access", async function () {
       const ownerBalBefore = await genomicToken.balanceOf(dataOwner.address);
       const researcherBalBefore = await genomicToken.balanceOf(researcher.address);
 

@@ -97,12 +97,9 @@ import {
 } from "../ipfs/pinata_uploader.js";
 import { parseVcfMetadata } from "../frontend/src/services/vcf/vcfParser.js";
 import { PRESET_CATALOG } from "../frontend/src/services/vcf/presetCatalog.js";
+import { resolvePythonBin } from "../scripts/audit/python_bin_helper.mjs";
 
-const VENV_PYTHON = fs.existsSync(path.resolve(".venv/Scripts/python.exe"))
-  ? path.resolve(".venv/Scripts/python.exe")
-  : fs.existsSync(path.resolve(".venv/bin/python"))
-    ? path.resolve(".venv/bin/python")
-    : "python3";
+const VENV_PYTHON = resolvePythonBin();
 
 describe("Wave 2 Remediation Verification Suite (F27..F47 & Gates 19/22)", function () {
   this.timeout(45000);

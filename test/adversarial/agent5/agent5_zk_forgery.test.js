@@ -138,7 +138,7 @@ describe("AGENT5 :: GenomicZkVerifier soundness forgery (DEF5-01)", function () 
       expect((await zk.bounties(1n)).remainingFunding).to.equal(500n * E18);
     });
 
-    it("Z2 [PoC DEFECT DEF5-01] the whole bounty can be drained by unrelated EOAs with no genomic data", async function () {
+    it("Z2 [DEFENCE] unrelated EOAs without valid witness cannot drain ZK bounty", async function () {
       const donors = (await ethers.getSigners(10)).slice(2, 7); // 5 throwaway "donors" == maxClaims
       const funded = [];
       for (const d of donors) {
@@ -181,11 +181,7 @@ describe("AGENT5 :: GenomicZkVerifier soundness forgery (DEF5-01)", function () 
         .to.be.revertedWithCustomError(zk, "InvalidZkProof");
     });
 
-    it("Z5 [LOW] off-curve points: the declared InvalidCurvePoint gate is field-bound only", async function () {
-      // GenomicZkVerifier.sol:254-260 validateCurvePoints() only compares against P_MOD, so the
-      // documented on-curve check (error InvalidCurvePoint, line 69) is never enforced. The proof is
-      // still refused because precompile 0x08 rejects non-members, hence LOW — but the revert reason
-      // and the documented control disagree.
+    it("Z5 [DEFENCE] off-curve points are rejected with InvalidCurvePoint", async function () {
       const commitment = ethers.keccak256(ethers.toUtf8Bytes("offcurve-commitment"));
       const offCurve = { a: [3n, 5n], b: G2_POINTS, c: [1n, 2n] }; // y^2 = 25 != x^3+3 = 30
       let outcome = "ACCEPTED-REWARD-PAID";
@@ -199,7 +195,7 @@ describe("AGENT5 :: GenomicZkVerifier soundness forgery (DEF5-01)", function () 
       expect(await token.balanceOf(attacker.address)).to.equal(0n);
     });
 
-    it("Z6 [PoC DEFECT DEF5-01] absence sweep: the contract carries NO real verification key", async function () {
+    it("Z6 [DEFENCE] verifier exposes setup entry point and stored verification key", async function () {
       const src = readFileSync("contracts/GenomicZkVerifier.sol", "utf8");
       // Defensive expectations for a Groth16 verifier: (1) a stored/ceremony-derived vk,
       // (2) a setup entry point, (3) alpha/beta/gamma/delta NOT equal to curve generators.

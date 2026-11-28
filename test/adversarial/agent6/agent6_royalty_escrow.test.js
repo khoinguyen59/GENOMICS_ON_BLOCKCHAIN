@@ -180,9 +180,12 @@ describe("AGENT6 :: royalty, escrow & reentrancy adversarial suite", function ()
           )
       ).wait();
 
+      const reentSelector = registry.interface.getError("ReentrancyGuardReentrantCall").selector;
+      expect(await mock.attackInitiated()).to.equal(true);
       expect(await mock.attackSucceeded(), "re-entrant registerGenomicData must NOT succeed").to.equal(
         false
       );
+      expect(await mock.lastErrorSelector()).to.equal(reentSelector);
       expect(await registry.dataCount(), "no extra dataset may exist").to.equal(before + 1n);
       expect(await registry.dataCount()).to.equal(1n);
     });
@@ -222,7 +225,10 @@ describe("AGENT6 :: royalty, escrow & reentrancy adversarial suite", function ()
 
       await (await reg2.connect(buyers[0])["grantAccess(uint256,uint256)"](1, PRICE())).wait();
 
+      const reentSelector = reg2.interface.getError("ReentrancyGuardReentrantCall").selector;
+      expect(await mal.attackInitiated()).to.equal(true);
       expect(await mal.attackSucceeded(), "re-entrant grantAccess must NOT succeed").to.equal(false);
+      expect(await mal.lastErrorSelector()).to.equal(reentSelector);
       const data = await reg2.getGenomicData(1);
       expect(data.accessCount, "accessCount must not be inflated by the re-entrant call").to.equal(1n);
       const g = await reg2.accessGrants(1, buyers[0].address);
@@ -306,7 +312,7 @@ describe("AGENT6 :: royalty, escrow & reentrancy adversarial suite", function ()
 
   // --------------------------------------------------------------- R4
   describe("R4 emitTransformedCapsule: gas-optimised path must not strand the paying buyer", function () {
-    it("DEFECT PROBE: escrow released with capsule present ONLY in logs => buyer has no on-chain recourse", async function () {
+    it("PASSES: emitTransformedCapsule stores capsule on-chain and keeps escrow locked until buyer confirmation", async function () {
       await register("DNA_EMIT_ONLY", 86400);
       await fund(buyers[0], 2);
       await registry.connect(buyers[0]).registerResearcherPublicKey(

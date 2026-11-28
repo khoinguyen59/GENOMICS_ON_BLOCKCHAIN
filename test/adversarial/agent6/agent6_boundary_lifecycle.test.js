@@ -191,7 +191,7 @@ describe("AGENT6 :: GenomicsRegistry boundary, lifecycle symmetry & revocation",
       ).to.equal(false);
     });
 
-    it("DEFECT PROBE (INV-02): empty summaryCid / metadataCid must not be accepted", async function () {
+    it("PASSES (INV-02): empty summaryCid / metadataCid are rejected", async function () {
       const hash = ethers.keccak256(ethers.toUtf8Bytes("DNA_NO_SUMMARY"));
       let accepted = true;
       try {
@@ -357,7 +357,7 @@ describe("AGENT6 :: GenomicsRegistry boundary, lifecycle symmetry & revocation",
       expect(depAfter.refunded).to.equal(true);
     });
 
-    it("DEFECT PROBE (G10 missing access control): an unrelated EOA must NOT be able to call releaseEscrow", async function () {
+    it("PASSES: an unrelated EOA cannot call releaseEscrow on an undelivered escrow", async function () {
       // 86400s access duration (>= MIN_ACCESS_DURATION and >= disputeWindow per F01) so the buyer's FIRST (direct) grant can expire and a
       // second, still-undelivered escrow deposit can be opened for the same buyer.
       await registerOne("DNA_ACL", 86400);
@@ -409,7 +409,7 @@ describe("AGENT6 :: GenomicsRegistry boundary, lifecycle symmetry & revocation",
       expect(depAfter.released, "victim escrow must stay refundable").to.equal(false);
     });
 
-    it("DEFECT PROBE (state asymmetry): hasActiveAccess=true for a paid-but-undelivered escrow", async function () {
+    it("PASSES: hasActiveAccess is false for a paid-but-undelivered escrow (state symmetry)", async function () {
       await registerOne();
       await fundedBuyer();
       await (

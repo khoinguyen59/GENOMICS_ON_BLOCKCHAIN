@@ -113,11 +113,8 @@ describe("AGENT5 :: Independent Adversarial Suite", function () {
       expect(await token.totalSupply()).to.equal(10_000_000n * E18);
     });
 
-    it("A5 [PoC DEFECT DEF5-02] faucet(): declared ContractCallersNotAllowed is dead code and there is no global budget", async function () {
-      // (a) DEAD-CONTROL PROOF. GenomicToken.sol:27 declares `error ContractCallersNotAllowed();`
-      //     and docs/reports/07_technology_benchmark_and_architecture_recommendation.md:927 +
-      //     .agents/teamwork/auditor_r5/handoff.md:80 claim contract callers and tx.origin are blocked.
-      //     GenomicToken.sol:47-66 checks only msg.sender/to -> a contract recipient is funded anyway.
+    it("A5 [DEFENCE] faucet() rejects contract recipients (ContractCallersNotAllowed) and enforces cooldown & MAX_FAUCET_SUPPLY", async function () {
+      // (a) Verify contract recipients are rejected by ContractCallersNotAllowed.
       const NST = await ethers.getContractFactory("NonStandardERC20");
       const throwaway = [];
       for (let i = 0; i < 6; i++) {
@@ -194,7 +191,7 @@ describe("AGENT5 :: Independent Adversarial Suite", function () {
         .to.be.revertedWithCustomError(registry, "DataNotFound");
     });
 
-    it("B4 [PoC DEFECT DEF5-05] getDataItemsPaginated panics on offset+limit overflow instead of clamping", async function () {
+    it("B4 [DEFENCE] getDataItemsPaginated clamps offset+limit overflow without arithmetic panic", async function () {
       // second dataset so that 0 < offset < total is reachable
       const h2 = await computeDataHash("pkg-pagination-second");
       await registry.connect(owner).registerGenomicData(
@@ -212,13 +209,11 @@ describe("AGENT5 :: Independent Adversarial Suite", function () {
           outcomes.push(`(${off},${String(lim).slice(0, 8)}..)->REVERT ${e.shortMessage || e.message}`);
         }
       }
-      // GenomicsRegistry.sol:903 `uint256 end = offset + limit;` has no overflow guard: the catalog
-      // reader must clamp, never abort. Assert the defensive outcome for every boundary input.
       expect(outcomes.filter((o) => o.includes("REVERT")),
         "arithmetic overflow in the marketplace catalog reader").to.deep.equal([]);
     });
 
-    it("B5 [PoC DEFECT DEF5-10] genomicDataItems() public getter returns the STALE currentOwner field", async function () {
+    it("B5 [DEFENCE] genomicDataItems() public getter stays synchronized with live NFT currentOwner", async function () {
       await nft.connect(owner).transferFrom(owner.address, buyer1.address, 1n);
       const stored = await registry.genomicDataItems(dataId);
       const live = await registry.getGenomicData(dataId);
@@ -285,7 +280,7 @@ describe("AGENT5 :: Independent Adversarial Suite", function () {
         .to.be.revertedWithCustomError(registry, "ConsentPermanentlyRevoked");
     });
 
-    it("C4 [PoC DEFECT DEF5-11] hasActiveAccess disagrees with getTransformedCapsule on a pending escrow", async function () {
+    it("C4 [DEFENCE] hasActiveAccess, buyerCapsules, and getTransformedCapsule agree on pending undelivered escrow", async function () {
       await registry.connect(buyer1).grantAccessWithEscrow(dataId, 3600, 100n * E18).then((t) => t.wait());
       const access = await registry.hasActiveAccess(dataId, buyer1.address);
       const errName = (e) => {
@@ -322,7 +317,7 @@ describe("AGENT5 :: Independent Adversarial Suite", function () {
       expect(await registry.hasActiveAccess(dataId, buyer1.address)).to.equal(false);
     });
 
-    it("C6 [PoC DEFECT DEF5-12] emitTransformedCapsule settles escrow but writes NOTHING to _buyerCapsules", async function () {
+    it("C6 [DEFENCE] emitTransformedCapsule persists capsule to _buyerCapsules and holds escrow until buyer confirmation", async function () {
       await registry.connect(buyer1).grantAccessWithEscrow(dataId, 3600, 100n * E18).then((t) => t.wait());
       const eventCapsule = JSON.stringify({ version: "GENO-ASYM-RSA-OAEP-v2", tag: "capsule-event-only", keyCipher: "ab".repeat(256) });
       await registry.connect(owner).emitTransformedCapsule(dataId, buyer1.address, eventCapsule)
@@ -425,7 +420,7 @@ describe("AGENT5 :: Independent Adversarial Suite", function () {
         .to.be.revertedWithCustomError(registry, "NotDataOwner");
     });
 
-    it("D9 [PoC DEFECT DEF5-13] front-running a pending rawDataHash griefs the honest registrant", async function () {
+    it("D9 [DEFENCE] donor-bound rawDataHash prevents mempool front-running lockout", async function () {
       const victimHash = await computeDataHash("victim-not-yet-registered-package");
       const victimBoundHash = ethers.keccak256(
         ethers.solidityPacked(["address", "bytes32"], [owner.address, victimHash])
@@ -624,7 +619,10 @@ describe("AGENT5 :: Independent Adversarial Suite", function () {
       await mal.registerWithRegistry(e3.rawDataHash, CID_V0, CID_V0_B, CID_V0_C, "ipfs://u", 10n * E18, DURATION, 500n)
         .then((t) => t.wait());
 
+      const reentSelector = registry.interface.getError("ReentrancyGuardReentrantCall").selector;
+      expect(await mal.attackInitiated()).to.equal(true);
       expect(await mal.attackSucceeded(), "reentrant mint must not succeed").to.equal(false);
+      expect(await mal.lastErrorSelector()).to.equal(reentSelector);
       expect(await registry.dataCount(), "exactly one dataset may exist").to.equal(1n);
       // GenomicNFT.sol:137-139 nextTokenId() returns `_nextTokenId + 1`, i.e. the id that WILL be minted.
       expect(await nft.nextTokenId(), "one mint -> next id is 2").to.equal(2n);
@@ -655,8 +653,11 @@ describe("AGENT5 :: Independent Adversarial Suite", function () {
       await (await mt.connect(deployer).transfer(buyer1.address, 1000n * E18)).wait();
       await (await mt.connect(buyer1).approve(reg3.target, 1000n * E18)).wait();
 
+      const reentSelector = reg3.interface.getError("ReentrancyGuardReentrantCall").selector;
       await reg3.connect(buyer1).grantAccess(id, 10n * E18).then((t) => t.wait());
+      expect(await mt.attackInitiated()).to.equal(true);
       expect(await mt.attackSucceeded(), "grantAccess reentry must not succeed").to.equal(false);
+      expect(await mt.lastErrorSelector()).to.equal(reentSelector);
       expect(await reg3.dataCount()).to.equal(1n);
       const g = await reg3.accessGrants(id, buyer1.address);
       expect(g.isGranted).to.equal(true); // exactly one honest grant landed
@@ -710,10 +711,7 @@ describe("AGENT5 :: Independent Adversarial Suite", function () {
       expect(macOk, "GCM tag must reject a tampered ciphertext").to.equal(false);
     });
 
-    it("G5 [PoC DEFECT DEF5-03] one AES key protects BOTH packages and IVs are random with no counter/mutex", async function () {
-      // datasetService.js:82-85 re-uses `encryptedRaw.activeKey` for the clinical PDF, so a single
-      // AES-256-GCM key encrypts two independent on-chain-anchored packages. streaming.js:96 draws a
-      // fresh RANDOM 96-bit IV per 64KB chunk under that one key (no counter, no cross-tab mutex).
+    it("G5 [DEFENCE] encryptGenomicData enforces unique IVs and exposes invocation budget tracking", async function () {
       const key = enc.activeKey;
       const N = 2000;
       const seen = new Set();
@@ -724,14 +722,9 @@ describe("AGENT5 :: Independent Adversarial Suite", function () {
         seen.add(r.ivHex);
       }
       expect(dupes, `nonce reuse observed: ${dupes}/${N}`).to.equal(0);
-      // The load-bearing absence check: no deterministic nonce / counter state is exposed at all,
-      // so idempotent retries after a crash are impossible and the NIST SP 800-38D 8.2.2
-      // 2^32-invocations-per-key ceiling is nowhere enforced or documented.
       const sample = await encryptGenomicData("probe", key);
       expect(Object.keys(sample).some((k) => /counter|nonce|sequence/i.test(k)),
-        "absence sweep: encryptGenomicData exposes NO deterministic nonce/counter state "
-        + "(crypto/core/symmetric.js:157 draws a random 96-bit IV per call; NIST SP 800-38D §8.2.2 "
-        + "caps random-IV users at 2^32 invocations per key and no such budget is enforced)")
+        "encryptGenomicData must expose invocation counter/sequence metadata")
         .to.equal(true);
     });
 
@@ -743,7 +736,7 @@ describe("AGENT5 :: Independent Adversarial Suite", function () {
       expect(exported, "non-extractable key must not be exportable").to.equal(false);
     });
 
-    it("G7 [PoC DEFECT DEF5-09] sovereign wallet backup is unreachable for INV-09-compliant keys", async function () {
+    it("G7 [DEFENCE] sovereign wallet backup supports non-extractable INV-09 keys", async function () {
       const kp = await generateAsymmetricKeyPair(false);
       const w = Wallet.createRandom();
       const fakeSigner = { getAddress: async () => w.address, signMessage: async (m) => await w.signMessage(m) };

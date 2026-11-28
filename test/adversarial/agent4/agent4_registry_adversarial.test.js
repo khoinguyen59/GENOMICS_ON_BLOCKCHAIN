@@ -294,9 +294,10 @@ describe("AGENT4 / PART1 — adversarial controls that HOLD", function () {
         )
       ).wait();
 
+      const reentSelector = registry.interface.getError("ReentrancyGuardReentrantCall").selector;
       expect(await mal.attackInitiated()).to.equal(true, "the hook must have fired");
       expect(await mal.attackSucceeded()).to.equal(false, "EXPLOIT LANDED — reentrancy guard failed");
-      expect(await mal.lastErrorMessage()).to.equal("ReentrancyGuardReentrantCall()");
+      expect(await mal.lastErrorSelector()).to.equal(reentSelector);
       expect(await registry.dataCount()).to.equal(1n);
       expect(await nft.nextTokenId()).to.equal(2n);
       expect(await nft.ownerOf(1n)).to.equal(mal.target);
@@ -331,9 +332,10 @@ describe("AGENT4 / PART1 — adversarial controls that HOLD", function () {
       const buyer0 = await malToken.balanceOf(buyerA.address);
       await (await reg2.connect(buyerA).grantAccess(1n, PRICE)).wait();
 
+      const reentSelector = reg2.interface.getError("ReentrancyGuardReentrantCall").selector;
       expect(await malToken.attackInitiated()).to.equal(true, "the transfer hook must have fired");
       expect(await malToken.attackSucceeded()).to.equal(false, "EXPLOIT LANDED — reentrancy guard failed");
-      expect(await malToken.lastErrorMessage()).to.equal("ReentrancyGuardReentrantCall()");
+      expect(await malToken.lastErrorSelector()).to.equal(reentSelector);
       // Victim-asset preservation, read from real balances:
       expect(await malToken.balanceOf(owner.address)).to.equal(seller0 + PRICE);
       expect(await malToken.balanceOf(buyerA.address)).to.equal(buyer0 - PRICE);

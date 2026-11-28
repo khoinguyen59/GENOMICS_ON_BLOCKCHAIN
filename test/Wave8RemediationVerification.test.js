@@ -28,17 +28,14 @@ import {
   buildPhenopacket,
   validatePhenopacketSchema,
 } from "../ipfs/phenopacket_builder.js";
+import { resolvePythonBin } from "../scripts/audit/python_bin_helper.mjs";
 
 const CID_A = "QmYwAPJzv5CZsnA625s3Xf2nemtYgPpHdWEz79ojWnPbdG";
 const CID_B = "QmZ4tDuvesekSs4qM5ZBKpXiZGun7S2CYtEZRB3DYXkjGx";
 const CID_C = "QmPZ9qBzzyAtRaQQQUZr6xHS6wVfETRR249s63UME18znJ";
 const URI_A = `ipfs://${CID_C}`;
 
-const PYTHON_BIN = fs.existsSync(path.resolve(".venv/Scripts/python.exe"))
-  ? path.resolve(".venv/Scripts/python.exe")
-  : fs.existsSync(path.resolve(".venv/bin/python"))
-    ? path.resolve(".venv/bin/python")
-    : "python";
+const PYTHON_BIN = resolvePythonBin();
 
 describe("Wave 8 Final Blocker-Zeroing & Low Polish Remediation Suite", function () {
   this.timeout(180000);
@@ -1029,6 +1026,7 @@ print("W8_ITEM4_L02_S6L01_OK")
   it("Item 6 (SW-V7-S6-L01): enforces LF in .gitattributes across CSS/Circom/TXT/VCF/FA/FASTA/FASTQ/LICENSE with IDX_CRLF == 0 and WT_CRLF == 0", function () {
     const attrs = fs.readFileSync(path.resolve(".gitattributes"), "utf8");
     for (const rule of [
+      ".gitignore text eol=lf",
       "*.css text eol=lf",
       "*.circom text eol=lf",
       "*.txt text eol=lf",

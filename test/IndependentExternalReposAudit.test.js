@@ -85,11 +85,12 @@ describe("Independent External Repositories & Formal Security Audit", function (
                 ROYALTY_BPS
             );
 
+            const reentSelector = genomicsRegistry.interface.getError("ReentrancyGuardReentrantCall").selector;
             const attackSucceeded = await attacker.attackSucceeded();
-            const lastError = await attacker.lastErrorMessage();
+            const lastErrorSelector = await attacker.lastErrorSelector();
 
             expect(attackSucceeded).to.be.false;
-            expect(lastError).to.equal("ReentrancyGuardReentrantCall()");
+            expect(lastErrorSelector).to.equal(reentSelector);
 
             // Only 1 dataset was registered, not 2
             expect(await genomicsRegistry.dataCount()).to.equal(1n);
@@ -137,11 +138,12 @@ describe("Independent External Repositories & Formal Security Audit", function (
             // Researcher1 buys access - during transferFrom, it tries to call grantAccess again
             await testRegistry.connect(researcher1).grantAccess(1n, PRICE);
 
+            const reentSelector = testRegistry.interface.getError("ReentrancyGuardReentrantCall").selector;
             const attackSucceeded = await malToken.attackSucceeded();
-            const lastError = await malToken.lastErrorMessage();
+            const lastErrorSelector = await malToken.lastErrorSelector();
 
             expect(attackSucceeded).to.be.false;
-            expect(lastError).to.equal("ReentrancyGuardReentrantCall()");
+            expect(lastErrorSelector).to.equal(reentSelector);
         });
 
         it("1.3 [Non-Standard Tokens] Non-standard ERC20 (USDT void return) compatibility via SafeERC20", async function () {

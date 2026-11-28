@@ -498,7 +498,10 @@ describe("AGENT3 ADVERSARIAL: GenoChain Registry / Token / NFT / zk-Verifier", f
           )
       ).wait();
 
+      const reentSelector = registry.interface.getError("ReentrancyGuardReentrantCall").selector;
+      expect(await mal.attackInitiated()).to.equal(true);
       expect(await mal.attackSucceeded(), "onERC721Received re-entry succeeded").to.equal(false);
+      expect(await mal.lastErrorSelector()).to.equal(reentSelector);
 
       // Exactly ONE dataset must have been created, not two.
       const items = await registry.getAllDataItems.staticCall();
@@ -552,7 +555,10 @@ describe("AGENT3 ADVERSARIAL: GenoChain Registry / Token / NFT / zk-Verifier", f
       await (await reg3.connect(buyer).grantAccess(1, PRICE)).wait();
       const after = await reg3.getAllDataItems.staticCall();
 
+      const reentSelector = reg3.interface.getError("ReentrancyGuardReentrantCall").selector;
+      expect(await malTok.attackInitiated()).to.equal(true);
       expect(await malTok.attackSucceeded(), "token hook re-entered grantAccess").to.equal(false);
+      expect(await malTok.lastErrorSelector()).to.equal(reentSelector);
       // accessCount must be 1, not 2
       expect(after[0].accessCount).to.equal(before[0].accessCount + 1n);
       expect(await reg3.hasActiveAccess.staticCall(1, buyer.address)).to.equal(true);

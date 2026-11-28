@@ -62,9 +62,10 @@ describe("AGENT2 :: Reentrancy vectors via contracts/mocks (ReentrancyGuard + CE
     expect(res.ok, res.error).to.equal(true); // the outer registration is legitimate
 
     // the nested attack must have been refused, and refused BY THE GUARD
+    const reentSelector = registry.interface.getError("ReentrancyGuardReentrantCall").selector;
     expect(await attacker.attackInitiated()).to.equal(true);
     expect(await attacker.attackSucceeded()).to.equal(false);
-    expect(await attacker.lastErrorMessage()).to.contain("ReentrancyGuardReentrantCall");
+    expect(await attacker.lastErrorSelector()).to.equal(reentSelector);
 
     // REAL chain state: exactly one data item and one NFT ever existed
     expect(await registry.dataCount()).to.equal(1n);
@@ -105,9 +106,10 @@ describe("AGENT2 :: Reentrancy vectors via contracts/mocks (ReentrancyGuard + CE
     const res = await capture(() => registry.connect(buyer)["grantAccess(uint256,uint256)"](1n, price));
     expect(res.ok, res.error).to.equal(true); // outer purchase legitimately succeeds
 
+    const reentSelector = registry.interface.getError("ReentrancyGuardReentrantCall").selector;
     expect(await token.attackInitiated()).to.equal(true);
     expect(await token.attackSucceeded()).to.equal(false);
-    expect(await token.lastErrorMessage()).to.contain("ReentrancyGuardReentrantCall");
+    expect(await token.lastErrorSelector()).to.equal(reentSelector);
 
     // exactly one price moved, buyer -> seller, nothing stranded in the registry
     expect(preBuyer - (await token.balanceOf(buyer.address))).to.equal(price);
@@ -149,7 +151,10 @@ describe("AGENT2 :: Reentrancy vectors via contracts/mocks (ReentrancyGuard + CE
     );
     expect(res.ok, res.error).to.equal(true);
 
+    const reentSelector = registry.interface.getError("ReentrancyGuardReentrantCall").selector;
+    expect(await token.attackInitiated()).to.equal(true);
     expect(await token.attackSucceeded()).to.equal(false);
+    expect(await token.lastErrorSelector()).to.equal(reentSelector);
     expect(preBuyer - (await token.balanceOf(buyer.address))).to.equal(price);
     expect(await token.balanceOf(registry.target)).to.equal(price);
     const dep = await registry.escrowDeposits(1n, buyer.address);

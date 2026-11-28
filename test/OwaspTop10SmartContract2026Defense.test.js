@@ -567,10 +567,11 @@ describe("OWASP Smart Contract Top 10 (2026 Edition) & DeFiHackLabs Defense Suit
       await (await malToken.connect(charlieBuyer).approve(malRegistry.target, PRICE * 3n)).wait();
       await (await malToken.setRegistryAndTarget(malRegistry.target, 1)).wait();
 
+      const reentSelector = malRegistry.interface.getError("ReentrancyGuardReentrantCall").selector;
       await (await malRegistry.connect(charlieBuyer)["grantAccess(uint256,uint256)"](1, PRICE)).wait();
       expect(await malToken.attackInitiated()).to.equal(true);
       expect(await malToken.attackSucceeded()).to.equal(false);
-      expect(await malToken.lastErrorMessage()).to.include("ReentrancyGuardReentrantCall");
+      expect(await malToken.lastErrorSelector()).to.equal(reentSelector);
 
       // 2. Live ERC721 onERC721Received reentrancy attack on registerGenomicData via MaliciousReentrantReceiver
       const RecvFactory = await ethers.getContractFactory("MaliciousReentrantReceiver");
@@ -589,6 +590,7 @@ describe("OWASP Smart Contract Top 10 (2026 Edition) & DeFiHackLabs Defense Suit
       )).wait();
       expect(await malRecv.attackInitiated()).to.equal(true);
       expect(await malRecv.attackSucceeded()).to.equal(false);
+      expect(await malRecv.lastErrorSelector()).to.equal(reentSelector);
       expect(await genomicsRegistry.dataCount()).to.equal(1n);
     });
 

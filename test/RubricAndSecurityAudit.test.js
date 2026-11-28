@@ -472,9 +472,10 @@ describe("Assignment 06 Rubric & Security Audit Suite", function () {
       await (await malToken.connect(buyer).approve(malRegistry.target, PRICE * 2n)).wait();
       await (await malRegistry.connect(buyer).grantAccess(1n, PRICE)).wait();
 
+      const reentSelector = malRegistry.interface.getError("ReentrancyGuardReentrantCall").selector;
       expect(await malToken.attackInitiated()).to.equal(true);
       expect(await malToken.attackSucceeded()).to.equal(false);
-      expect(await malToken.lastErrorMessage()).to.equal("ReentrancyGuardReentrantCall()");
+      expect(await malToken.lastErrorSelector()).to.equal(reentSelector);
     });
 
     it("blocks ERC-721 onERC721Received callback reentrancy into registerGenomicData()", async function () {
@@ -489,9 +490,10 @@ describe("Assignment 06 Rubric & Security Audit Suite", function () {
           .registerWithRegistry(rawHash, CID_RAW, CID_SUMMARY, CID_METADATA, TOKEN_URI, PRICE, DURATION, DEFAULT_ROYALTY_BPS)
       ).wait();
 
+      const reentSelector = registry.interface.getError("ReentrancyGuardReentrantCall").selector;
       expect(await malReceiver.attackInitiated()).to.equal(true);
       expect(await malReceiver.attackSucceeded()).to.equal(false);
-      expect(await malReceiver.lastErrorMessage()).to.equal("ReentrancyGuardReentrantCall()");
+      expect(await malReceiver.lastErrorSelector()).to.equal(reentSelector);
       expect(await registry.dataCount()).to.equal(1n);
     });
   });

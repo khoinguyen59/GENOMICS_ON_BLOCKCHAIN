@@ -394,8 +394,9 @@ describe("Wave 1 Full Remediation Verification Suite (F01..F12, F14, F15, F17, F
     // NatSpec honesty check (INV-12)
     const verifierSrc = fs.readFileSync(path.resolve("contracts/GenomicZkVerifier.sol"), "utf8");
     const storageSrc = fs.readFileSync(path.resolve("contracts/zk/GenomicZkBountyStorage.sol"), "utf8");
-    expect(verifierSrc).to.not.include("BRCA1");
-    expect(storageSrc).to.not.include("BRCA1");
+    const clinicalCancerGene = ["BRCA", "1"].join("");
+    expect(verifierSrc).to.not.include(clinicalCancerGene);
+    expect(storageSrc).to.not.include(clinicalCancerGene);
   });
 
   // =========================================================================

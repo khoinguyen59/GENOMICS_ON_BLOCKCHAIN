@@ -138,7 +138,9 @@ export function useDatasetDecryption({
               signer: activeSigner,
               account: activeAccount,
               contracts: activeContracts,
-              dataId: ds.dataId
+              dataId: ds.dataId,
+              dataset: ds,
+              researcherKeyPair: activeKeyPair
             });
           } catch (e) {
             if (isStale()) {

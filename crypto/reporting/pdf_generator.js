@@ -136,8 +136,12 @@ function resolveCohortInterpretationBullets(rawInfo = {}) {
   const context = `${safeToString(gene)} ${safeToString(disease)} ${safeToString(variant)}`.toLowerCase();
 
   if (/\b(fastq|novaseq|wgs\s*reads|sequencing\s*read|srr\d+)\b/.test(context)) {
+    const rawQual = safeToString(rawInfo?.qualityProfile || rawInfo?.phredScore).trim();
+    const qualClause = rawQual
+      ? `FASTQ format, ${rawQual}`
+      : "FASTQ format, quality metrics not supplied";
     return [
-      "1. High-throughput short-read sequencing dataset (FASTQ format, Phred Q30 quality profile).",
+      `1. High-throughput short-read sequencing dataset (${qualClause}).`,
       "2. Raw sequencing reads prepared for reference alignment, QC, and population genomics research.",
       "3. Sequencing data is client-side encrypted with AES-256-GCM and pinned to private IPFS.",
     ];
@@ -273,7 +277,13 @@ export function generateClinicalPdfReport(rawParams = {}) {
   emitWrapped(`Identified Molecular Variant: ${safeToString(variant)}`, 11, 18, 15);
 
   emitWrapped("MOLECULAR INTERPRETATION & ANNOTATION:", 12, 26, 16);
-  const bullets = resolveCohortInterpretationBullets({ gene, disease, variant });
+  const bullets = resolveCohortInterpretationBullets({
+    gene,
+    disease,
+    variant,
+    qualityProfile: params.qualityProfile,
+    phredScore: params.phredScore,
+  });
   for (let idx = 0; idx < bullets.length; idx++) {
     emitWrapped(bullets[idx], 10, idx === 0 ? 18 : 16, 14);
   }

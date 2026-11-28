@@ -762,7 +762,8 @@ print("PY_WAVE6_OK")
     expect(deploySrc).to.include("isNonLocal || (targetNetwork === \"localhost\" && !allowOfflineIpfs)");
 
     const dsSvcSrc = fs.readFileSync(path.resolve("frontend/src/services/datasetService.js"), "utf8");
-    expect(dsSvcSrc).to.include('variant: rsIdMatch?.[1] || "Verified Next-Gen Sequencing Variant"');
+    // Stricter ADD-02 / INV-17 invariant: never fabricate "Verified Next-Gen Sequencing Variant" when rsId is absent
+    expect(dsSvcSrc).to.not.include('"Verified Next-Gen Sequencing Variant"');
 
     const web3Src = fs.readFileSync(path.resolve("frontend/src/context/Web3Context.jsx"), "utf8");
     expect(web3Src).to.include('host === "::1" || host === "[::1]"');

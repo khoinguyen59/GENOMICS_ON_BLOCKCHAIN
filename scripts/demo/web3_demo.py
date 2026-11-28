@@ -26,8 +26,10 @@ import time
 import urllib.parse
 import urllib.request
 import urllib.error
+from datetime import datetime, timezone
 from typing import Optional
 from decimal import Decimal
+from eth_abi import encode as abi_encode
 
 # Ensure UTF-8 output on Windows consoles
 if hasattr(sys.stdout, "reconfigure"):
@@ -461,28 +463,28 @@ def main():
         )
 
     # Authentic GA4GH Phenopackets v2 Metadata with ontology CURIEs (Pure Non-Clinical Cohort)
-    sample_meta_dict = {
+    full_clinical_meta_dict = {
         "id": "phenopacket-SAMPLE_1000G_KHV01",
         "subject": {
             "id": "SAMPLE_1000G_KHV01",
-            "sex": "MALE",
+            "sex": "UNKNOWN_SEX",
             "taxonomy": {"id": "NCBITaxon:9606", "label": "Homo sapiens"},
-            "karyotypicSex": "XY",
+            "karyotypicSex": "UNKNOWN_KARYOTYPE",
             "vitalStatus": {"status": "ALIVE"}
         },
         "phenotypicFeatures": [
             {
-                "type": {"id": "SO:0000694", "label": "Population SNP Callset (1000G KHV)"},
+                "type": {"id": "HP:0001939", "label": "Metabolism/homeostasis trait locus (1000G KHV)"},
                 "excluded": False
             },
             {
-                "type": {"id": "HANCESTRO:0021", "label": "Vietnamese Kinh (1000 Genomes: KHV)"},
+                "type": {"id": "HANCESTRO:0391", "label": "Vietnamese Kinh (1000 Genomes: KHV)"},
                 "excluded": False
             }
         ],
         "diseases": [
             {
-                "term": {"id": "SO:0001583", "label": "ALDH2 rs671 Alcohol Dehydrogenase Locus"}
+                "term": {"id": "MONDO:0000001", "label": "ALDH2 rs671 Alcohol Dehydrogenase Trait Study"}
             }
         ],
         "interpretations": [
@@ -490,7 +492,7 @@ def main():
                 "id": "interpretation-ALDH2-rs671",
                 "progressStatus": "COMPLETED",
                 "diagnosis": {
-                    "disease": {"id": "SO:0001583", "label": "ALDH2 rs671 Alcohol Dehydrogenase Locus"},
+                    "disease": {"id": "MONDO:0000001", "label": "ALDH2 rs671 Alcohol Dehydrogenase Trait Study"},
                     "genomicInterpretations": [
                         {
                             "subjectOrBiosampleId": "SAMPLE_1000G_KHV01",
@@ -521,16 +523,24 @@ def main():
             }
         ],
         "metaData": {
-            "created": "2026-11-10T00:00:00Z",
+            "created": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
             "createdBy": "GenoChain GA4GH Pipeline",
             "resources": [
                 {
-                    "id": "so",
-                    "name": "Sequence Ontology",
-                    "url": "http://purl.obolibrary.org/obo/so.owl",
+                    "id": "hp",
+                    "name": "Human Phenotype Ontology",
+                    "url": "http://purl.obolibrary.org/obo/hp.owl",
                     "version": "2026-01-01",
-                    "namespacePrefix": "SO",
-                    "iriPrefix": "http://purl.obolibrary.org/obo/SO_"
+                    "namespacePrefix": "HP",
+                    "iriPrefix": "http://purl.obolibrary.org/obo/HP_"
+                },
+                {
+                    "id": "mondo",
+                    "name": "Mondo Disease Ontology",
+                    "url": "http://purl.obolibrary.org/obo/mondo.owl",
+                    "version": "2026-01-01",
+                    "namespacePrefix": "MONDO",
+                    "iriPrefix": "http://purl.obolibrary.org/obo/MONDO_"
                 },
                 {
                     "id": "hancestro",
@@ -568,7 +578,6 @@ def main():
             "phenopacketSchemaVersion": "2.0.0"
         }
     }
-    sample_meta = json.dumps(sample_meta_dict, indent=2).encode("utf-8")
 
     # Valid binary PDF-1.4 Genomic Variant Summary Report structure (exact dynamic /Length & xref offsets)
     sample_summary = build_iso32000_pdf_summary(
@@ -578,6 +587,48 @@ def main():
     summary_key_hex = os.urandom(32).hex()
     summary_key = bytes.fromhex(summary_key_hex)
     encrypted_summary_payload = summary_iv + AESGCM(summary_key).encrypt(summary_iv, sample_summary, None)
+
+    pheno_env_iv = os.urandom(12)
+    full_clinical_bytes = json.dumps(full_clinical_meta_dict, separators=(",", ":")).encode("utf-8")
+    encrypted_clinical_pheno_hex = (
+        pheno_env_iv + AESGCM(summary_key).encrypt(pheno_env_iv, full_clinical_bytes, None)
+    ).hex()
+    sample_meta_dict = {
+        "id": "phenopacket-cohort-khv01",
+        "subject": {
+            "id": "ANON_1000gkhv010000000000000000000000",
+            "sex": "UNKNOWN_SEX",
+            "karyotypicSex": "UNKNOWN_KARYOTYPE",
+            "taxonomy": {"id": "NCBITaxon:9606", "label": "Homo sapiens"},
+        },
+        "phenotypicFeatures": [],
+        "metaData": {
+            "created": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "createdBy": "GenoChain GA4GH Pipeline",
+            "resources": [
+                {
+                    "id": "ncbitaxon",
+                    "name": "NCBI Organismal Classification",
+                    "url": "http://purl.obolibrary.org/obo/ncbitaxon.owl",
+                    "version": "2026-01-01",
+                    "namespacePrefix": "NCBITaxon",
+                    "iriPrefix": "http://purl.obolibrary.org/obo/NCBITaxon_",
+                }
+            ],
+            "phenopacketSchemaVersion": "2.0.0",
+            "externalReferences": [
+                {
+                    "id": "GENOMICS_BLOCKCHAIN_INTEGRITY",
+                    "description": f"SHA-256 rawDataHash: 0x{raw_data_hash.hex()}",
+                },
+                {
+                    "id": "GENOCHAIN_ENCRYPTED_PHENOPACKET_V2",
+                    "description": f"AES-256-GCM:{encrypted_clinical_pheno_hex}",
+                },
+            ],
+        },
+    }
+    sample_meta = json.dumps(sample_meta_dict, indent=2).encode("utf-8")
     summary_kubo_cid = upload_to_kubo(encrypted_summary_payload, "khv_summary_encrypted.enc", kubo_rpc=kubo_rpc)
     if not summary_kubo_cid and not offline_allowed:
         raise RuntimeError(
@@ -606,8 +657,19 @@ def main():
     summary_artifact_hash = hashlib.sha256(encrypted_summary_payload).digest()
     metadata_artifact_hash = hashlib.sha256(sample_meta).digest()
     blind_salt = w3.keccak(text="GENOCHAIN_DEMO_BLIND_SALT_V1")
-    blind_tag_pos = registry_contract.functions.computeBlindTag("gene", "ALDH2", blind_salt).call()
-    blind_tag_neg = registry_contract.functions.computeBlindTag("gene", "UNKNOWN_GENE", blind_salt).call()
+    # PRIV-03: Compute blinded trait tags 100% client-side (zero eth_call sending plaintext traits over RPC)
+    blind_tag_pos = Web3.keccak(
+        abi_encode(
+            ["string", "string", "string", "bytes32"],
+            ["GENOCHAIN_BLIND_TAG_V1", "gene", "ALDH2", blind_salt],
+        )
+    )
+    blind_tag_neg = Web3.keccak(
+        abi_encode(
+            ["string", "string", "string", "bytes32"],
+            ["GENOCHAIN_BLIND_TAG_V1", "gene", "UNKNOWN_GENE", blind_salt],
+        )
+    )
 
     print(f"[+] Data Owner ({data_owner}) đăng ký dữ liệu atomic bundle on-chain...")
     reg_tx = registry_contract.functions.registerGenomicDataBundle(

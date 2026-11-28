@@ -696,3 +696,88 @@ export async function decryptKeyCapsule(capsuleJson, recipientPrivateKey, option
     envelopeAuthenticated: !usedLegacyUnauthenticated,
   };
 }
+
+/**
+ * PRIV-03: Encrypt a private cohort blind-tag search key (`cohortSalt`) under an authorized
+ * researcher's RSA-OAEP-2048 public key so the researcher can compute blinded search tags
+ * client-side on another browser/device without exposing raw traits over RPC.
+ */
+export async function packageCohortSearchKeyEnvelope(cohortSalt, recipientPublicKey, metadata = {}) {
+  if (typeof cohortSalt !== "string" || cohortSalt.trim().length === 0 || cohortSalt.trim().length > 190) {
+    throw new Error("Invalid cohortSalt: expected non-empty string (<= 190 UTF-8 chars for RSA-OAEP-2048).");
+  }
+  const safeMeta = metadata && typeof metadata === "object" && !Array.isArray(metadata) ? metadata : {};
+  let pubKey = recipientPublicKey;
+  if (
+    typeof pubKey === "string" ||
+    (pubKey && typeof pubKey === "object" && !pubKey.algorithm && ("kty" in pubKey || "n" in pubKey))
+  ) {
+    pubKey = await importPublicKey(pubKey);
+  } else {
+    pubKey = assertStrongRsaPublicKey(pubKey);
+  }
+  const cleanSaltBytes = new TextEncoder().encode(cohortSalt.trim());
+  if (cleanSaltBytes.length === 0 || cleanSaltBytes.length > 190) {
+    throw new Error("Invalid cohortSalt UTF-8 byte length for RSA-OAEP-2048 encapsulation.");
+  }
+  const cohortId = safeMeta.cohortId !== undefined && safeMeta.cohortId !== null ? String(safeMeta.cohortId).trim() : "";
+  const labelBytes = new TextEncoder().encode(`GENO-COHORT-SEARCH-KEY-v1|${cohortId}`);
+  const ctBuf = await cryptoObj.subtle.encrypt(
+    { name: "RSA-OAEP", label: labelBytes },
+    pubKey,
+    cleanSaltBytes
+  );
+  cleanSaltBytes.fill(0);
+  const cipherHex = Array.from(new Uint8Array(ctBuf))
+    .map((b) => b.toString(16).padStart(2, "0"))
+    .join("");
+  return JSON.stringify({
+    version: "GENO-COHORT-SEARCH-KEY-v1",
+    cohortId,
+    saltCipherHex: cipherHex,
+    createdAt: Date.now(),
+  });
+}
+
+/**
+ * PRIV-03: Unwrap an RSA-OAEP-2048 Cohort Search Key Envelope in RAM using the researcher's
+ * non-extractable private key.
+ */
+export async function unwrapCohortSearchKeyEnvelope(envelopeInput, recipientPrivateKey) {
+  let env = envelopeInput;
+  if (typeof env === "string") {
+    try {
+      env = JSON.parse(env);
+    } catch {
+      throw new Error("Malformed cohort search key envelope JSON.");
+    }
+  }
+  if (!env || typeof env !== "object" || Array.isArray(env) || env.version !== "GENO-COHORT-SEARCH-KEY-v1") {
+    throw new Error("Invalid cohort search key envelope version.");
+  }
+  if (typeof env.saltCipherHex !== "string" || !/^[0-9a-fA-F]{512,}$/.test(env.saltCipherHex.trim()) || env.saltCipherHex.trim().length % 2 !== 0) {
+    throw new Error("Invalid saltCipherHex in cohort search key envelope.");
+  }
+  let privKey = recipientPrivateKey;
+  if (
+    typeof privKey === "string" ||
+    (privKey && typeof privKey === "object" && !privKey.algorithm && ("kty" in privKey || "d" in privKey || "n" in privKey))
+  ) {
+    privKey = await importPrivateKey(privKey);
+  } else {
+    privKey = assertStrongRsaPrivateKey(privKey);
+  }
+  const cohortId = typeof env.cohortId === "string" ? env.cohortId.trim() : "";
+  const labelBytes = new TextEncoder().encode(`GENO-COHORT-SEARCH-KEY-v1|${cohortId}`);
+  const cleanHex = env.saltCipherHex.trim();
+  const ctBytes = new Uint8Array(cleanHex.match(/.{1,2}/g).map((b) => parseInt(b, 16)));
+  const decBuf = await cryptoObj.subtle.decrypt({ name: "RSA-OAEP", label: labelBytes }, privKey, ctBytes);
+  const decView = new Uint8Array(decBuf);
+  try {
+    const salt = new TextDecoder("utf-8", { fatal: true }).decode(decView).trim();
+    if (!salt) throw new Error("Decrypted cohort search salt is empty.");
+    return { cohortSalt: salt, cohortId };
+  } finally {
+    decView.fill(0);
+  }
+}

@@ -20,6 +20,7 @@ if (!cryptoObj || !cryptoObj.subtle) {
 
 const memKeyStore = new Map();
 const memCapsuleStore = new Map();
+const memCohortSaltStore = new Map();
 const memConfirmedBackupAccounts = new Set();
 let activeVaultAccount = "";
 export const DEFAULT_PBKDF2_ITERATIONS = 600_000;
@@ -127,8 +128,52 @@ const fromHex = (hex) => {
 export function clearVaultMemoryCache() {
   memKeyStore.clear();
   memCapsuleStore.clear();
+  memCohortSaltStore.clear();
   memConfirmedBackupAccounts.clear();
   activeVaultAccount = "";
+}
+
+/**
+ * PRIV-03: Persist a cohort blind-tag search salt (and optional tag descriptors) scoped to `account`
+ * so private cohort salts survive across browser sessions via Sovereign Key Vault V2 backups.
+ * Never mutates module-global `activeVaultAccount`.
+ */
+export function saveCohortBlindSaltPersistent(account, scopeId, salt, entries = []) {
+  const norm = normalizeRequiredAccount(account, "saveCohortBlindSaltPersistent");
+  if ((typeof scopeId !== "string" && typeof scopeId !== "number") || String(scopeId).trim().length === 0) {
+    throw new Error("Valid non-empty scopeId is required for saveCohortBlindSaltPersistent.");
+  }
+  if (typeof salt !== "string" || salt.trim().length === 0) {
+    throw new Error("Valid non-empty cohort salt string is required.");
+  }
+  const cleanScope = String(scopeId).trim();
+  const cleanSalt = salt.trim();
+  const cleanEntries = Array.isArray(entries)
+    ? entries
+        .filter((e) => e && typeof e.key === "string" && typeof e.value === "string")
+        .map((e) => ({ key: e.key.trim(), value: e.value.trim() }))
+    : [];
+  let acctMap = memCohortSaltStore.get(norm);
+  if (!acctMap) {
+    acctMap = new Map();
+    memCohortSaltStore.set(norm, acctMap);
+  }
+  acctMap.set(cleanScope, { scopeId: cleanScope, salt: cleanSalt, entries: cleanEntries });
+  return true;
+}
+
+/**
+ * PRIV-03: Load a persisted cohort blind-tag salt record for `(account, scopeId)`, or null if absent.
+ * Never mutates module-global `activeVaultAccount`.
+ */
+export function loadCohortBlindSaltPersistent(account, scopeId) {
+  const norm = normalizeRequiredAccount(account, "loadCohortBlindSaltPersistent");
+  if ((typeof scopeId !== "string" && typeof scopeId !== "number") || String(scopeId).trim().length === 0) {
+    throw new Error("Valid non-empty scopeId is required for loadCohortBlindSaltPersistent.");
+  }
+  const acctMap = memCohortSaltStore.get(norm);
+  if (!acctMap) return null;
+  return acctMap.get(String(scopeId).trim()) || null;
 }
 
 /**
@@ -946,6 +991,9 @@ export async function exportSovereignKeyVault(params = {}) {
   const capsuleCount = capsules.length + buyerCapsules.length;
   const ownerCapsuleCount = capsules.length;
   const buyerCapsuleCount = buyerCapsules.length;
+  const cohortSalts = memCohortSaltStore.has(normAccount)
+    ? Array.from(memCohortSaltStore.get(normAccount).values())
+    : [];
   const payloadBytes = new TextEncoder().encode(JSON.stringify({
     version: "GENOCHAIN-SOVEREIGN-VAULT-v2",
     account: normAccount,
@@ -957,6 +1005,7 @@ export async function exportSovereignKeyVault(params = {}) {
     portableRecords,
     buyerCapsules,
     portableBuyerRecords,
+    ...(cohortSalts.length > 0 ? { cohortSalts } : {}),
     exportedAt: createdAt
   }));
   const salt = cryptoObj.getRandomValues(new Uint8Array(16));
@@ -1150,12 +1199,22 @@ export async function importSovereignKeyVault(params = {}) {
     payload.portableBuyerRecords || [],
     { preserveActiveAccount: true }
   );
+  if (Array.isArray(payload.cohortSalts)) {
+    for (const item of payload.cohortSalts) {
+      if (item && item.scopeId && typeof item.salt === "string" && item.salt.trim()) {
+        try {
+          saveCohortBlindSaltPersistent(norm, item.scopeId, item.salt, item.entries || []);
+        } catch {}
+      }
+    }
+  }
   return {
     restoredCount: restoredCids.length + restoredBuyerCids.length,
     ownerRestoredCount: restoredCids.length,
     buyerRestoredCount: restoredBuyerCids.length,
     rawCids: restoredCids,
     buyerCids: restoredBuyerCids,
+    restoredCohortSaltsCount: Array.isArray(payload.cohortSalts) ? payload.cohortSalts.length : 0,
     keyRotated,
     requiresPublicKeyReRegistration: keyRotated,
   };

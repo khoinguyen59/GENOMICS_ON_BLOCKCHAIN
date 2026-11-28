@@ -80,7 +80,9 @@ export function pseudonymizeSubjectId(subjectId, pseudoSalt = null, options = {}
 }
 
 const HANCESTRO_MAP = [
-  { match: /viet|kinh|southeast\s*asian/i, id: "HANCESTRO:0021" },
+  { match: /\b(?:viet(?:namese)?|kinh|khv)\b/i, id: "HANCESTRO:0391" },
+  { match: /southeast\s*asian/i, id: "HANCESTRO:0022" },
+  { match: /\bchinese\b/i, id: "HANCESTRO:0021" },
   { match: /east\s*asian|han|japanese|korean/i, id: "HANCESTRO:0009" },
   { match: /south\s*asian/i, id: "HANCESTRO:0006" },
   { match: /european|caucasian/i, id: "HANCESTRO:0005" },
@@ -90,12 +92,31 @@ const HANCESTRO_MAP = [
   { match: /oceanian/i, id: "HANCESTRO:0017" },
 ];
 
-function resolveHancestroCurie(ancestryLabel) {
+export function resolveHancestroCurie(ancestryLabel) {
   const raw = String(ancestryLabel || "").trim();
   for (const entry of HANCESTRO_MAP) {
     if (entry.match.test(raw)) return entry.id;
   }
   return "HANCESTRO:0004"; // ancestral category root
+}
+
+/**
+ * PRIV-05: Map Sequence Ontology variant-class CURIEs (e.g. SO:0001583, SO:0000694)
+ * out of `diseases[]` / `phenotypicFeatures[]` to valid HPO / MONDO trait CURIEs.
+ */
+export function resolveNonVariantPhenotypeCurie(rawCurie, traitLabel = "") {
+  const clean = String(rawCurie || "").trim();
+  if (/^(?:HP:\d{7}|MONDO:\d{7})$/i.test(clean)) {
+    const [pfx, num] = clean.split(":");
+    return `${pfx.toUpperCase()}:${num}`;
+  }
+  const lowTrait = String(traitLabel || "").toLowerCase();
+  if (/pigment|iris|eye\s*color|melanin/.test(lowTrait)) return "HP:0001000";
+  if (/taste|bitter|ptc|sensory/.test(lowTrait)) return "HP:0000223";
+  if (/lactase|lactose/.test(lowTrait)) return "HP:0004789";
+  if (/muscle|sprint|actn3/.test(lowTrait)) return "HP:0003011";
+  if (/alcohol|acetaldehyde|caffeine|metab/.test(lowTrait)) return "HP:0001939";
+  return "HP:0000005";
 }
 
 const GENE_CHROM_MAP = {
@@ -251,11 +272,15 @@ function normalizeAcmgClassification(rawValue) {
       `INV-11 fail-closed policy violation: prohibited pathological clinical classification '${rawStr}' cannot be published in a non-pathological GenoChain Phenopacket.`
     );
   }
+  // PRIV-02: Missing, empty, or unspecified ACMG inputs MUST NOT silently fabricate "BENIGN"!
+  if (!raw || raw === "UNSPECIFIED" || raw === "UNKNOWN" || raw === "N/A" || raw === "NONE" || raw === "NOT_PROVIDED") {
+    return "NOT_PROVIDED";
+  }
   if (NON_PATHOLOGICAL_ACMG_CLASSIFICATIONS.has(raw)) return raw;
   if (raw.includes("UNCERTAIN") || raw === "VUS") return "UNCERTAIN_SIGNIFICANCE";
   if (raw.includes("LIKELY_BENIGN") && !raw.includes("BENIGN_OR")) return "LIKELY_BENIGN";
-  if (raw.includes("BENIGN")) return "BENIGN";
-  return "BENIGN";
+  if (raw.includes("BENIGN") || raw === "NON_PATHOGENIC") return "BENIGN";
+  return "UNCERTAIN_SIGNIFICANCE";
 }
 
 const MAX_PHENOPACKET_TREE_DEPTH = 24;
@@ -301,12 +326,12 @@ export function buildPhenopacket({
   pseudoSalt = null,
   strict = true,
   disease,
-  diseaseCurie = "SO:0000694",
+  diseaseCurie = "MONDO:0000001",
   clinicalSignificance = "",
   zygosity = "",
   phenotypes = [],
   variants = [],
-  sex = "FEMALE",
+  sex = "UNKNOWN_SEX",
   ancestry = "East Asian",
   bloodGroup = "",
   rawDataHash = "0x00",
@@ -322,6 +347,7 @@ export function buildPhenopacket({
   genomeAssembly = "GRCh38",
   consequence = "",
   platform = "",
+  created = "",
 }) {
   const rawClinicalSig =
     typeof clinicalSignificance === "string" ? clinicalSignificance.trim() : "";
@@ -577,7 +603,7 @@ export function buildPhenopacket({
       },
     ],
     metaData: {
-      created: `${new Date().getUTCFullYear()}-01-01T00:00:00.000Z`,
+      created: typeof created === "string" && created.trim() ? created.trim() : new Date().toISOString(),
       createdBy: "GenomicsBlockchainRegistry_v2",
       resources: [
         {
@@ -677,6 +703,150 @@ export function buildPhenopacket({
     throw new Error(`INV-11 fail-closed policy violation: ${builtTreeErrors[0]}`);
   }
   return phenopacket;
+}
+
+/**
+ * PRIV-01: Build a public cohort-level GA4GH Phenopacket v2 descriptor for `metadataCid` / `tokenURI`
+ * that exposes ZERO individual sensitive plaintext attributes (`gene`, `rsId`, `chrom:pos`, `zygosity`,
+ * `sex`, `bloodGroup`, `ancestry`, `diseases`) while anchoring `rawDataHash`, `summaryDataHash`, and
+ * the AES-256-GCM DEK-encrypted full clinical Phenopacket envelope (`GENOCHAIN_ENCRYPTED_PHENOPACKET_V2`).
+ */
+export function buildPublicCohortPhenopacket({
+  cohortId = "",
+  fileFormat = "VCF",
+  format = "",
+  fileSize = 0,
+  platform = "",
+  rawDataHash = "0x00",
+  rawCid = "",
+  summaryCid = "",
+  summaryDataHash = "",
+  encryptedClinicalEnvelopeHex = "",
+  created = "",
+} = {}) {
+  for (const [fieldName, fieldVal] of [
+    ["fileFormat", fileFormat],
+    ["format", format],
+    ["platform", platform],
+  ]) {
+    if (hasProhibitedClinicalTerm(fieldVal)) {
+      throw new Error(
+        `INV-11 fail-closed policy violation: prohibited ${fieldName} '${fieldVal}' is rejected.`
+      );
+    }
+  }
+  const cohortHash = hashPseudoId(String(cohortId || rawDataHash || "COHORT")).slice(0, 16);
+  const safeCohortSubjectId = `ANON_${cohortHash}0000000000000000`;
+  const resolvedFormatRaw = String(format || fileFormat || "VCF").trim();
+  const files = [];
+
+  if (rawCid) {
+    const rawAttrs = {
+      fileFormat: resolvedFormatRaw,
+      isEncrypted: "true",
+      encryptionAlgorithm: "AES-256-GCM",
+      rawDataHash: String(rawDataHash),
+    };
+    if (fileSize && Number(fileSize) > 0) {
+      rawAttrs.fileSize = String(Number(fileSize));
+    }
+    if (typeof platform === "string" && platform.trim()) {
+      rawAttrs.sequencingPlatform = platform.trim();
+    }
+    files.push({
+      uri: `ipfs://${rawCid}`,
+      fileAttributes: rawAttrs,
+    });
+  }
+
+  if (summaryCid) {
+    const sumAttrs = {
+      fileFormat: "application/pdf",
+      description: "Encrypted Genomic Summary Report (ISO 32000 / PDF-1.4)",
+      isEncrypted: "true",
+      encryptionAlgorithm: "AES-256-GCM",
+    };
+    if (summaryDataHash) {
+      sumAttrs.summaryDataHash = String(summaryDataHash);
+    }
+    files.push({
+      uri: `ipfs://${summaryCid}`,
+      fileAttributes: sumAttrs,
+    });
+  }
+
+  const cleanEnvHex = String(encryptedClinicalEnvelopeHex || "").trim().replace(/^0x/i, "").toLowerCase();
+  if (cleanEnvHex && (!/^[0-9a-f]+$/.test(cleanEnvHex) || cleanEnvHex.length % 2 !== 0)) {
+    throw new Error("Invalid encryptedClinicalEnvelopeHex: expected even-length hexadecimal string.");
+  }
+
+  const publicPacket = {
+    id: `phenopacket-cohort-${cohortHash}`,
+    files,
+    subject: {
+      id: safeCohortSubjectId,
+      sex: "UNKNOWN_SEX",
+      karyotypicSex: "UNKNOWN_KARYOTYPE",
+      taxonomy: {
+        id: "NCBITaxon:9606",
+        label: "Homo sapiens",
+      },
+    },
+    phenotypicFeatures: [],
+    metaData: {
+      created: typeof created === "string" && created.trim() ? created.trim() : new Date().toISOString(),
+      createdBy: "GenomicsBlockchainRegistry_v2",
+      resources: [
+        {
+          id: "ncbitaxon",
+          name: "NCBI Organismal Classification",
+          url: "http://purl.obolibrary.org/obo/ncbitaxon.owl",
+          version: "2026-01-01",
+          namespacePrefix: "NCBITaxon",
+          iriPrefix: "http://purl.obolibrary.org/obo/NCBITaxon_",
+        },
+      ],
+      phenopacketSchemaVersion: "2.0.0",
+      externalReferences: [
+        {
+          id: "GENOMICS_BLOCKCHAIN_INTEGRITY",
+          description: `SHA-256 rawDataHash: ${rawDataHash}`,
+        },
+        ...(cleanEnvHex
+          ? [
+              {
+                id: "GENOCHAIN_ENCRYPTED_PHENOPACKET_V2",
+                description: `AES-256-GCM:${cleanEnvHex}`,
+              },
+            ]
+          : []),
+      ],
+    },
+  };
+
+  const builtTreeErrors = collectProhibitedTreeErrors(publicPacket);
+  if (builtTreeErrors.length > 0) {
+    throw new Error(`INV-11 fail-closed policy violation: ${builtTreeErrors[0]}`);
+  }
+  return publicPacket;
+}
+
+/**
+ * Extract AES-256-GCM encrypted clinical Phenopacket hex payload from a public cohort Phenopacket, or null if absent.
+ */
+export function extractEncryptedPhenopacketHex(phenopacket) {
+  const refs = Array.isArray(phenopacket?.metaData?.externalReferences)
+    ? phenopacket.metaData.externalReferences
+    : [];
+  for (const ref of refs) {
+    if (ref && typeof ref === "object" && ref.id === "GENOCHAIN_ENCRYPTED_PHENOPACKET_V2" && typeof ref.description === "string") {
+      const m = ref.description.trim().match(/^AES-256-GCM:([0-9a-fA-F]+)$/);
+      if (m && m[1].length >= 56 && m[1].length % 2 === 0) {
+        return m[1].toLowerCase();
+      }
+    }
+  }
+  return null;
 }
 
 /**

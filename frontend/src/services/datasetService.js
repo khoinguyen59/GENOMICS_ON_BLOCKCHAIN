@@ -31,7 +31,11 @@ import {
   importSovereignKeyVault,
   validateVaultPassphrase,
   hasConfirmedVaultBackup,
-  markVaultBackupConfirmed
+  markVaultBackupConfirmed,
+  saveCohortBlindSaltPersistent,
+  loadCohortBlindSaltPersistent,
+  packageCohortSearchKeyEnvelope,
+  unwrapCohortSearchKeyEnvelope
 } from "../../../crypto/client_crypto.js";
 
 let cachedZkeyBytesPromise = null;
@@ -54,7 +58,13 @@ async function loadBrowserZkeyBytes() {
   }
   return cachedZkeyBytesPromise;
 }
-import { buildPhenopacket, pseudonymizeSubjectId } from "../../../ipfs/phenopacket_builder.js";
+import {
+  buildPhenopacket,
+  buildPublicCohortPhenopacket,
+  extractEncryptedPhenopacketHex,
+  pseudonymizeSubjectId,
+  resolveNonVariantPhenotypeCurie
+} from "../../../ipfs/phenopacket_builder.js";
 import {
   uploadEncryptedRawData,
   uploadEncryptedSummaryReport,
@@ -506,7 +516,6 @@ export async function publishGenomicDataset({
   const blindTags = Array.from(blindTagSet);
 
   const persistMintedBlindTagsToSession = (receipt) => {
-    if (!sessionStore || !account) return null;
     let mintedDataId = null;
     try {
       const logs = receipt?.logs || [];
@@ -523,7 +532,7 @@ export async function publishGenomicDataset({
         } catch {}
       }
     } catch {}
-    if (mintedDataId && Number.isSafeInteger(mintedDataId) && mintedDataId > 0) {
+    if (sessionStore && account && mintedDataId && Number.isSafeInteger(mintedDataId) && mintedDataId > 0) {
       try {
         const storageKey = `genochain_blind_tags_session_v1_${String(account).toLowerCase()}`;
         const existingRaw = sessionStore.getItem(storageKey);
@@ -672,7 +681,7 @@ export async function publishGenomicDataset({
     subjectId: safeSubjectId,
     disease: safeDiseaseStr,
     gene: safeGeneStr,
-    variant: rsIdMatch?.[1] || "Verified Next-Gen Sequencing Variant"
+    variant: rsIdMatch?.[1] || "Unspecified Genomic Locus"
   });
   const cryptoApi = typeof window !== "undefined" && window.crypto ? window.crypto : globalThis.crypto;
   const summaryKeyBytes = new Uint8Array(32);
@@ -720,12 +729,16 @@ export async function publishGenomicDataset({
   const actualFileSize = fileSize || (rawFileBlob ? rawFileBlob.size : (encryptedRaw.totalPlaintextSize || (typeof rawFileText === "string" ? new TextEncoder().encode(rawFileText).length : 0)));
 
   const hpoParts = safeHpoStr.split(/\s*-\s*/);
-  const phenopacket = buildPhenopacket({
+  const rawPhenoCurie = (hpoParts[0] || "").trim();
+  const safePhenoCurie = resolveNonVariantPhenotypeCurie(rawPhenoCurie, safeDiseaseStr);
+  const fullPhenopacket = buildPhenopacket({
     subjectId: safeSubjectId,
     disease: safeDiseaseStr,
+    diseaseCurie: safePhenoCurie,
     clinicalSignificance: resolvedClinicalSig,
+    consequence: /^SO:\d+$/i.test(rawPhenoCurie) ? safeHpoStr : "",
     zygosity: resolvedZygosity,
-    phenotypes: [{ id: (hpoParts[0] || "SO:0000694").trim(), label: (hpoParts[1] || safeDiseaseStr || "Genomic Variant").trim() }],
+    phenotypes: [{ id: safePhenoCurie, label: (hpoParts[1] || safeDiseaseStr || "Genomic Trait").trim() }],
     variants: [{ gene: safeGeneStr, hgvs: "[REDACTED_PROTECTED_UNDER_ENCRYPTED_PAYLOAD]", zygosity: resolvedZygosity }],
     rawDataHash: encryptedRaw.rawDataHash,
     rawCid: rawCid,
@@ -736,6 +749,28 @@ export async function publishGenomicDataset({
     fileFormat: resolvedFileFormat,
     format: format || fileFormat || "UNSPECIFIED",
     fileSize: actualFileSize
+  });
+  // PRIV-01: Encrypt full clinical GA4GH Phenopacket v2 under summaryKeyHex and publish ONLY cohort-level non-sensitive fields to metadataCid
+  const fullPhenopacketBytes = new TextEncoder().encode(JSON.stringify(fullPhenopacket));
+  let encryptedClinicalEnvelopeHex = "";
+  try {
+    const encClinicalPheno = await encryptGenomicData(fullPhenopacketBytes, summaryKeyHex, { includeKeyHex: false });
+    encryptedClinicalEnvelopeHex = Array.from(encClinicalPheno.payload)
+      .map((b) => b.toString(16).padStart(2, "0"))
+      .join("");
+  } finally {
+    fullPhenopacketBytes.fill(0);
+  }
+  const phenopacket = buildPublicCohortPhenopacket({
+    cohortId: safeSubjectId,
+    fileFormat: resolvedFileFormat,
+    format: format || fileFormat || "UNSPECIFIED",
+    fileSize: actualFileSize,
+    rawDataHash: encryptedRaw.rawDataHash,
+    rawCid,
+    summaryCid,
+    summaryDataHash: encryptedSummary.rawDataHash,
+    encryptedClinicalEnvelopeHex
   });
   const metaUpload = await uploadPhenopacketMetadata(phenopacket, null, uploadAuthCtx);
   const metadataCid = metaUpload?.cid || metaUpload;
@@ -849,6 +884,16 @@ export async function publishGenomicDataset({
   });
 
   const mintedDataId = persistMintedBlindTagsToSession(mintReceipt);
+  if (account) {
+    try {
+      saveCohortBlindSaltPersistent(
+        account,
+        mintedDataId !== null && mintedDataId !== undefined ? String(mintedDataId) : rawCid,
+        effectiveBlindTagSalt,
+        blindTagEntries
+      );
+    } catch {}
+  }
   return {
     dataId: mintedDataId,
     rawDataHash: encryptedRaw.rawDataHash,
@@ -1740,11 +1785,33 @@ export async function decryptSummaryReport({ dataset, account, contracts, signer
 
   // 3. Decrypt binary PDF payload: prefer independent random summaryActiveKey / summaryKeyHex packaged inside capsule;
   //    fall back to deterministic domain-separated / base key ONLY for legacy capsules omitting summaryKeyHex.
+  const unwrapSummaryOutput = (rawDecryptedBytes) => {
+    if (rawDecryptedBytes instanceof Uint8Array && rawDecryptedBytes.length > 2 && rawDecryptedBytes[0] === 0x7b) {
+      try {
+        const parsedBundle = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(rawDecryptedBytes));
+        if (
+          parsedBundle &&
+          parsedBundle.format === "GENOCHAIN_SUMMARY_BUNDLE_V1" &&
+          typeof parsedBundle.pdfHex === "string" &&
+          parsedBundle.pdfHex.length >= 16 &&
+          parsedBundle.pdfHex.length % 2 === 0
+        ) {
+          const pdfOut = new Uint8Array(parsedBundle.pdfHex.match(/.{1,2}/g).map((b) => parseInt(b, 16)));
+          rawDecryptedBytes.fill(0);
+          return pdfOut;
+        }
+      } catch {
+        // Not a JSON summary bundle; return raw PDF bytes untouched
+      }
+    }
+    return rawDecryptedBytes;
+  };
+
   if (capsuleSummaryActiveKey) {
-    return await decryptGenomicPayload(downloadedBlob, capsuleSummaryActiveKey, false);
+    return unwrapSummaryOutput(await decryptGenomicPayload(downloadedBlob, capsuleSummaryActiveKey, false));
   }
   if (capsuleSummaryKeyHex && /^[0-9a-fA-F]{64}$/.test(capsuleSummaryKeyHex)) {
-    return await decryptGenomicPayload(downloadedBlob, capsuleSummaryKeyHex, false);
+    return unwrapSummaryOutput(await decryptGenomicPayload(downloadedBlob, capsuleSummaryKeyHex, false));
   }
   const cleanKeyHex = typeof recoveredAesKey === "string" ? recoveredAesKey.replace(/^0x/, "").toLowerCase() : "";
   if (cleanKeyHex.length === 64) {
@@ -1752,13 +1819,13 @@ export async function decryptSummaryReport({ dataset, account, contracts, signer
       .sha256(ethers.toUtf8Bytes(`GENOCHAIN_SUMMARY_PDF_DOMAIN_V1:${cleanKeyHex}`))
       .slice(2);
     try {
-      return await decryptGenomicPayload(downloadedBlob, legacySummaryKeyHex, false);
+      return unwrapSummaryOutput(await decryptGenomicPayload(downloadedBlob, legacySummaryKeyHex, false));
     } catch {
       // Fallback for legacy datasets encrypted prior to domain separation
     }
   }
   const decryptedPdfBytes = await decryptGenomicPayload(downloadedBlob, recoveredActiveKey || recoveredAesKey, false);
-  return decryptedPdfBytes;
+  return unwrapSummaryOutput(decryptedPdfBytes);
 }
 
 /**
@@ -1810,12 +1877,18 @@ export async function updateDatasetBlindTags({ dataId, blindTags, account, signe
 export async function searchDatasetsByBlindTag({
   traitKey,
   traitValue,
-  datasetSalt = "GENOCHAIN_COHORT_SALT_V1",
+  datasetSalt,
+  key,
+  value,
+  salt,
   datasets = [],
   contracts
 }) {
   if (!contracts?.registry) throw new Error("Registry contract not initialized.");
-  const blindTag = computeBlindTagHex(traitKey, traitValue, datasetSalt);
+  const effectiveKey = traitKey ?? key;
+  const effectiveValue = traitValue ?? value;
+  const effectiveSalt = datasetSalt ?? salt ?? "GENOCHAIN_COHORT_SALT_V1";
+  const blindTag = computeBlindTagHex(effectiveKey, effectiveValue, effectiveSalt);
   const checks = await runWithConcurrency(
     datasets || [],
     async (d) => {
@@ -1894,7 +1967,9 @@ export async function fetchPhenopacketMetadata({
   signer = null,
   account = "",
   contracts = null,
-  dataId = null
+  dataId = null,
+  dataset = null,
+  researcherKeyPair = null
 } = {}) {
   if (!metadataCid) throw new Error("Metadata CID is missing.");
   const hasAuthContext = Boolean(signer || contracts?.signer || (dataId !== null && dataId !== undefined));
@@ -1911,7 +1986,41 @@ export async function fetchPhenopacketMetadata({
     await verifySummaryCidIntegrity(metadataCid, bytes);
   }
   const jsonText = new TextDecoder().decode(bytes);
-  return sanitizeMetadataTree(JSON.parse(jsonText));
+  const sanitizedPublic = sanitizeMetadataTree(JSON.parse(jsonText));
+
+  // PRIV-01: When licensed/owner keypair context is supplied, unwrap AES-256-GCM encrypted clinical Phenopacket v2 in RAM
+  const encHex = extractEncryptedPhenopacketHex(sanitizedPublic);
+  if (encHex && researcherKeyPair?.privateKey && (dataset || dataId !== null)) {
+    const targetDs = dataset || { dataId, rawCid: "" };
+    const {
+      summaryActiveKey,
+      summaryKeyHex,
+      activeKey,
+      keyHex
+    } = await resolveDatasetKeys({
+      dataset: targetDs,
+      account,
+      contracts,
+      researcherKeyPair,
+      includeKeyHex: false
+    });
+    const envBytes = new Uint8Array(encHex.match(/.{1,2}/g).map((b) => parseInt(b, 16)));
+    const candidateKeys = [summaryActiveKey, summaryKeyHex, activeKey, keyHex].filter(Boolean);
+    for (const k of candidateKeys) {
+      try {
+        const decBytes = await decryptGenomicPayload(envBytes, k, false);
+        try {
+          const clinicalText = new TextDecoder("utf-8", { fatal: true }).decode(decBytes);
+          return sanitizeMetadataTree(JSON.parse(clinicalText));
+        } finally {
+          if (decBytes instanceof Uint8Array) decBytes.fill(0);
+        }
+      } catch {
+        // Try next candidate key if summaryKey vs rawKey differs
+      }
+    }
+  }
+  return sanitizedPublic;
 }
 
 /**
@@ -2444,5 +2553,9 @@ export {
   decryptGenomicDataChunked,
   validateVaultPassphrase,
   hasConfirmedVaultBackup,
-  markVaultBackupConfirmed
+  markVaultBackupConfirmed,
+  saveCohortBlindSaltPersistent,
+  loadCohortBlindSaltPersistent,
+  packageCohortSearchKeyEnvelope,
+  unwrapCohortSearchKeyEnvelope
 };

@@ -22,6 +22,8 @@ RUN pip install --no-cache-dir -r /app/deploy/requirements.gateway.txt
 # /app/frontend/src/contracts/contractAddresses.json (or CONTRACT_ADDRESSES_FILE) OR set REGISTRY_ADDRESS + EXPECTED_CHAIN_ID.
 # Startup fails closed if live RPC chainId mismatches expected chainId or GenomicsRegistry has zero bytecode.
 COPY --chown=genochain:genochain deploy/ipfs_access_gateway.py /app/deploy/ipfs_access_gateway.py
+# Wave 10 RC4: ipfs_access_gateway.py is a thin facade over the 13-module genochain_gateway package.
+COPY --chown=genochain:genochain deploy/genochain_gateway /app/deploy/genochain_gateway
 COPY --chown=genochain:genochain frontend/src/contracts/contractAddresses.json /app/frontend/src/contracts/contractAddresses.json
 COPY --chown=genochain:genochain frontend/src/contracts/GenomicsRegistryABI.json /app/frontend/src/contracts/GenomicsRegistryABI.json
 

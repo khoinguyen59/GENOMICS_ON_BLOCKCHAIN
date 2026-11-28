@@ -54,6 +54,8 @@ jobs:
           npx hardhat compile
           python scripts/deploy/sync_abis.py --check
           python scripts/audit/check_eip170.py
+          python scripts/audit/check_architecture_budget.py --selftest
+          python scripts/audit/check_architecture_budget.py
 
       - name: Verify Independent Groth16 Circom <-> R1CS <-> ZKey/VK Parity
         run: node scripts/zk/verify_circom_r1cs_parity.mjs

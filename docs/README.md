@@ -17,6 +17,7 @@ This index links strictly to verified documents and artifacts currently present 
 | **04. Dataset Specifications** | Biological formats (`VCF`, `VCF.GZ`, `FASTQ`, `FASTA`, `BAM`, `Crypt4GH`) & benign cohort policy (`INV-11`) | [`04_dataset_specifications.md`](specs/04_dataset_specifications.md) |
 | **05. Technical Architecture & Stack** | Layered architecture & component technology rationale | [`05_technical_architecture_and_stack_selection.md`](specs/05_technical_architecture_and_stack_selection.md) |
 | **06. Enterprise Production Readiness Rubric (Scale B /40)** | 4-pillar (`40/40`) engineering & security readiness rubric with bespoke per-defect deductions | [`06_production_readiness_rubric.md`](specs/06_production_readiness_rubric.md) |
+| **07. Escrow Pause State Machine Spec (Frozen)** | Normative `E1`–`E8` invariants, `T1`–`T3` trade-offs & `REPAUSE_COOLDOWN = 15m` spec | [`07_escrow_pause_state_machine_spec.md`](specs/07_escrow_pause_state_machine_spec.md) |
 
 ---
 

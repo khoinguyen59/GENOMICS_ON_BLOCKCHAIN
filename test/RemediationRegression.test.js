@@ -10337,7 +10337,17 @@ print("R3_03_OK")
     expect(dispUnmod1.traitVi).to.equal(preset1.traitVi);
 
     // R2-I1: Dead _post_allow_half_close_grace = False removed on over-quota 429
-    const gwSrc = fs.readFileSync(path.resolve("deploy/ipfs_access_gateway.py"), "utf8");
+    // Wave 10 RC4: gateway source now spans the facade + deploy/genochain_gateway/*.py package modules.
+    const gwSrc = [path.resolve("deploy/ipfs_access_gateway.py")]
+      .concat(
+        fs
+          .readdirSync(path.resolve("deploy/genochain_gateway"))
+          .filter((f) => f.endsWith(".py"))
+          .sort()
+          .map((f) => path.resolve("deploy/genochain_gateway", f))
+      )
+      .map((p) => fs.readFileSync(p, "utf8"))
+      .join("\n");
     const quotaIdx = gwSrc.indexOf("if not allowed_quota or not res_token:");
     expect(quotaIdx).to.be.greaterThan(0);
     expect(gwSrc.slice(quotaIdx, quotaIdx + 360)).to.not.include("_post_allow_half_close_grace = False");

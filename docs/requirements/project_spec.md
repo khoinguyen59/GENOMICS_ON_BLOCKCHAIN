@@ -28,7 +28,7 @@
 | **Node.js & Trình Quản Lý Gói** | `Node.js v22.15.0` / `npm v10.9.2` | Quản lý phụ thuộc tại thư mục gốc và `frontend/` (tương thích Hardhat 3 + snarkjs + Vite 8) |
 | **Blockchain RPC Node (Local)** | `http://127.0.0.1:8545` (Hardhat Network) | Chain ID: `31337` (Mặc định 20 tài khoản cấp sẵn 10,000 ETH) |
 | **Cổng Frontend Dev / Preview** | `http://localhost:3000` (dev) / `http://127.0.0.1:4173` (preview) | Vite v8.3.8 / Rollup (`235 modules`, CSP bỏ loopback khi khác `31337`) |
-| **IPFS Storage & Dịch Vụ Phụ Trợ** | Kubo `0.32.1` PNET (`:5001` RPC / `:8080` GW), SIWE Private IPFS Gateway (`:8090`, `deploy/ipfs_access_gateway.py`), Capsule Dispatcher (`:8091`, `scripts/demo/capsule_dispatcher.py`) + Pinata Cloud tùy chọn | Cách ly PNET (`LIBP2P_FORCE_PNET=1`, `Peers: 0`), ưu tiên Private Gateway fail-closed trên cả `31337` |
+| **IPFS Storage & Dịch Vụ Phụ Trợ** | Kubo `0.32.1` PNET (`:5001` RPC / `:8080` GW), SIWE Private IPFS Gateway (`:8090`, `deploy/ipfs_access_gateway.py` facade trên gói 13 module `deploy/genochain_gateway/` & `ProvenanceStore` DAO), Capsule Dispatcher (`:8091`, `scripts/demo/capsule_dispatcher.py`) + Pinata Cloud tùy chọn | Cách ly PNET (`LIBP2P_FORCE_PNET=1`, `Peers: 0`), ưu tiên Private Gateway fail-closed trên cả `31337` |
 | **Python Runtime** | `Python 3.12+` (`.venv`: `web3==7.16.0`, `cryptography==46.0.3`, `eth-account==0.14.0`, `slither-analyzer==0.11.6`, `playwright`) | Sử dụng cho Gateway SIWE, Capsule Dispatcher, kiểm toán Slither/Axe/Playwright và demo CLI |
 
 ---
@@ -87,6 +87,7 @@
 * **Đặc Tả Chi Tiết Dataset Hệ Gen:** [`docs/specs/04_dataset_specifications.md`](../specs/04_dataset_specifications.md)
 * **Kiến Trúc Kỹ Thuật & Lựa Chọn Công Nghệ:** [`docs/specs/05_technical_architecture_and_stack_selection.md`](../specs/05_technical_architecture_and_stack_selection.md)
 * **Rubric Sẵn Sàng Sản Xuất (Scale B /40):** [`docs/specs/06_production_readiness_rubric.md`](../specs/06_production_readiness_rubric.md)
+* **Đặc Tả Đóng Băng Máy Trạng Thái Tạm Dừng Ký Quỹ (`E1`–`E8`):** [`docs/specs/07_escrow_pause_state_machine_spec.md`](../specs/07_escrow_pause_state_machine_spec.md)
 * **Báo Cáo Kiểm Toán Tổng Thể & Kiến Trúc:** [`docs/reports/08_project_master_audit_and_architecture_report.md`](../reports/08_project_master_audit_and_architecture_report.md)
 
 ---

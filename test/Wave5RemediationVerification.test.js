@@ -505,7 +505,13 @@ with tempfile.TemporaryDirectory() as td:
     assert "0123456789abcdef" not in persisted and "topsecretpass" not in persisted and "a1b2c3d4e5f6" not in persisted
 
 # BOOST-V4-06 #5: Zero dead _post_allow_half_close_grace in gateway
-gw_src = open("deploy/ipfs_access_gateway.py", "r", encoding="utf-8").read()
+# Wave 10 RC4: scan the facade AND every deploy/genochain_gateway/*.py module (gateway split).
+import glob as _glob
+gw_src = chr(10).join(
+    open(p, "r", encoding="utf-8").read()
+    for p in ["deploy/ipfs_access_gateway.py"] + sorted(_glob.glob("deploy/genochain_gateway/*.py"))
+)
+assert len(gw_src) > 100000, "gateway source scan unexpectedly small"
 assert "_post_allow_half_close_grace" not in gw_src, "Dead _post_allow_half_close_grace still present!"
 print("PY_WAVE5_OK")
 `;

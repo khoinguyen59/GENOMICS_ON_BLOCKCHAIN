@@ -24,12 +24,64 @@ function resolveBakedChainId() {
   return "";
 }
 
+export function isAllowedViteProxyRequest(req, configuredPort = 3000) {
+  const secFetchSite = String(req?.headers?.["sec-fetch-site"] || "").trim().toLowerCase();
+  if (secFetchSite && secFetchSite !== "same-origin" && secFetchSite !== "none") {
+    return false;
+  }
+
+  const socketPort = Number(req?.socket?.localPort) || 0;
+  const activePort = socketPort > 0 ? socketPort : (Number(configuredPort) || 3000);
+
+  const checkOriginHeaderValue = (rawVal) => {
+    const val = String(rawVal || "").trim();
+    if (val.toLowerCase() === "null") return false;
+    try {
+      const parsed = new URL(val);
+      if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return false;
+      if (!isLoopbackHost(parsed.hostname)) return false;
+      const originPort = parsed.port ? Number(parsed.port) : (parsed.protocol === "https:" ? 443 : 80);
+      return originPort === activePort;
+    } catch {
+      return false;
+    }
+  };
+
+  const originHdr = req?.headers?.origin;
+  if (originHdr !== undefined) {
+    return checkOriginHeaderValue(originHdr);
+  }
+
+  const refererHdr = req?.headers?.referer;
+  if (refererHdr !== undefined) {
+    return checkOriginHeaderValue(refererHdr);
+  }
+
+  // Reject cross-origin browser form POSTs that omit both Origin and Referer while carrying a browser User-Agent
+  const ua = String(req?.headers?.["user-agent"] || "");
+  const method = String(req?.method || "GET").toUpperCase();
+  if (method !== "GET" && method !== "HEAD" && /Mozilla\//i.test(ua)) {
+    return false;
+  }
+  return true;
+}
+
 const stripBrowserOriginHeaders = (proxy) => {
-  // F72: Kubo 0.32.1's RPC CSRF middleware rejects POST /api/v0/* with 403 Forbidden whenever
-  // Origin, Referer, OR a browser User-Agent ("Mozilla/...") is present and API.HTTPHeaders is empty.
-  // Vite's changeOrigin only rewrites Host, so strip browser Origin/Referer/Sec-Fetch-* headers and
-  // normalize User-Agent on the local dev/preview proxy.
-  proxy.on("proxyReq", (proxyReq) => {
+  // F72 & IPFS-02: Validate same-origin loopback request FIRST, then strip browser Origin/Referer/Sec-Fetch-*
+  // headers and normalize User-Agent so Kubo 0.32.1's RPC CSRF middleware accepts legitimate local requests
+  // while cross-origin CSRF attempts are rejected with 403 Forbidden before reaching Kubo.
+  proxy.on("proxyReq", (proxyReq, req, res) => {
+    if (req && !isAllowedViteProxyRequest(req, 3000)) {
+      try {
+        proxyReq.destroy();
+      } catch {}
+      if (res && !res.headersSent) {
+        res.statusCode = 403;
+        res.setHeader("Content-Type", "application/json; charset=utf-8");
+        res.end(JSON.stringify({ error: "Forbidden: cross-origin Vite IPFS proxy request rejected." }));
+      }
+      return;
+    }
     proxyReq.removeHeader("origin");
     proxyReq.removeHeader("referer");
     proxyReq.removeHeader("sec-fetch-site");
@@ -39,20 +91,33 @@ const stripBrowserOriginHeaders = (proxy) => {
   });
 };
 
-const ipfsProxyConfig = {
-  "/ipfs-rpc": {
-    target: "http://127.0.0.1:5001",
-    rewrite: (reqPath) => reqPath.replace(/^\/ipfs-rpc/, "/api/v0"),
-    changeOrigin: true,
-    configure: stripBrowserOriginHeaders,
-  },
-  "/ipfs-gw": {
-    target: "http://127.0.0.1:8080",
-    rewrite: (reqPath) => reqPath.replace(/^\/ipfs-gw/, ""),
-    changeOrigin: true,
-    configure: stripBrowserOriginHeaders,
-  },
-};
+function createIpfsProxyConfig(configuredPort = 3000) {
+  const enforceSameOriginBypass = (req, res) => {
+    if (!isAllowedViteProxyRequest(req, configuredPort)) {
+      res.statusCode = 403;
+      res.setHeader("Content-Type", "application/json; charset=utf-8");
+      res.end(JSON.stringify({ error: "Forbidden: cross-origin Vite IPFS proxy request rejected." }));
+      return false;
+    }
+    return undefined;
+  };
+  return {
+    "/ipfs-rpc": {
+      target: "http://127.0.0.1:5001",
+      rewrite: (reqPath) => reqPath.replace(/^\/ipfs-rpc/, "/api/v0"),
+      changeOrigin: true,
+      bypass: enforceSameOriginBypass,
+      configure: stripBrowserOriginHeaders,
+    },
+    "/ipfs-gw": {
+      target: "http://127.0.0.1:8080",
+      rewrite: (reqPath) => reqPath.replace(/^\/ipfs-gw/, ""),
+      changeOrigin: true,
+      bypass: enforceSameOriginBypass,
+      configure: stripBrowserOriginHeaders,
+    },
+  };
+}
 
 function parseIpv6Hextets(host) {
   if (!host || !host.includes(":")) return null;
@@ -228,12 +293,12 @@ export default defineConfig(({ mode }) => {
       },
     },
     server: {
-      port: 3000,
+      port: Number(process.env.VITE_DEV_PORT ?? env.VITE_DEV_PORT ?? 3000) || 3000,
       open: false,
-      proxy: ipfsProxyConfig,
+      proxy: createIpfsProxyConfig(Number(process.env.VITE_DEV_PORT ?? env.VITE_DEV_PORT ?? 3000) || 3000),
     },
     preview: isNonLocal ? {} : {
-      proxy: ipfsProxyConfig,
+      proxy: createIpfsProxyConfig(Number(process.env.VITE_PREVIEW_PORT ?? env.VITE_PREVIEW_PORT ?? 4173) || 4173),
     },
     build: {
       chunkSizeWarningLimit: 700,

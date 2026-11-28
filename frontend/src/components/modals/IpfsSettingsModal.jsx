@@ -9,10 +9,13 @@ export default function IpfsSettingsModal() {
     showIpfsSettings,
     setShowIpfsSettings,
     pinataJwt,
+    pinataDualMode,
     kuboRpc,
     kuboGateway,
     pinataJwtInput,
     setPinataJwtInput,
+    pinataDualModeInput,
+    setPinataDualModeInput,
     kuboRpcInput,
     setKuboRpcInput,
     kuboGatewayInput,
@@ -25,6 +28,7 @@ export default function IpfsSettingsModal() {
   // U-03: Route ALL 4 dismiss paths (Escape, backdrop, X, Cancel) through one handler resetting draft inputs
   const handleClose = () => {
     setPinataJwtInput(pinataJwt || "");
+    setPinataDualModeInput?.(Boolean(pinataDualMode));
     setKuboRpcInput(kuboRpc || "");
     setKuboGatewayInput(kuboGateway || "");
     setShowIpfsSettings(false);
@@ -36,7 +40,7 @@ export default function IpfsSettingsModal() {
 
   const handleSave = () => {
     try {
-      updateIpfsSettings?.(pinataJwtInput, kuboRpcInput, kuboGatewayInput);
+      updateIpfsSettings?.(pinataJwtInput, kuboRpcInput, kuboGatewayInput, pinataDualModeInput);
       setShowIpfsSettings(false);
       showToast(t("success") + ": " + t("savePreferences"));
     } catch (err) {
@@ -85,6 +89,22 @@ export default function IpfsSettingsModal() {
               onChange={(e) => setPinataJwtInput(e.target.value)}
               placeholder="eyJhbGciOi..."
             />
+            <div style={{ fontSize: "11px", color: "var(--text-secondary)", marginTop: "4px" }}>
+              {t("ipfsPinataRamOnlyNote")}
+            </div>
+            <label
+              htmlFor="input-pinata-dual-mode"
+              style={{ display: "flex", alignItems: "center", gap: "8px", marginTop: "8px", fontSize: "12px", cursor: "pointer", minHeight: "24px" }}
+            >
+              <input
+                id="input-pinata-dual-mode"
+                type="checkbox"
+                checked={Boolean(pinataDualModeInput)}
+                onChange={(e) => setPinataDualModeInput?.(e.target.checked)}
+                style={{ minWidth: "24px", minHeight: "24px" }}
+              />
+              <span>{t("ipfsPinataDualModeLabel")}</span>
+            </label>
           </div>
 
           <div className="form-field">

@@ -15,6 +15,7 @@ import {
 } from "../crypto/client_crypto.js";
 import { parseExternalGroth16Proof } from "../crypto/zk/groth16_prover.js";
 import {
+  computeIpfsCidV0,
   sanitizeNonPiiUploadFilename,
   buildSiweGatewayHeaders,
   uploadToPrivateGateway,
@@ -868,14 +869,24 @@ print("W8_ITEM4_L02_S6L01_OK")
       if (init?.headers?.["X-GenoChain-Filename"]) {
         capturedHeaders.push(init.headers["X-GenoChain-Filename"]);
       }
+      let uploadedBodyBytes = new Uint8Array(0);
       if (init?.body instanceof FormData) {
         const f = init.body.get("file");
         if (f && typeof f.name === "string") capturedFormNames.push(f.name);
+        if (f && typeof f.arrayBuffer === "function") {
+          uploadedBodyBytes = new Uint8Array(await f.arrayBuffer());
+        }
+      } else if (init?.body instanceof Uint8Array) {
+        uploadedBodyBytes = init.body;
+      } else if (typeof init?.body === "string") {
+        uploadedBodyBytes = new TextEncoder().encode(init.body);
       }
+      // IPFS-05: Compute genuine CIDv0 of uploaded body so strict local CID verification passes
+      const bodyCid = await computeIpfsCidV0(uploadedBodyBytes);
       const isPinata = String(url).includes("pinata.cloud");
       const isKuboAdd = String(url).includes("/api/v0/add");
       return new Response(
-        JSON.stringify(isPinata ? { IpfsHash: CID_A } : isKuboAdd ? { Hash: CID_A } : { cid: CID_A, size: 4 }),
+        JSON.stringify(isPinata ? { IpfsHash: bodyCid } : isKuboAdd ? { Hash: bodyCid } : { cid: bodyCid, size: uploadedBodyBytes.byteLength }),
         { status: 200, headers: { "content-type": "application/json" } }
       );
     };

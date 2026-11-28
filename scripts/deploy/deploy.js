@@ -11,8 +11,8 @@ import {
   computeDataHash,
 } from "../../crypto/client_crypto.js";
 import { buildPhenopacket } from "../../ipfs/phenopacket_builder.js";
-import { computeIpfsCidV0, cacheLocalIpfsContent } from "../../ipfs/pinata_uploader.js";
-import { pinFileToKubo, pinJsonToKubo, getKuboRpcEndpoint } from "../../ipfs/kubo_client.js";
+import { computeIpfsCidV0 } from "../../ipfs/pinata_uploader.js";
+import { pinFileToKubo, pinJsonToKubo, getKuboRpcEndpoint, verifyKuboPrivateNetworkConfig } from "../../ipfs/kubo_client.js";
 import { runLocalGroth16Ceremony } from "../demo/zk_ceremony_helper.mjs";
 
 const VAULT_KDF_DOMAIN = "GENOCHAIN_SEED_VAULT_KDF_V2";
@@ -1037,7 +1037,14 @@ async function main() {
     kuboReachable = false;
   }
   if (kuboReachable) {
-    console.log(`[IPFS] Local Kubo daemon detected at ${kuboRpc}; seeded cohorts will be pinned.`);
+    // IPFS-03: Verify live Kubo daemon is isolated in Private Network mode (`Bootstrap == []`, `Routing.Type == "none"`)
+    const pnetCheck = await verifyKuboPrivateNetworkConfig(kuboRpc, {
+      failClosed: !parseEnvFlag("ALLOW_PUBLIC_KUBO_DEV"),
+      allowMinimalStub: true,
+    });
+    console.log(
+      `[IPFS] Local Kubo daemon detected at ${kuboRpc} (PNET isolated=${pnetCheck.isolated}, routing=${pnetCheck.routingType}, peers=${pnetCheck.peersCount}); seeded cohorts will be pinned.`
+    );
   } else if (requireIpfs) {
     const offlineHint =
       liveChainIdBigInt === 31337n
@@ -1096,10 +1103,7 @@ async function main() {
     const metaCid = await computeIpfsCidV0(metaJson);
     const metaHash = await computeDataHash(new TextEncoder().encode(metaJson));
 
-    // 4. Cache in dual-engine local cache and pin to local Kubo if reachable
-    cacheLocalIpfsContent(rawCid, enc.payload);
-    cacheLocalIpfsContent(summaryCid, encPdf.payload);
-    cacheLocalIpfsContent(metaCid, new TextEncoder().encode(metaJson));
+    // 4. Pin directly to local Private Kubo daemon (IPFS-06: no process-local RAM cache calls)
     if (kuboReachable) {
       try {
         const pRaw = await pinFileToKubo(enc.payload, `seed${c.dataId}_raw.enc`, "application/octet-stream", kuboRpc);

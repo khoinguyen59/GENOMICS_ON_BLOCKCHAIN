@@ -39,6 +39,7 @@ import {
   pinJsonToKubo,
   fetchFromKuboGateway,
   getKuboRpcEndpoint,
+  verifyKuboPrivateNetworkConfig,
 } from "../../ipfs/kubo_client.js";
 
 function loadRequiredDiskDataset(relPath) {
@@ -71,6 +72,10 @@ async function assertKuboOnline(kuboRpc) {
       `[E2E] Private IPFS Kubo daemon is unreachable at ${kuboRpc}. Start Private Kubo (LIBP2P_FORCE_PNET=1 ipfs daemon) before running live_execution_e2e.mjs.`
     );
   }
+  await verifyKuboPrivateNetworkConfig(kuboRpc, {
+    failClosed: String(process.env.ALLOW_PUBLIC_KUBO_DEV || "").trim() !== "1",
+    allowMinimalStub: true,
+  });
 }
 
 async function pinAndVerifyKuboArtifact(bytesOrJson, fileName, mimeType, kuboRpc, isJson = false) {

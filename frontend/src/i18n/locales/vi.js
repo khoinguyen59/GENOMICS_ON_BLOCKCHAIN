@@ -139,6 +139,8 @@ export const vi = {
   crypt4ghActive: "GA4GH Crypt4GH Streaming Pipeline Kích Hoạt (>10MB Guard): Khối 64KB",
   encryptingStream: "Đang mã hóa dòng dữ liệu:", ipfsModalTitle: "CỔNG LƯU TRỮ IPFS PHI TẬP TRUNG",
   ipfsPinataLabel: "Pinata JWT Token (Cụm Cloud IPFS)", ipfsKuboLabel: "Cổng RPC Kubo Node Cục Bộ",
+  ipfsPinataRamOnlyNote: "Chỉ giữ trong biến RAM tạm thời của phiên hiện tại (0 ghi sessionStorage/localStorage; tải lại trang là xóa sạch).",
+  ipfsPinataDualModeLabel: "Bật tường minh chế độ Pinata Cloud 2 chiều đồng bộ (Upload ↔ Retrieve)",
   savePreferences: "Lưu Cấu Hình", modalSpecTitle: "THÔNG SỐ MẪU GEN #",
   modalConditionLabel: "Đặc Tính Di Truyền / Mục Tiêu Nghiên Cứu Hệ Gen", modalHpoLabel: "Mã Sequence Ontology (SO) / Trait Code",
   modalAncestryLabel: "Quần Thể Địa Lý & Nguồn Gốc", modalChromAssemblyLabel: "Nhiễm Sắc Thể & Bản Lắp Ghép",

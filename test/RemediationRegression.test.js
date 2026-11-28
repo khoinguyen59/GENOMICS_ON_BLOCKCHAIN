@@ -3527,7 +3527,14 @@ print("R18_06N_CROSS_CODEC_PROVENANCE_AND_GDPR_OK")
           headers: { "Content-Type": "application/json" },
         });
       }
-      return new Response(JSON.stringify({ cid: CID_A, size: 12 }), {
+      // IPFS-05: Compute authentic CIDv0 of uploaded body so local CID recomputation check succeeds on happy path
+      const bodyBytes = init?.body instanceof Uint8Array
+        ? init.body
+        : typeof init?.body === "string"
+          ? new TextEncoder().encode(init.body)
+          : new Uint8Array(0);
+      const validMockCid = await computeIpfsCidV0(bodyBytes);
+      return new Response(JSON.stringify({ cid: validMockCid, size: bodyBytes.byteLength || 12 }), {
         status: 200,
         headers: { "Content-Type": "application/json" },
       });
@@ -11085,8 +11092,9 @@ print("R4_02_OK")
     expect(web3CtxSrc).to.include("stripTrailingIpfsGatewaySuffix(kuboGateway)");
 
     // 2. Live ephemeral 127.0.0.1:0 HTTP test verifying exact POST /api/v0/upload & GET /ipfs/<cid> routes
-    const TEST_CID = "QmYwAPJzv5CZsnA625s3Xf2nemtYgPpHdWEz79ojWnPbdG";
+    // IPFS-05: Compute authentic CIDv0 from TEST_PAYLOAD so local CID recomputation invariant passes
     const TEST_PAYLOAD = new Uint8Array([0x47, 0x4e, 0x43, 0x32, 0x01, 0x02, 0x03, 0x04]);
+    const TEST_CID = await computeIpfsCidV0(TEST_PAYLOAD);
     const recorded = [];
     const server = http.createServer((req, res) => {
       recorded.push({ method: req.method, url: req.url });

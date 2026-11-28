@@ -138,6 +138,8 @@ export const en = {
   loadedFilePrefix: "File loaded successfully:",
   crypt4ghActive: "GA4GH Crypt4GH Streaming Pipeline Active (>10MB Guard): 64KB Slices", encryptingStream: "Encrypting Stream:",
   ipfsModalTitle: "DECENTRALIZED IPFS STORAGE GATEWAY", ipfsPinataLabel: "Pinata JWT Token (Cloud IPFS Cluster)",
+  ipfsPinataRamOnlyNote: "Held strictly in volatile RAM for this tab only (zero sessionStorage/localStorage; cleared on page reload).",
+  ipfsPinataDualModeLabel: "Explicitly enable symmetric 2-way Pinata Cloud Dual-Engine fallback (Upload & Retrieve)",
   ipfsKuboLabel: "Local Kubo IPFS Node RPC Endpoint", savePreferences: "Save Preferences",
   modalSpecTitle: "GENOMIC SPECIMEN SPECIFICATIONS #", modalConditionLabel: "Genomic Trait / Research Target",
   modalHpoLabel: "Sequence Ontology (SO) / Trait Code", modalAncestryLabel: "Geographic Population & Ancestry",

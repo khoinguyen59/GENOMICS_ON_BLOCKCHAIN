@@ -7,41 +7,71 @@ import {
   MAX_IPFS_CONTROL_JSON_BYTES,
   readResponseJsonBounded,
   isValidCanonicalIpfsCid,
+  verifyUploadedCidMatchesBytes,
   sanitizeNonPiiUploadFilename,
 } from "./kubo_client.js";
 
+// IPFS-04: Personal user-supplied Pinata JWT and Dual-Mode flag live strictly in volatile module RAM
+// (zero sessionStorage / localStorage persistence; page reload clears token cleanly).
+let runtimeUserPinataJwt = null;
+let pinataDualModeEnabled = false;
+
+function purgeLegacyBrowserJwtStorage() {
+  if (typeof window === "undefined") return;
+  try {
+    window.sessionStorage?.removeItem?.("GENO_PINATA_JWT");
+  } catch {}
+  try {
+    window.localStorage?.removeItem?.("GENO_PINATA_JWT");
+  } catch {}
+}
+
 /**
- * Retrieve configured Pinata JWT from runtime sessionStorage (browser) or server-side process.env.PINATA_JWT.
- * F46: Never reads build-time VITE_PINATA_JWT to prevent static inlining of bearer secrets into client bundles!
+ * Retrieve configured Pinata JWT from volatile runtime RAM (browser/client) or server-side process.env.PINATA_JWT.
+ * F46 & IPFS-04: Never reads build-time VITE_PINATA_JWT and never persists personal JWTs in sessionStorage/localStorage.
  * @returns {string|null}
  */
 export function getPinataJwt() {
-  if (typeof window !== "undefined") {
-    if (window.sessionStorage) {
-      const sessionSaved = window.sessionStorage.getItem("GENO_PINATA_JWT");
-      if (sessionSaved && sessionSaved.trim().length > 0) return sessionSaved.trim();
-    }
+  purgeLegacyBrowserJwtStorage();
+  if (typeof runtimeUserPinataJwt === "string" && runtimeUserPinataJwt.length > 0) {
+    return runtimeUserPinataJwt;
   }
-  if (typeof process !== "undefined" && process.env?.PINATA_JWT) {
+  if (typeof window === "undefined" && typeof process !== "undefined" && process.env?.PINATA_JWT) {
     return process.env.PINATA_JWT.trim();
   }
   return null;
 }
 
 /**
- * Persist Pinata JWT in storage
- * @param {string} token 
+ * Store personal Pinata JWT strictly in volatile runtime RAM (cleared on page reload)
+ * and purge any legacy Web Storage copies.
+ * @param {string|null} token
  */
 export function setPinataJwt(token) {
-  if (typeof window !== "undefined") {
-    if (window.sessionStorage) {
-      if (token) window.sessionStorage.setItem("GENO_PINATA_JWT", token);
-      else window.sessionStorage.removeItem("GENO_PINATA_JWT");
-    }
-    if (window.localStorage) {
-      window.localStorage.removeItem("GENO_PINATA_JWT");
-    }
+  purgeLegacyBrowserJwtStorage();
+  const cleaned = typeof token === "string" ? token.trim() : "";
+  runtimeUserPinataJwt = cleaned.length > 0 ? cleaned : null;
+}
+
+/**
+ * IPFS-01 / IPFS-04: Explicitly opt in or out of symmetric 2-way Pinata Cloud Dual-Engine mode.
+ * Disabled (`false`) by default so Local Private Kubo fails closed without leaking to Pinata Cloud.
+ * @param {boolean} enabled
+ */
+export function setPinataDualMode(enabled) {
+  pinataDualModeEnabled = Boolean(enabled);
+}
+
+/**
+ * @returns {boolean}
+ */
+export function isPinataDualModeEnabled() {
+  if (pinataDualModeEnabled) return true;
+  if (typeof window === "undefined" && typeof process !== "undefined") {
+    const raw = String(process.env?.GENO_ENABLE_PINATA_DUAL_MODE || "").trim().toLowerCase();
+    return raw === "1" || raw === "true" || raw === "yes";
   }
+  return false;
 }
 
 /**
@@ -82,11 +112,21 @@ export async function pinFileToPinata(fileBytes, fileName, mimeType, customJwt =
     if (res.ok) {
       const json = await readResponseJsonBounded(res, MAX_IPFS_CONTROL_JSON_BYTES);
       if (json && typeof json.IpfsHash === "string" && isValidCanonicalIpfsCid(json.IpfsHash)) {
-        return { cid: json.IpfsHash.trim(), pinnedOn: "pinata-cloud" };
+        const trimmedHash = json.IpfsHash.trim();
+        const matchesBytes = await verifyUploadedCidMatchesBytes(trimmedHash, fileBytes);
+        if (!matchesBytes) {
+          const spoofErr = new Error(
+            `Cryptographic tamper detected: Pinata API returned CID ${trimmedHash} that does not match locally computed multihash of uploaded payload.`
+          );
+          spoofErr.tampered = true;
+          throw spoofErr;
+        }
+        return { cid: trimmedHash, pinnedOn: "pinata-cloud" };
       }
     }
     console.warn(`Pinata API file upload failed (HTTP ${res.status}).`);
   } catch (err) {
+    if (err?.tampered) throw err;
     console.warn("Pinata API file upload warning:", err.message);
   }
   return null;

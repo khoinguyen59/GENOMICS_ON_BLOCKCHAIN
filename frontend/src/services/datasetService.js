@@ -70,7 +70,10 @@ import {
   uploadEncryptedSummaryReport,
   uploadPhenopacketMetadata,
   retrieveFromIpfs,
-  verifySummaryCidIntegrity
+  verifySummaryCidIntegrity,
+  recordStagedOrphanUpload,
+  clearStagedOrphanUpload,
+  gcUnreferencedOrphanPins
 } from "../../../ipfs/pinata_uploader.js";
 import contractAddresses from "../contracts/contractAddresses.json" with { type: "json" };
 import GenomicsRegistryABI from "../contracts/GenomicsRegistryABI.json" with { type: "json" };
@@ -86,7 +89,13 @@ import {
   runWithConcurrency
 } from "../utils/asyncResilience.js";
 
-export { queryFilterChunked, isBlockRangeLimitError, verifySummaryCidIntegrity, computeDonorWitnessCommitment };
+export {
+  queryFilterChunked,
+  isBlockRangeLimitError,
+  verifySummaryCidIntegrity,
+  computeDonorWitnessCommitment,
+  gcUnreferencedOrphanPins
+};
 
 async function resolveGatewayAuthContext({ signer = null, account = "", contracts = null, dataId = null } = {}) {
   const resolvedSigner = signer || contracts?.signer || null;
@@ -800,88 +809,98 @@ export async function publishGenomicDataset({
   const hashesBundle = [encryptedRaw.rawDataHash, encryptedSummary.rawDataHash, metadataHash];
   const cidsBundle = [rawCid, summaryCid, metadataCid, tokenURI];
 
-  let mintReceipt = null;
-  await executeSerializedTx(account, async () => {
-    let tx;
-    if (useCommitReveal && typeof registryWithSigner.revealAndRegisterGenomicDataBundle === "function") {
-      // R2-M2 / L-FE-04: Persist ONLY public/on-chain commit-reveal metadata (ZERO plaintext DNA, ZERO AES keys!)
-      // keyed by (account, plaintextFingerprint) so retries resume directly at reveal with 0 duplicate uploads/commits.
-      const secretSalt = ethers.hexlify(ethers.randomBytes(32));
-      const commitHash = ethers.solidityPackedKeccak256(
-        ["bytes32", "bytes32", "address"],
-        [encryptedRaw.rawDataHash, secretSalt, account]
-      );
-      const pendingCommitPayload = {
-        rawDataHash: encryptedRaw.rawDataHash,
-        summaryHash: encryptedSummary.rawDataHash,
-        metadataHash,
-        rawCid,
-        summaryCid,
-        metadataCid,
-        tokenURI,
-        secretSalt,
-        commitHash,
-        commitBlock: 0,
-        blindTags,
-        metadataFingerprint,
-      };
-      if (sessionStore) {
-        try {
-          sessionStore.setItem(commitStorageKey, JSON.stringify(pendingCommitPayload));
-        } catch {}
-      }
-      const commitTx = await registryWithSigner.commitGenomicData(commitHash);
-      const commitRec = await commitTx.wait();
-      const commitBlock = Number(commitRec?.blockNumber || 0);
-      if (sessionStore && commitBlock > 0) {
-        try {
-          sessionStore.setItem(
-            commitStorageKey,
-            JSON.stringify({ ...pendingCommitPayload, commitBlock })
-          );
-        } catch {}
-      }
+  // IPFS-06: Stage candidate CIDs under uploader account BEFORE tx submission; NEVER auto-`pin/rm`
+  // on tx cancellation/failure because another dataset may legitimately share the same CID!
+  recordStagedOrphanUpload(account, [rawCid, summaryCid, metadataCid]);
 
-      await waitForCommitRevealNextBlock(signer.provider, commitBlock);
-      tx = await registryWithSigner.revealAndRegisterGenomicDataBundle(
-        hashesBundle,
-        secretSalt,
-        cidsBundle,
-        priceWei,
-        durationSeconds,
-        resolvedRoyaltyBps,
-        blindTags
-      );
-      mintReceipt = await tx.wait();
-      if (sessionStore) {
-        try {
-          sessionStore.removeItem(commitStorageKey);
-        } catch {}
+  let mintReceipt = null;
+  try {
+    await executeSerializedTx(account, async () => {
+      let tx;
+      if (useCommitReveal && typeof registryWithSigner.revealAndRegisterGenomicDataBundle === "function") {
+        // R2-M2 / L-FE-04: Persist ONLY public/on-chain commit-reveal metadata (ZERO plaintext DNA, ZERO AES keys!)
+        // keyed by (account, plaintextFingerprint) so retries resume directly at reveal with 0 duplicate uploads/commits.
+        const secretSalt = ethers.hexlify(ethers.randomBytes(32));
+        const commitHash = ethers.solidityPackedKeccak256(
+          ["bytes32", "bytes32", "address"],
+          [encryptedRaw.rawDataHash, secretSalt, account]
+        );
+        const pendingCommitPayload = {
+          rawDataHash: encryptedRaw.rawDataHash,
+          summaryHash: encryptedSummary.rawDataHash,
+          metadataHash,
+          rawCid,
+          summaryCid,
+          metadataCid,
+          tokenURI,
+          secretSalt,
+          commitHash,
+          commitBlock: 0,
+          blindTags,
+          metadataFingerprint,
+        };
+        if (sessionStore) {
+          try {
+            sessionStore.setItem(commitStorageKey, JSON.stringify(pendingCommitPayload));
+          } catch {}
+        }
+        const commitTx = await registryWithSigner.commitGenomicData(commitHash);
+        const commitRec = await commitTx.wait();
+        const commitBlock = Number(commitRec?.blockNumber || 0);
+        if (sessionStore && commitBlock > 0) {
+          try {
+            sessionStore.setItem(
+              commitStorageKey,
+              JSON.stringify({ ...pendingCommitPayload, commitBlock })
+            );
+          } catch {}
+        }
+
+        await waitForCommitRevealNextBlock(signer.provider, commitBlock);
+        tx = await registryWithSigner.revealAndRegisterGenomicDataBundle(
+          hashesBundle,
+          secretSalt,
+          cidsBundle,
+          priceWei,
+          durationSeconds,
+          resolvedRoyaltyBps,
+          blindTags
+        );
+        mintReceipt = await tx.wait();
+        if (sessionStore) {
+          try {
+            sessionStore.removeItem(commitStorageKey);
+          } catch {}
+        }
+        return;
+      } else if (typeof registryWithSigner.registerGenomicDataBundle === "function") {
+        tx = await registryWithSigner.registerGenomicDataBundle(
+          hashesBundle,
+          cidsBundle,
+          priceWei,
+          durationSeconds,
+          resolvedRoyaltyBps,
+          blindTags
+        );
+      } else {
+        tx = await registryWithSigner.registerGenomicData(
+          encryptedRaw.rawDataHash,
+          rawCid,
+          summaryCid,
+          metadataCid,
+          tokenURI,
+          priceWei,
+          durationSeconds,
+          resolvedRoyaltyBps
+        );
       }
-      return;
-    } else if (typeof registryWithSigner.registerGenomicDataBundle === "function") {
-      tx = await registryWithSigner.registerGenomicDataBundle(
-        hashesBundle,
-        cidsBundle,
-        priceWei,
-        durationSeconds,
-        resolvedRoyaltyBps,
-        blindTags
-      );
-    } else {
-      tx = await registryWithSigner.registerGenomicData(
-        encryptedRaw.rawDataHash,
-        rawCid,
-        summaryCid,
-        metadataCid,
-        tokenURI,
-        priceWei,
-        durationSeconds,
-        resolvedRoyaltyBps
-      );
-    }
-    mintReceipt = await tx.wait();
-  });
+      mintReceipt = await tx.wait();
+    });
+  } catch (txErr) {
+    // Keep staged CIDs pinned so shared CIDs remain 100% readable; orphan GC only runs after ownership + 0-ref check.
+    throw txErr;
+  }
+  clearStagedOrphanUpload(account, [rawCid, summaryCid, metadataCid]);
 
   const mintedDataId = persistMintedBlindTagsToSession(mintReceipt);
   if (account) {

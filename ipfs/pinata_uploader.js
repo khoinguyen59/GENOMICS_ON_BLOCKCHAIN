@@ -21,7 +21,14 @@ import {
   MULTIHASH_SHA2_512,
   MULTIHASH_BLAKE2B_256,
 } from "./multihash.js";
-import { getPinataJwt, setPinataJwt, pinFileToPinata, pinJsonToPinata } from "./pinata_client.js";
+import {
+  getPinataJwt,
+  setPinataJwt,
+  setPinataDualMode,
+  isPinataDualModeEnabled,
+  pinFileToPinata,
+  pinJsonToPinata,
+} from "./pinata_client.js";
 import {
   normalizeKuboEndpoint,
   normalizeKuboGatewayEndpoint,
@@ -38,6 +45,12 @@ import {
   uploadToPrivateGateway,
   pinFileToKubo,
   pinJsonToKubo,
+  verifyUploadedCidMatchesBytes,
+  verifyKuboPrivateNetworkConfig,
+  recordStagedOrphanUpload,
+  clearStagedOrphanUpload,
+  getStagedOrphanUploads,
+  gcUnreferencedOrphanPins,
   fetchFromKuboGateway,
   isPrivateIpfsGatewayConfigured,
   isNonLocalConfiguredChain,
@@ -68,13 +81,15 @@ export {
   MULTIHASH_SHA2_256,
   MULTIHASH_SHA2_512,
   MULTIHASH_BLAKE2B_256,
-  getPinataJwt, setPinataJwt, pinFileToPinata, pinJsonToPinata,
+  getPinataJwt, setPinataJwt, setPinataDualMode, isPinataDualModeEnabled, pinFileToPinata, pinJsonToPinata,
   normalizeKuboEndpoint, normalizeKuboGatewayEndpoint, stripTrailingIpfsGatewaySuffix,
   parseCidV1Components, extractSha256MultihashHex,
   getExplicitKuboRpcEndpoint, getExplicitKuboGatewayEndpoint,
   getKuboRpcEndpoint, setKuboRpcEndpoint, getKuboGatewayEndpoint, setKuboGatewayEndpoint,
   buildSiweGatewayHeaders, uploadToPrivateGateway,
-  pinFileToKubo, pinJsonToKubo, fetchFromKuboGateway, isPrivateIpfsGatewayConfigured, isNonLocalConfiguredChain,
+  pinFileToKubo, pinJsonToKubo, verifyUploadedCidMatchesBytes, verifyKuboPrivateNetworkConfig,
+  recordStagedOrphanUpload, clearStagedOrphanUpload, getStagedOrphanUploads, gcUnreferencedOrphanPins,
+  fetchFromKuboGateway, isPrivateIpfsGatewayConfigured, isNonLocalConfiguredChain,
   isLocalRawKuboGateway, isLocalRawKuboRpc,
   MAX_IPFS_CATALOG_BYTES, MAX_IPFS_PAYLOAD_BYTES,
   readResponseBytesBounded, readResponseTextBounded, readResponseJsonBounded, isValidCanonicalIpfsCid, sanitizeNonPiiUploadFilename
@@ -147,6 +162,10 @@ export function getLocalIpfsCacheSize() {
   return localIpfsStorage.size;
 }
 
+function isPinataDualEngineActive(options = null) {
+  return Boolean(options?.allowPinataDualMode) || isPinataDualModeEnabled();
+}
+
 async function pinBytesToIpfsNetwork(fileBytes, fileName, mimeType, customJwt = null, uploadOptions = null) {
   // Strictly fail-closed routing precedence: when a Private IPFS Gateway is configured,
   // route FIRST and EXCLUSIVELY through the SIWE-authenticated Private IPFS Gateway
@@ -161,20 +180,29 @@ async function pinBytesToIpfsNetwork(fileBytes, fileName, mimeType, customJwt = 
     throw privateErr;
   }
 
-  // F46: Strictly prioritize Private Gateway -> Local Kubo -> Pinata Cloud last
-  // so encrypted genomic blobs stay inside sovereign/local Kubo infrastructure ahead of third-party Pinata!
+  // F46 & IPFS-01: Prioritize Private Gateway -> Local Kubo.
+  // In private mode (default, Pinata Dual Mode disabled), fail closed when Local Kubo is unavailable
+  // so Upload <-> Retrieve follow the exact same source policy without silent Pinata Cloud leakage.
   const gatewayRes = await uploadToPrivateGateway(fileBytes, fileName, mimeType, uploadOptions || {});
   if (gatewayRes) return gatewayRes;
 
-  const kuboRes = await pinFileToKubo(fileBytes, fileName, mimeType);
+  const kuboRes = await pinFileToKubo(fileBytes, fileName, mimeType, uploadOptions?.kuboRpc || null);
   if (kuboRes) return kuboRes;
+
+  const kuboRpc = uploadOptions?.kuboRpc || getKuboRpcEndpoint() || getKuboGatewayEndpoint();
+  if (!isPinataDualEngineActive(uploadOptions)) {
+    const kuboFailErr = new Error(
+      `IPFS connection error (Lỗi kết nối IPFS): Local Private Kubo Daemon (${kuboRpc}) failed or is unreachable; silent Pinata Cloud fallback is disabled in private mode. Start your local PNET Kubo daemon or explicitly enable 2-way Pinata Dual Mode in IPFS Settings.`
+    );
+    kuboFailErr.privateGatewayFailClosed = true;
+    throw kuboFailErr;
+  }
 
   const pinataRes = await pinFileToPinata(fileBytes, fileName, mimeType, customJwt);
   if (pinataRes) return pinataRes;
 
-  const kuboRpc = getKuboRpcEndpoint() || getKuboGatewayEndpoint();
   throw new Error(
-    `IPFS connection error (Lỗi kết nối IPFS): Unable to upload encrypted payload to decentralized storage. Private IPFS Gateway, Local Kubo Daemon (${kuboRpc}), and Pinata Cloud API are unavailable. Configure a Private IPFS Gateway, start a local Kubo daemon, or provide a session Pinata JWT before submitting a transaction.`
+    `IPFS connection error (Lỗi kết nối IPFS): Unable to upload encrypted payload to decentralized storage. Local Kubo Daemon (${kuboRpc}) and opted-in Pinata Cloud API are unavailable.`
   );
 }
 
@@ -212,19 +240,28 @@ export async function uploadPhenopacketMetadata(phenopacketJson, pinataJwt = nul
     throw privateErr;
   }
 
-  // F46: Strictly prioritize Private Gateway -> Local Kubo -> Pinata Cloud last
+  // F46 & IPFS-01: Symmetric Upload <-> Retrieve source policy
   const jsonBytes = new TextEncoder().encode(jsonString);
   let res = await uploadToPrivateGateway(jsonBytes, name, "application/json", uploadOptions || {});
-  if (!res) res = await pinJsonToKubo(phenopacketJson, name);
+  if (!res) res = await pinJsonToKubo(phenopacketJson, name, uploadOptions?.kuboRpc || null);
+
+  const kuboRpc = uploadOptions?.kuboRpc || getKuboRpcEndpoint() || getKuboGatewayEndpoint();
+  if (!res && !isPinataDualEngineActive(uploadOptions)) {
+    const kuboMetaErr = new Error(
+      `IPFS connection error (Lỗi kết nối IPFS): Local Private Kubo Daemon (${kuboRpc}) failed to pin Phenopacket metadata; silent Pinata Cloud fallback is disabled in private mode.`
+    );
+    kuboMetaErr.privateGatewayFailClosed = true;
+    throw kuboMetaErr;
+  }
+
   if (!res) res = await pinJsonToPinata(phenopacketJson, name, pinataJwt);
 
   if (res) {
     return { cid: res.cid, json: phenopacketJson, pinnedOn: res.pinnedOn };
   }
 
-  const kuboRpc = getKuboRpcEndpoint() || getKuboGatewayEndpoint();
   throw new Error(
-    `IPFS connection error (Lỗi kết nối IPFS): Unable to upload Phenopacket metadata to decentralized storage. Private IPFS Gateway, Local Kubo Daemon (${kuboRpc}), and Pinata Cloud API are unavailable. Configure a Private IPFS Gateway, start a local Kubo daemon, or provide a session Pinata JWT before submitting a transaction.`
+    `IPFS connection error (Lỗi kết nối IPFS): Unable to upload Phenopacket metadata to decentralized storage. Local Kubo Daemon (${kuboRpc}) and opted-in Pinata Cloud API are unavailable.`
   );
 }
 
@@ -315,12 +352,12 @@ export async function retrieveFromIpfs(cid, gatewayUrl = "https://gateway.pinata
     throw privateErr;
   }
 
-  // C-03 / Teamwork L3-F3: Fail closed on ALL chains (including 31337) with ZERO third-party
-  // public gateway fallbacks (Pinata/dweb/ipfs.io/w3s) by default.
-  // Only allow an explicit caller-opt-in public metadata fetch when ALL of these hold:
-  //   - allowPublicGatewayFallback === true
-  //   - fastCatalog === true
-  //   - NOT privatePayload, no dataId, no signer/account/address/headers, and no Private IPFS Gateway configured.
+  // C-03 / Teamwork L3-F3 / IPFS-01: Fail closed on ALL chains (including 31337) with ZERO third-party
+  // public gateway fallbacks by default, matching the private-mode Upload policy 100%.
+  // Pinata gateway retrieval is permitted ONLY when:
+  //   (a) Explicit 2-way Pinata Dual Mode is enabled (`isPinataDualEngineActive(options)`), OR
+  //   (b) Explicit caller-opt-in public cohort metadata fetch (`isPublicMetadataOptIn`).
+  const dualModePinataAllowed = isPinataDualEngineActive(options);
   const isPublicMetadataOptIn =
     options?.allowPublicGatewayFallback === true &&
     Boolean(fastCatalog) &&
@@ -331,9 +368,9 @@ export async function retrieveFromIpfs(cid, gatewayUrl = "https://gateway.pinata
     !options?.address &&
     !options?.headers;
 
-  if (!isPublicMetadataOptIn) {
+  if (!dualModePinataAllowed && !isPublicMetadataOptIn) {
     const failClosedErr = new Error(
-      `IPFS retrieval failed closed for CID ${cid} (Kubo/Private Gateway unavailable); third-party public gateway fallback is strictly disabled.`
+      `IPFS retrieval failed closed for CID ${cid} (Kubo/Private Gateway unavailable); third-party public gateway fallback is strictly disabled unless 2-way Pinata Dual Mode is explicitly enabled.`
     );
     failClosedErr.privateGatewayFailClosed = true;
     throw failClosedErr;
@@ -347,12 +384,15 @@ export async function retrieveFromIpfs(cid, gatewayUrl = "https://gateway.pinata
 
   if (typeof fetch !== "undefined") {
     try {
-      const res = await fetch(`${safePublicGw}/${encodedCid}`, { signal: AbortSignal.timeout(fastTimeoutMs) });
+      const gwTimeout = fastCatalog ? fastTimeoutMs : payloadTimeoutMs;
+      const res = await fetch(`${safePublicGw}/${encodedCid}`, { signal: AbortSignal.timeout(gwTimeout) });
       if (res.ok && !isHtmlGatewayResponse(res)) {
         const bytes = await readResponseBytesBounded(res, maxReadBytes);
         if (!isHtmlGatewayResponse(res, bytes)) {
           await verifyFetchedBeforeCache(bytes);
-          cacheLocalIpfsContent(cid, bytes);
+          // Mandatory cryptographic CID integrity check on third-party Pinata gateway fetches
+          await verifySummaryCidIntegrity(cid, bytes);
+          if (fastCatalog) cacheLocalIpfsContent(cid, bytes);
           return bytes;
         }
       }
@@ -361,7 +401,7 @@ export async function retrieveFromIpfs(cid, gatewayUrl = "https://gateway.pinata
     }
   }
 
-  throw new Error(`Metadata CID ${cid} not available on opted-in public gateway.`);
+  throw new Error(`CID ${cid} not available on opted-in Pinata / public gateway.`);
 }
 
 async function computeDigestHex(data, algorithm = "SHA-256") {

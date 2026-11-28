@@ -4,6 +4,15 @@
  */
 
 import contractAddresses from "../frontend/src/contracts/contractAddresses.json" with { type: "json" };
+import {
+  computeIpfsCidV0,
+  computeIpfsCidV1DagPbRawLeavesDigestHex,
+  computeIpfsCidV1DagPbUnixFsLeavesDigestHex,
+  computeRawDigestByMultihash,
+  MULTIHASH_SHA2_256,
+  MULTIHASH_SHA2_512,
+  MULTIHASH_BLAKE2B_256,
+} from "./multihash.js";
 
 const COMPILE_TIME_NON_LOCAL =
   typeof __GENOCHAIN_NON_LOCAL_CHAIN__ !== "undefined" && __GENOCHAIN_NON_LOCAL_CHAIN__;
@@ -651,6 +660,50 @@ export function isValidCanonicalIpfsCid(cid) {
   return extractSha256MultihashHex(trimmed) !== null || parseCidV1Components(trimmed) !== null;
 }
 
+/**
+ * IPFS-05: Locally recompute and verify that the CID returned by Kubo / Pinata / Private Gateway
+ * cryptographically matches the exact uploaded byte payload before accepting it.
+ * Supports CIDv0 (`Qm...`) and Base32 CIDv1 (`b...`/`B...`) across codecs `0x55`, `0x70`, `0x71`
+ * and multihashes `0x12` (SHA2-256), `0x13` (SHA2-512), `0xb220` (BLAKE2b-256).
+ * @param {string} returnedCid
+ * @param {Uint8Array|ArrayBuffer|string} uploadedBytes
+ * @returns {Promise<boolean>}
+ */
+export async function verifyUploadedCidMatchesBytes(returnedCid, uploadedBytes) {
+  if (typeof returnedCid !== "string") return false;
+  const cid = returnedCid.trim();
+  if (!isValidCanonicalIpfsCid(cid)) return false;
+  if (cid.startsWith("Qm")) {
+    const expectedV0 = await computeIpfsCidV0(uploadedBytes);
+    return expectedV0 === cid;
+  }
+  if (cid[0] === "b" || cid[0] === "B") {
+    const parts = parseCidV1Components(cid);
+    if (!parts) return false;
+    const supportedMh =
+      (parts.mhCode === MULTIHASH_SHA2_256 && parts.mhLen === 32) ||
+      (parts.mhCode === MULTIHASH_SHA2_512 && parts.mhLen === 64) ||
+      (parts.mhCode === MULTIHASH_BLAKE2B_256 && parts.mhLen === 32);
+    if (!supportedMh) return false;
+    if (parts.codec === 0x55 || parts.codec === 0x71) {
+      const digest = await computeRawDigestByMultihash(uploadedBytes, parts.mhCode);
+      return parts.digestHex === bytesToHex(digest);
+    }
+    if (parts.codec === 0x70) {
+      if (parts.mhCode === MULTIHASH_SHA2_256) {
+        const expectedV0 = await computeIpfsCidV0(uploadedBytes);
+        const v0DigestHex = extractSha256MultihashHex(expectedV0);
+        if (v0DigestHex && parts.digestHex === v0DigestHex) return true;
+      }
+      const rawLeavesHex = await computeIpfsCidV1DagPbRawLeavesDigestHex(uploadedBytes, parts.mhCode);
+      if (parts.digestHex === rawLeavesHex) return true;
+      const unixFsLeavesHex = await computeIpfsCidV1DagPbUnixFsLeavesDigestHex(uploadedBytes, parts.mhCode);
+      return parts.digestHex === unixFsLeavesHex;
+    }
+  }
+  return false;
+}
+
 function bytesToHex(bytes) {
   let hex = "";
   for (let i = 0; i < bytes.length; i++) {
@@ -1194,9 +1247,21 @@ export async function uploadToPrivateGateway(
       throw parseFail;
     }
     if (json && typeof json.cid === "string" && isValidCanonicalIpfsCid(json.cid)) {
+      const trimmedCid = json.cid.trim();
+      const matchesBytes = await verifyUploadedCidMatchesBytes(trimmedCid, bytes);
+      if (!matchesBytes) {
+        const spoofErr = new Error(
+          `Cryptographic tamper detected: Private IPFS Gateway returned CID ${trimmedCid} that does not match locally computed multihash of uploaded payload.`
+        );
+        spoofErr.status = 502;
+        spoofErr.tampered = true;
+        spoofErr.privateGatewayFailClosed = true;
+        spoofErr.nonRetryable = true;
+        throw spoofErr;
+      }
       clearKuboLocalRefsCache();
       return {
-        cid: json.cid.trim(),
+        cid: trimmedCid,
         size: Number(json.size ?? payloadSize),
         pinnedOn: "private-gateway",
       };
@@ -1288,11 +1353,22 @@ export async function pinFileToKubo(fileBytes, fileName, mimeType, customRpc = n
     if (res && res.ok) {
       const json = await readResponseJsonBounded(res, MAX_IPFS_CONTROL_JSON_BYTES);
       if (json && typeof json.Hash === "string" && isValidCanonicalIpfsCid(json.Hash)) {
+        const trimmedHash = json.Hash.trim();
+        const matchesBytes = await verifyUploadedCidMatchesBytes(trimmedHash, fileBytes);
+        if (!matchesBytes) {
+          const spoofErr = new Error(
+            `Cryptographic tamper detected: Local Kubo returned CID ${trimmedHash} that does not match locally computed multihash of uploaded payload.`
+          );
+          spoofErr.tampered = true;
+          throw spoofErr;
+        }
         clearKuboLocalRefsCache();
-        return { cid: json.Hash.trim(), pinnedOn: "local-kubo" };
+        return { cid: trimmedHash, pinnedOn: "local-kubo" };
       }
     }
-  } catch (err) {}
+  } catch (err) {
+    if (err?.tampered) throw err;
+  }
   return null;
 }
 
@@ -1354,12 +1430,268 @@ export async function pinJsonToKubo(jsonData, fileName = "metadata.json", custom
     if (res && res.ok) {
       const json = await readResponseJsonBounded(res, MAX_IPFS_CONTROL_JSON_BYTES);
       if (json && typeof json.Hash === "string" && isValidCanonicalIpfsCid(json.Hash)) {
+        const trimmedHash = json.Hash.trim();
+        const matchesBytes = await verifyUploadedCidMatchesBytes(trimmedHash, jsonBytes);
+        if (!matchesBytes) {
+          const spoofErr = new Error(
+            `Cryptographic tamper detected: Local Kubo returned metadata CID ${trimmedHash} that does not match locally computed multihash of uploaded JSON.`
+          );
+          spoofErr.tampered = true;
+          throw spoofErr;
+        }
         clearKuboLocalRefsCache();
-        return { cid: json.Hash.trim(), pinnedOn: "local-kubo" };
+        return { cid: trimmedHash, pinnedOn: "local-kubo" };
       }
     }
-  } catch (err) {}
+  } catch (err) {
+    if (err?.tampered) throw err;
+  }
   return null;
+}
+
+/**
+ * IPFS-03: Inspect the live Kubo daemon's runtime configuration (`/api/v0/config/show` & `/api/v0/swarm/peers`)
+ * to assert strict Private Network (`PNET`) isolation (`Bootstrap == []`, `Routing.Type == "none"`, `Peers == 0`).
+ * Fails closed if the local daemon is accidentally connected to the public IPFS DHT/bootstrap network.
+ * @param {string|null} [customRpc=null]
+ * @param {object} [options={}]
+ * @returns {Promise<{ verified: boolean, isolated: boolean, bootstrapCount: number, routingType: string, peersCount: number, minimalStub?: boolean }>}
+ */
+export async function verifyKuboPrivateNetworkConfig(customRpc = null, options = {}) {
+  const failClosed = options?.failClosed !== false;
+  const allowMinimalStub = Boolean(options?.allowMinimalStub);
+  const allowPrivateSwarmPeers = Boolean(options?.allowPrivateSwarmPeers);
+  const rawRpc = customRpc !== null && customRpc !== undefined ? customRpc : getKuboRpcEndpoint();
+  const kuboRpc = normalizeKuboEndpoint(rawRpc, null);
+  if (!kuboRpc || typeof fetch === "undefined") {
+    if (failClosed) {
+      throw new Error("Unable to verify Kubo Private Network config: invalid or missing Kubo RPC URL.");
+    }
+    return { verified: false, isolated: false, bootstrapCount: -1, routingType: "unknown", peersCount: -1 };
+  }
+  const rpcBase = stripTrailingKuboApiV0(kuboRpc);
+  let cfgRes;
+  try {
+    cfgRes = await fetch(`${rpcBase}/api/v0/config/show`, {
+      method: "POST",
+      signal: AbortSignal.timeout(Number(options?.timeoutMs) > 0 ? Number(options.timeoutMs) : 4000),
+    });
+  } catch (err) {
+    if (failClosed) {
+      throw new Error(`Unable to query Kubo /api/v0/config/show at ${rpcBase}: ${err?.message || err}`);
+    }
+    return { verified: false, isolated: false, bootstrapCount: -1, routingType: "unreachable", peersCount: -1 };
+  }
+
+  if (cfgRes.status === 404 || cfgRes.status === 501) {
+    if (allowMinimalStub) {
+      return { verified: false, isolated: true, bootstrapCount: 0, routingType: "stub", peersCount: 0, minimalStub: true };
+    }
+    if (failClosed) {
+      throw new Error(`Kubo /api/v0/config/show returned HTTP ${cfgRes.status} at ${rpcBase}; cannot confirm PNET isolation.`);
+    }
+    return { verified: false, isolated: false, bootstrapCount: -1, routingType: `http_${cfgRes.status}`, peersCount: -1 };
+  }
+  if (!cfgRes.ok) {
+    if (failClosed) {
+      throw new Error(`Kubo /api/v0/config/show failed with HTTP ${cfgRes.status} at ${rpcBase}.`);
+    }
+    return { verified: false, isolated: false, bootstrapCount: -1, routingType: `http_${cfgRes.status}`, peersCount: -1 };
+  }
+
+  const cfg = await readResponseJsonBounded(cfgRes, 2 * 1024 * 1024);
+  const bootstrapList = Array.isArray(cfg?.Bootstrap) ? cfg.Bootstrap : cfg?.Bootstrap ? [cfg.Bootstrap] : [];
+  const routingType = String(cfg?.Routing?.Type ?? "").trim().toLowerCase();
+
+  let peersCount = 0;
+  try {
+    const peersRes = await fetch(`${rpcBase}/api/v0/swarm/peers`, {
+      method: "POST",
+      signal: AbortSignal.timeout(3000),
+    });
+    if (peersRes.ok) {
+      const peersJson = await readResponseJsonBounded(peersRes, MAX_IPFS_CONTROL_JSON_BYTES);
+      peersCount = Array.isArray(peersJson?.Peers) ? peersJson.Peers.length : 0;
+    }
+  } catch (_) {}
+
+  const bootstrapEmpty = bootstrapList.length === 0;
+  const routingIsolated = routingType === "none";
+  const peersIsolated = allowPrivateSwarmPeers || peersCount === 0;
+  const isolated = bootstrapEmpty && routingIsolated && peersIsolated;
+
+  if (!isolated && failClosed) {
+    const violations = [];
+    if (!bootstrapEmpty) violations.push(`Bootstrap has ${bootstrapList.length} public peer(s)`);
+    if (!routingIsolated) violations.push(`Routing.Type="${cfg?.Routing?.Type ?? "unset"}" (expected "none")`);
+    if (!peersIsolated) violations.push(`Swarm has ${peersCount} active peer(s) (expected 0)`);
+    const pnetErr = new Error(
+      `[IPFS PNET Security Violation] Local Kubo daemon at ${rpcBase} is NOT isolated (${violations.join(", ")}). ` +
+        `Run Kubo with LIBP2P_FORCE_PNET=1, Routing.Type="none", and Bootstrap=[] before pinning genomic artifacts.`
+    );
+    pnetErr.publicKuboDetected = true;
+    throw pnetErr;
+  }
+
+  return {
+    verified: true,
+    isolated,
+    bootstrapCount: bootstrapList.length,
+    routingType: routingType || "unset",
+    peersCount,
+  };
+}
+
+// IPFS-06: Staged upload ownership registry for reference-checked orphan-pin garbage collection
+// (Failed/cancelled mints NEVER auto-unpin shared CIDs; unpinning requires verified uploader ownership + 0 on-chain refs)
+const stagedOrphanUploadsByAccount = new Map();
+
+function normalizeAccountKey(account) {
+  return typeof account === "string" && /^0x[0-9a-fA-F]{40}$/.test(account.trim())
+    ? account.trim().toLowerCase()
+    : "";
+}
+
+export function recordStagedOrphanUpload(account, cids) {
+  const acct = normalizeAccountKey(account);
+  if (!acct || !Array.isArray(cids)) return;
+  let set = stagedOrphanUploadsByAccount.get(acct);
+  if (!set) {
+    set = new Set();
+    stagedOrphanUploadsByAccount.set(acct, set);
+  }
+  for (const rawCid of cids) {
+    const cid = typeof rawCid === "string" ? rawCid.trim() : "";
+    if (isValidCanonicalIpfsCid(cid)) {
+      set.add(cid);
+    }
+  }
+}
+
+export function clearStagedOrphanUpload(account, cids = null) {
+  const acct = normalizeAccountKey(account);
+  if (!acct) return;
+  if (!cids) {
+    stagedOrphanUploadsByAccount.delete(acct);
+    return;
+  }
+  const set = stagedOrphanUploadsByAccount.get(acct);
+  if (!set) return;
+  for (const rawCid of cids) {
+    const cid = typeof rawCid === "string" ? rawCid.trim() : "";
+    if (cid) set.delete(cid);
+  }
+  if (set.size === 0) stagedOrphanUploadsByAccount.delete(acct);
+}
+
+export function getStagedOrphanUploads(account) {
+  const acct = normalizeAccountKey(account);
+  if (!acct) return [];
+  return Array.from(stagedOrphanUploadsByAccount.get(acct) || []);
+}
+
+/**
+ * IPFS-06: Safely garbage-collect orphan pins ONLY after verifying:
+ *   1. Caller `account` owns the staged orphan upload (or is explicitly authorized in `provenOwnerMap`).
+ *   2. Zero datasets on-chain (`1..dataCount()`, across all lifecycle states & canonical SHA-256 multihashes)
+ *      and zero provenance references still point to the CID.
+ * Shared CIDs referenced by another dataset are NEVER unpinned.
+ */
+export async function gcUnreferencedOrphanPins({
+  account,
+  registry,
+  nft = null,
+  kuboRpc = null,
+  candidateCids = null,
+  provenOwnerMap = null,
+  additionalReferencedCids = null,
+} = {}) {
+  const acct = normalizeAccountKey(account);
+  if (!acct) {
+    throw new Error("gcUnreferencedOrphanPins requires a valid 0x-prefixed EVM account.");
+  }
+  if (!registry || typeof registry.dataCount !== "function" || typeof registry.getGenomicData !== "function") {
+    throw new Error("gcUnreferencedOrphanPins requires a connected GenomicsRegistry contract to verify 0 on-chain references.");
+  }
+  const resolvedRpc = normalizeKuboEndpoint(kuboRpc !== null && kuboRpc !== undefined ? kuboRpc : getKuboRpcEndpoint(), null);
+  if (!resolvedRpc) {
+    throw new Error("gcUnreferencedOrphanPins requires a valid Local Kubo RPC endpoint.");
+  }
+  const rpcBase = stripTrailingKuboApiV0(resolvedRpc);
+
+  const ownedSet = stagedOrphanUploadsByAccount.get(acct) || new Set();
+  const candidates = Array.isArray(candidateCids)
+    ? candidateCids.map((c) => String(c || "").trim()).filter(Boolean)
+    : Array.from(ownedSet);
+
+  const referencedCids = new Set();
+  const referencedDigests = new Set();
+  const markReferenced = (rawVal) => {
+    const clean = String(rawVal || "").trim().replace(/^ipfs:\/\//i, "").trim();
+    if (!clean) return;
+    referencedCids.add(clean);
+    const mh = extractSha256MultihashHex(clean);
+    if (mh) referencedDigests.add(mh);
+  };
+
+  if (additionalReferencedCids) {
+    for (const extra of additionalReferencedCids) markReferenced(extra);
+  }
+
+  const totalCount = Number(await registry.dataCount());
+  for (let id = 1; id <= totalCount; id += 1) {
+    const d = await registry.getGenomicData(id);
+    markReferenced(d?.rawCiphertextCid ?? d?.[2]);
+    markReferenced(d?.summaryCiphertextCid ?? d?.[3]);
+    markReferenced(d?.metadataCid ?? d?.[4]);
+    if (nft && typeof nft.tokenURI === "function") {
+      try {
+        const uri = await nft.tokenURI(id);
+        markReferenced(uri);
+      } catch (_) {}
+    }
+  }
+
+  const removed = [];
+  const skippedReferenced = [];
+  const skippedUnauthorized = [];
+
+  for (const cid of candidates) {
+    if (!isValidCanonicalIpfsCid(cid)) continue;
+    const provenOwner = provenOwnerMap instanceof Map
+      ? normalizeAccountKey(provenOwnerMap.get(cid))
+      : provenOwnerMap && typeof provenOwnerMap === "object"
+        ? normalizeAccountKey(provenOwnerMap[cid])
+        : "";
+    const isAuthorized = ownedSet.has(cid) || (provenOwner !== "" && provenOwner === acct);
+    if (!isAuthorized) {
+      skippedUnauthorized.push(cid);
+      continue;
+    }
+
+    const digestHex = extractSha256MultihashHex(cid);
+    const isStillReferenced = referencedCids.has(cid) || (digestHex !== null && referencedDigests.has(digestHex));
+    if (isStillReferenced) {
+      skippedReferenced.push(cid);
+      continue;
+    }
+
+    const rmRes = await fetch(`${rpcBase}/api/v0/pin/rm?arg=${encodeURIComponent(cid)}`, {
+      method: "POST",
+      signal: AbortSignal.timeout(10_000),
+    });
+    if (rmRes.ok) {
+      removed.push(cid);
+      ownedSet.delete(cid);
+    }
+  }
+  if (ownedSet.size === 0) {
+    stagedOrphanUploadsByAccount.delete(acct);
+  }
+  if (removed.length > 0) {
+    clearKuboLocalRefsCache();
+  }
+  return { removed, skippedReferenced, skippedUnauthorized };
 }
 
 /**

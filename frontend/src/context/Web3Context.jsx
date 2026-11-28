@@ -14,6 +14,8 @@ import {
 } from "../../../crypto/client_crypto.js";
 import {
   getPinataJwt,
+  isPinataDualModeEnabled,
+  setPinataDualMode,
   getKuboRpcEndpoint,
   getKuboGatewayEndpoint,
   normalizeKuboEndpoint,
@@ -179,6 +181,8 @@ export function Web3Provider({ children }) {
   const [kuboRpc, setKuboRpcState] = useState(getKuboRpcEndpoint() || "");
   const [kuboGateway, setKuboGatewayState] = useState(getKuboGatewayEndpoint() || "");
   const [pinataJwtInput, setPinataJwtInput] = useState(getPinataJwt() || "");
+  const [pinataDualModeState, setPinataDualModeState] = useState(() => isPinataDualModeEnabled());
+  const [pinataDualModeInput, setPinataDualModeInput] = useState(() => isPinataDualModeEnabled());
   const [kuboRpcInput, setKuboRpcInput] = useState(getKuboRpcEndpoint() || "");
   const [kuboGatewayInput, setKuboGatewayInput] = useState(getKuboGatewayEndpoint() || "");
   const [ipfsHealthStatus, setIpfsHealthStatus] = useState(() =>
@@ -194,7 +198,7 @@ export function Web3Provider({ children }) {
   const [faucetVoucherRequired, setFaucetVoucherRequired] = useState(false);
   const [showFaucetVoucherModal, setShowFaucetVoucherModal] = useState(false);
 
-  const updateIpfsSettings = useCallback((jwt, rpc, gateway) => {
+  const updateIpfsSettings = useCallback((jwt, rpc, gateway, dualMode = undefined) => {
     // Validate BOTH endpoints BEFORE mutating sessionStorage so an invalid gateway URL never
     // leaves GENO_KUBO_RPC partially updated.
     const rawRpc = typeof rpc === "string" ? rpc.trim() : "";
@@ -217,6 +221,12 @@ export function Web3Provider({ children }) {
     }
     const normalizedRpc = setKuboRpcStorage(rpc);
     setPinataJwtStorage(jwt);
+    if (dualMode !== undefined) {
+      const nextDual = !isPrivateGw && Boolean(dualMode);
+      setPinataDualMode(nextDual);
+      setPinataDualModeState(nextDual);
+      setPinataDualModeInput(nextDual);
+    }
     // U-03: Flush BOTH content cache and Kubo local refs cache when endpoint settings change
     clearLocalIpfsCache();
     clearKuboLocalRefsCache();
@@ -1436,11 +1446,14 @@ export function Web3Provider({ children }) {
       showIpfsSettings,
       setShowIpfsSettings,
       pinataJwt,
+      pinataDualMode: pinataDualModeState,
       kuboRpc,
       kuboGateway,
       updateIpfsSettings,
       pinataJwtInput,
       setPinataJwtInput,
+      pinataDualModeInput,
+      setPinataDualModeInput,
       kuboRpcInput,
       setKuboRpcInput,
       kuboGatewayInput,
@@ -1493,10 +1506,12 @@ export function Web3Provider({ children }) {
       refreshKeyVaultState,
       showIpfsSettings,
       pinataJwt,
+      pinataDualModeState,
       kuboRpc,
       kuboGateway,
       updateIpfsSettings,
       pinataJwtInput,
+      pinataDualModeInput,
       kuboRpcInput,
       kuboGatewayInput,
       toast,

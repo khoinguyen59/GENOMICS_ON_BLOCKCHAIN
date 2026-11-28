@@ -4,8 +4,6 @@
  * @module crypto/core/asymmetric
  */
 
-import { importKeyFromHex } from "./symmetric.js";
-
 const cryptoObj =
   typeof window !== "undefined" && window.crypto
     ? window.crypto
@@ -611,8 +609,10 @@ export async function decryptKeyCapsule(capsuleJson, recipientPrivateKey, option
     }
   }
 
+  const includeKeyHex = safeOptions.includeKeyHex !== false;
   const decryptedRawView = new Uint8Array(decryptedRawBuffer);
-  let keyHex;
+  let keyHex = null;
+  let activeKey = null;
   try {
     if (decryptedRawView.length !== 32) {
       throw new Error(`Invalid key capsule: decrypted key must be 32 bytes (256 bits), got ${decryptedRawView.length} bytes.`);
@@ -620,14 +620,24 @@ export async function decryptKeyCapsule(capsuleJson, recipientPrivateKey, option
     if (verifyEnvelopeMac) {
       await verifyCapsuleEnvelopeMac(decryptedRawView, capsule, capsule.envelopeMac);
     }
-    keyHex = Array.from(decryptedRawView)
-      .map((b) => b.toString(16).padStart(2, "0"))
-      .join("");
+    activeKey = await cryptoObj.subtle.importKey(
+      "raw",
+      decryptedRawView,
+      { name: "AES-GCM", length: 256 },
+      false,
+      ["decrypt"]
+    );
+    if (includeKeyHex) {
+      keyHex = Array.from(decryptedRawView)
+        .map((b) => b.toString(16).padStart(2, "0"))
+        .join("");
+    }
   } finally {
     decryptedRawView.fill(0);
   }
 
   let summaryKeyHex = null;
+  let summaryActiveKey = null;
   if (
     capsule.summaryKeyCipher !== undefined &&
     capsule.summaryKeyCipher !== null &&
@@ -656,19 +666,33 @@ export async function decryptKeyCapsule(capsuleJson, recipientPrivateKey, option
     );
     const decryptedSummaryView = new Uint8Array(decryptedSummaryBuf);
     try {
-      summaryKeyHex = Array.from(decryptedSummaryView)
-        .map((b) => b.toString(16).padStart(2, "0"))
-        .join("");
+      if (decryptedSummaryView.length !== 32) {
+        throw new Error(
+          `Invalid key capsule: decrypted summaryKeyCipher must be 32 bytes (64 hex chars), got ${decryptedSummaryView.length} bytes.`
+        );
+      }
+      summaryActiveKey = await cryptoObj.subtle.importKey(
+        "raw",
+        decryptedSummaryView,
+        { name: "AES-GCM", length: 256 },
+        false,
+        ["decrypt"]
+      );
+      if (includeKeyHex) {
+        summaryKeyHex = Array.from(decryptedSummaryView)
+          .map((b) => b.toString(16).padStart(2, "0"))
+          .join("");
+      }
     } finally {
       decryptedSummaryView.fill(0);
     }
-    if (!/^[0-9a-fA-F]{64}$/.test(summaryKeyHex)) {
-      throw new Error(
-        `Invalid key capsule: decrypted summaryKeyCipher must be 32 bytes (64 hex chars), got ${summaryKeyHex.length / 2} bytes.`
-      );
-    }
   }
 
-  const activeKey = await importKeyFromHex(keyHex, { extractable: false, usages: ["decrypt"] });
-  return { keyHex, activeKey, summaryKeyHex, envelopeAuthenticated: !usedLegacyUnauthenticated };
+  return {
+    keyHex,
+    activeKey,
+    summaryKeyHex,
+    summaryActiveKey,
+    envelopeAuthenticated: !usedLegacyUnauthenticated,
+  };
 }

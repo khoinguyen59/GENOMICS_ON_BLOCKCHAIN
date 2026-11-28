@@ -20,6 +20,7 @@ if (!cryptoObj || !cryptoObj.subtle) {
 
 const memKeyStore = new Map();
 const memCapsuleStore = new Map();
+const memConfirmedBackupAccounts = new Set();
 let activeVaultAccount = "";
 export const DEFAULT_PBKDF2_ITERATIONS = 600_000;
 export const MAX_PBKDF2_ITERATIONS = 2_000_000;
@@ -27,13 +28,34 @@ export const MIN_VAULT_PASSPHRASE_LENGTH = 12;
 const LEGACY_PBKDF2_ITERATIONS = 100_000;
 const WALLET_BACKUP_PBKDF2_ITERATIONS = 100_000;
 const BUYER_SCOPE_PREFIX = "buyer:";
+const VAULT_BACKUP_CONFIRMED_PREFIX = "GENO_VAULT_BACKUP_CONFIRMED_V2:";
+const WEAK_PASSPHRASE_ROOTS = new Set([
+  "password",
+  "passphrase",
+  "qwerty",
+  "qwertyuiop",
+  "asdfgh",
+  "asdfghjkl",
+  "welcome",
+  "admin",
+  "administrator",
+  "letmein",
+  "iloveyou",
+  "monkey",
+  "dragon",
+  "abc",
+  "abcdef",
+  "abcdefgh",
+  "genochain",
+]);
 
 /**
- * Enforce minimum passphrase strength at the library boundary (F32):
+ * Enforce minimum passphrase strength at the library boundary (F32 / CRY-04):
  * - Must be a non-empty string with NFC-normalized length >= 12 characters.
- * - Rejects whitespace-only or single-repeated-character strings (e.g. "aaaaaaaaaaaa").
- * - Passphrases of 12..15 chars must span at least 2 distinct character classes
- *   (lowercase, uppercase, digits, symbols); >= 16-char passphrases require >= 4 distinct chars.
+ * - Rejects whitespace-only, low-diversity (< 6 unique chars), sequential/trivial dictionary roots
+ *   (e.g. "Password1234", "Password1234!", "123456789012!").
+ * - Passphrases under 16 chars must span at least 3 character classes AND include at least 1 symbol;
+ *   passphrases of 16..19 chars must span at least 3 character classes.
  * @param {string} password
  * @returns {string} NFC-normalized passphrase
  */
@@ -48,20 +70,30 @@ export function validateVaultPassphrase(password) {
     );
   }
   const uniqueChars = new Set(Array.from(normalized)).size;
-  if (uniqueChars < 4) {
-    throw new Error("Weak vault passphrase rejected: insufficient character diversity.");
+  if (uniqueChars < 6) {
+    throw new Error("Weak vault passphrase rejected: insufficient character diversity (need at least 6 distinct characters).");
   }
-  if (normalized.length < 16) {
-    const classes =
-      (/[a-z]/.test(normalized) ? 1 : 0) +
-      (/[A-Z]/.test(normalized) ? 1 : 0) +
-      (/[0-9]/.test(normalized) ? 1 : 0) +
-      (/[^a-zA-Z0-9\s]/.test(normalized) ? 1 : 0);
-    if (classes < 2) {
-      throw new Error(
-        "Weak vault passphrase rejected: passphrases under 16 characters must include at least 2 character classes (e.g., letters + digits/symbols)."
-      );
-    }
+  const alphaCore = normalized.toLowerCase().replace(/[^a-z]/g, "");
+  if (alphaCore.length <= 10 && WEAK_PASSPHRASE_ROOTS.has(alphaCore)) {
+    throw new Error("Weak vault passphrase rejected: common dictionary pattern detected (e.g., Password1234).");
+  }
+  if (/^(?:0123456789|1234567890|9876543210|abcdefghij|qwertyuiop)/.test(normalized.toLowerCase().replace(/[^a-z0-9]/g, ""))) {
+    throw new Error("Weak vault passphrase rejected: sequential keyboard or numeric run detected.");
+  }
+  const hasLower = /[a-z]/.test(normalized);
+  const hasUpper = /[A-Z]/.test(normalized);
+  const hasDigit = /[0-9]/.test(normalized);
+  const hasSymbol = /[^a-zA-Z0-9\s]/.test(normalized);
+  const classes = (hasLower ? 1 : 0) + (hasUpper ? 1 : 0) + (hasDigit ? 1 : 0) + (hasSymbol ? 1 : 0);
+  if (normalized.length < 16 && (classes < 3 || !hasSymbol)) {
+    throw new Error(
+      "Weak vault passphrase rejected: passphrases under 16 characters must include at least 3 character classes including a symbol (or use a >= 16-character multi-word passphrase)."
+    );
+  }
+  if (normalized.length < 20 && classes < 3) {
+    throw new Error(
+      "Weak vault passphrase rejected: passphrases under 20 characters must include at least 3 character classes."
+    );
   }
   return normalized;
 }
@@ -95,7 +127,41 @@ const fromHex = (hex) => {
 export function clearVaultMemoryCache() {
   memKeyStore.clear();
   memCapsuleStore.clear();
+  memConfirmedBackupAccounts.clear();
   activeVaultAccount = "";
+}
+
+/**
+ * Check whether an account has completed an encrypted Sovereign Key Vault V2 backup (CRY-02).
+ * Never mutates module-global `activeVaultAccount`.
+ */
+export function hasConfirmedVaultBackup(account) {
+  if (typeof account !== "string" || account.trim().length === 0) {
+    throw new Error("Valid non-empty account string is required for hasConfirmedVaultBackup.");
+  }
+  const norm = account.trim().toLowerCase();
+  if (memConfirmedBackupAccounts.has(norm)) return true;
+  try {
+    if (typeof window !== "undefined" && window.localStorage) {
+      return window.localStorage.getItem(`${VAULT_BACKUP_CONFIRMED_PREFIX}${norm}`) === "1";
+    }
+  } catch { /* ignore storage restrictions */ }
+  return false;
+}
+
+/**
+ * Record that an account has exported/confirmed a Sovereign Key Vault V2 backup (CRY-02).
+ * Stores ONLY a boolean marker (`"1"`), zero secrets, and never mutates `activeVaultAccount`.
+ */
+export function markVaultBackupConfirmed(account) {
+  const norm = normalizeRequiredAccount(account, "markVaultBackupConfirmed");
+  memConfirmedBackupAccounts.add(norm);
+  try {
+    if (typeof window !== "undefined" && window.localStorage) {
+      window.localStorage.setItem(`${VAULT_BACKUP_CONFIRMED_PREFIX}${norm}`, "1");
+    }
+  } catch { /* ignore storage restrictions */ }
+  return true;
 }
 
 function normalizeRequiredAccount(account, context = "vault operation") {
@@ -930,7 +996,7 @@ export async function exportSovereignKeyVault(params = {}) {
   } finally {
     payloadBytes.fill(0);
   }
-  return JSON.stringify({
+  const exportedPayload = JSON.stringify({
     format: "GENOCHAIN-ENCRYPTED-KEY-VAULT-v2",
     aadVersion: 1,
     account: normAccount,
@@ -951,6 +1017,8 @@ export async function exportSovereignKeyVault(params = {}) {
         }
       : {}),
   }, null, 2);
+  markVaultBackupConfirmed(normAccount);
+  return exportedPayload;
 }
 
 export async function importSovereignKeyVault(params = {}) {

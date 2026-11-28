@@ -117,7 +117,7 @@ export const en = {
   vaultSetPassphrase: "Set Passphrase (Optional)", vaultExportJson: "Export Vault (.json)",
   vaultSecuring: "Securing Vault...", vaultImportJson: "Import Vault (.json)",
   vaultRestoring: "Restoring...", vaultPassphrasePrompt: "PASSPHRASE PROTECTION (PBKDF2):",
-  vaultPassphrasePlaceholder: "Leave empty to use Web3 Wallet Signature, or enter passphrase...",
+  vaultPassphrasePlaceholder: "Enter strong passphrase (>=12 chars, 3+ classes incl. symbol)...",
   vaultEmptyMsg: "No genomic datasets registered from this connected wallet yet. Use the Drag & Drop Minting Studio to upload a clinical sample.",
   modalGrantTitle: "GRANT DIRECT VIEWING ACCESS: DATASET #",
   modalGrantDesc: "As data owner, you can grant direct zero-fee viewing permissions on-chain (standard network gas applies) to any researcher or institution address under the platform Access Control Policy.",
@@ -435,6 +435,14 @@ export const en = {
   vaultHandoffSubmittingToast: "Wrapping DEK handoff capsule for secondary owner and writing on-chain...",
   vaultHandoffSuccessToast: "Owner DEK handoff capsule stored on-chain!",
   vaultHandoffFailedPrefix: "Owner handoff failed: ",
+  vaultPassphraseRequiredErr: "Enter a strong PBKDF2 passphrase (>= 12 chars, mixed classes + symbol) or explicitly opt into Wallet-Signature backup below.",
+  vaultWalletSigOptInLabel: "Use Web3 Wallet-Signature KDF instead of PBKDF2 passphrase (Advanced)",
+  vaultWalletSigPhishingWarn: "Security Notice: Wallet-signature backups rely on deterministic EIP-191 personal_sign. Never sign backup challenges on untrusted domains (phishing risk), and always use PBKDF2 passphrase mode for EIP-1271 smart wallets or MPC signers.",
+  revokePhysicalLimitDisclosure: "Forward-Only Revocation Notice: Revoking a dataset immediately blocks on-chain capsule reads and SIWE Private Gateway downloads (GDPR Art. 17 erasure), but cannot retroactively erase plaintext or DEKs already decrypted locally before revocation. Re-encrypt with a fresh DEK when publishing updated cohorts.",
+  postMintBackupRequiredTitle: "Action Required: Download Your Encrypted Sovereign Key Vault V2 Backup",
+  postMintBackupRequiredDesc: "Your dataset's AES-256-GCM decryption key currently exists ONLY inside this browser's IndexedDB. Clearing browser site data without a PBKDF2-encrypted Vault V2 backup will permanently prevent future buyer capsule delivery.",
+  postMintBackupDownloadBtn: "Encrypt & Download Vault V2 (.json)",
+  postMintBackupDismissBtn: "I Understand, Backup Later in Vault",
 };
 
 export default en;

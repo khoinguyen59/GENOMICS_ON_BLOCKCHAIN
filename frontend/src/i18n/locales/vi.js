@@ -117,7 +117,7 @@ export const vi = {
   vaultSetPassphrase: "Đặt Mật Khẩu Bảo Vệ (Tùy Chọn)", vaultExportJson: "Xuất Kho Khóa (.json)",
   vaultSecuring: "Đang Xuất Khóa...", vaultImportJson: "Nhập Kho Khóa (.json)",
   vaultRestoring: "Đang Khôi Phục...", vaultPassphrasePrompt: "BẢO VỆ BẰNG MẬT KHẨU (PBKDF2):",
-  vaultPassphrasePlaceholder: "Để trống để dùng chữ ký Ví Web3, hoặc nhập mật khẩu riêng...",
+  vaultPassphrasePlaceholder: "Nhập cụm mật khẩu mạnh (>=12 ký tự, >=3 nhóm gồm ký tự đặc biệt)...",
   vaultEmptyMsg: "Chưa có mẫu gen nào được đăng ký từ ví này. Hãy dùng Xưởng Đúc Mẫu Gen để tạo mẫu mới.",
   modalGrantTitle: "CẤP QUYỀN TRUY CẬP TRỰC TIẾP: MẪU GEN #",
   modalGrantDesc: "Với tư cách chủ sở hữu dữ liệu, bạn có quyền cấp quyền xem trực tiếp trên blockchain cho bất kỳ ví nhà nghiên cứu nào theo chính sách kiểm soát quyền hạn (Access Control Policy).",
@@ -435,6 +435,14 @@ export const vi = {
   vaultHandoffSubmittingToast: "Đang đóng gói khóa DEK cho chủ sở hữu kế tiếp và ghi lên chuỗi...",
   vaultHandoffSuccessToast: "Đã lưu gói bàn giao khóa DEK trên chuỗi!",
   vaultHandoffFailedPrefix: "Lưu gói bàn giao thất bại: ",
+  vaultPassphraseRequiredErr: "Vui lòng nhập cụm mật khẩu PBKDF2 mạnh (>= 12 ký tự, đa nhóm kèm ký tự đặc biệt) hoặc chủ động bật chế độ Chữ ký Ví bên dưới.",
+  vaultWalletSigOptInLabel: "Dùng KDF Chữ ký Ví Web3 thay cho mật khẩu PBKDF2 (Nâng cao)",
+  vaultWalletSigPhishingWarn: "Cảnh báo bảo mật: Sao lưu bằng chữ ký ví phụ thuộc vào personal_sign EIP-191 tất định. Tuyệt đối không ký thông điệp sao lưu trên tên miền lạ (rủi ro giả mạo phishing), và bắt buộc dùng mật khẩu PBKDF2 đối với ví hợp đồng EIP-1271 hoặc MPC.",
+  revokePhysicalLimitDisclosure: "Lưu ý Giới hạn Thu hồi Vật lý: Thu hồi quyền chặn tức thì việc đọc viên khóa trên chuỗi và tải tệp qua SIWE Private Gateway (xóa theo GDPR Điều 17), nhưng không thể thu hồi ngược bản rõ hoặc khóa DEK đã được giải mã cục bộ trước thời điểm thu hồi. Hãy mã hóa lại bằng khóa DEK mới khi phát hành phiên bản kế tiếp.",
+  postMintBackupRequiredTitle: "Cần Thực Hiện Ngay: Tải Bản Sao Lưu Két Khóa Mã Hóa V2",
+  postMintBackupRequiredDesc: "Khóa giải mã AES-256-GCM của bộ dữ liệu hiện CHỈ nằm trong IndexedDB của trình duyệt này. Nếu xóa dữ liệu trình duyệt khi chưa tải bản sao lưu Két Khóa V2 mã hóa PBKDF2, bạn sẽ mất vĩnh viễn khả năng giao khóa cho người mua mới.",
+  postMintBackupDownloadBtn: "Mã Hóa & Tải Két V2 (.json)",
+  postMintBackupDismissBtn: "Tôi Đã Hiểu, Sao Lưu Sau Tại Két",
 };
 
 export default vi;

@@ -86,7 +86,7 @@ Phục vụ công tác đánh giá của Hội đồng chấm thi và Giảng vi
 
 ### Trụ cột 1: Chuẩn hóa Kiến trúc Phân đoạn Dòng 64KB (Crypt4GH vs Web Crypto API)
 - **Kế thừa nguyên lý Crypt4GH**: Hệ thống áp dụng cấu trúc phân đoạn dòng 64 KB từ chuẩn GA4GH Crypt4GH (khối discrete chunk 64 KB = 65,536 bytes, phụ phí 32 bytes per chunk gồm 4B chunk-length prefix + 12B IV + 16B GMAC authentication tag, container nhị phân `GNC2` với 20-byte header và 37-byte AAD ràng buộc `streamId`, tương thích ngược giải mã `GNC2` 25-byte opt-in và `GNC1` 16-byte, trần bảo vệ 500 MB trên trình duyệt).
-- **Nâng cấp chuẩn mật mã FIPS 140-3**: Khác với triển khai Crypt4GH tham chiếu dùng ChaCha20-Poly1305 (chưa đạt chuẩn FIPS 140-3 và thiếu hỗ trợ native trên trình duyệt), GenoChain nâng cấp lên **AES-256-GCM** kết hợp **RSA-OAEP 2048-bit** thông qua W3C Web Crypto API native (`window.crypto.subtle`).
+- **Chuẩn mật mã W3C Web Crypto (NIST SP 800-38D & RFC 8017)**: Khác với triển khai Crypt4GH tham chiếu dùng ChaCha20-Poly1305 (thiếu hỗ trợ native trên trình duyệt), GenoChain sử dụng **AES-256-GCM** kết hợp **RSA-OAEP 2048-bit** thông qua W3C Web Crypto API native (`window.crypto.subtle`).
 - **Tăng tốc phần cứng native**: Mã hóa/giải mã chạy trực tiếp trên tầng C++ của trình duyệt, kích hoạt tập lệnh vi xử lý Intel `AES-NI` và `ARMv8 Cryptography Extensions`, đạt băng thông >1.2 GB/s và triệt tiêu hoàn toàn nguy cơ tấn công kênh kề (cache-timing attacks) mà không làm nghẽn UI thread.
 
 ### Trụ cột 2: Nguyên tắc "Standardized Schema Adoption with Restricted Non-Pathological Payload" (Hóa giải INVARIANT-11 vs ClinVar / Phenopackets)

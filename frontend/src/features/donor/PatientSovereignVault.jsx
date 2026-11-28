@@ -22,6 +22,7 @@ import {
 import {
   exportSovereignVault,
   importSovereignVault,
+  validateVaultPassphrase,
   computeBlindTagHex,
   computeDonorWitnessCommitment,
   claimZkTraitBounty,
@@ -331,7 +332,8 @@ export default function PatientSovereignVault({
   const [vaultLoading, setVaultLoading] = useState(false);
   const [vaultFeedback, setVaultFeedback] = useState(null);
   const [vaultPassphrase, setVaultPassphrase] = useState("");
-  const [showPassphraseInput, setShowPassphraseInput] = useState(false);
+  const [showPassphraseInput, setShowPassphraseInput] = useState(true);
+  const [useWalletSigVaultKdf, setUseWalletSigVaultKdf] = useState(false);
   const fileInputRef = useRef(null);
 
   const grantModalRef = useModalFocusTrap(Boolean(grantModalData), () => setGrantModalData(null));
@@ -462,20 +464,32 @@ export default function PatientSovereignVault({
       return;
     }
     const cleanPass = vaultPassphrase.trim() || null;
-    if (cleanPass && cleanPass.length < 12) {
-      const errMsg = t("vaultPassphraseTooShort");
+    if (!useWalletSigVaultKdf && !cleanPass) {
+      setShowPassphraseInput(true);
+      const errMsg = t("vaultPassphraseRequiredErr");
       setVaultFeedback({ type: "error", msg: errMsg });
       showToast(errMsg, "error");
       return;
     }
+    if (!useWalletSigVaultKdf || cleanPass) {
+      try {
+        validateVaultPassphrase(cleanPass || "");
+      } catch (pwErr) {
+        const errMsg = pwErr?.message || t("vaultPassphraseTooShort");
+        setVaultFeedback({ type: "error", msg: errMsg });
+        showToast(errMsg, "error");
+        return;
+      }
+    }
     setVaultLoading(true);
     setVaultFeedback(null);
     try {
-      const activeSigner = cleanPass ? null : (signer || (await getProviderAndSigner?.())?.signer);
+      const effectivePass = useWalletSigVaultKdf && !cleanPass ? null : cleanPass;
+      const activeSigner = effectivePass ? null : (signer || (await getProviderAndSigner?.())?.signer);
       const backupJson = await exportSovereignVault({
         signer: activeSigner,
         account,
-        password: cleanPass,
+        password: effectivePass,
         contracts,
         datasets
       });
@@ -622,32 +636,76 @@ export default function PatientSovereignVault({
         </div>
 
         {showPassphraseInput && (
-          <div style={{ display: "flex", alignItems: "center", gap: "10px", background: "var(--bg-input)", padding: "8px 12px", borderRadius: "var(--radius-sm)", border: "1px solid var(--border-subtle)" }}>
+          <div style={{ display: "flex", flexDirection: "column", gap: "8px", background: "var(--bg-input)", padding: "8px 12px", borderRadius: "var(--radius-sm)", border: "1px solid var(--border-subtle)" }}>
+            <div style={{ display: "flex", alignItems: "center", gap: "10px", flexWrap: "wrap" }}>
+              <label
+                htmlFor="vault-passphrase-input"
+                style={{ fontSize: "11px", fontFamily: "var(--font-mono)", color: "var(--text-muted)" }}
+              >
+                {t("vaultPassphrasePrompt")}
+              </label>
+              <input
+                id="vault-passphrase-input"
+                type="password"
+                placeholder={t("vaultPassphrasePlaceholder")}
+                value={vaultPassphrase}
+                onChange={(e) => setVaultPassphrase(e.target.value)}
+                style={{
+                  flex: "1 1 240px",
+                  padding: "4px 8px",
+                  background: "var(--bg-surface)",
+                  border: "1px solid var(--border-strong)",
+                  color: "var(--text-primary)",
+                  fontSize: "11px",
+                  fontFamily: "var(--font-mono)",
+                  borderRadius: "4px"
+                }}
+              />
+            </div>
             <label
-              htmlFor="vault-passphrase-input"
-              style={{ fontSize: "11px", fontFamily: "var(--font-mono)", color: "var(--text-muted)" }}
+              htmlFor="vault-wallet-sig-optin"
+              style={{ display: "flex", alignItems: "center", gap: "8px", fontSize: "11px", color: "var(--text-secondary)", cursor: "pointer", minHeight: "24px" }}
             >
-              {t("vaultPassphrasePrompt")}
+              <input
+                id="vault-wallet-sig-optin"
+                type="checkbox"
+                checked={useWalletSigVaultKdf}
+                onChange={(e) => setUseWalletSigVaultKdf(e.target.checked)}
+              />
+              <span>{t("vaultWalletSigOptInLabel")}</span>
             </label>
-            <input
-              id="vault-passphrase-input"
-              type="password"
-              placeholder={t("vaultPassphrasePlaceholder")}
-              value={vaultPassphrase}
-              onChange={(e) => setVaultPassphrase(e.target.value)}
-              style={{
-                flex: 1,
-                padding: "4px 8px",
-                background: "var(--bg-surface)",
-                border: "1px solid var(--border-strong)",
-                color: "var(--text-primary)",
-                fontSize: "11px",
-                fontFamily: "var(--font-mono)",
-                borderRadius: "4px"
-              }}
-            />
+            {useWalletSigVaultKdf && (
+              <div
+                role="note"
+                style={{
+                  padding: "6px 10px",
+                  borderRadius: "4px",
+                  border: "1px solid rgba(245, 158, 11, 0.35)",
+                  background: "rgba(245, 158, 11, 0.08)",
+                  color: "var(--text-secondary)",
+                  fontSize: "11px",
+                  lineHeight: 1.45
+                }}
+              >
+                {t("vaultWalletSigPhishingWarn")}
+              </div>
+            )}
           </div>
         )}
+        <div
+          role="note"
+          style={{
+            fontSize: "11px",
+            lineHeight: 1.45,
+            color: "var(--text-muted)",
+            padding: "6px 10px",
+            borderRadius: "var(--radius-sm)",
+            border: "1px solid var(--border-subtle)",
+            background: "var(--bg-input)"
+          }}
+        >
+          {t("revokePhysicalLimitDisclosure")}
+        </div>
 
         {vaultFeedback && (
           <div

@@ -2,7 +2,7 @@
  * @file streaming.js
  * @description 64KB chunked AEAD framing encryption/decryption architecture inspired by GA4GH Crypt4GH
  *              block framing (Blob.slice per-chunk slicing with a bounded 500MB payload ceiling),
- *              upgraded to FIPS 140-3 standards with AES-256-GCM and RSA-OAEP 2048-bit on native
+ *              aligned with NIST SP 800-38D (AES-256-GCM) and RFC 8017 (RSA-OAEP 2048-bit) on native
  *              W3C Web Crypto API, leveraging hardware acceleration (Intel AES-NI and ARMv8 Crypto).
  * @module crypto/core/streaming
  */
@@ -250,14 +250,17 @@ export async function encryptGenomicDataChunked(data, options = {}) {
 
 /**
  * Decrypt a Chunked Genomic Package (GA4GH Crypt4GH style).
- * Safely parses chunks, decrypts each block, and reassembles the complete plaintext.
+ * Safely parses chunks, verifies expectedRawDataHash BEFORE decryption when supplied/required,
+ * decrypts each block, and reassembles the complete plaintext.
  * @param {Uint8Array|ArrayBuffer|ArrayBufferView} payloadBytes
  * @param {CryptoKey|string} key
  * @param {Object} [options]
  * @param {Function} [options.onProgress]
  * @param {boolean} [options.asString=true]
  * @param {Uint8Array|string} [options.aad]
- * @param {boolean} [options.allowLegacyGnc1=true]
+ * @param {string} [options.expectedRawDataHash]
+ * @param {boolean} [options.requireExpectedRawDataHash=false]
+ * @param {boolean} [options.allowLegacyGnc1=false]
  * @returns {Promise<string|Uint8Array>}
  */
 export async function decryptGenomicDataChunked(payloadBytes, key, options = {}) {
@@ -270,6 +273,27 @@ export async function decryptGenomicDataChunked(payloadBytes, key, options = {})
     label: "chunked payload",
   });
 
+  const hasExpectedHashOption =
+    safeOptions.expectedRawDataHash !== undefined && safeOptions.expectedRawDataHash !== null;
+  if (safeOptions.requireExpectedRawDataHash === true && !hasExpectedHashOption) {
+    throw new Error("Missing expectedRawDataHash required for pre-decryption SHA-256 verification.");
+  }
+  if (hasExpectedHashOption) {
+    if (typeof safeOptions.expectedRawDataHash !== "string") {
+      throw new Error("Invalid expectedRawDataHash: expected 32-byte hex string.");
+    }
+    const cleanExpected = safeOptions.expectedRawDataHash.trim().replace(/^0x/i, "").toLowerCase();
+    if (!/^[0-9a-f]{64}$/.test(cleanExpected) || /^0+$/.test(cleanExpected)) {
+      throw new Error("Invalid expectedRawDataHash: expected non-zero 32-byte SHA-256 hex digest.");
+    }
+    const computedHash = await computeDataHash(bytes);
+    if (computedHash.toLowerCase() !== `0x${cleanExpected}`) {
+      throw new Error(
+        "Cryptographic tamper detected: chunked payload SHA-256 hash does not match expectedRawDataHash!"
+      );
+    }
+  }
+
   let activeKey = key;
   if (typeof key === "string") {
     activeKey = await importKeyFromHex(key, { extractable: false, usages: ["decrypt"] });
@@ -278,7 +302,7 @@ export async function decryptGenomicDataChunked(payloadBytes, key, options = {})
     throw new Error("Invalid AES-256 decryption key.");
   }
 
-  // Check MAGIC 'GNC2' (current) or 'GNC1' (legacy backward-compatible)
+  // Check MAGIC 'GNC2' (current) or 'GNC1' (legacy opt-in backward-compatible)
   const isGncPrefix =
     bytes.length >= 20 &&
     bytes[0] === 0x47 &&
@@ -296,8 +320,8 @@ export async function decryptGenomicDataChunked(payloadBytes, key, options = {})
     });
   }
 
-  if (isGnc1 && safeOptions.allowLegacyGnc1 === false) {
-    throw new Error("Legacy GNC1 chunked payload rejected because allowLegacyGnc1=false.");
+  if (isGnc1 && safeOptions.allowLegacyGnc1 !== true) {
+    throw new Error("Legacy GNC1 chunked payload rejected by default; pass { allowLegacyGnc1: true } to restore legacy GNC1 archives.");
   }
 
   if (bytes.length < 20) {

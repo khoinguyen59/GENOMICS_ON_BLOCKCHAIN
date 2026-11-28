@@ -28,7 +28,10 @@ import {
   saveBuyerCapsulePersistent,
   loadBuyerCapsulePersistent,
   exportSovereignKeyVault,
-  importSovereignKeyVault
+  importSovereignKeyVault,
+  validateVaultPassphrase,
+  hasConfirmedVaultBackup,
+  markVaultBackupConfirmed
 } from "../../../crypto/client_crypto.js";
 
 let cachedZkeyBytesPromise = null;
@@ -931,16 +934,29 @@ async function fetchOnChainOwnerHandoffCapsule(registry, dataId, ownerAddress) {
   return "";
 }
 
-async function recoverOwnerDatasetKeys({ dataId, rawCid, ownerAddress, ownerKeyPair = null, registry = null }) {
+async function recoverOwnerDatasetKeys({
+  dataId,
+  rawCid,
+  ownerAddress,
+  ownerKeyPair = null,
+  registry = null,
+  includeKeyHex = true
+}) {
   const effectiveKeyPair = ownerKeyPair || (ownerAddress ? await loadPersistentKeyPair(ownerAddress) : null);
   let lastDecryptErr = null;
   if (effectiveKeyPair?.privateKey) {
     const localOwnerCapsule = rawCid ? await loadOwnerCapsulePersistent(rawCid, ownerAddress) : null;
     if (localOwnerCapsule) {
       try {
-        const recovered = await decryptKeyCapsule(localOwnerCapsule, effectiveKeyPair.privateKey);
-        if (recovered?.keyHex) {
-          return { keyHex: recovered.keyHex, summaryKeyHex: recovered.summaryKeyHex || null, source: "local" };
+        const recovered = await decryptKeyCapsule(localOwnerCapsule, effectiveKeyPair.privateKey, { includeKeyHex });
+        if (recovered?.activeKey || recovered?.keyHex) {
+          return {
+            keyHex: recovered.keyHex || null,
+            activeKey: recovered.activeKey || null,
+            summaryKeyHex: recovered.summaryKeyHex || null,
+            summaryActiveKey: recovered.summaryActiveKey || null,
+            source: "local"
+          };
         }
       } catch (e) {
         lastDecryptErr = e;
@@ -951,14 +967,20 @@ async function recoverOwnerDatasetKeys({ dataId, rawCid, ownerAddress, ownerKeyP
       const handoffCapsule = await fetchOnChainOwnerHandoffCapsule(registry, dataId, ownerAddress);
       if (handoffCapsule) {
         try {
-          const recovered = await decryptKeyCapsule(handoffCapsule, effectiveKeyPair.privateKey);
-          if (recovered?.keyHex) {
+          const recovered = await decryptKeyCapsule(handoffCapsule, effectiveKeyPair.privateKey, { includeKeyHex });
+          if (recovered?.activeKey || recovered?.keyHex) {
             if (rawCid && ownerAddress) {
               try {
                 await saveOwnerCapsulePersistent(rawCid, handoffCapsule, ownerAddress);
               } catch {}
             }
-            return { keyHex: recovered.keyHex, summaryKeyHex: recovered.summaryKeyHex || null, source: "handoff" };
+            return {
+              keyHex: recovered.keyHex || null,
+              activeKey: recovered.activeKey || null,
+              summaryKeyHex: recovered.summaryKeyHex || null,
+              summaryActiveKey: recovered.summaryActiveKey || null,
+              source: "handoff"
+            };
           }
         } catch (e) {
           lastDecryptErr = e;
@@ -966,7 +988,14 @@ async function recoverOwnerDatasetKeys({ dataId, rawCid, ownerAddress, ownerKeyP
       }
     }
   }
-  return { keyHex: null, summaryKeyHex: null, decryptError: lastDecryptErr, source: null };
+  return {
+    keyHex: null,
+    activeKey: null,
+    summaryKeyHex: null,
+    summaryActiveKey: null,
+    decryptError: lastDecryptErr,
+    source: null
+  };
 }
 
 /**
@@ -1061,13 +1090,6 @@ export async function dispatchCapsuleToBuyer({
     ownerKeyPair,
     registry,
   });
-
-  // Clean up legacy unencrypted key if present
-  if (typeof window !== "undefined" && window.localStorage) {
-    if (window.localStorage.getItem(`GENO_DATA_KEY_${rawCid}`)) {
-      window.localStorage.removeItem(`GENO_DATA_KEY_${rawCid}`);
-    }
-  }
 
   if (!keyHex) {
     throw new Error("Dataset decryption key not found on this device.");
@@ -1295,7 +1317,13 @@ export async function checkDatasetEscrowStatus({ dataId, account, contracts }) {
  * via on-chain buyer capsule, event-driven logs, portable buyer vault capsule,
  * persistent owner capsule, or on-chain secondary-owner DEK handoff capsule (F19 / NEW-CRITIC-01).
  */
-export async function resolveDatasetKeys({ dataset, account, contracts, researcherKeyPair }) {
+export async function resolveDatasetKeys({
+  dataset,
+  account,
+  contracts,
+  researcherKeyPair,
+  includeKeyHex = true
+}) {
   // 1. Try to fetch on-chain capsule stored for buyer from contract storage
   let capsuleJson = "";
   try {
@@ -1336,13 +1364,18 @@ export async function resolveDatasetKeys({ dataset, account, contracts, research
   let buyerCapsuleDecryptError = null;
   if (capsuleJson && capsuleJson.trim().length > 0) {
     try {
-      const recovered = await decryptKeyCapsule(capsuleJson, researcherKeyPair.privateKey);
-      if (recovered?.keyHex) {
+      const recovered = await decryptKeyCapsule(capsuleJson, researcherKeyPair.privateKey, { includeKeyHex });
+      if (recovered?.activeKey || recovered?.keyHex) {
         // Persist encrypted buyer capsule locally (zero plaintext) keyed by (account, dataId, rawCid)
         try {
           await saveBuyerCapsulePersistent(dataset.rawCid, capsuleJson, account, dataset.dataId);
         } catch {}
-        return { keyHex: recovered.keyHex, summaryKeyHex: recovered.summaryKeyHex || null };
+        return {
+          keyHex: recovered.keyHex || null,
+          activeKey: recovered.activeKey || null,
+          summaryKeyHex: recovered.summaryKeyHex || null,
+          summaryActiveKey: recovered.summaryActiveKey || null
+        };
       }
     } catch (e) {
       buyerCapsuleDecryptError = e;
@@ -1359,9 +1392,14 @@ export async function resolveDatasetKeys({ dataset, account, contracts, research
       if (hasActive) {
         const localBuyerCapsule = await loadBuyerCapsulePersistent(dataset.rawCid, account, dataset.dataId);
         if (localBuyerCapsule) {
-          const recovered = await decryptKeyCapsule(localBuyerCapsule, researcherKeyPair.privateKey);
-          if (recovered?.keyHex) {
-            return { keyHex: recovered.keyHex, summaryKeyHex: recovered.summaryKeyHex || null };
+          const recovered = await decryptKeyCapsule(localBuyerCapsule, researcherKeyPair.privateKey, { includeKeyHex });
+          if (recovered?.activeKey || recovered?.keyHex) {
+            return {
+              keyHex: recovered.keyHex || null,
+              activeKey: recovered.activeKey || null,
+              summaryKeyHex: recovered.summaryKeyHex || null,
+              summaryActiveKey: recovered.summaryActiveKey || null
+            };
           }
         }
       }
@@ -1380,9 +1418,15 @@ export async function resolveDatasetKeys({ dataset, account, contracts, research
       ownerAddress: account,
       ownerKeyPair: researcherKeyPair,
       registry: contracts?.registry || null,
+      includeKeyHex
     });
-    if (recoveredOwner?.keyHex) {
-      return { keyHex: recoveredOwner.keyHex, summaryKeyHex: recoveredOwner.summaryKeyHex || null };
+    if (recoveredOwner?.activeKey || recoveredOwner?.keyHex) {
+      return {
+        keyHex: recoveredOwner.keyHex || null,
+        activeKey: recoveredOwner.activeKey || null,
+        summaryKeyHex: recoveredOwner.summaryKeyHex || null,
+        summaryActiveKey: recoveredOwner.summaryActiveKey || null
+      };
     }
     if (recoveredOwner?.decryptError) {
       ownerCapsuleDecryptError = recoveredOwner.decryptError;
@@ -1401,8 +1445,8 @@ export async function resolveDatasetKeys({ dataset, account, contracts, research
 }
 
 async function resolveAesKeyForDataset(params) {
-  const { keyHex } = await resolveDatasetKeys(params);
-  return keyHex;
+  const { activeKey, keyHex } = await resolveDatasetKeys({ ...params, includeKeyHex: false });
+  return activeKey || keyHex;
 }
 
 function hasBinaryMagicOrNullBytes(bytes) {
@@ -1478,7 +1522,10 @@ export async function decryptDatasetPayload({ dataset, account, contracts, signe
   // 4/4: In-Memory AES-256-GCM Decryption as lossless Uint8Array first, single-pass UTF-8 decode + scrub
   const rawBytes = await decryptGenomicDataChunked(downloadedBlob, recoveredAesKey, {
     onProgress,
-    asString: false
+    asString: false,
+    expectedRawDataHash: dataset.rawDataHash,
+    requireExpectedRawDataHash: true,
+    allowLegacyGnc1: false
   });
   let returnRawBytes = false;
   try {
@@ -1679,15 +1726,23 @@ export async function decryptSummaryReport({ dataset, account, contracts, signer
   }
 
   // 2. Resolve RSA-OAEP Key Capsule (raw key + optional independent random summaryKeyHex)
-  const { keyHex: recoveredAesKey, summaryKeyHex: capsuleSummaryKeyHex } = await resolveDatasetKeys({
+  const {
+    keyHex: recoveredAesKey,
+    activeKey: recoveredActiveKey,
+    summaryKeyHex: capsuleSummaryKeyHex,
+    summaryActiveKey: capsuleSummaryActiveKey
+  } = await resolveDatasetKeys({
     dataset,
     account,
     contracts,
     researcherKeyPair
   });
 
-  // 3. Decrypt binary PDF payload: prefer independent random summaryKeyHex packaged inside capsule;
+  // 3. Decrypt binary PDF payload: prefer independent random summaryActiveKey / summaryKeyHex packaged inside capsule;
   //    fall back to deterministic domain-separated / base key ONLY for legacy capsules omitting summaryKeyHex.
+  if (capsuleSummaryActiveKey) {
+    return await decryptGenomicPayload(downloadedBlob, capsuleSummaryActiveKey, false);
+  }
   if (capsuleSummaryKeyHex && /^[0-9a-fA-F]{64}$/.test(capsuleSummaryKeyHex)) {
     return await decryptGenomicPayload(downloadedBlob, capsuleSummaryKeyHex, false);
   }
@@ -1702,7 +1757,7 @@ export async function decryptSummaryReport({ dataset, account, contracts, signer
       // Fallback for legacy datasets encrypted prior to domain separation
     }
   }
-  const decryptedPdfBytes = await decryptGenomicPayload(downloadedBlob, recoveredAesKey, false);
+  const decryptedPdfBytes = await decryptGenomicPayload(downloadedBlob, recoveredActiveKey || recoveredAesKey, false);
   return decryptedPdfBytes;
 }
 
@@ -2278,7 +2333,116 @@ export async function claimZkTraitBounty({
   });
 }
 
+/**
+ * PRIV-04: Rotate encryption keys and publish a re-encrypted successor dataset after revocation.
+ * Ensures the prior dataset is permanently Revoked (`status === 2`) on-chain, generates a fresh
+ * CSPRNG 256-bit AES-GCM DEK + fresh IV/streamId (`sessionStore: null` prevents commit-reveal reuse),
+ * and returns an explicit physical-revocation boundary notice.
+ */
+export async function rotateRevokedDatasetEncryption({
+  revokedDataId,
+  autoRevokeIfNeeded = true,
+  rawFileText,
+  rawFileBlob,
+  isChunked = false,
+  fileSize = 0,
+  subjectId,
+  disease,
+  geneSymbol,
+  hpoCode,
+  fileFormat = "",
+  format = "",
+  ancestryRegion,
+  bloodGroup = "",
+  clinicalSignificance = "",
+  zygosity = "",
+  priceGeno,
+  durationDays,
+  royaltyBps = 1000,
+  blindTagSalt = "GENOCHAIN_COHORT_SALT_V1",
+  blindTraits = null,
+  account,
+  signer,
+  registryAddress = null,
+  onStepProgress,
+  onChunkProgress
+}) {
+  if (!account || !signer) {
+    throw new Error("Wallet not connected.");
+  }
+  if (revokedDataId === undefined || revokedDataId === null || BigInt(revokedDataId) <= 0n) {
+    throw new Error("Valid revokedDataId (> 0) is required for post-revocation key rotation.");
+  }
+  const activeRegAddr = registryAddress || contractAddresses.GenomicsRegistry;
+  const registry = new ethers.Contract(activeRegAddr, GenomicsRegistryABI, signer);
+  const priorRecord = await registry.getGenomicData(revokedDataId);
+  const priorOwner = String(priorRecord.currentOwner || "").toLowerCase();
+  if (!priorOwner || priorOwner !== String(account).toLowerCase()) {
+    throw new Error("Only the current dataset owner can rotate keys and publish a successor version.");
+  }
+  const currentStatus = Number(priorRecord.status);
+  if (currentStatus !== 2) {
+    if (!autoRevokeIfNeeded) {
+      throw new Error(`Prior dataset #${revokedDataId} must be Revoked (status=2) before rotating encryption keys.`);
+    }
+    await executeSerializedTx(account, async () => {
+      const revTx = await registry.updateDataStatus(revokedDataId, 2);
+      await revTx.wait();
+    });
+  }
+
+  const rotated = await publishGenomicDataset({
+    rawFileText,
+    rawFileBlob,
+    isChunked,
+    fileSize,
+    subjectId,
+    disease,
+    geneSymbol,
+    hpoCode,
+    fileFormat,
+    format,
+    ancestryRegion,
+    bloodGroup,
+    clinicalSignificance,
+    zygosity,
+    priceGeno,
+    durationDays,
+    royaltyBps,
+    blindTagSalt,
+    blindTraits,
+    account,
+    signer,
+    registryAddress: activeRegAddr,
+    sessionStore: null,
+    onStepProgress,
+    onChunkProgress
+  });
+
+  if (
+    priorRecord.rawDataHash &&
+    String(priorRecord.rawDataHash).toLowerCase() === String(rotated.rawDataHash).toLowerCase()
+  ) {
+    throw new Error("Key rotation invariant failed: rotated ciphertext hash must differ from revoked dataset.");
+  }
+
+  return {
+    revokedDataId: Number(revokedDataId),
+    rotatedDataId: rotated.dataId,
+    priorRawDataHash: priorRecord.rawDataHash,
+    rotatedRawDataHash: rotated.rawDataHash,
+    rotatedRawCid: rotated.rawCid,
+    rotatedSummaryCid: rotated.summaryCid,
+    rotatedMetadataCid: rotated.metadataCid,
+    physicalRevocationNotice:
+      "On-chain revocation immediately blocks capsule retrieval and SIWE Gateway downloads; rotated version uses a fresh AES-256-GCM DEK so prior DEK holders cannot decrypt new ciphertext, though plaintext downloaded locally prior to revocation cannot be erased retroactively."
+  };
+}
+
 export {
   encryptGenomicDataChunked,
-  decryptGenomicDataChunked
+  decryptGenomicDataChunked,
+  validateVaultPassphrase,
+  hasConfirmedVaultBackup,
+  markVaultBackupConfirmed
 };

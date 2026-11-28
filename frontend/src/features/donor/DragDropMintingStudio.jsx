@@ -3,7 +3,13 @@ import { ethers } from "ethers";
 import { useWeb3 } from "../../context/Web3Context";
 import { useLanguage } from "../../context/LanguageContext";
 import { PRESET_CATALOG, parseVcfMetadata } from "../../services/vcfService";
-import { encryptGenomicData, encryptGenomicDataChunked } from "../../../../crypto/client_crypto.js";
+import {
+  encryptGenomicData,
+  encryptGenomicDataChunked,
+  hasConfirmedVaultBackup,
+  validateVaultPassphrase
+} from "../../../../crypto/client_crypto.js";
+import { exportSovereignVault } from "../../services/datasetService";
 import { SealedCipherIcon, VerifiedBadgeIcon, RefreshSpinIcon, DataOwnerShieldIcon } from "../../components/icons/GenoIcons";
 import ClinvarSampleBar from "./ClinvarSampleBar";
 import PipelineProgressMonitor from "./PipelineProgressMonitor";
@@ -31,8 +37,11 @@ const DEFAULT_TRAIT_EN = "1000 Genomes Project - Kinh in Ho Chi Minh City (KHV C
 const DEFAULT_TRAIT_VI = "1000 Genomes Project - Quần thể Hệ Gen Người Kinh TP.HCM (KHV Cohort WGS)";
 
 export default function DragDropMintingStudio({ onPublishSuccess }) {
-  const { account, showToast } = useWeb3();
+  const { account, signer, getProviderAndSigner, contracts, showToast } = useWeb3();
   const { t, lang } = useLanguage();
+  const [needsPostMintBackup, setNeedsPostMintBackup] = useState(false);
+  const [postMintPassphrase, setPostMintPassphrase] = useState("");
+  const [postMintExporting, setPostMintExporting] = useState(false);
 
   // Drag & Drop State
   const MAX_PREVIEW_SIZE = 10 * 1024 * 1024; // 10MB memory guard
@@ -557,7 +566,7 @@ export default function DragDropMintingStudio({ onPublishSuccess }) {
     setPublishStep(1);
 
     try {
-      await onPublishSuccess?.({
+      const mintRes = await onPublishSuccess?.({
         rawFileText,
         rawFileBlob,
         isChunked: isChunkedMode,
@@ -585,6 +594,13 @@ export default function DragDropMintingStudio({ onPublishSuccess }) {
           });
         }
       });
+      if (mintRes !== false && account) {
+        try {
+          if (!hasConfirmedVaultBackup(account)) {
+            setNeedsPostMintBackup(true);
+          }
+        } catch {}
+      }
     } catch (err) {
       console.warn("Publish error handled:", err?.message || err);
     } finally {
@@ -594,8 +610,111 @@ export default function DragDropMintingStudio({ onPublishSuccess }) {
     }
   };
 
+  const handlePostMintVaultBackup = async () => {
+    if (!account) return;
+    try {
+      validateVaultPassphrase(postMintPassphrase.trim());
+    } catch (pwErr) {
+      showToast(pwErr?.message || t("vaultPassphraseTooShort"), "error");
+      return;
+    }
+    setPostMintExporting(true);
+    try {
+      const activeSigner = signer || (await getProviderAndSigner?.())?.signer || null;
+      const backupJson = await exportSovereignVault({
+        signer: activeSigner,
+        account,
+        password: postMintPassphrase.trim(),
+        contracts
+      });
+      const blob = new Blob([backupJson], { type: "application/json" });
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = `genochain-sovereign-vault-${account.slice(0, 8)}-${Date.now()}.json`;
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+      setPostMintPassphrase("");
+      setNeedsPostMintBackup(false);
+      showToast(t("vaultExportSuccessPrefix"), "success");
+    } catch (err) {
+      showToast(err?.message || t("vaultExportError"), "error");
+    } finally {
+      setPostMintExporting(false);
+    }
+  };
+
   return (
     <div style={{ maxWidth: "880px", margin: "0 auto" }}>
+      {needsPostMintBackup && account && (
+        <div
+          id="post-mint-vault-backup-banner"
+          role="region"
+          aria-label={t("postMintBackupRequiredTitle")}
+          style={{
+            marginBottom: "14px",
+            padding: "12px 16px",
+            borderRadius: "var(--radius-sm)",
+            border: "1px solid rgba(245, 158, 11, 0.45)",
+            background: "rgba(245, 158, 11, 0.09)",
+            display: "flex",
+            flexDirection: "column",
+            gap: "8px"
+          }}
+        >
+          <div style={{ fontSize: "13px", fontWeight: 700, color: "var(--text-primary)" }}>
+            {t("postMintBackupRequiredTitle")}
+          </div>
+          <div style={{ fontSize: "11.5px", color: "var(--text-secondary)", lineHeight: 1.45 }}>
+            {t("postMintBackupRequiredDesc")}
+          </div>
+          <div style={{ display: "flex", alignItems: "center", gap: "8px", flexWrap: "wrap" }}>
+            <label htmlFor="post-mint-vault-passphrase" className="sr-only">
+              {t("vaultPassphrasePrompt")}
+            </label>
+            <input
+              id="post-mint-vault-passphrase"
+              type="password"
+              aria-label={t("vaultPassphrasePrompt")}
+              placeholder={t("vaultPassphrasePlaceholder")}
+              value={postMintPassphrase}
+              onChange={(e) => setPostMintPassphrase(e.target.value)}
+              style={{
+                flex: "1 1 260px",
+                minHeight: "30px",
+                padding: "4px 8px",
+                background: "var(--bg-surface)",
+                border: "1px solid var(--border-strong)",
+                color: "var(--text-primary)",
+                fontSize: "11px",
+                fontFamily: "var(--font-mono)",
+                borderRadius: "4px"
+              }}
+            />
+            <button
+              id="btn-post-mint-vault-download"
+              type="button"
+              className="btn-terminal btn-terminal-primary"
+              style={{ fontSize: "11px", minHeight: "30px", padding: "0 12px" }}
+              disabled={postMintExporting}
+              onClick={handlePostMintVaultBackup}
+            >
+              {postMintExporting ? t("vaultSecuring") : t("postMintBackupDownloadBtn")}
+            </button>
+            <button
+              id="btn-post-mint-vault-dismiss"
+              type="button"
+              className="btn-terminal btn-terminal-ghost"
+              style={{ fontSize: "11px", minHeight: "30px", padding: "0 10px" }}
+              onClick={() => setNeedsPostMintBackup(false)}
+            >
+              {t("postMintBackupDismissBtn")}
+            </button>
+          </div>
+        </div>
+      )}
       <div>
         <div className="studio-panel">
           <div className="panel-title-bar">

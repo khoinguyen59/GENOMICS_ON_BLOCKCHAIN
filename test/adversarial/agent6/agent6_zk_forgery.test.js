@@ -115,6 +115,7 @@ describe("AGENT6 :: GenomicZkVerifier proof soundness (blind adversarial)", func
     const ZkF = await ethers.getContractFactory("GenomicZkVerifier");
     zkVerifier = await ZkF.deploy(token.target);
     await zkVerifier.waitForDeployment();
+    await zkVerifier.connect(sponsor).setRequireLabAttestation(false);
 
     await token.faucet(sponsor.address); // 1,000 GENO
     await token

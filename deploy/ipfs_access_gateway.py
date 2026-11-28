@@ -41,6 +41,7 @@ import sys
 import json
 import time
 import base64
+import selectors
 import socket
 import secrets
 import signal
@@ -61,7 +62,9 @@ from eth_account import Account
 from eth_account.messages import encode_defunct
 
 CID_V0_RE = re.compile(r"^Qm[1-9A-HJ-NP-Za-km-z]{44}\Z")
-CID_V1_RE = re.compile(r"^(?:b[a-z2-7]{32,128}|B[A-Z2-7]{32,128})\Z")
+# F63: Strict CIDv1 parity with GenomicNFT.sol (lowercase multibase 'b' & codecs {0x55 raw, 0x70 dag-pb, 0x71 dag-cbor})
+CID_V1_RE = re.compile(r"^b[a-z2-7]{32,128}\Z")
+ALLOWED_CID_V1_CODECS = frozenset({0x55, 0x70, 0x71})
 NONCE_RE = re.compile(r"^[A-Za-z0-9._:-]{16,128}\Z")
 SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}\Z")
 SIG_65B_HEX_RE = re.compile(r"^(?:0x)?[0-9a-fA-F]{130}\Z")
@@ -84,6 +87,7 @@ EARLY_ABORT_DRAIN_MAX_BYTES = 8 * 1024 * 1024  # 8 MiB bounded drain cap on earl
 EARLY_ABORT_DRAIN_TIMEOUT_SEC = 2.0            # Exported legacy constant for bounded early-abort drain ceiling
 ELIGIBLE_EARLY_ABORT_DRAIN_TIMEOUT_SEC = 0.5   # Tight active drain budget ONLY after SIWE + upload eligibility succeed
 UNAUTH_KERNEL_DRAIN_MAX_BYTES = 65_536         # 0ms non-blocking kernel buffer drain cap on unauth/ineligible POSTs
+POST_ECRECOVER_HALF_CLOSE_GRACE_SEC = 0.05     # 50ms post-ecrecover-only half-close grace (> 15.6ms Windows tick; never used for unauth/429-cap)
 CHUNK_QUOTA_BATCH_BYTES = 256 * 1024  # 256 KiB batched SQLite quota re-check interval for chunked uploads
 DEFAULT_MAX_WORKERS = 64
 REORG_LOOKBACK_BLOCKS = 5
@@ -100,6 +104,9 @@ DEFAULT_HEADER_READ_DEADLINE_SEC = 10.0
 DEFAULT_UPLOAD_BODY_DEADLINE_SEC = 300.0
 DEFAULT_UPLOAD_IDLE_TIMEOUT_SEC = 15.0
 DEFAULT_DOWNLOAD_STREAM_DEADLINE_SEC = 300.0
+DEFAULT_KUBO_STREAM_TIMEOUT_SEC = 300.0  # F51: aligned with Caddyfile.example 300s read/write timeout
+DEFAULT_RPC_CONNECT_RETRIES = 3
+DEFAULT_RPC_CONNECT_BACKOFF_SEC = 0.25
 DEFAULT_MAX_CONCURRENT_DOWNLOADS_PER_IP = 16
 DEFAULT_MAX_CONCURRENT_UPLOADS_PER_WALLET = 4
 DEFAULT_MAX_CONCURRENT_UPLOADS_PER_IP = 8
@@ -108,9 +115,12 @@ DEFAULT_CATALOG_WAIT_TIMEOUT_SEC = 15.0
 DEFAULT_INELIGIBLE_CACHE_TTL_SEC = 30.0
 DEFAULT_INELIGIBLE_CACHE_MAX_ENTRIES = 10_000
 DEFAULT_ZK_VERIFIER_CACHE_TTL_SEC = 60.0
+DEFAULT_EMPTY_ARTIFACT_HASH_CACHE_TTL_SEC = 60.0
 DEFAULT_RPC_TIMEOUT_SEC = 15
 DEFAULT_MAX_UPLOADS_PER_HOUR = 60
 DEFAULT_MAX_UPLOAD_BYTES_PER_HOUR = 2 * 1024 * 1024 * 1024          # 2 GiB/hour per EOA
+DEFAULT_MAX_UPLOADS_PER_IP_PER_HOUR = 60                            # F51: Per-IP hourly upload count cap (Sybil defense)
+DEFAULT_MAX_UPLOAD_BYTES_PER_IP_PER_HOUR = 2 * 1024 * 1024 * 1024   # F51: 2 GiB/hour per IP (5 Sybil EOAs from 1 IP cannot starve 10 GiB/hr)
 DEFAULT_MAX_GLOBAL_UPLOAD_BYTES_PER_HOUR = 10 * 1024 * 1024 * 1024  # 10 GiB/hour global budget
 DEFAULT_MAX_TOTAL_PINNED_BYTES = 50 * 1024 * 1024 * 1024            # 50 GiB global pinned storage cap
 DEFAULT_MIN_UPLOAD_WEI = 10**15                                     # 0.001 ETH minimum balance for onchain-eligible
@@ -118,6 +128,47 @@ DEFAULT_MIN_UPLOAD_GENO = 10**18                                    # 1 GENO min
 DEFAULT_ORPHAN_PIN_TTL_SEC = 3600                                   # 1 hour orphan-pin TTL before GC
 VALID_UPLOAD_POLICIES = ("onchain-eligible", "allowlist", "open-dev")
 DEFAULT_UPLOAD_POLICY = "onchain-eligible"
+
+# F52 / V4-S2-L2 / BOOST-V5-L02: Redaction patterns for URL credentials (http/https/ws/wss), provider API keys (/v2/<key>, 2-seg & 3-seg hex tokens, root tokens), query tokens & Bearer headers
+_URL_BASIC_AUTH_RE = re.compile(r"((?:https?|wss?)://)([^/\s:@]+):([^/\s@]+)@", re.I)
+_URL_PATH_APIKEY_RE = re.compile(r"(/(?:v[1-9]|api[_-]?key|apikey|rpc|eth|token|ws|wss)/)([A-Za-z0-9._~-]{8,})", re.I)
+_URL_THREE_SEG_HEX_RE = re.compile(
+    r"((?:https?|wss?)://[^/\s'\"]+/(?!ipfs/|v1/ipfs/)[A-Za-z0-9._~-]{1,64}/(?!ipfs/)[A-Za-z0-9._~-]{1,64}/)(?!Qm[1-9A-HJ-NP-Za-km-z]{44}\b|b[a-z2-7]{32,}\b)[0-9a-fA-F]{32,}(?=[/?#\s'\"\)\],;]|$)"
+)
+_URL_TWO_SEG_TOKEN_RE = re.compile(
+    r"((?:https?|wss?)://[^/\s'\"]+/(?!ipfs/|v1/ipfs/)[A-Za-z0-9._~-]{2,64}/)(?!Qm[1-9A-HJ-NP-Za-km-z]{44}\b|b[a-z2-7]{32,}\b)(?:[0-9a-fA-F]{16,}|(?=[A-Za-z0-9._~-]*\d)(?=[A-Za-z0-9._~-]*[A-Za-z])[A-Za-z0-9._~-]{20,})(?=[/?#\s'\"\)\],;]|$)"
+)
+_URL_ROOT_TOKEN_RE = re.compile(
+    r"((?:https?|wss?)://[^/\s'\"]+/(?!ipfs/|v1/|api/|healthz|metrics|Qm[1-9A-HJ-NP-Za-km-z]{44}\b|b[a-z2-7]{32,}\b))(?:[0-9a-fA-F]{16,}|[A-Za-z0-9._~-]{20,})(?=[/?#\s'\"\)\],;]|$)"
+)
+_URL_QUERY_SECRET_RE = re.compile(
+    r"([?&](?:api[_-]?key|apikey|key|token|access[_-]?token|auth|secret|password|passwd|pass|jwt|sig|signature|x-api-key)=)([^&\s'\"\)\],;]+)",
+    re.I,
+)
+_AUTH_HEADER_SECRET_RE = re.compile(r"\b(Bearer|Basic)\s+[A-Za-z0-9._+/=-]{8,}", re.I)
+
+
+def redact_sensitive_url_text(text) -> str:
+    """Redact credentials, API keys (/v2/<key>, 2-seg/3-seg provider tokens, wss:// tokens, root tokens, ?api_key=...), and auth tokens before logging (F52 / V4-S2-L2 / BOOST-V5-L02)."""
+    s = str(text or "")
+    if not s:
+        return ""
+    s = _URL_BASIC_AUTH_RE.sub(r"\1***:***@", s)
+    s = _URL_PATH_APIKEY_RE.sub(r"\1[REDACTED]", s)
+    s = _URL_THREE_SEG_HEX_RE.sub(r"\1[REDACTED]", s)
+    s = _URL_TWO_SEG_TOKEN_RE.sub(r"\1[REDACTED]", s)
+    s = _URL_ROOT_TOKEN_RE.sub(r"\1[REDACTED]", s)
+    s = _URL_QUERY_SECRET_RE.sub(r"\1[REDACTED]", s)
+    s = _AUTH_HEADER_SECRET_RE.sub(r"\1 [REDACTED]", s)
+    return s
+
+
+def _log_gateway_error(context: str, err) -> None:
+    """Log redacted server-side upstream error details to stderr without ever exposing secrets to HTTP clients (F52)."""
+    try:
+        print(f"[WARN] {context}: {redact_sensitive_url_text(err)}", file=sys.stderr)
+    except Exception:
+        pass
 
 _NON_RANGE_RPC_PATTERNS = (
     re.compile(r"\b429\b"),
@@ -195,12 +246,12 @@ def _read_uvarint(buf: bytes, pos: int) -> tuple[int, int]:
     raise ValueError("Truncated uvarint in CID.")
 
 
-def extract_canonical_multihash(cid: str) -> str:
+def _parse_cid_components(cid: str) -> tuple[int, str]:
     """
-    Strictly decode CIDv0 (Base58btc 0x12 0x20 || 32B digest) OR CIDv1 (RFC 4648 Base32
-    multibase 'b'/'B' + version + IPLD codec uvarint + multihash) down to canonical
-    'mh:<hash_func_code_hex>:<digest_len>:<digest_hex>'.
-    Immune to CIDv0 <-> CIDv1 and IPLD codec (raw/dag-pb/dag-cbor) or case aliasing.
+    Strictly parse CIDv0 (Base58btc dag-pb 0x70, 0x12 0x20 || 32B digest) OR CIDv1
+    (lowercase RFC 4648 Base32 multibase 'b' + version 1 + allowed IPLD codec {0x55, 0x70, 0x71} + multihash)
+    returning (codec_int, 'mh:<hash_func_code_hex>:<digest_len>:<digest_hex>').
+    Matches GenomicNFT.sol validateCid allowlist strictly (F63) and exposes codec for F54 parity checks.
     """
     clean = str(cid or "").strip()
     if not clean or "/" in clean or "\\" in clean or ".." in clean:
@@ -209,7 +260,7 @@ def extract_canonical_multihash(cid: str) -> str:
         raw = _decode_base58btc(clean)
         if len(raw) != 34 or raw[0] != 0x12 or raw[1] != 0x20:
             raise ValueError(f"Invalid CIDv0 multihash payload: '{clean[:64]}'")
-        return f"mh:12:32:{raw[2:].hex()}"
+        return 0x70, f"mh:12:32:{raw[2:].hex()}"
     if CID_V1_RE.match(clean):
         b32_body = clean[1:].upper()
         rem = len(b32_body) % 8
@@ -227,8 +278,10 @@ def extract_canonical_multihash(cid: str) -> str:
         if version != 1:
             raise ValueError(f"Unsupported CIDv1 version {version}: '{clean[:64]}'")
         codec, pos = _read_uvarint(raw, pos)
-        if codec <= 0 or codec > 0xFFFFFFF:
-            raise ValueError(f"Unsupported CIDv1 codec 0x{codec:x}: '{clean[:64]}'")
+        if codec not in ALLOWED_CID_V1_CODECS:
+            raise ValueError(
+                f"Unsupported CIDv1 codec 0x{codec:x} (allowed: raw 0x55, dag-pb 0x70, dag-cbor 0x71): '{clean[:64]}'"
+            )
         mh_code, pos = _read_uvarint(raw, pos)
         if mh_code <= 0:
             raise ValueError(f"Invalid CIDv1 multihash function code: '{clean[:64]}'")
@@ -236,8 +289,25 @@ def extract_canonical_multihash(cid: str) -> str:
         digest = raw[pos:]
         if mh_len < 16 or mh_len > 128 or len(digest) != mh_len:
             raise ValueError(f"Invalid CIDv1 multihash digest length ({len(digest)} != {mh_len}): '{clean[:64]}'")
-        return f"mh:{mh_code:x}:{mh_len}:{digest.hex()}"
+        return codec, f"mh:{mh_code:x}:{mh_len}:{digest.hex()}"
     raise ValueError(f"Invalid IPFS CID format: '{clean[:64]}'")
+
+
+def extract_canonical_multihash(cid: str) -> str:
+    """
+    Strictly decode CIDv0 (Base58btc 0x12 0x20 || 32B digest) OR CIDv1 (lowercase RFC 4648 Base32
+    multibase 'b' + version 1 + allowed IPLD codec {0x55, 0x70, 0x71} + multihash) down to canonical
+    'mh:<hash_func_code_hex>:<digest_len>:<digest_hex>'.
+    Immune to CIDv0 <-> CIDv1 and IPLD codec (raw/dag-pb/dag-cbor) aliasing.
+    """
+    _, mh = _parse_cid_components(cid)
+    return mh
+
+
+def extract_cid_codec(cid: str) -> int:
+    """Return IPLD codec integer (0x70 for CIDv0 or dag-pb CIDv1, 0x55 for raw, 0x71 for dag-cbor)."""
+    codec, _ = _parse_cid_components(cid)
+    return codec
 
 
 def _try_canonical_multihash(cid: str | None) -> str | None:
@@ -246,6 +316,17 @@ def _try_canonical_multihash(cid: str | None) -> str | None:
         return None
     try:
         return extract_canonical_multihash(clean)
+    except ValueError:
+        return None
+
+
+def _try_cid_mh_and_codec(cid: str | None) -> tuple[str, int] | None:
+    clean = str(cid or "").strip()
+    if not clean:
+        return None
+    try:
+        codec, mh = _parse_cid_components(clean)
+        return mh, codec
     except ValueError:
         return None
 
@@ -817,6 +898,25 @@ def _read_chunked_upload_body(
                 pass
 
 
+def _read_pin_commit_generation(conn: sqlite3.Connection) -> int:
+    """Read monotonic pin_commit_generation counter from shared SQLite gdpr_meta (SW-V7-S2-M02)."""
+    row = conn.execute("SELECT v FROM gdpr_meta WHERE k = 'pin_commit_generation'").fetchone()
+    if row and row[0] is not None and str(row[0]).lstrip("-").isdigit():
+        return int(row[0])
+    return 0
+
+
+def _bump_pin_commit_generation(conn: sqlite3.Connection) -> int:
+    """Atomically increment monotonic pin_commit_generation inside an active BEGIN IMMEDIATE transaction."""
+    new_gen = _read_pin_commit_generation(conn) + 1
+    conn.execute(
+        "INSERT INTO gdpr_meta(k, v) VALUES('pin_commit_generation', ?) "
+        "ON CONFLICT(k) DO UPDATE SET v = excluded.v",
+        (str(new_gen),),
+    )
+    return new_gen
+
+
 class UploadRateLimiter:
     """
     Thread-safe SQLite-persisted atomic upload quota, pinned-storage cap & orphan-pin tracker.
@@ -833,6 +933,8 @@ class UploadRateLimiter:
         max_bytes_per_hour: int = DEFAULT_MAX_UPLOAD_BYTES_PER_HOUR,
         max_global_bytes_per_hour: int = DEFAULT_MAX_GLOBAL_UPLOAD_BYTES_PER_HOUR,
         max_total_pinned_bytes: int = DEFAULT_MAX_TOTAL_PINNED_BYTES,
+        max_uploads_per_ip_per_hour: int | None = None,
+        max_bytes_per_ip_per_hour: int | None = None,
         window_sec: int = 3600,
         max_tracked_addresses: int = 10000,
         db_path: str = ":memory:",
@@ -843,6 +945,16 @@ class UploadRateLimiter:
         self._max_bytes = max(1024, int(max_bytes_per_hour))
         self._max_global_bytes = max(1024, int(max_global_bytes_per_hour))
         self._max_total_pinned = max(1024, int(max_total_pinned_bytes))
+        self._max_uploads_per_ip = (
+            max(1, int(max_uploads_per_ip_per_hour))
+            if max_uploads_per_ip_per_hour is not None
+            else None
+        )
+        self._max_bytes_per_ip = (
+            max(1024, int(max_bytes_per_ip_per_hour))
+            if max_bytes_per_ip_per_hour is not None
+            else None
+        )
         self._window = max(60, int(window_sec))
         self._max_addrs = max(100, int(max_tracked_addresses))
         self._db_path = str(db_path or ":memory:")
@@ -878,15 +990,20 @@ class UploadRateLimiter:
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     address TEXT NOT NULL,
                     size_bytes INTEGER NOT NULL,
-                    ts INTEGER NOT NULL
+                    ts INTEGER NOT NULL,
+                    client_ip TEXT NOT NULL DEFAULT ''
                 )
                 """
             )
+            _ensure_column(self._conn, "upload_quota_events", "client_ip", "TEXT NOT NULL DEFAULT ''")
             self._conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_upload_quota_ts ON upload_quota_events(ts)"
             )
             self._conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_upload_quota_addr_ts ON upload_quota_events(address, ts)"
+            )
+            self._conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_upload_quota_ip_ts ON upload_quota_events(client_ip, ts)"
             )
             self._conn.execute(
                 """
@@ -945,10 +1062,14 @@ class UploadRateLimiter:
                 """
                 CREATE TABLE IF NOT EXISTS pending_provenance_purges (
                     multihash TEXT PRIMARY KEY,
-                    queued_at REAL NOT NULL
+                    queued_at REAL NOT NULL,
+                    leaf_only INTEGER NOT NULL DEFAULT 0,
+                    owner_filter TEXT NOT NULL DEFAULT ''
                 )
                 """
             )
+            _ensure_column(self._conn, "pending_provenance_purges", "leaf_only", "INTEGER NOT NULL DEFAULT 0")
+            _ensure_column(self._conn, "pending_provenance_purges", "owner_filter", "TEXT NOT NULL DEFAULT ''")
             self._conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS gdpr_erased_shas (
@@ -989,7 +1110,13 @@ class UploadRateLimiter:
         with self._lock:
             self._repo_stat_mono = 0.0
 
-    def _usage_locked(self, addr_key: str, cutoff: int, kubo_repo_bytes: int = 0) -> tuple[int, int, int, int]:
+    def _usage_locked(
+        self,
+        addr_key: str,
+        cutoff: int,
+        kubo_repo_bytes: int = 0,
+        client_ip: str = "",
+    ) -> tuple[int, int, int, int, int, int]:
         # Pure read-only SELECTs here (NEVER execute DELETE in read/reserve path so we never
         # hold an open SQLite write transaction across network I/O and block NonceStore).
         row_addr = self._conn.execute(
@@ -998,6 +1125,17 @@ class UploadRateLimiter:
         ).fetchone()
         addr_count = int(row_addr[0])
         addr_bytes = int(row_addr[1])
+        ip_key = str(client_ip or "").strip().lower()
+        track_ip = bool(ip_key and ip_key != "unknown")
+        ip_count = 0
+        ip_bytes = 0
+        if track_ip and (self._max_uploads_per_ip is not None or self._max_bytes_per_ip is not None):
+            row_ip = self._conn.execute(
+                "SELECT COUNT(*), COALESCE(SUM(size_bytes), 0) FROM upload_quota_events WHERE client_ip = ? AND ts >= ?",
+                (ip_key, int(cutoff)),
+            ).fetchone()
+            ip_count = int(row_ip[0])
+            ip_bytes = int(row_ip[1])
         global_bytes = int(
             self._conn.execute(
                 "SELECT COALESCE(SUM(size_bytes), 0) FROM upload_quota_events WHERE ts >= ?",
@@ -1018,7 +1156,10 @@ class UploadRateLimiter:
             if info["address"] == addr_key:
                 addr_count += 1
                 addr_bytes += r_bytes
-        return addr_count, addr_bytes, global_bytes, pinned_bytes
+            if track_ip and info.get("client_ip") == ip_key:
+                ip_count += 1
+                ip_bytes += r_bytes
+        return addr_count, addr_bytes, global_bytes, pinned_bytes, ip_count, ip_bytes
 
     def set_first_registrant_lookup(self, lookup_fn) -> None:
         with self._lock:
@@ -1045,25 +1186,45 @@ class UploadRateLimiter:
             lookup = self._first_registrant_lookup
         if not callable(lookup):
             return True, None, set()
-        try:
-            first_reg = lookup(mh, allow_authoritative_refresh=True)
-        except TypeError:
+        owner_obj = getattr(lookup, "__self__", None)
+        snap_fn = getattr(owner_obj, "get_upload_provenance_snapshot", None) if owner_obj is not None else None
+        if callable(snap_fn):
             try:
-                first_reg = lookup(mh)
+                first_reg, _, _, snap_ok, snap_incomplete_dag = snap_fn(
+                    mh, None, allow_authoritative_refresh=True
+                )
             except Exception:
                 return False, None, set()
-        except Exception:
-            return False, None, set()
-        if not first_reg:
-            owner_obj = getattr(lookup, "__self__", None)
-            last_ok_fn = getattr(owner_obj, "last_refresh_succeeded", None)
-            if callable(last_ok_fn):
+            if not snap_ok or snap_incomplete_dag:
+                return False, None, set()
+            if not first_reg:
+                return True, None, set()
+        else:
+            try:
+                first_reg = lookup(mh, allow_authoritative_refresh=True)
+            except TypeError:
                 try:
-                    if not last_ok_fn():
-                        return False, None, set()
+                    first_reg = lookup(mh)
                 except Exception:
                     return False, None, set()
-            return True, None, set()
+            except Exception:
+                return False, None, set()
+            if not first_reg:
+                last_ok_fn = getattr(owner_obj, "last_refresh_succeeded", None)
+                if callable(last_ok_fn):
+                    try:
+                        if not last_ok_fn():
+                            return False, None, set()
+                    except Exception:
+                        return False, None, set()
+                incomp_fn = getattr(owner_obj, "has_incomplete_dag_refs", None)
+                if callable(incomp_fn):
+                    try:
+                        if incomp_fn():
+                            return False, None, set()
+                    except Exception:
+                        return False, None, set()
+                return True, None, set()
         if len(first_reg) >= 3:
             _, earliest_owner, earliest_creator = first_reg[0], str(first_reg[1] or "").strip().lower(), str(first_reg[2] or "").strip().lower()
         else:
@@ -1074,20 +1235,34 @@ class UploadRateLimiter:
         caller_ok = (not allowed) or (addr_key in allowed)
         return caller_ok, canonical_prov, allowed
 
-    def reserve(self, address: str, estimated_bytes: int, now_ts: int) -> tuple[bool, str, str | None]:
-        """Atomically check and reserve upload slot + estimated bytes for an in-flight upload."""
+    def reserve(
+        self,
+        address: str,
+        estimated_bytes: int,
+        now_ts: int,
+        *,
+        client_ip: str = "",
+    ) -> tuple[bool, str, str | None]:
+        """Atomically check and reserve upload slot + estimated bytes for an in-flight upload (per-signer, per-IP & global)."""
         addr_key = str(address).lower()
+        ip_key = str(client_ip or "").strip().lower()
+        if ip_key == "unknown":
+            ip_key = ""
         est = max(0, int(estimated_bytes))
         cutoff = int(now_ts) - self._window
         kubo_repo_bytes = self._get_kubo_repo_bytes()
         with self._lock:
-            addr_count, addr_bytes, global_bytes, pinned_bytes = self._usage_locked(
-                addr_key, cutoff, kubo_repo_bytes=kubo_repo_bytes
+            addr_count, addr_bytes, global_bytes, pinned_bytes, ip_count, ip_bytes = self._usage_locked(
+                addr_key, cutoff, kubo_repo_bytes=kubo_repo_bytes, client_ip=ip_key
             )
             if addr_count + 1 > self._max_uploads:
                 return False, f"Upload rate limit exceeded ({self._max_uploads} uploads/hour per signer).", None
             if addr_bytes + est > self._max_bytes:
                 return False, f"Hourly upload byte quota exceeded ({self._max_bytes} bytes/hour per signer).", None
+            if ip_key and self._max_uploads_per_ip is not None and ip_count + 1 > self._max_uploads_per_ip:
+                return False, f"Per-IP hourly upload count quota exceeded ({self._max_uploads_per_ip} uploads/hour per IP).", None
+            if ip_key and self._max_bytes_per_ip is not None and ip_bytes + est > self._max_bytes_per_ip:
+                return False, f"Per-IP hourly upload byte quota exceeded ({self._max_bytes_per_ip} bytes/hour per IP).", None
             if global_bytes + est > self._max_global_bytes:
                 return False, f"Global hourly upload byte budget exceeded ({self._max_global_bytes} bytes/hour).", None
             if pinned_bytes + est > self._max_total_pinned:
@@ -1095,13 +1270,17 @@ class UploadRateLimiter:
             self._res_seq += 1
             self._quota_epoch += 1
             token = f"res_{self._res_seq}"
-            remaining_headroom = min(
+            headrooms = [
                 self._max_bytes - (addr_bytes + est),
                 self._max_global_bytes - (global_bytes + est),
                 self._max_total_pinned - (pinned_bytes + est),
-            )
+            ]
+            if ip_key and self._max_bytes_per_ip is not None:
+                headrooms.append(self._max_bytes_per_ip - (ip_bytes + est))
+            remaining_headroom = min(headrooms)
             self._inflight[token] = {
                 "address": addr_key,
+                "client_ip": ip_key,
                 "bytes": est,
                 "db_checked_epoch": self._quota_epoch,
                 "db_batch_remaining": min(CHUNK_QUOTA_BATCH_BYTES, max(0, remaining_headroom)),
@@ -1148,11 +1327,14 @@ class UploadRateLimiter:
             if info is None:
                 return False, "Upload reservation expired or invalid."
             addr_key = info["address"]
-            _, addr_bytes, global_bytes, pinned_bytes = self._usage_locked(
-                addr_key, cutoff, kubo_repo_bytes=kubo_repo_bytes
+            ip_key = str(info.get("client_ip") or "")
+            _, addr_bytes, global_bytes, pinned_bytes, _, ip_bytes = self._usage_locked(
+                addr_key, cutoff, kubo_repo_bytes=kubo_repo_bytes, client_ip=ip_key
             )
             if addr_bytes + delta > self._max_bytes:
                 return False, f"Hourly upload byte quota exceeded ({self._max_bytes} bytes/hour per signer)."
+            if ip_key and self._max_bytes_per_ip is not None and ip_bytes + delta > self._max_bytes_per_ip:
+                return False, f"Per-IP hourly upload byte quota exceeded ({self._max_bytes_per_ip} bytes/hour per IP)."
             if global_bytes + delta > self._max_global_bytes:
                 return False, f"Global hourly upload byte budget exceeded ({self._max_global_bytes} bytes/hour)."
             if pinned_bytes + delta > self._max_total_pinned:
@@ -1160,11 +1342,14 @@ class UploadRateLimiter:
             info["bytes"] += delta
             if len(self._inflight) > 1:
                 self._quota_epoch += 1
-            remaining_headroom = min(
+            headrooms = [
                 self._max_bytes - (addr_bytes + delta),
                 self._max_global_bytes - (global_bytes + delta),
                 self._max_total_pinned - (pinned_bytes + delta),
-            )
+            ]
+            if ip_key and self._max_bytes_per_ip is not None:
+                headrooms.append(self._max_bytes_per_ip - (ip_bytes + delta))
+            remaining_headroom = min(headrooms)
             info["db_batch_remaining"] = min(CHUNK_QUOTA_BATCH_BYTES, max(0, remaining_headroom))
             info["unverified_batch_bytes"] = 0
             info["db_checked_epoch"] = self._quota_epoch
@@ -1348,7 +1533,7 @@ class UploadRateLimiter:
         try:
             with self._lock:
                 p_row = self._conn.execute(
-                    "SELECT 1 FROM upload_provenance WHERE multihash = ? LIMIT 1",
+                    "SELECT 1 FROM upload_provenance WHERE multihash = ? AND sha_verified > 0 LIMIT 1",
                     (mh,),
                 ).fetchone()
                 if p_row is not None:
@@ -1510,24 +1695,31 @@ class UploadRateLimiter:
                         {existing_sha_claim[0]},
                     )
 
-            # 2. Canonical multihash provenance enforcement
+            # 2. Canonical multihash provenance enforcement (strictly sha_verified > 0; ignore unverified backfills!)
             existing_prov = None
             already_tracked = False
             if mh:
                 row = self._conn.execute(
-                    "SELECT uploader FROM upload_provenance WHERE multihash = ?",
+                    "SELECT uploader FROM upload_provenance WHERE multihash = ? AND sha_verified > 0",
                     (mh,),
                 ).fetchone()
                 existing_prov = str(row[0]).strip().lower() if row and row[0] else None
 
                 if first_info is not None:
-                    eff_allowed = {a for a in (existing_prov, canonical_prov, *allowed_owners) if a}
+                    if existing_prov is not None:
+                        if existing_prov in allowed_owners:
+                            eff_allowed = {a for a in (canonical_prov, *allowed_owners) if a}
+                        else:
+                            # Gateway-authenticated provenance strictly beats unverified on-chain claims
+                            eff_allowed = {existing_prov}
+                    else:
+                        eff_allowed = {a for a in (canonical_prov, *allowed_owners) if a}
                     if eff_allowed and caller_l not in eff_allowed:
                         return (
                             False,
                             403,
                             "CID multihash is already anchored on-chain by another dataset owner (post-anchor provenance hijack rejected).",
-                            canonical_prov,
+                            existing_prov or canonical_prov,
                             eff_allowed,
                         )
                 elif existing_prov and caller_l != existing_prov:
@@ -1602,9 +1794,11 @@ class UploadRateLimiter:
         *,
         cid: str | None = None,
         multihash: str | None = None,
+        child_multihashes: set[str] | frozenset[str] | None = None,
         content_sha256: str | None = None,
         verified_onchain_provenance: tuple[bool, str | None, set[str]] | None = None,
         fallback_address: str | None = None,
+        fallback_client_ip: str | None = None,
     ) -> bool:
         """
         Finalize an in-flight reservation into persistent SQLite quota history, tracked_pins &
@@ -1624,6 +1818,13 @@ class UploadRateLimiter:
                 addr_key = str(fallback_address).strip().lower() or "unknown"
             else:
                 addr_key = "unknown"
+            ip_key = str(
+                (info.get("client_ip") if info is not None else "")
+                or fallback_client_ip
+                or ""
+            ).strip().lower()
+            if ip_key == "unknown":
+                ip_key = ""
             sha = _normalize_sha256_hex(
                 content_sha256 if content_sha256 is not None else (info.get("content_sha256") if info else "")
             )
@@ -1655,14 +1856,14 @@ class UploadRateLimiter:
                 with _sqlite_write_tx(self._conn):
                     self._prune_locked(cutoff)
                     self._conn.execute(
-                        "INSERT INTO upload_quota_events(address, size_bytes, ts) VALUES(?, ?, ?)",
-                        (addr_key, actual, now),
+                        "INSERT INTO upload_quota_events(address, size_bytes, ts, client_ip) VALUES(?, ?, ?, ?)",
+                        (addr_key, actual, now, ip_key),
                     )
                     if cid:
                         existing_prov = None
                         if mh:
                             row = self._conn.execute(
-                                "SELECT uploader FROM upload_provenance WHERE multihash = ?",
+                                "SELECT uploader FROM upload_provenance WHERE multihash = ? AND sha_verified > 0",
                                 (mh,),
                             ).fetchone()
                             if row and row[0]:
@@ -1711,7 +1912,11 @@ class UploadRateLimiter:
                             and (
                                 existing_prov is None
                                 or existing_prov == addr_key
-                                or (bool(allowed_owners) and addr_key in allowed_owners)
+                                or (
+                                    bool(allowed_owners)
+                                    and existing_prov in allowed_owners
+                                    and addr_key in allowed_owners
+                                )
                             )
                         )
                         if prov_allows_caller:
@@ -1752,21 +1957,106 @@ class UploadRateLimiter:
                                     INSERT INTO upload_provenance(multihash, uploader, created_at, sha256, sha_verified)
                                     VALUES(?, ?, ?, ?, ?)
                                     ON CONFLICT(multihash) DO UPDATE SET
-                                        created_at = MAX(upload_provenance.created_at, excluded.created_at),
+                                        uploader = CASE
+                                            WHEN upload_provenance.sha_verified = 0 AND excluded.sha_verified > 0 THEN excluded.uploader
+                                            ELSE upload_provenance.uploader
+                                        END,
+                                        created_at = CASE
+                                            WHEN upload_provenance.sha_verified = 0 AND excluded.sha_verified > 0 THEN excluded.created_at
+                                            ELSE MAX(upload_provenance.created_at, excluded.created_at)
+                                        END,
                                         sha256 = CASE
+                                            WHEN upload_provenance.sha_verified = 0 AND excluded.sha_verified > 0 THEN excluded.sha256
                                             WHEN excluded.sha_verified = 1 AND excluded.sha256 != '' THEN excluded.sha256
                                             WHEN upload_provenance.sha256 = '' AND excluded.sha256 != '' THEN excluded.sha256
                                             ELSE upload_provenance.sha256
                                         END,
-                                        sha_verified = MAX(upload_provenance.sha_verified, excluded.sha_verified)
+                                        sha_verified = CASE
+                                            WHEN upload_provenance.sha_verified = 1 OR excluded.sha_verified = 1 THEN 1
+                                            WHEN upload_provenance.sha_verified = 2 OR excluded.sha_verified = 2 THEN 2
+                                            ELSE 0
+                                        END
                                     """,
-                                    (mh, eff_prov_owner, float(now), sha, 1 if sha else 0),
+                                    (mh, eff_prov_owner, float(now), sha, 1 if sha else 2),
                                 )
                             if mh:
                                 self._conn.execute(
                                     "DELETE FROM pending_provenance_purges WHERE multihash = ?",
                                     (mh,),
                                 )
+                            # V4-S2-M1 / V5-S2-M1 / Wave 7 / SW-V7-S2-M02: Bind UnixFS DAG-PB child leaf multihashes to the
+                            # uploader's gateway-authenticated provenance (`sha_verified = 2`: SIWE-authenticated DAG child leaf,
+                            # distinct from `0` unverified on-chain backfills and `1` full-bytes SHA-256 verified rows).
+                            # Overwrites stale unverified `sha_verified = 0` backfills AND atomically transfers ownership when
+                            # an existing `sha_verified = 2` leaf row is queued for leaf_only provenance purge by its prior revoked
+                            # owner (closing T4b sequential cross-owner leaf corruption), while preserving active `1` / `2` rows.
+                            if child_multihashes and eff_prov_owner:
+                                for cmh in child_multihashes:
+                                    clean_cmh = str(cmh or "").strip()
+                                    if clean_cmh and clean_cmh != mh:
+                                        existing_cmh = self._conn.execute(
+                                            "SELECT uploader, sha_verified FROM upload_provenance WHERE multihash = ?",
+                                            (clean_cmh,),
+                                        ).fetchone()
+                                        if existing_cmh is not None:
+                                            ex_up = str(existing_cmh[0] or "").strip().lower()
+                                            ex_ver = int(existing_cmh[1] or 0)
+                                            if ex_ver == 2 and ex_up != eff_prov_owner:
+                                                pq_row = self._conn.execute(
+                                                    "SELECT leaf_only, owner_filter FROM pending_provenance_purges WHERE multihash = ?",
+                                                    (clean_cmh,),
+                                                ).fetchone()
+                                                if pq_row is not None and int(pq_row[0] or 0) == 1:
+                                                    pq_owners = {
+                                                        o.strip().lower()
+                                                        for o in str(pq_row[1] or "").split(",")
+                                                        if o.strip()
+                                                    }
+                                                    if (not pq_owners) or (ex_up in pq_owners):
+                                                        self._conn.execute(
+                                                            "UPDATE upload_provenance SET uploader = ?, created_at = ?, sha256 = '', sha_verified = 2 WHERE multihash = ?",
+                                                            (eff_prov_owner, float(now), clean_cmh),
+                                                        )
+                                                        self._conn.execute(
+                                                            "DELETE FROM pending_provenance_purges WHERE multihash = ?",
+                                                            (clean_cmh,),
+                                                        )
+                                        self._conn.execute(
+                                            """
+                                            INSERT INTO upload_provenance(multihash, uploader, created_at, sha256, sha_verified)
+                                            VALUES(?, ?, ?, '', 2)
+                                            ON CONFLICT(multihash) DO UPDATE SET
+                                                uploader = CASE
+                                                    WHEN upload_provenance.sha_verified = 0 AND excluded.sha_verified > 0 THEN excluded.uploader
+                                                    ELSE upload_provenance.uploader
+                                                END,
+                                                created_at = CASE
+                                                    WHEN upload_provenance.sha_verified = 0 AND excluded.sha_verified > 0 THEN excluded.created_at
+                                                    WHEN upload_provenance.uploader = excluded.uploader THEN MAX(upload_provenance.created_at, excluded.created_at)
+                                                    ELSE upload_provenance.created_at
+                                                END,
+                                                sha256 = CASE
+                                                    WHEN upload_provenance.sha_verified = 0 AND excluded.sha_verified > 0 THEN excluded.sha256
+                                                    ELSE upload_provenance.sha256
+                                                END,
+                                                sha_verified = CASE
+                                                    WHEN upload_provenance.sha_verified = 1 OR excluded.sha_verified = 1 THEN 1
+                                                    WHEN upload_provenance.sha_verified = 2 OR excluded.sha_verified = 2 THEN 2
+                                                    ELSE 0
+                                                END
+                                            """,
+                                            (clean_cmh, eff_prov_owner, float(now)),
+                                        )
+                                        cmh_row = self._conn.execute(
+                                            "SELECT uploader FROM upload_provenance WHERE multihash = ?",
+                                            (clean_cmh,),
+                                        ).fetchone()
+                                        if cmh_row and str(cmh_row[0] or "").strip().lower() == eff_prov_owner:
+                                            self._conn.execute(
+                                                "DELETE FROM pending_provenance_purges WHERE multihash = ?",
+                                                (clean_cmh,),
+                                            )
+                            _bump_pin_commit_generation(self._conn)
                         else:
                             cid_committed = False
             except Exception:
@@ -1870,19 +2160,26 @@ class UploadRateLimiter:
                 self._quota_epoch += 1
         return rolled_back
 
-    def check_allowed(self, address: str, pending_bytes: int, now_ts: int) -> tuple[bool, str]:
+    def check_allowed(self, address: str, pending_bytes: int, now_ts: int, client_ip: str = "") -> tuple[bool, str]:
         addr_key = str(address).lower()
+        ip_key = str(client_ip or "").strip().lower()
+        if ip_key == "unknown":
+            ip_key = ""
         est = max(0, int(pending_bytes))
         cutoff = int(now_ts) - self._window
         kubo_repo_bytes = self._get_kubo_repo_bytes()
         with self._lock:
-            addr_count, addr_bytes, global_bytes, pinned_bytes = self._usage_locked(
-                addr_key, cutoff, kubo_repo_bytes=kubo_repo_bytes
+            addr_count, addr_bytes, global_bytes, pinned_bytes, ip_count, ip_bytes = self._usage_locked(
+                addr_key, cutoff, kubo_repo_bytes=kubo_repo_bytes, client_ip=ip_key
             )
             if addr_count >= self._max_uploads:
                 return False, f"Upload rate limit exceeded ({self._max_uploads} uploads/hour per signer)."
             if addr_bytes + est > self._max_bytes:
                 return False, f"Hourly upload byte quota exceeded ({self._max_bytes} bytes/hour per signer)."
+            if ip_key and self._max_uploads_per_ip is not None and ip_count >= self._max_uploads_per_ip:
+                return False, f"Per-IP upload rate limit exceeded ({self._max_uploads_per_ip} uploads/hour per IP)."
+            if ip_key and self._max_bytes_per_ip is not None and ip_bytes + est > self._max_bytes_per_ip:
+                return False, f"Per-IP hourly upload byte quota exceeded ({self._max_bytes_per_ip} bytes/hour per IP)."
             if global_bytes + est > self._max_global_bytes:
                 return False, f"Global hourly upload byte budget exceeded ({self._max_global_bytes} bytes/hour)."
             if pinned_bytes + est > self._max_total_pinned:
@@ -1920,7 +2217,7 @@ class UploadRateLimiter:
             existing_prov = None
             if mh:
                 row = self._conn.execute(
-                    "SELECT uploader FROM upload_provenance WHERE multihash = ?",
+                    "SELECT uploader FROM upload_provenance WHERE multihash = ? AND sha_verified > 0",
                     (mh,),
                 ).fetchone()
                 if row and row[0]:
@@ -1959,7 +2256,11 @@ class UploadRateLimiter:
                 and (
                     existing_prov is None
                     or existing_prov == up_l
-                    or (bool(allowed_owners) and up_l in allowed_owners)
+                    or (
+                        bool(allowed_owners)
+                        and existing_prov in allowed_owners
+                        and up_l in allowed_owners
+                    )
                 )
             )
             if not prov_allows_caller:
@@ -2001,21 +2302,34 @@ class UploadRateLimiter:
                     INSERT INTO upload_provenance(multihash, uploader, created_at, sha256, sha_verified)
                     VALUES(?, ?, ?, ?, ?)
                     ON CONFLICT(multihash) DO UPDATE SET
-                        created_at = MAX(upload_provenance.created_at, excluded.created_at),
+                        uploader = CASE
+                            WHEN upload_provenance.sha_verified = 0 AND excluded.sha_verified > 0 THEN excluded.uploader
+                            ELSE upload_provenance.uploader
+                        END,
+                        created_at = CASE
+                            WHEN upload_provenance.sha_verified = 0 AND excluded.sha_verified > 0 THEN excluded.created_at
+                            ELSE MAX(upload_provenance.created_at, excluded.created_at)
+                        END,
                         sha256 = CASE
+                            WHEN upload_provenance.sha_verified = 0 AND excluded.sha_verified > 0 THEN excluded.sha256
                             WHEN excluded.sha_verified = 1 AND excluded.sha256 != '' THEN excluded.sha256
                             WHEN upload_provenance.sha256 = '' AND excluded.sha256 != '' THEN excluded.sha256
                             ELSE upload_provenance.sha256
                         END,
-                        sha_verified = MAX(upload_provenance.sha_verified, excluded.sha_verified)
+                        sha_verified = CASE
+                            WHEN upload_provenance.sha_verified = 1 OR excluded.sha_verified = 1 THEN 1
+                            WHEN upload_provenance.sha_verified = 2 OR excluded.sha_verified = 2 THEN 2
+                            ELSE 0
+                        END
                     """,
-                    (mh, eff_prov_owner, float(ts), sha, 1 if sha else 0),
+                    (mh, eff_prov_owner, float(ts), sha, 1 if sha else 2),
                 )
             if mh:
                 self._conn.execute(
                     "DELETE FROM pending_provenance_purges WHERE multihash = ?",
                     (mh,),
                 )
+            _bump_pin_commit_generation(self._conn)
             self._quota_epoch += 1
         return True
 
@@ -2046,7 +2360,7 @@ class UploadRateLimiter:
                 VALUES(?, ?, ?, ?, ?)
                 ON CONFLICT(multihash) DO UPDATE SET
                     sha256 = CASE
-                        WHEN upload_provenance.sha256 = '' AND excluded.sha256 != '' THEN excluded.sha256
+                        WHEN upload_provenance.sha_verified = 0 AND upload_provenance.sha256 = '' AND excluded.sha256 != '' THEN excluded.sha256
                         ELSE upload_provenance.sha256
                     END
                 """,
@@ -2060,7 +2374,7 @@ class UploadRateLimiter:
         created_at: float | None = None,
         *,
         content_sha256: str | None = None,
-        sha_verified: bool = True,
+        sha_verified: bool | int = True,
     ) -> None:
         mh = str(multihash or "").strip()
         up = str(uploader or "").strip().lower()
@@ -2068,34 +2382,72 @@ class UploadRateLimiter:
         if not mh or not up:
             return
         ts = float(time.time() if created_at is None else created_at)
-        sha_v = 1 if (sha and sha_verified) else 0
+        if isinstance(sha_verified, bool):
+            sha_v = (1 if sha else 2) if sha_verified else 0
+        else:
+            raw_v = int(sha_verified)
+            if raw_v <= 0:
+                sha_v = 0
+            elif raw_v == 2 or not sha:
+                sha_v = 2
+            else:
+                sha_v = 1
         with self._lock, _sqlite_write_tx(self._conn):
             self._conn.execute(
                 """
                 INSERT INTO upload_provenance(multihash, uploader, created_at, sha256, sha_verified)
                 VALUES(?, ?, ?, ?, ?)
                 ON CONFLICT(multihash) DO UPDATE SET
+                    uploader = CASE
+                        WHEN upload_provenance.sha_verified = 0 AND excluded.sha_verified > 0 THEN excluded.uploader
+                        ELSE upload_provenance.uploader
+                    END,
+                    created_at = CASE
+                        WHEN upload_provenance.sha_verified = 0 AND excluded.sha_verified > 0 THEN excluded.created_at
+                        WHEN upload_provenance.uploader = excluded.uploader THEN MAX(upload_provenance.created_at, excluded.created_at)
+                        ELSE upload_provenance.created_at
+                    END,
                     sha256 = CASE
+                        WHEN upload_provenance.sha_verified = 0 AND excluded.sha_verified > 0 THEN excluded.sha256
                         WHEN excluded.sha_verified = 1 AND excluded.sha256 != '' THEN excluded.sha256
                         WHEN upload_provenance.sha256 = '' AND excluded.sha256 != '' THEN excluded.sha256
                         ELSE upload_provenance.sha256
                     END,
-                    sha_verified = MAX(upload_provenance.sha_verified, excluded.sha_verified)
+                    sha_verified = CASE
+                        WHEN upload_provenance.sha_verified = 1 OR excluded.sha_verified = 1 THEN 1
+                        WHEN upload_provenance.sha_verified = 2 OR excluded.sha_verified = 2 THEN 2
+                        ELSE 0
+                    END
                 """,
                 (mh, up, ts, sha, sha_v),
             )
 
     def get_upload_provenance(self, multihash: str) -> str | None:
+        """Return gateway-verified (sha_verified > 0) uploader address for multihash, ignoring unverified on-chain backfills (SW-V7-S2-L02)."""
         mh = str(multihash or "").strip()
         if not mh:
             return None
         with self._lock:
             row = self._conn.execute(
-                "SELECT uploader FROM upload_provenance WHERE multihash = ?",
+                "SELECT uploader FROM upload_provenance WHERE multihash = ? AND sha_verified > 0",
                 (mh,),
             ).fetchone()
         if row and row[0]:
             return str(row[0]).strip().lower()
+        return None
+
+    def get_upload_provenance_with_verified(self, multihash: str) -> tuple[str, bool] | None:
+        """Return (uploader_lower, is_gateway_sha_verified) so callers distinguish SIWE uploads (sha_verified=1) from on-chain backfills (sha_verified=0) (V5-S2-M1)."""
+        mh = str(multihash or "").strip()
+        if not mh:
+            return None
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT uploader, sha_verified FROM upload_provenance WHERE multihash = ?",
+                (mh,),
+            ).fetchone()
+        if row and row[0]:
+            return str(row[0]).strip().lower(), bool(row[1])
         return None
 
     def get_upload_provenance_by_sha(self, sha256_hex: str) -> str | None:
@@ -2182,6 +2534,57 @@ def _sqlite_write_tx(conn: sqlite3.Connection):
         raise
 
 
+SIWE_CTRL_RE = re.compile(r"[\r\n\x00-\x1f\x7f]")
+
+
+def _validate_siwe_domain_and_uri(
+    claimed_domain: str | None,
+    claimed_uri: str | None,
+    *,
+    expected_domain: str | None = None,
+    expected_path: str | None = None,
+    require_binding: bool = False,
+) -> tuple[bool, str, str | None, str | None]:
+    """
+    Validate optional/required SIWE domain and URI binding (F44 cross-gateway replay defense).
+    Returns (ok, reason, normalized_domain, normalized_uri).
+    """
+    dom = str(claimed_domain or "").strip().lower()
+    uri_val = str(claimed_uri or "").strip()
+    exp_dom = str(expected_domain or "").strip().lower()
+    has_claimed = bool(dom or uri_val)
+    if not has_claimed and not require_binding and not exp_dom:
+        return True, "ok", None, None
+
+    if not dom:
+        return False, "Missing X-GenoChain-Domain header required for SIWE domain binding.", None, None
+    if SIWE_CTRL_RE.search(dom) or len(dom) > 255:
+        return False, "Invalid X-GenoChain-Domain header.", None, None
+    if exp_dom and dom != exp_dom:
+        return False, f"SIWE domain mismatch (claimed '{dom}', expected '{exp_dom}').", None, None
+
+    norm_uri: str | None = None
+    if uri_val or require_binding:
+        if not uri_val or SIWE_CTRL_RE.search(uri_val) or len(uri_val) > 1024:
+            return False, "Invalid or missing X-GenoChain-Uri header.", None, None
+        parsed = urllib.parse.urlsplit(uri_val)
+        if parsed.scheme not in ("http", "https") or not parsed.netloc:
+            return False, "Invalid X-GenoChain-Uri scheme or host.", None, None
+        if parsed.username or parsed.password or parsed.query or parsed.fragment:
+            return False, "Invalid X-GenoChain-Uri: credentials, query strings, and fragments are prohibited.", None, None
+        if parsed.netloc.lower() != dom:
+            return False, "SIWE X-GenoChain-Uri host does not match X-GenoChain-Domain.", None, None
+        req_path = parsed.path or "/"
+        if "//" in req_path or any(seg in (".", "..") for seg in req_path.split("/")):
+            return False, "Invalid X-GenoChain-Uri: dot segments or double slashes are prohibited.", None, None
+        if expected_path:
+            if not (req_path == expected_path or req_path.endswith(expected_path)):
+                return False, f"SIWE X-GenoChain-Uri path mismatch (got '{req_path}', expected '{expected_path}').", None, None
+        norm_uri = uri_val
+
+    return True, "ok", dom, norm_uri
+
+
 def build_siwe_auth_message(
     chain_id: int,
     registry_address: str,
@@ -2190,11 +2593,22 @@ def build_siwe_auth_message(
     address: str,
     timestamp: int,
     nonce: str,
+    domain: str | None = None,
+    uri: str | None = None,
 ) -> str:
     """Build canonical domain-bound EIP-191 authorization message for private IPFS ciphertext fetch."""
-    return "\n".join(
+    norm_domain = str(domain or "").strip().lower()
+    norm_uri = str(uri or "").strip()
+    if (norm_domain and SIWE_CTRL_RE.search(norm_domain)) or (norm_uri and SIWE_CTRL_RE.search(norm_uri)):
+        raise ValueError("Invalid SIWE domain/uri: control characters are prohibited.")
+    use_v2 = bool(norm_domain or norm_uri)
+    lines = ["GENOCHAIN_IPFS_GATEWAY_AUTH_V2" if use_v2 else "GENOCHAIN_IPFS_GATEWAY_AUTH_V1"]
+    if norm_domain:
+        lines.append(f"domain:{norm_domain}")
+    if norm_uri:
+        lines.append(f"uri:{norm_uri}")
+    lines.extend(
         [
-            "GENOCHAIN_IPFS_GATEWAY_AUTH_V1",
             f"chainId:{int(chain_id)}",
             f"registry:{str(registry_address).lower()}",
             f"dataId:{int(data_id)}",
@@ -2204,6 +2618,7 @@ def build_siwe_auth_message(
             f"nonce:{str(nonce)}",
         ]
     )
+    return "\n".join(lines)
 
 
 def build_siwe_upload_message(
@@ -2213,14 +2628,25 @@ def build_siwe_upload_message(
     address: str,
     timestamp: int,
     nonce: str,
+    domain: str | None = None,
+    uri: str | None = None,
 ) -> str:
     """Build canonical domain-bound EIP-191 authorization message for authenticated IPFS upload."""
     clean_sha = str(content_sha256 or "").strip().lower()
     if clean_sha.startswith("0x"):
         clean_sha = clean_sha[2:]
-    return "\n".join(
+    norm_domain = str(domain or "").strip().lower()
+    norm_uri = str(uri or "").strip()
+    if (norm_domain and SIWE_CTRL_RE.search(norm_domain)) or (norm_uri and SIWE_CTRL_RE.search(norm_uri)):
+        raise ValueError("Invalid SIWE domain/uri: control characters are prohibited.")
+    use_v2 = bool(norm_domain or norm_uri)
+    lines = ["GENOCHAIN_IPFS_GATEWAY_UPLOAD_V2" if use_v2 else "GENOCHAIN_IPFS_GATEWAY_UPLOAD_V1"]
+    if norm_domain:
+        lines.append(f"domain:{norm_domain}")
+    if norm_uri:
+        lines.append(f"uri:{norm_uri}")
+    lines.extend(
         [
-            "GENOCHAIN_IPFS_GATEWAY_UPLOAD_V1",
             f"chainId:{int(chain_id)}",
             f"registry:{str(registry_address).lower()}",
             f"contentSha256:{clean_sha}",
@@ -2229,6 +2655,7 @@ def build_siwe_upload_message(
             f"nonce:{str(nonce)}",
         ]
     )
+    return "\n".join(lines)
 
 
 class NonceStore:
@@ -2474,9 +2901,14 @@ def verify_siwe_request(
     now_ts: int | None = None,
     max_skew_sec: int = MAX_AUTH_SKEW_SEC,
     consume_nonce: bool = True,
+    claimed_domain: str | None = None,
+    claimed_uri: str | None = None,
+    expected_domain: str | None = None,
+    expected_path: str | None = None,
+    require_domain_binding: bool = False,
 ) -> tuple[bool, str, str | None]:
     """
-    Verify EIP-191 SIWE fetch auth headers.
+    Verify EIP-191 SIWE fetch auth headers (V2 domain/URI-bound or legacy V1 when domain binding not required).
     Returns (ok, error_or_ok_reason, recovered_checksum_address).
     When consume_nonce=False, checks replay status without inserting into NonceStore so
     callers can authorize on-chain BEFORE consuming the nonce (preventing eviction DoS).
@@ -2514,6 +2946,16 @@ def verify_siwe_request(
     if not signature or not isinstance(signature, str):
         return False, "Missing X-GenoChain-Signature.", None
 
+    ok_dom, dom_err, norm_dom, norm_uri = _validate_siwe_domain_and_uri(
+        claimed_domain,
+        claimed_uri,
+        expected_domain=expected_domain,
+        expected_path=expected_path,
+        require_binding=require_domain_binding,
+    )
+    if not ok_dom:
+        return False, dom_err, None
+
     canonical_msg = build_siwe_auth_message(
         chain_id=chain_id,
         registry_address=registry_address,
@@ -2522,11 +2964,13 @@ def verify_siwe_request(
         address=claimed_address,
         timestamp=ts,
         nonce=nonce,
+        domain=norm_dom,
+        uri=norm_uri,
     )
     try:
         recovered = Account.recover_message(encode_defunct(text=canonical_msg), signature=signature)
-    except Exception as exc:
-        return False, f"Invalid EIP-191 signature: {exc}", None
+    except Exception:
+        return False, "Invalid EIP-191 signature.", None
 
     if recovered.lower() != claimed_address.lower():
         return False, "Recovered signer does not match X-GenoChain-Address.", None
@@ -2560,9 +3004,14 @@ def verify_siwe_upload_request(
     now_ts: int | None = None,
     max_skew_sec: int = MAX_AUTH_SKEW_SEC,
     consume_nonce: bool = False,
+    claimed_domain: str | None = None,
+    claimed_uri: str | None = None,
+    expected_domain: str | None = None,
+    expected_path: str | None = None,
+    require_domain_binding: bool = False,
 ) -> tuple[bool, str, str | None, str | None]:
     """
-    Verify EIP-191 SIWE upload auth headers bound to contentSha256.
+    Verify EIP-191 SIWE upload auth headers bound to contentSha256 (and optional/required domain & URI).
     Returns (ok, reason, recovered_checksum_address, normalized_sha256_hex).
     """
     clean_sha = str(content_sha256 or "").strip().lower()
@@ -2590,6 +3039,16 @@ def verify_siwe_upload_request(
     if not signature or not isinstance(signature, str):
         return False, "Missing X-GenoChain-Signature.", None, None
 
+    ok_dom, dom_err, norm_dom, norm_uri = _validate_siwe_domain_and_uri(
+        claimed_domain,
+        claimed_uri,
+        expected_domain=expected_domain,
+        expected_path=expected_path,
+        require_binding=require_domain_binding,
+    )
+    if not ok_dom:
+        return False, dom_err, None, None
+
     canonical_msg = build_siwe_upload_message(
         chain_id=chain_id,
         registry_address=registry_address,
@@ -2597,11 +3056,13 @@ def verify_siwe_upload_request(
         address=claimed_address,
         timestamp=ts,
         nonce=nonce,
+        domain=norm_dom,
+        uri=norm_uri,
     )
     try:
         recovered = Account.recover_message(encode_defunct(text=canonical_msg), signature=signature)
-    except Exception as exc:
-        return False, f"Invalid EIP-191 upload signature: {exc}", None, None
+    except Exception:
+        return False, "Invalid EIP-191 upload signature.", None, None
 
     if recovered.lower() != claimed_address.lower():
         return False, "Recovered signer does not match X-GenoChain-Address.", None, None
@@ -2663,6 +3124,8 @@ class Web3RegistryAdapter:
         self._zk_verifier_cache_ttl = max(1.0, float(zk_verifier_cache_ttl_sec))
         self._max_creator_cache_entries = max(100, int(max_creator_cache_entries))
         self._artifact_hash_cache: dict[int, tuple[str, str]] = {}
+        self._empty_artifact_hash_cache: dict[int, float] = {}
+        self._empty_artifact_hash_ttl = float(DEFAULT_EMPTY_ARTIFACT_HASH_CACHE_TTL_SEC)
         self._original_creator_cache: dict[int, str] = {}
 
     def is_connected(self) -> bool:
@@ -2690,21 +3153,30 @@ class Web3RegistryAdapter:
         d_id = int(item.get("dataId", 0))
         if d_id <= 0 or not hasattr(self.registry.functions, "getArtifactHashes"):
             return item
+        now_m = time.monotonic()
         with self._cache_lock:
             cached = self._artifact_hash_cache.get(d_id)
+            empty_cached_at = self._empty_artifact_hash_cache.get(d_id)
         if cached is not None:
             item["summaryHash"] = cached[0]
             item["metadataHash"] = cached[1]
+            return item
+        if empty_cached_at is not None and (now_m - empty_cached_at) < self._empty_artifact_hash_ttl:
+            item["summaryHash"] = ""
+            item["metadataHash"] = ""
             return item
         hashes = self.get_artifact_hashes(d_id)
         if hashes is not None:
             _, sum_h, meta_h = hashes
             item["summaryHash"] = sum_h
             item["metadataHash"] = meta_h
-            if sum_h and meta_h:
-                with self._cache_lock:
+            with self._cache_lock:
+                if sum_h and meta_h:
+                    self._empty_artifact_hash_cache.pop(d_id, None)
                     if len(self._artifact_hash_cache) < self._max_creator_cache_entries:
                         self._artifact_hash_cache[d_id] = (sum_h, meta_h)
+                elif len(self._empty_artifact_hash_cache) < self._max_creator_cache_entries:
+                    self._empty_artifact_hash_cache[d_id] = now_m
         return item
 
     def get_genomic_data(self, data_id: int) -> dict:
@@ -2937,8 +3409,12 @@ class PublicMetadataCatalogIndex:
         erased_sha_lookup=None,
         refresh_wait_timeout_sec: float = DEFAULT_CATALOG_WAIT_TIMEOUT_SEC,
         on_owners_updated=None,
+        kubo_adapter=None,
+        max_dag_refs_cache_entries: int = 10_000,
+        dag_refs_missing_ttl_sec: float = 30.0,
     ):
         self._registry = registry_adapter
+        self._kubo_adapter = kubo_adapter
         self._refresh_ttl = max(1.0, float(refresh_ttl_sec))
         self._min_forced_refresh = max(0.25, float(min_forced_refresh_sec))
         self._refresh_wait_timeout = max(0.05, float(refresh_wait_timeout_sec))
@@ -2947,9 +3423,14 @@ class PublicMetadataCatalogIndex:
         self._sha_provenance_lookup = sha_provenance_lookup
         self._erased_sha_lookup = erased_sha_lookup
         self._on_owners_updated = on_owners_updated
+        self._max_dag_refs_cache_entries = max(100, int(max_dag_refs_cache_entries))
+        self._dag_refs_missing_ttl = max(0.0, float(dag_refs_missing_ttl_sec))
         self._lock = threading.Lock()
         self._public_metadata_mhs: set[str] = set()
         self._private_mhs: set[str] = set()
+        self._dag_child_mhs_cache: OrderedDict[str, frozenset[str]] = OrderedDict()
+        self._dag_child_absent_cache: OrderedDict[str, float] = OrderedDict()
+        self._dag_refs_missing_cache: OrderedDict[str, float] = OrderedDict()
         self._first_registrant_by_mh: dict[str, tuple[int, str]] = {}
         self._first_registrant_details_by_mh: dict[str, tuple[int, str, str]] = {}
         self._first_registrant_details_by_sha: dict[str, tuple[int, str, str, int]] = {}
@@ -2960,10 +3441,122 @@ class PublicMetadataCatalogIndex:
         self._last_forced_refresh_mono: float = 0.0
         self._last_failed_refresh_mono: float = 0.0
         self._last_refresh_ok: bool = False
+        self._first_incomplete_dag_data_id: int | None = None
         self._refresh_in_progress: bool = False
+        self._refresh_seq: int = 0
+        self._invalidation_epoch: int = 0
+        self._invalidated_during_refresh: set[str] = set()
         self._refresh_event: threading.Event = threading.Event()
         self._refresh_event.set()
         self.rpc_refresh_count: int = 0
+
+    def invalidate_dag_refs_cache(self, root_mh: str | None = None, child_mhs=None) -> None:
+        """
+        Clear negative (missing/errored/absent) DAG-refs cache entries AND immediately evict
+        newly pinned root + child leaf multihashes from `_public_metadata_mhs` (F54 / Wave 7 / SW-V7-S2-M01).
+        Invalidates the catalog snapshot TTL whenever any targeted multihash was cached as public
+        or absent/missing, and tracks concurrent in-flight refresh evictions via `_invalidation_epoch`.
+        """
+        targets: set[str] = set()
+        if root_mh:
+            s_root = str(root_mh).strip()
+            if s_root:
+                targets.add(_try_canonical_multihash(s_root) or s_root)
+        if child_mhs:
+            for cmh in child_mhs:
+                s_cmh = str(cmh or "").strip()
+                if s_cmh:
+                    targets.add(_try_canonical_multihash(s_cmh) or s_cmh)
+        with self._lock:
+            if targets:
+                had_public = False
+                had_negative = False
+                for mh_key in targets:
+                    if self._dag_refs_missing_cache.pop(mh_key, None) is not None:
+                        had_negative = True
+                    if self._dag_child_absent_cache.pop(mh_key, None) is not None:
+                        had_negative = True
+                    if mh_key in self._public_metadata_mhs:
+                        self._public_metadata_mhs.discard(mh_key)
+                        had_public = True
+                if had_public or had_negative:
+                    self._last_refresh_mono = 0.0
+                if self._refresh_in_progress:
+                    self._invalidated_during_refresh.update(targets)
+                    self._invalidation_epoch += 1
+            elif root_mh is None and child_mhs is None:
+                self._dag_refs_missing_cache.clear()
+                self._dag_child_absent_cache.clear()
+
+    def _resolve_dag_child_multihashes(self, cid: str | None, root_mh: str) -> tuple[frozenset[str], bool]:
+        """
+        F54 / V5-S2-M1 / Wave 7 (SW-V6-S2-H01 / TW-S2-W6-01 / BOOST-V6-S2-H1):
+        Traverse UnixFS DAG-PB child links via Kubo /api/v0/refs?arg=<cid>&recursive=true&offline=true
+        (bounded & permanently cached per verified content-addressed root multihash) returning `(child_mhs, refs_ok)`.
+        Deterministic blockstore absence (`FileNotFoundError`: e.g. GDPR-erased & GC'd or unpinned on-chain CIDs)
+        is cached in short-TTL `_dag_child_absent_cache` and returns `(frozenset(), True)` (NOT an outage taint).
+        Genuine transient Kubo faults (connection/timeout/5xx) cache in `_dag_refs_missing_cache` and return
+        `(frozenset(), False)` so the caller fails closed and skips SQLite provenance backfills on that refresh!
+        """
+        clean_cid = str(cid or "").strip()
+        if not clean_cid or not root_mh:
+            return frozenset(), True
+        now_m = time.monotonic()
+        with self._lock:
+            cached = self._dag_child_mhs_cache.get(root_mh)
+            if cached is not None:
+                self._dag_child_mhs_cache.move_to_end(root_mh)
+                return cached, True
+            absent_exp = self._dag_child_absent_cache.get(root_mh)
+            if absent_exp is not None:
+                if now_m < absent_exp:
+                    self._dag_child_absent_cache.move_to_end(root_mh)
+                    return frozenset(), True
+                self._dag_child_absent_cache.pop(root_mh, None)
+            miss_ts = self._dag_refs_missing_cache.get(root_mh)
+            if miss_ts is not None:
+                if (now_m - miss_ts) < self._dag_refs_missing_ttl:
+                    self._dag_refs_missing_cache.move_to_end(root_mh)
+                    return frozenset(), False
+                self._dag_refs_missing_cache.pop(root_mh, None)
+        list_refs_fn = getattr(self._kubo_adapter, "list_dag_refs", None)
+        if not callable(list_refs_fn):
+            return frozenset(), True
+        try:
+            ref_cids = list_refs_fn(clean_cid)
+        except FileNotFoundError:
+            if self._dag_refs_missing_ttl > 0.0:
+                with self._lock:
+                    self._dag_refs_missing_cache.pop(root_mh, None)
+                    if len(self._dag_child_absent_cache) >= self._max_dag_refs_cache_entries:
+                        self._dag_child_absent_cache.popitem(last=False)
+                    self._dag_child_absent_cache[root_mh] = time.monotonic() + self._dag_refs_missing_ttl
+                    self._dag_child_absent_cache.move_to_end(root_mh)
+            return frozenset(), True
+        except Exception:
+            if self._dag_refs_missing_ttl > 0.0:
+                with self._lock:
+                    if len(self._dag_refs_missing_cache) >= self._max_dag_refs_cache_entries:
+                        self._dag_refs_missing_cache.popitem(last=False)
+                    self._dag_refs_missing_cache[root_mh] = time.monotonic()
+                    self._dag_refs_missing_cache.move_to_end(root_mh)
+            return frozenset(), False
+        if ref_cids is None:
+            return frozenset(), False
+        child_mhs: set[str] = set()
+        for rc in ref_cids:
+            cmh = _try_canonical_multihash(rc)
+            if cmh and cmh != root_mh:
+                child_mhs.add(cmh)
+        frozen = frozenset(child_mhs)
+        with self._lock:
+            self._dag_refs_missing_cache.pop(root_mh, None)
+            self._dag_child_absent_cache.pop(root_mh, None)
+            if len(self._dag_child_mhs_cache) >= self._max_dag_refs_cache_entries:
+                self._dag_child_mhs_cache.popitem(last=False)
+            self._dag_child_mhs_cache[root_mh] = frozen
+            self._dag_child_mhs_cache.move_to_end(root_mh)
+        return frozen, True
 
     def _run_refresh_if_needed(
         self,
@@ -2985,10 +3578,18 @@ class PublicMetadataCatalogIndex:
                 self._known_owners = set()
                 self._last_refresh_mono = time.monotonic()
                 self._last_refresh_ok = True
+                self._first_incomplete_dag_data_id = None
             return
+
+        # F53: Track monotonic wait deadline and minimum required scan sequence so
+        # force_authoritative=True coalescing onto an older already-running scan NEVER
+        # returns stale pre-request data (loops cleanly for a fresh authoritative scan).
+        deadline_mono = time.monotonic() + self._refresh_wait_timeout
+        min_required_seq: int | None = None
 
         while True:
             now_mono = time.monotonic()
+            waited_seq = 0
             with self._lock:
                 in_failure_backoff = (
                     not bypass_failure_backoff
@@ -2997,6 +3598,8 @@ class PublicMetadataCatalogIndex:
                 )
                 if in_failure_backoff:
                     return
+                if force_authoritative and min_required_seq is None:
+                    min_required_seq = self._refresh_seq + 1
                 stale = self._last_refresh_mono == 0.0 or (now_mono - self._last_refresh_mono) >= self._refresh_ttl
                 can_force = force_authoritative or (
                     force_unseen
@@ -3009,17 +3612,30 @@ class PublicMetadataCatalogIndex:
                     return
                 if self._refresh_in_progress:
                     wait_ev = self._refresh_event
+                    waited_seq = self._refresh_seq
                 else:
                     self._refresh_in_progress = True
+                    self._refresh_seq += 1
+                    start_inv_epoch = self._invalidation_epoch
+                    self._invalidated_during_refresh.clear()
                     wait_ev = threading.Event()
                     self._refresh_event = wait_ev
                     if not stale and force_unseen and not force_authoritative:
                         self._last_forced_refresh_mono = now_mono
                     break
             # Coalesce onto the single in-flight RPC refresh OUTSIDE self._lock
-            signaled = wait_ev.wait(timeout=self._refresh_wait_timeout)
+            rem_wait = deadline_mono - time.monotonic()
+            if rem_wait <= 0.0:
+                if stale or force_authoritative or force_unseen:
+                    raise TimeoutError("Catalog refresh timed out")
+                return
+            signaled = wait_ev.wait(timeout=rem_wait)
             if not signaled and (stale or force_authoritative or force_unseen):
                 raise TimeoutError("Catalog refresh timed out")
+            # F53: If force_authoritative=True waited on an OLDER scan started before our call,
+            # loop around to execute or join a fresh scan with seq >= min_required_seq!
+            if force_authoritative and min_required_seq is not None and waited_seq < min_required_seq:
+                continue
             return
 
         # Execute RPC scan & provenance checks strictly OUTSIDE self._lock so cached readers & workers are never blocked
@@ -3040,25 +3656,48 @@ class PublicMetadataCatalogIndex:
             revoked_shas: set[str] = set()
             known_owners: set[str] = set()
             backfill_pairs: list[tuple[str, str, str]] = []
-            prov_cache: dict[str, str | None] = {}
+            dag_refs_incomplete = False
+            first_incomplete_dag_data_id: int | None = None
+            prov_cache: dict[str, tuple[str | None, bool]] = {}
             sha_prov_cache: dict[str, str | None] = {}
             erased_sha_cache: dict[str, str | None] = {}
             orig_creator_cache: dict[int, str] = {}
             artifact_hash_getter = getattr(self._registry, "get_artifact_hashes", None)
+            prov_lookup_fn = self._provenance_lookup
+            if callable(prov_lookup_fn):
+                prov_owner_obj = getattr(prov_lookup_fn, "__self__", None)
+                if (
+                    prov_owner_obj is not None
+                    and getattr(prov_lookup_fn, "__name__", "") == "get_upload_provenance"
+                ):
+                    verified_upgrade = getattr(prov_owner_obj, "get_upload_provenance_with_verified", None)
+                    if callable(verified_upgrade):
+                        prov_lookup_fn = verified_upgrade
 
-            def _lookup_prov(mh: str) -> str | None:
+            def _lookup_prov_details(mh: str) -> tuple[str | None, bool]:
                 if mh in prov_cache:
                     return prov_cache[mh]
                 val: str | None = None
-                if callable(self._provenance_lookup):
+                verified = False
+                if callable(prov_lookup_fn):
                     try:
-                        raw_p = self._provenance_lookup(mh)
-                        if raw_p:
+                        raw_p = prov_lookup_fn(mh)
+                        if isinstance(raw_p, tuple) and len(raw_p) >= 2:
+                            if raw_p[0]:
+                                val = str(raw_p[0]).strip().lower()
+                                verified = bool(raw_p[1])
+                        elif raw_p:
                             val = str(raw_p).strip().lower()
+                            verified = True
                     except Exception:
                         val = None
-                prov_cache[mh] = val
-                return val
+                        verified = False
+                res_pair = (val, verified)
+                prov_cache[mh] = res_pair
+                return res_pair
+
+            def _lookup_prov(mh: str) -> str | None:
+                return _lookup_prov_details(mh)[0]
 
             def _lookup_sha_prov(sha_hex: str) -> str | None:
                 if sha_hex in sha_prov_cache:
@@ -3096,8 +3735,8 @@ class PublicMetadataCatalogIndex:
                 return resolved
 
             def _is_ds_authorized_for_mh(ds_obj: dict, ds_id: int, owner_lower: str, mh: str) -> bool:
-                prov_l = _lookup_prov(mh)
-                if prov_l:
+                prov_l, prov_verified = _lookup_prov_details(mh)
+                if prov_l and prov_verified:
                     if owner_lower == prov_l:
                         return True
                     orig_c = _get_orig_creator(ds_obj, ds_id)
@@ -3186,12 +3825,27 @@ class PublicMetadataCatalogIndex:
                         return sha_candidate
                     return ""
 
-                for priv_mh, priv_sha in ((raw_mh, raw_sha), (sum_mh, sum_sha)):
+                for priv_cid, priv_mh, priv_sha in (
+                    (ds.get("rawCid"), raw_mh, raw_sha),
+                    (ds.get("summaryCid"), sum_mh, sum_sha),
+                ):
                     if not priv_mh:
                         continue
                     if not _is_ds_authorized_for_mh(ds, d_id, owner_l, priv_mh):
                         continue
                     private_mhs.add(priv_mh)
+                    # F54 / V4-S2-M1 / V5-S2-M1: Include all UnixFS DAG-PB child leaf multihashes (bounded & cached) in
+                    # private_mhs AND index every child leaf under Victim's earliest (d_id, owner_l, orig_c) +
+                    # upload_provenance backfill. If ANY dataset's DAG-refs lookup failed (`refs_ok == False`), mark
+                    # `dag_refs_incomplete = True` so this refresh skips SQLite backfill (zero transient poisoning!).
+                    child_mhs, refs_ok = self._resolve_dag_child_multihashes(priv_cid, priv_mh)
+                    if not refs_ok:
+                        dag_refs_incomplete = True
+                        if first_incomplete_dag_data_id is None or d_id < first_incomplete_dag_data_id:
+                            first_incomplete_dag_data_id = d_id
+                    if child_mhs:
+                        private_mhs.update(child_mhs)
+                    orig_c: str | None = None
                     if priv_mh not in first_reg_details:
                         orig_c = orig_c_cached if orig_c_cached is not None else _get_orig_creator(ds, d_id)
                         first_reg_details[priv_mh] = (d_id, owner_l, orig_c)
@@ -3201,6 +3855,16 @@ class PublicMetadataCatalogIndex:
                             bf_sha = _eligible_backfill_sha(priv_sha)
                             if canon_p and (_lookup_prov(priv_mh) is None or bf_sha):
                                 backfill_pairs.append((priv_mh, canon_p, bf_sha))
+                    if child_mhs:
+                        if orig_c is None:
+                            orig_c = orig_c_cached if orig_c_cached is not None else _get_orig_creator(ds, d_id)
+                        canon_child_p = orig_c or owner_l
+                        for cmh in child_mhs:
+                            if cmh not in first_reg_details:
+                                first_reg_details[cmh] = (d_id, owner_l, orig_c)
+                                first_reg[cmh] = (d_id, owner_l)
+                            if status != 2 and canon_child_p and _lookup_prov(cmh) is None:
+                                backfill_pairs.append((cmh, canon_child_p, ""))
 
                 if meta_mh and _is_ds_authorized_for_mh(ds, d_id, owner_l, meta_mh):
                     if meta_mh not in first_reg_details:
@@ -3212,7 +3876,9 @@ class PublicMetadataCatalogIndex:
                             bf_sha = _eligible_backfill_sha(meta_sha)
                             if canon_p and (_lookup_prov(meta_mh) is None or bf_sha):
                                 backfill_pairs.append((meta_mh, canon_p, bf_sha))
-                    if status == 0:
+                    if status == 0 and (
+                        first_incomplete_dag_data_id is None or d_id <= first_incomplete_dag_data_id
+                    ):
                         active_meta_mhs.add(meta_mh)
 
             for sha_val, ds_entries in datasets_by_sha.items():
@@ -3248,9 +3914,10 @@ class PublicMetadataCatalogIndex:
                 if has_revoked_auth and not has_active_auth:
                     revoked_shas.add(sha_val)
 
-            # REV-01 defense: backfill missing upload_provenance rows for already-anchored active/paused
-            # datasets so upgraded / replica / fresh SQLite gateways immediately reject post-anchor hijacks.
-            if backfill_pairs and callable(self._provenance_backfill):
+            # REV-01 / V5-S2-M1 defense: backfill missing upload_provenance rows for already-anchored active/paused
+            # datasets ONLY when every dataset's DAG-PB child-ref lookup succeeded (`not dag_refs_incomplete`),
+            # preventing a transient Kubo blip from letting a later dataset poison SQLite provenance for a child leaf.
+            if backfill_pairs and not dag_refs_incomplete and callable(self._provenance_backfill):
                 try:
                     self._provenance_backfill(backfill_pairs)
                 except Exception:
@@ -3265,6 +3932,7 @@ class PublicMetadataCatalogIndex:
                 datasets_by_sha,
                 revoked_shas,
                 known_owners,
+                first_incomplete_dag_data_id,
             )
             rpc_ok = True
         except Exception:
@@ -3277,21 +3945,28 @@ class PublicMetadataCatalogIndex:
                 if rpc_ok and computed_snapshot is not None:
                     (
                         self._private_mhs,
-                        self._public_metadata_mhs,
+                        new_public_mhs,
                         self._first_registrant_by_mh,
                         self._first_registrant_details_by_mh,
                         self._first_registrant_details_by_sha,
                         self._datasets_by_sha,
                         self._revoked_shas,
                         self._known_owners,
+                        self._first_incomplete_dag_data_id,
                     ) = computed_snapshot
-                    self._last_refresh_mono = finish_mono
+                    if self._invalidation_epoch != start_inv_epoch:
+                        self._public_metadata_mhs = new_public_mhs - self._invalidated_during_refresh
+                        self._last_refresh_mono = 0.0
+                    else:
+                        self._public_metadata_mhs = new_public_mhs
+                        self._last_refresh_mono = finish_mono
                     self._last_failed_refresh_mono = 0.0
                 else:
                     self._last_failed_refresh_mono = finish_mono
                     # Fail closed on prolonged RPC outage so revoked datasets cannot stay cached indefinitely
                     if self._last_refresh_mono > 0.0 and (finish_mono - self._last_refresh_mono) >= 3.0 * self._refresh_ttl:
                         self._public_metadata_mhs = set()
+                self._invalidated_during_refresh.clear()
                 self._refresh_in_progress = False
                 wait_ev.set()
             if rpc_ok and computed_snapshot is not None and callable(self._on_owners_updated):
@@ -3335,11 +4010,40 @@ class PublicMetadataCatalogIndex:
     ) -> tuple[int, str] | None:
         if not multihash:
             return None
+        now_m = time.monotonic()
         with self._lock:
             prev_count = self.rpc_refresh_count
+            pre_entry = self._first_registrant_by_mh.get(multihash)
+            incomplete_id = self._first_incomplete_dag_data_id
+            entry_tainted = (
+                incomplete_id is not None
+                and pre_entry is not None
+                and int(pre_entry[0]) > incomplete_id
+            )
+            is_fresh = (
+                self._last_refresh_mono > 0.0
+                and (now_m - self._last_refresh_mono) < self._refresh_ttl
+                and not entry_tainted
+            )
+        if allow_authoritative_refresh:
+            if is_fresh and pre_entry is not None:
+                return pre_entry
+            self._run_refresh_if_needed(force_authoritative=True)
+            with self._lock:
+                entry = self._first_registrant_by_mh.get(multihash)
+                if (
+                    entry is not None
+                    and self._first_incomplete_dag_data_id is not None
+                    and int(entry[0]) > self._first_incomplete_dag_data_id
+                ):
+                    return None
+                return entry
         self._run_refresh_if_needed(force_unseen=False)
         with self._lock:
             entry = self._first_registrant_by_mh.get(multihash)
+            incomplete_id = self._first_incomplete_dag_data_id
+            if entry is not None and incomplete_id is not None and int(entry[0]) > incomplete_id:
+                entry = None
             just_attempted_refresh = self.rpc_refresh_count > prev_count
             in_recent_failure = (
                 not self._last_refresh_ok
@@ -3347,12 +4051,12 @@ class PublicMetadataCatalogIndex:
                 and (time.monotonic() - self._last_failed_refresh_mono) < self._min_forced_refresh
             )
         if entry is None and not just_attempted_refresh and not in_recent_failure:
-            if allow_authoritative_refresh:
-                self._run_refresh_if_needed(force_authoritative=True)
-            else:
-                self._run_refresh_if_needed(force_unseen=True)
+            self._run_refresh_if_needed(force_unseen=True)
             with self._lock:
                 entry = self._first_registrant_by_mh.get(multihash)
+                incomplete_id = self._first_incomplete_dag_data_id
+                if entry is not None and incomplete_id is not None and int(entry[0]) > incomplete_id:
+                    entry = None
         return entry
 
     def get_first_registrant_info(
@@ -3363,8 +4067,42 @@ class PublicMetadataCatalogIndex:
     ) -> tuple[int, str, str] | None:
         if not multihash:
             return None
+        now_m = time.monotonic()
         with self._lock:
             prev_count = self.rpc_refresh_count
+            pre_entry = (
+                self._first_registrant_details_by_mh.get(multihash)
+                if multihash in self._first_registrant_by_mh
+                else None
+            )
+            incomplete_id = self._first_incomplete_dag_data_id
+            entry_tainted = (
+                incomplete_id is not None
+                and pre_entry is not None
+                and int(pre_entry[0]) > incomplete_id
+            )
+            is_fresh = (
+                self._last_refresh_mono > 0.0
+                and (now_m - self._last_refresh_mono) < self._refresh_ttl
+                and not entry_tainted
+            )
+        if allow_authoritative_refresh:
+            if is_fresh and pre_entry is not None:
+                return pre_entry
+            self._run_refresh_if_needed(force_authoritative=True)
+            with self._lock:
+                entry = (
+                    self._first_registrant_details_by_mh.get(multihash)
+                    if multihash in self._first_registrant_by_mh
+                    else None
+                )
+                if (
+                    entry is not None
+                    and self._first_incomplete_dag_data_id is not None
+                    and int(entry[0]) > self._first_incomplete_dag_data_id
+                ):
+                    return None
+                return entry
         self._run_refresh_if_needed(force_unseen=False)
         with self._lock:
             entry = (
@@ -3372,6 +4110,9 @@ class PublicMetadataCatalogIndex:
                 if multihash in self._first_registrant_by_mh
                 else None
             )
+            incomplete_id = self._first_incomplete_dag_data_id
+            if entry is not None and incomplete_id is not None and int(entry[0]) > incomplete_id:
+                entry = None
             just_attempted_refresh = self.rpc_refresh_count > prev_count
             in_recent_failure = (
                 not self._last_refresh_ok
@@ -3379,16 +4120,16 @@ class PublicMetadataCatalogIndex:
                 and (time.monotonic() - self._last_failed_refresh_mono) < self._min_forced_refresh
             )
         if entry is None and not just_attempted_refresh and not in_recent_failure:
-            if allow_authoritative_refresh:
-                self._run_refresh_if_needed(force_authoritative=True)
-            else:
-                self._run_refresh_if_needed(force_unseen=True)
+            self._run_refresh_if_needed(force_unseen=True)
             with self._lock:
                 entry = (
                     self._first_registrant_details_by_mh.get(multihash)
                     if multihash in self._first_registrant_by_mh
                     else None
                 )
+                incomplete_id = self._first_incomplete_dag_data_id
+                if entry is not None and incomplete_id is not None and int(entry[0]) > incomplete_id:
+                    entry = None
         return entry
 
     def get_first_registrant_by_sha(
@@ -3400,8 +4141,17 @@ class PublicMetadataCatalogIndex:
         sha_key = _normalize_sha256_hex(sha256_hex)
         if not sha_key:
             return None
+        now_m = time.monotonic()
         with self._lock:
             prev_count = self.rpc_refresh_count
+            pre_entry = self._first_registrant_details_by_sha.get(sha_key)
+            is_fresh = self._last_refresh_mono > 0.0 and (now_m - self._last_refresh_mono) < self._refresh_ttl
+        if allow_authoritative_refresh:
+            if is_fresh and pre_entry is not None:
+                return pre_entry
+            self._run_refresh_if_needed(force_authoritative=True)
+            with self._lock:
+                return self._first_registrant_details_by_sha.get(sha_key)
         self._run_refresh_if_needed(force_unseen=False)
         with self._lock:
             entry = self._first_registrant_details_by_sha.get(sha_key)
@@ -3412,22 +4162,23 @@ class PublicMetadataCatalogIndex:
                 and (time.monotonic() - self._last_failed_refresh_mono) < self._min_forced_refresh
             )
         if entry is None and not just_attempted_refresh and not in_recent_failure:
-            if allow_authoritative_refresh:
-                self._run_refresh_if_needed(force_authoritative=True)
-            else:
-                self._run_refresh_if_needed(force_unseen=True)
+            self._run_refresh_if_needed(force_unseen=True)
             with self._lock:
                 entry = self._first_registrant_details_by_sha.get(sha_key)
         return entry
 
-    def get_upload_provenance_info(
+    def get_upload_provenance_snapshot(
         self,
         multihash: str | None,
         sha256_hex: str | None,
         *,
         allow_authoritative_refresh: bool = False,
-    ) -> tuple[tuple[int, str, str] | None, tuple[int, str, str, int] | None, bool]:
-        """Single-RPC atomic catalog lookup returning (first_info_by_mh, first_info_by_sha, is_sha_revoked)."""
+    ) -> tuple[tuple[int, str, str] | None, tuple[int, str, str, int] | None, bool, bool, bool]:
+        """
+        Single-RPC atomic catalog lookup returning
+        `(first_info_by_mh, first_info_by_sha, is_sha_revoked, refresh_ok, incomplete_dag_refs)`
+        captured under ONE `self._lock` acquisition (closes SW-V6-S2-M02 split-snapshot TOCTOU).
+        """
         mh_key = str(multihash or "").strip()
         sha_key = _normalize_sha256_hex(sha256_hex)
         if allow_authoritative_refresh:
@@ -3436,16 +4187,26 @@ class PublicMetadataCatalogIndex:
             self._run_refresh_if_needed(force_authoritative=True)
             with self._lock:
                 mh_entry = self._first_registrant_details_by_mh.get(mh_key) if mh_key else None
+                incomplete_id = self._first_incomplete_dag_data_id
+                if mh_entry is not None and incomplete_id is not None and int(mh_entry[0]) > incomplete_id:
+                    mh_entry = None
                 sha_entry = self._first_registrant_details_by_sha.get(sha_key) if sha_key else None
                 sha_revoked = bool(sha_key and sha_key in self._revoked_shas)
-            return mh_entry, sha_entry, sha_revoked
+                refresh_ok = bool(self._last_refresh_ok)
+                incomplete_dag = incomplete_id is not None
+            return mh_entry, sha_entry, sha_revoked, refresh_ok, incomplete_dag
         with self._lock:
             prev_count = self.rpc_refresh_count
         self._run_refresh_if_needed(force_unseen=False)
         with self._lock:
             mh_entry = self._first_registrant_details_by_mh.get(mh_key) if mh_key else None
+            incomplete_id = self._first_incomplete_dag_data_id
+            if mh_entry is not None and incomplete_id is not None and int(mh_entry[0]) > incomplete_id:
+                mh_entry = None
             sha_entry = self._first_registrant_details_by_sha.get(sha_key) if sha_key else None
             sha_revoked = bool(sha_key and sha_key in self._revoked_shas)
+            refresh_ok = bool(self._last_refresh_ok)
+            incomplete_dag = incomplete_id is not None
             just_attempted_refresh = self.rpc_refresh_count > prev_count
             in_recent_failure = (
                 not self._last_refresh_ok
@@ -3460,9 +4221,31 @@ class PublicMetadataCatalogIndex:
             self._run_refresh_if_needed(force_unseen=True)
             with self._lock:
                 mh_entry = self._first_registrant_details_by_mh.get(mh_key) if mh_key else None
+                incomplete_id = self._first_incomplete_dag_data_id
+                if mh_entry is not None and incomplete_id is not None and int(mh_entry[0]) > incomplete_id:
+                    mh_entry = None
                 sha_entry = self._first_registrant_details_by_sha.get(sha_key) if sha_key else None
                 sha_revoked = bool(sha_key and sha_key in self._revoked_shas)
+                refresh_ok = bool(self._last_refresh_ok)
+                incomplete_dag = incomplete_id is not None
+        return mh_entry, sha_entry, sha_revoked, refresh_ok, incomplete_dag
+
+    def get_upload_provenance_info(
+        self,
+        multihash: str | None,
+        sha256_hex: str | None,
+        *,
+        allow_authoritative_refresh: bool = False,
+    ) -> tuple[tuple[int, str, str] | None, tuple[int, str, str, int] | None, bool]:
+        """Single-RPC atomic catalog lookup returning (first_info_by_mh, first_info_by_sha, is_sha_revoked)."""
+        mh_entry, sha_entry, sha_revoked, _, _ = self.get_upload_provenance_snapshot(
+            multihash, sha256_hex, allow_authoritative_refresh=allow_authoritative_refresh
+        )
         return mh_entry, sha_entry, sha_revoked
+
+    def has_incomplete_dag_refs(self) -> bool:
+        with self._lock:
+            return self._first_incomplete_dag_data_id is not None
 
     def is_revoked_sha(self, sha256_hex: str) -> bool:
         sha_key = _normalize_sha256_hex(sha256_hex)
@@ -3511,11 +4294,14 @@ class KuboHttpAdapter:
         self,
         rpc_url: str = "http://127.0.0.1:5001",
         timeout_sec: float = 30.0,
+        stream_timeout_sec: float = DEFAULT_KUBO_STREAM_TIMEOUT_SEC,
         gc_timeout_sec: float = 180.0,
         offline: bool = True,
     ):
         self.rpc_url = rpc_url.rstrip("/")
         self.timeout_sec = float(timeout_sec)
+        # F51: Align large ciphertext stream/upload timeout (300s) with Caddyfile.example 300s read/write deadlines
+        self.stream_timeout_sec = max(float(timeout_sec), float(stream_timeout_sec))
         self.gc_timeout_sec = max(float(timeout_sec), float(gc_timeout_sec))
         self.offline = bool(offline)
 
@@ -3577,7 +4363,7 @@ class KuboHttpAdapter:
             params["offline"] = "true"
         q = urllib.parse.urlencode(params)
         try:
-            return self._open_post(f"/api/v0/cat?{q}")
+            return self._open_post(f"/api/v0/cat?{q}", timeout_sec=self.stream_timeout_sec)
         except urllib.error.HTTPError as err:
             body = self._read_http_error(err)
             if err.code == 404 or "not found" in body or "could not find" in body:
@@ -3592,7 +4378,7 @@ class KuboHttpAdapter:
                 or "operation not supported" in body
             ):
                 try:
-                    return self._open_post(f"/api/v0/block/get?{q}")
+                    return self._open_post(f"/api/v0/block/get?{q}", timeout_sec=self.stream_timeout_sec)
                 except urllib.error.HTTPError as blk_err:
                     blk_body = self._read_http_error(blk_err)
                     if blk_err.code == 404 or "not found" in blk_body or "could not find" in blk_body:
@@ -3631,7 +4417,7 @@ class KuboHttpAdapter:
         cid_version: int = 1,
         pin: bool = True,
         only_hash: bool = False,
-        timeout_sec: float = 300.0,
+        timeout_sec: float | None = None,
     ) -> dict:
         """
         Stream-upload a bounded file object to private Kubo /api/v0/add?pin=<bool>&cid-version=1
@@ -3642,7 +4428,7 @@ class KuboHttpAdapter:
             raise ValueError(f"Upload size {content_length} exceeds MAX_UPLOAD_BYTES ({MAX_UPLOAD_BYTES}).")
         parsed = urllib.parse.urlparse(self.rpc_url)
         if parsed.scheme not in ("http", "https") or not parsed.hostname:
-            raise ValueError(f"Invalid Kubo RPC URL: {self.rpc_url}")
+            raise ValueError(f"Invalid Kubo RPC URL: {redact_sensitive_url_text(self.rpc_url)}")
 
         boundary = f"----GenoChainBoundary{secrets.token_hex(16)}"
         prefix = (
@@ -3665,7 +4451,8 @@ class KuboHttpAdapter:
 
         conn_cls = http.client.HTTPSConnection if parsed.scheme == "https" else http.client.HTTPConnection
         port = parsed.port or (443 if parsed.scheme == "https" else 80)
-        conn = conn_cls(parsed.hostname, port, timeout=max(self.timeout_sec, float(timeout_sec)))
+        eff_add_timeout = self.stream_timeout_sec if timeout_sec is None else max(self.timeout_sec, float(timeout_sec))
+        conn = conn_cls(parsed.hostname, port, timeout=eff_add_timeout)
         try:
             conn.putrequest("POST", target_path)
             conn.putheader("Content-Type", f"multipart/form-data; boundary={boundary}")
@@ -3714,6 +4501,79 @@ class KuboHttpAdapter:
             if "not pinned" in body:
                 return False
             raise
+
+    def list_dag_refs(
+        self,
+        cid: str,
+        *,
+        max_refs: int = 4096,
+        max_depth: int = 16,
+        max_response_bytes: int = 4 * 1024 * 1024,
+        timeout_sec: float | None = None,
+    ) -> list[str]:
+        """
+        F54: Bounded UnixFS DAG-PB child link traversal via Kubo /api/v0/refs?arg=<cid>&recursive=true&offline=true.
+        Returns child CID strings so PublicMetadataCatalogIndex indexes all > 256 KiB ciphertext child
+        leaves into _private_mhs and blocks unauthenticated aliasing via fake metadataCid.
+        Passes offline=true when self.offline is enabled (preventing 15s bitswap hang DoS on unpinned CIDs)
+        and raises on Kubo NDJSON {"Err": "..."} payloads so missing/errored lookups never poison caches.
+        """
+        clean = validate_cid(cid)
+        params = {
+            "arg": clean,
+            "recursive": "true",
+            "unique": "true",
+            "max-depth": str(max(1, int(max_depth))),
+        }
+        if self.offline:
+            params["offline"] = "true"
+        q = urllib.parse.urlencode(params)
+        eff_timeout = min(self.timeout_sec, 15.0) if timeout_sec is None else float(timeout_sec)
+        refs: list[str] = []
+        seen: set[str] = set()
+        total_bytes = 0
+        try:
+            resp_ctx = self._open_post(f"/api/v0/refs?{q}", timeout_sec=eff_timeout)
+        except urllib.error.HTTPError as exc:
+            err_body = self._read_http_error(exc)
+            if (
+                exc.code == 404
+                or "not found" in err_body
+                or "could not find" in err_body
+                or "block was not found" in err_body
+            ):
+                raise FileNotFoundError(
+                    f"CID {clean} is not present in local private Kubo blockstore."
+                ) from exc
+            raise
+        with resp_ctx as resp:
+            while len(refs) < max_refs and total_bytes < max_response_bytes:
+                line = resp.readline(65_536)
+                if not line:
+                    break
+                total_bytes += len(line)
+                text = line.decode("utf-8", errors="replace").strip()
+                if not text:
+                    continue
+                try:
+                    entry = json.loads(text)
+                except Exception:
+                    continue
+                if not isinstance(entry, dict):
+                    continue
+                err_msg = str(entry.get("Err") or "").strip()
+                if err_msg:
+                    err_l = err_msg.lower()
+                    if not refs and ("not found" in err_l or "could not find" in err_l or "block was not found" in err_l):
+                        raise FileNotFoundError(f"CID {clean} is not present in local private Kubo blockstore.")
+                    raise RuntimeError(f"Kubo /api/v0/refs error for {clean}: {err_msg[:200]}")
+                ref_cid = str(entry.get("Ref") or "").strip()
+                if not ref_cid or ref_cid in seen:
+                    continue
+                if _try_canonical_multihash(ref_cid) is not None:
+                    seen.add(ref_cid)
+                    refs.append(ref_cid)
+        return refs
 
     def list_recursive_pins(self) -> list[str]:
         """List all recursively pinned CIDs on private Kubo so multihash aliases can be unpinned together.
@@ -3777,7 +4637,7 @@ def authorize_cid_access(
     """
     try:
         clean_cid = validate_cid(cid)
-        req_mh = extract_canonical_multihash(clean_cid)
+        req_codec, req_mh = _parse_cid_components(clean_cid)
     except ValueError as err:
         return False, 400, str(err)
 
@@ -3791,42 +4651,64 @@ def authorize_cid_access(
             or "execution reverted" in err_l
             or isinstance(err, KeyError)
         )
-        return False, (404 if is_not_found else 502), f"Dataset lookup failed: {err}"
+        if is_not_found:
+            return False, 404, f"Dataset #{data_id} not found."
+        _log_gateway_error(f"Dataset #{data_id} RPC lookup failed", err)
+        return False, 502, "Upstream RPC unavailable while looking up dataset."
 
+    # F73: Revoked (status == 2) or invalid statuses ALWAYS fail closed 403 (GDPR Art. 17).
+    # Paused (status == 1) permits ONLY the authenticated live nftOwner after CID & provenance checks
+    # below, while strictly returning 403 to all non-owner buyers.
     status = int(item.get("status", -1))
-    if status != 0:
-        status_label = {1: "Paused", 2: "Revoked"}.get(status, f"status={status}")
+    if status not in (0, 1):
+        status_label = {2: "Revoked"}.get(status, f"status={status}")
         return False, 403, f"Dataset #{data_id} is not Active ({status_label})."
 
-    allowed_mhs = {
-        mh
-        for mh in (
-            _try_canonical_multihash(item.get("rawCid")),
-            _try_canonical_multihash(item.get("summaryCid")),
-            _try_canonical_multihash(item.get("metadataCid")),
-        )
-        if mh
-    }
+    allowed_mh_codecs: set[tuple[str, int]] = set()
+    allowed_mhs: set[str] = set()
+    for field_name in ("rawCid", "summaryCid", "metadataCid"):
+        parsed_pair = _try_cid_mh_and_codec(item.get(field_name))
+        if parsed_pair is not None:
+            allowed_mhs.add(parsed_pair[0])
+            allowed_mh_codecs.add(parsed_pair)
     if req_mh not in allowed_mhs:
         return False, 403, f"Requested CID does not belong to dataset #{data_id}."
+    # F54: Enforce IPLD codec parity alongside canonical multihash (CIDv0 Qm... and CIDv1 bafy... BOTH
+    # share dag-pb 0x70, preserving CIDv0<->CIDv1 parity while blocking raw 0x55 protobuf link dumps).
+    if (req_mh, req_codec) not in allowed_mh_codecs:
+        return False, 403, f"Requested CID codec does not match anchored artifact codec for dataset #{data_id}."
 
     owner = str(item.get("currentOwner") or "").strip().lower()
     original_creator = _resolve_item_original_creator(registry_adapter, item)
 
-    # Persistent Upload-Provenance First-Claimant Rule (L3-M1 front-run defense):
-    # When this gateway authenticated the initial SIWE /api/v0/upload for `req_mh`, the recorded
-    # uploader is the canonical First-Claimant owner even if a mempool front-runner registered
+    # Persistent Upload-Provenance First-Claimant Rule (L3-M1 front-run defense + V5-S2-M1):
+    # When this gateway authenticated the initial SIWE /api/v0/upload for `req_mh` (sha_verified == 1),
+    # the recorded uploader is the canonical First-Claimant owner even if a mempool front-runner registered
     # a dummy dataset at an earlier dataId=N before the victim's dataId=N+1 confirmed on-chain.
+    # On-chain metadata backfills (sha_verified == 0) NEVER override authoritative on-chain first_reg_details!
     provenance_uploader = None
+    provenance_verified = False
     if callable(provenance_lookup):
         try:
-            raw_prov = provenance_lookup(req_mh)
-            if raw_prov:
+            owner_obj = getattr(provenance_lookup, "__self__", None)
+            verified_fn = (
+                getattr(owner_obj, "get_upload_provenance_with_verified", None)
+                if owner_obj is not None and getattr(provenance_lookup, "__name__", "") == "get_upload_provenance"
+                else None
+            )
+            raw_prov = verified_fn(req_mh) if callable(verified_fn) else provenance_lookup(req_mh)
+            if isinstance(raw_prov, tuple) and len(raw_prov) >= 2:
+                if raw_prov[0]:
+                    provenance_uploader = str(raw_prov[0]).strip().lower()
+                    provenance_verified = bool(raw_prov[1])
+            elif raw_prov:
                 provenance_uploader = str(raw_prov).strip().lower()
+                provenance_verified = True
         except Exception:
             provenance_uploader = None
+            provenance_verified = False
 
-    if provenance_uploader:
+    if provenance_uploader and provenance_verified:
         is_provenance_backed = (owner == provenance_uploader) or (
             bool(original_creator) and original_creator == provenance_uploader
         )
@@ -3837,7 +4719,7 @@ def authorize_cid_access(
                 "CID multihash upload provenance belongs to another authenticated uploader (front-run / cross-owner CID aliasing rejected).",
             )
     else:
-        # On-chain First-Claimant fallback (for CIDs pinned directly to Kubo outside /api/v0/upload).
+        # On-chain First-Claimant verification (for CIDs pinned outside /api/v0/upload AND sha_verified == 0 backfills).
         # Because SIWE signature + live get_genomic_data(data_id) ALREADY succeeded, an authoritative
         # catalog refresh bypasses unauthenticated cooldowns AND fails closed (502) if unverifiable on dataId > 1.
         has_catalog_getter = callable(getattr(registry_adapter, "get_all_datasets", None))
@@ -3906,10 +4788,16 @@ def authorize_cid_access(
     if signer_address.lower() == owner:
         return True, 200, "owner"
 
+    # F73: Non-owner buyers are strictly denied on Paused (status == 1) datasets
+    if status != 0:
+        status_label = {1: "Paused", 2: "Revoked"}.get(status, f"status={status}")
+        return False, 403, f"Dataset #{data_id} is not Active ({status_label})."
+
     try:
         has_access = bool(registry_adapter.has_active_access(int(data_id), signer_address))
     except Exception as err:
-        return False, 502, f"On-chain hasActiveAccess lookup failed: {err}"
+        _log_gateway_error(f"On-chain hasActiveAccess lookup failed for dataset #{data_id}", err)
+        return False, 502, "Upstream RPC unavailable while verifying access license."
 
     if not has_access:
         return False, 403, f"Signer {signer_address} does not hold an active license for dataset #{data_id}."
@@ -3936,12 +4824,18 @@ class GdprErasureReconciler:
         now_fn=None,
         catalog_index: PublicMetadataCatalogIndex | None = None,
         upload_limiter: UploadRateLimiter | None = None,
+        max_initial_lookback_blocks: int | None = None,
     ):
         self.registry_adapter = registry_adapter
         self.kubo_adapter = kubo_adapter
         self.catalog_index = catalog_index
         self.upload_limiter = upload_limiter
         self.deployed_block = max(0, int(start_block))
+        self._max_initial_lookback_blocks = (
+            max(1, int(max_initial_lookback_blocks))
+            if max_initial_lookback_blocks is not None
+            else None
+        )
         self._db_path = str(db_path or ":memory:")
         self._orphan_ttl = max(0, int(orphan_pin_ttl_sec))
         self._now_fn = now_fn or time.time
@@ -4026,10 +4920,14 @@ class GdprErasureReconciler:
                     """
                     CREATE TABLE IF NOT EXISTS pending_provenance_purges (
                         multihash TEXT PRIMARY KEY,
-                        queued_at REAL NOT NULL
+                        queued_at REAL NOT NULL,
+                        leaf_only INTEGER NOT NULL DEFAULT 0,
+                        owner_filter TEXT NOT NULL DEFAULT ''
                     )
                     """
                 )
+                _ensure_column(self._conn, "pending_provenance_purges", "leaf_only", "INTEGER NOT NULL DEFAULT 0")
+                _ensure_column(self._conn, "pending_provenance_purges", "owner_filter", "TEXT NOT NULL DEFAULT ''")
                 self._conn.execute(
                     """
                     CREATE TABLE IF NOT EXISTS gdpr_erased_shas (
@@ -4179,7 +5077,7 @@ class GdprErasureReconciler:
         with self._lock:
             for mh in multihashes:
                 row = self._conn.execute(
-                    "SELECT uploader FROM upload_provenance WHERE multihash = ?",
+                    "SELECT uploader FROM upload_provenance WHERE multihash = ? AND sha_verified > 0",
                     (mh,),
                 ).fetchone()
                 if row and row[0]:
@@ -4360,7 +5258,7 @@ class GdprErasureReconciler:
         # victim active CID into summaryCid with its real SHA-256 in summaryHash and revokes.
         if mh in other_owner_active_mhs:
             return False
-        if prov_det is not None and prov_det[0] and canonical_owners and prov_det[0] not in canonical_owners:
+        if prov_det is not None and prov_det[2] > 0 and prov_det[0] and canonical_owners and prov_det[0] not in canonical_owners:
             return False
         first_m_owners = first_mh_owners.get(mh)
         if first_m_owners and canonical_owners and not (first_m_owners & canonical_owners):
@@ -4405,7 +5303,7 @@ class GdprErasureReconciler:
             prov_det = self._get_upload_provenance_details(mh)
             if prov_det is not None:
                 p_up, p_sha, p_ver = prov_det
-                if p_up and p_up not in ds_idents:
+                if p_ver > 0 and p_up and p_up not in ds_idents:
                     continue
                 if p_ver == 1 and p_sha != expected_sha:
                     continue
@@ -4595,7 +5493,7 @@ class GdprErasureReconciler:
                         if pc_mh in other_owner_active_mhs:
                             continue
                         pc_prov = self._get_upload_provenance_details(pc_mh)
-                        if pc_prov is not None and pc_prov[0] and pc_prov[0] not in canonical_owners:
+                        if pc_prov is not None and pc_prov[2] > 0 and pc_prov[0] and pc_prov[0] not in canonical_owners:
                             continue
                         pc_first = first_mh_owners.get(pc_mh)
                         if pc_first and not (pc_first & canonical_owners):
@@ -4721,24 +5619,131 @@ class GdprErasureReconciler:
         """Query (cid, multihash) pairs currently in tracked_pins or pending_uploads for target_mhs/target_shas."""
         return [(c_s, m_s) for c_s, m_s, _, _ in self._collect_tracked_rows_for_targets(target_mhs, target_shas)]
 
+    def _collect_dag_child_mhs_safe(self, cids) -> tuple[set[str], bool]:
+        """
+        Best-effort UnixFS DAG-PB child multihash collector for GDPR / Orphan GC leaf provenance cleanup
+        (SW-V6-S2-L01 / TW-S2-W6-03). Treats deterministic `FileNotFoundError` (already absent/GC'd block)
+        as empty children with `all_ok = True`; marks `all_ok = False` on transient Kubo errors.
+        """
+        list_refs_fn = getattr(self.kubo_adapter, "list_dag_refs", None)
+        if not callable(list_refs_fn):
+            return set(), True
+        out: set[str] = set()
+        all_ok = True
+        seen_cids: set[str] = set()
+        for c in cids:
+            c_s = str(c or "").strip()
+            if not c_s or c_s in seen_cids:
+                continue
+            seen_cids.add(c_s)
+            root_mh = _try_canonical_multihash(c_s)
+            try:
+                refs = list_refs_fn(c_s)
+            except FileNotFoundError:
+                continue
+            except Exception:
+                all_ok = False
+                continue
+            if refs is None:
+                all_ok = False
+                continue
+            for rc in refs:
+                cmh = _try_canonical_multihash(rc)
+                if cmh and cmh != root_mh:
+                    out.add(cmh)
+        return out, all_ok
+
+    def _collect_still_referenced_mhs(
+        self,
+        *,
+        excluding_data_id: int | None = None,
+        excluding_cids: set[str] | None = None,
+        excluding_mhs: set[str] | None = None,
+        all_datasets: list[dict] | None = None,
+    ) -> tuple[set[str], bool]:
+        """
+        Collect root AND UnixFS DAG-PB child multihashes still referenced by any other active/non-revoked
+        on-chain dataset or remaining tracked_pins/pending_uploads row, so leaf provenance purge NEVER
+        deletes a shared leaf still referenced by another active dataset or another owner's pin.
+        """
+        excl_cids = excluding_cids or set()
+        excl_mhs = excluding_mhs or set()
+        active_cids: list[str] = []
+        active_mhs: set[str] = set()
+        datasets = all_datasets
+        if datasets is None:
+            getter = getattr(self.registry_adapter, "get_all_datasets", None)
+            if callable(getter):
+                try:
+                    datasets = getter() or []
+                except Exception:
+                    return set(), False
+            else:
+                datasets = []
+        for ds in datasets:
+            if not isinstance(ds, dict):
+                continue
+            ds_id = int(ds.get("dataId", 0))
+            if excluding_data_id is not None and ds_id == excluding_data_id:
+                continue
+            if int(ds.get("status", -1)) == 2:
+                continue
+            for field in ("rawCid", "summaryCid", "metadataCid"):
+                c_val = str(ds.get(field) or "").strip()
+                if not c_val or c_val in excl_cids:
+                    continue
+                c_mh = _try_canonical_multihash(c_val)
+                if c_mh and c_mh in excl_mhs:
+                    continue
+                active_cids.append(c_val)
+                if c_mh:
+                    active_mhs.add(c_mh)
+        with self._lock:
+            for tbl in ("tracked_pins", "pending_uploads"):
+                for c_val, m_val in self._conn.execute(f"SELECT cid, multihash FROM {tbl}").fetchall():
+                    c_s = str(c_val or "").strip()
+                    m_s = str(m_val or "").strip() or (_try_canonical_multihash(c_s) or "")
+                    if not c_s or c_s in excl_cids:
+                        continue
+                    if m_s and m_s in excl_mhs:
+                        continue
+                    active_cids.append(c_s)
+                    if m_s:
+                        active_mhs.add(m_s)
+        child_mhs, refs_ok = self._collect_dag_child_mhs_safe(active_cids)
+        return active_mhs | child_mhs, refs_ok
+
     def _queue_provenance_purges(
         self,
-        multihashes: set[str] | dict[str, float],
+        multihashes: set[str] | dict[str, float] | dict[str, tuple[float | None, str]],
         default_max_ts: float | None = None,
+        *,
+        leaf_only: bool = False,
+        owner_filter: str = "",
     ) -> None:
         """
         Persist upload_provenance rows slated for deletion strictly AFTER Kubo repo/gc succeeds
         (L3-L1 defense: prevents pre-GC provenance purge from reopening front-runner access).
+        When `leaf_only=True`, flush ONLY removes `sha_verified = 2` DAG-PB child leaf rows
+        matching `owner_filter` (never deleting standalone `sha_verified = 1` or other-owner rows).
         """
         if not multihashes:
             return
         now_f = float(self._now_fn() if default_max_ts is None else default_max_ts)
+        leaf_flag = 1 if leaf_only else 0
+        default_owner_f = str(owner_filter or "").strip().lower() if leaf_only else ""
         with self._lock, _sqlite_write_tx(self._conn):
             items = multihashes.items() if isinstance(multihashes, dict) else ((m, None) for m in multihashes)
-            for mh, explicit_ts in items:
+            for mh, val in items:
                 mh_s = str(mh or "").strip()
                 if not mh_s:
                     continue
+                if isinstance(val, tuple):
+                    explicit_ts = val[0]
+                    eff_owner_f = str(val[1] or "").strip().lower() if leaf_only else ""
+                else:
+                    explicit_ts = val
+                    eff_owner_f = default_owner_f
                 if explicit_ts is not None:
                     cap_ts = float(explicit_ts)
                 else:
@@ -4748,15 +5753,34 @@ class GdprErasureReconciler:
                     ).fetchone()
                     existing_ts = float(row[0]) if row and row[0] is not None else 0.0
                     cap_ts = max(now_f, existing_ts)
-                self._conn.execute(
-                    """
-                    INSERT INTO pending_provenance_purges(multihash, queued_at)
-                    VALUES(?, ?)
-                    ON CONFLICT(multihash) DO UPDATE SET
-                        queued_at = MAX(pending_provenance_purges.queued_at, excluded.queued_at)
-                    """,
-                    (mh_s, cap_ts),
-                )
+                existing_q = self._conn.execute(
+                    "SELECT queued_at, leaf_only, owner_filter FROM pending_provenance_purges WHERE multihash = ?",
+                    (mh_s,),
+                ).fetchone()
+                if existing_q is not None:
+                    merged_ts = max(float(existing_q[0] or 0.0), cap_ts)
+                    merged_leaf = min(int(existing_q[1] or 0), leaf_flag)
+                    if merged_leaf == 0:
+                        merged_owner_f = ""
+                    else:
+                        owner_tokens = {
+                            o.strip().lower()
+                            for part in (str(existing_q[2] or ""), eff_owner_f)
+                            for o in part.split(",")
+                            if o.strip()
+                        }
+                        merged_owner_f = ",".join(sorted(owner_tokens))
+                    self._conn.execute(
+                        "UPDATE pending_provenance_purges SET queued_at = ?, leaf_only = ?, owner_filter = ? WHERE multihash = ?",
+                        (merged_ts, merged_leaf, merged_owner_f, mh_s),
+                    )
+                else:
+                    owner_tokens = {o.strip().lower() for o in eff_owner_f.split(",") if o.strip()}
+                    norm_owner_f = ",".join(sorted(owner_tokens)) if leaf_flag == 1 else ""
+                    self._conn.execute(
+                        "INSERT INTO pending_provenance_purges(multihash, queued_at, leaf_only, owner_filter) VALUES(?, ?, ?, ?)",
+                        (mh_s, cap_ts, leaf_flag, norm_owner_f),
+                    )
 
     def _flush_pending_provenance_purges(self) -> int:
         """
@@ -4766,7 +5790,7 @@ class GdprErasureReconciler:
         """
         with self._lock:
             pending_rows = self._conn.execute(
-                "SELECT multihash, queued_at FROM pending_provenance_purges"
+                "SELECT multihash, queued_at, leaf_only, owner_filter FROM pending_provenance_purges"
             ).fetchall()
         if not pending_rows:
             return 0
@@ -4777,17 +5801,35 @@ class GdprErasureReconciler:
             except Exception:
                 # Fail closed on RPC outage: retain provenance & pending queue until verified
                 return 0
+        checked_leaf_mhs = {str(r[0]) for r in pending_rows if int(r[2] or 0) == 1}
+        still_ref_leaf_mhs: set[str] = set()
+        still_ref_leaf_ok = True
+        pin_gen_before = 0
+        if checked_leaf_mhs:
+            with self._lock:
+                pin_gen_before = _read_pin_commit_generation(self._conn)
+            still_ref_leaf_mhs, still_ref_leaf_ok = self._collect_still_referenced_mhs()
 
         flushed = 0
         with self._lock, _sqlite_write_tx(self._conn):
             rows = self._conn.execute(
-                "SELECT multihash, queued_at FROM pending_provenance_purges"
+                "SELECT multihash, queued_at, leaf_only, owner_filter FROM pending_provenance_purges"
             ).fetchall()
             if not rows:
                 return 0
-            for mh, queued_at in rows:
+            pin_gen_after = _read_pin_commit_generation(self._conn) if checked_leaf_mhs else 0
+            leaf_gen_changed = bool(checked_leaf_mhs) and (pin_gen_after != pin_gen_before)
+            for mh, queued_at, leaf_only, owner_filter in rows:
                 mh_s = str(mh)
                 q_ts = float(queued_at)
+                is_leaf_only = int(leaf_only or 0) == 1
+                if is_leaf_only and (not still_ref_leaf_ok or leaf_gen_changed or mh_s not in checked_leaf_mhs):
+                    # Fail closed on transient Kubo/RPC error, concurrent pin commit during ref snapshot
+                    # (SW-V7-S2-M02 T4a), OR leaf queued concurrently after pre-lock ref snapshot
+                    continue
+                allowed_leaf_owners = {
+                    o.strip().lower() for o in str(owner_filter or "").split(",") if o.strip()
+                }
                 still_pinned = self._conn.execute(
                     "SELECT 1 FROM tracked_pins WHERE multihash = ? LIMIT 1",
                     (mh_s,),
@@ -4797,11 +5839,12 @@ class GdprErasureReconciler:
                     (mh_s,),
                 ).fetchone()
                 prov_row = self._conn.execute(
-                    "SELECT uploader, sha256 FROM upload_provenance WHERE multihash = ?",
+                    "SELECT uploader, sha256, sha_verified FROM upload_provenance WHERE multihash = ?",
                     (mh_s,),
                 ).fetchone()
                 prov_up = str(prov_row[0]).strip().lower() if prov_row and prov_row[0] else ""
                 prov_sha = _normalize_sha256_hex(prov_row[1]) if prov_row and len(prov_row) > 1 else ""
+                prov_ver = int(prov_row[2] or 0) if prov_row and len(prov_row) > 2 else 0
                 unauthorized_erased_alias = False
                 if prov_sha:
                     er_row = self._conn.execute(
@@ -4813,15 +5856,27 @@ class GdprErasureReconciler:
                         if not er_owner or prov_up != er_owner:
                             unauthorized_erased_alias = True
                 has_authorized_active_anchor = (
-                    not unauthorized_erased_alias
+                    prov_ver > 0
+                    and not unauthorized_erased_alias
                     and bool(prov_up and prov_up in anchored_owners_by_mh.get(mh_s, set()))
                 )
                 if still_pinned is None and still_pending is None and not has_authorized_active_anchor:
-                    self._conn.execute(
-                        "DELETE FROM upload_provenance WHERE multihash = ? AND created_at <= ?",
-                        (mh_s, q_ts),
-                    )
-                    flushed += 1
+                    if is_leaf_only:
+                        if mh_s not in still_ref_leaf_mhs and prov_ver in (0, 2) and (
+                            not allowed_leaf_owners or prov_up in allowed_leaf_owners
+                        ):
+                            cur = self._conn.execute(
+                                "DELETE FROM upload_provenance WHERE multihash = ? AND sha_verified IN (0, 2) AND uploader = ? AND created_at <= ?",
+                                (mh_s, prov_up, q_ts),
+                            )
+                            if cur.rowcount and cur.rowcount > 0:
+                                flushed += 1
+                    else:
+                        self._conn.execute(
+                            "DELETE FROM upload_provenance WHERE multihash = ? AND created_at <= ?",
+                            (mh_s, q_ts),
+                        )
+                        flushed += 1
                 self._conn.execute(
                     "DELETE FROM pending_provenance_purges WHERE multihash = ? AND queued_at <= ?",
                     (mh_s, q_ts),
@@ -4883,6 +5938,8 @@ class GdprErasureReconciler:
         orphan_unpinned: list[str] = []
         removed_pin_rows: list[tuple[str, int]] = []
         queued_orphan_prov_purges: dict[str, float] = {}
+        queued_orphan_leaf_purges: dict[str, tuple[float | None, str]] = {}
+        orphan_leaf_candidates: list[tuple[set[str], set[str], set[str], float, str]] = []
 
         for cid, mh, uploader, uploaded_at in rows:
             cid_s = str(cid)
@@ -4950,6 +6007,13 @@ class GdprErasureReconciler:
                         for p_cid in recursive_pins_cache:
                             if p_cid not in cids_to_unpin and _try_canonical_multihash(p_cid) == mh_s:
                                 cids_to_unpin.append(p_cid)
+                    # SW-V6-S2-L01 / TW-S2-W6-03 / SW-V7-S2-L02: Collect DAG-PB child leaf multihashes BEFORE unpinning;
+                    # if transient Kubo /api/v0/refs fails, defer unpinning to the next healthy cycle so no leaf is leaked!
+                    orphan_child_mhs, orphan_refs_ok = self._collect_dag_child_mhs_safe(cids_to_unpin)
+                    if not orphan_refs_ok:
+                        continue
+                    if mh_s:
+                        orphan_child_mhs.discard(mh_s)
                     unpinned_here: list[str] = []
                     for target_c in cids_to_unpin:
                         if self.kubo_adapter.unpin_cid(target_c):
@@ -5028,6 +6092,17 @@ class GdprErasureReconciler:
                         removed_pin_rows.append((target_c, cutoff))
                     if mh_s:
                         queued_orphan_prov_purges[mh_s] = float(cutoff)
+                    if orphan_child_mhs:
+                        owner_f_str = ",".join(sorted(expected_uploaders)) if expected_uploaders else ""
+                        orphan_leaf_candidates.append(
+                            (
+                                set(orphan_child_mhs),
+                                set(cids_to_unpin),
+                                {mh_s} if mh_s else set(),
+                                float(cutoff),
+                                owner_f_str,
+                            )
+                        )
                 except Exception:
                     continue
 
@@ -5048,28 +6123,75 @@ class GdprErasureReconciler:
                         "DELETE FROM tracked_pins WHERE cid = ? AND pinned_at <= ?",
                         removed_pin_rows,
                     )
+        if orphan_leaf_candidates:
+            all_excl_cids: set[str] = set()
+            all_excl_mhs: set[str] = set()
+            for _, c_set, m_set, _, _ in orphan_leaf_candidates:
+                all_excl_cids.update(c_set)
+                all_excl_mhs.update(m_set)
+            still_ref_mhs, still_ref_ok = self._collect_still_referenced_mhs(
+                excluding_cids=all_excl_cids,
+                excluding_mhs=all_excl_mhs,
+            )
+            # If still_ref_ok is False (transient Kubo/RPC fault), STILL queue candidate leaves so
+            # _flush_pending_provenance_purges() re-verifies fail-closed on the next healthy cycle instead
+            # of permanently leaking sha_verified=2 leaf rows!
+            exclude_set = still_ref_mhs if still_ref_ok else set()
+            for cand_mhs, _, _, cap_ts, owner_f_str in orphan_leaf_candidates:
+                for lmh in cand_mhs - exclude_set - set(queued_orphan_prov_purges.keys()):
+                    prev = queued_orphan_leaf_purges.get(lmh)
+                    if prev is None:
+                        queued_orphan_leaf_purges[lmh] = (cap_ts, owner_f_str)
+                    else:
+                        merged_owners = ",".join(
+                            sorted({o for o in (prev[1].split(",") + owner_f_str.split(",")) if o})
+                        )
+                        queued_orphan_leaf_purges[lmh] = (max(prev[0] or 0.0, cap_ts), merged_owners)
         if queued_orphan_prov_purges:
             # L3-L1: defer upload_provenance purge until AFTER Kubo repo/gc succeeds
             self._queue_provenance_purges(queued_orphan_prov_purges)
+        if queued_orphan_leaf_purges:
+            # SW-V6-S2-L01 / TW-S2-W6-03: purge unreferenced sha_verified=2 DAG-PB child leaves after repo/gc
+            self._queue_provenance_purges(queued_orphan_leaf_purges, leaf_only=True)
         if self._gc_pending and (done_orphan_rows or orphan_unpinned):
             # L3-02: persist gc_pending durability BEFORE run_gc() so crashes preserve retry state
             self._persist_state()
         return orphan_unpinned
 
     def reconcile_once(self) -> dict:
-        tip = int(self.registry_adapter.get_block_number())
-        if tip < self.last_block:
-            # Shallow reorg clamp
-            self.last_block = max(self.deployed_block, tip - REORG_LOOKBACK_BLOCKS)
-        # Always include a 5-block reorg lookback window on monotonic cycles so same-height reorgs are never missed
-        scan_from = max(self.deployed_block, self.last_block - REORG_LOOKBACK_BLOCKS)
-        events = self.registry_adapter.get_status_updated_events(scan_from, tip)
-        revoked_ids = sorted(
-            {int(ev["dataId"]) for ev in events if int(ev.get("newStatus", -1)) == 2}
-        )
         unpinned_now = []
         skipped_shared = []
         reconcile_incomplete = False
+        events: list[dict] = []
+        revoked_ids: list[int] = []
+        scan_from = max(self.deployed_block, self.last_block - REORG_LOOKBACK_BLOCKS)
+        tip = self.last_block
+        try:
+            tip = int(self.registry_adapter.get_block_number())
+            if tip < self.last_block:
+                # Shallow reorg clamp
+                self.last_block = max(self.deployed_block, tip - REORG_LOOKBACK_BLOCKS)
+            # F53: Guard against accidental genesis (block 0) scan on high-tip non-local chains
+            if (
+                self.deployed_block == 0
+                and self.last_block == 0
+                and self._max_initial_lookback_blocks is not None
+                and tip > self._max_initial_lookback_blocks
+            ):
+                scan_from = max(0, tip - self._max_initial_lookback_blocks)
+            else:
+                # Always include a 5-block reorg lookback window on monotonic cycles so same-height reorgs are never missed
+                scan_from = max(self.deployed_block, self.last_block - REORG_LOOKBACK_BLOCKS)
+            events = self.registry_adapter.get_status_updated_events(scan_from, tip)
+            revoked_ids = sorted(
+                {int(ev["dataId"]) for ev in events if int(ev.get("newStatus", -1)) == 2}
+            )
+        except Exception as exc:
+            # F56: Never let a transient RPC fault in phase 1 abort orphan GC or Kubo repo/gc
+            _log_gateway_error("GDPR reconciler phase-1 RPC scan failed", exc)
+            reconcile_incomplete = True
+            events = []
+            revoked_ids = []
         list_pins_fn = getattr(self.kubo_adapter, "list_recursive_pins", None)
         artifact_hash_getter = getattr(self.registry_adapter, "get_artifact_hashes", None)
         for data_id in revoked_ids:
@@ -5077,7 +6199,8 @@ class GdprErasureReconciler:
                 continue
             try:
                 item = self.registry_adapter.get_genomic_data(data_id)
-            except Exception:
+            except Exception as exc:
+                _log_gateway_error(f"GDPR reconciler get_genomic_data({data_id}) failed", exc)
                 reconcile_incomplete = True
                 continue
             if int(item.get("status", -1)) != 2:
@@ -5093,9 +6216,16 @@ class GdprErasureReconciler:
                 c = str(item.get(field) or "").strip()
                 if c and c not in cids:
                     cids.append(c)
-            shared_mhs = self._collect_owner_scoped_referenced_mhs(
-                data_id, revoked_owner_l, revoked_creator_l
-            )
+            try:
+                shared_mhs = self._collect_owner_scoped_referenced_mhs(
+                    data_id, revoked_owner_l, revoked_creator_l
+                )
+            except Exception as exc:
+                # F56: Fail closed for this dataset (never unpin without verified owner-scoped refcount)
+                # while keeping orphan GC & Kubo repo/gc running for the rest of the cycle.
+                _log_gateway_error(f"GDPR reconciler owner-scoped refcount RPC failed for dataset #{data_id}", exc)
+                reconcile_incomplete = True
+                continue
             candidate_mhs: set[str] = set()
             for c in cids:
                 mh_c = _try_canonical_multihash(c)
@@ -5136,7 +6266,13 @@ class GdprErasureReconciler:
                 and "summaryDataHash" not in item
                 and callable(artifact_hash_getter)
             ):
-                ah_item = artifact_hash_getter(data_id)
+                try:
+                    ah_item = artifact_hash_getter(data_id)
+                except Exception as exc:
+                    # F56: Fail closed for this dataset without aborting orphan GC & repo/gc
+                    _log_gateway_error(f"GDPR reconciler get_artifact_hashes({data_id}) failed", exc)
+                    reconcile_incomplete = True
+                    continue
                 if ah_item and len(ah_item) >= 3:
                     item_shas.extend(_normalize_sha256_hex(h) for h in ah_item)
             candidate_shas = {h for h in item_shas if h}
@@ -5278,6 +6414,12 @@ class GdprErasureReconciler:
                         cids_to_unpin.append(pinned_c)
 
             valid_unshared_cids = len(cids_to_unpin)
+            # SW-V6-S2-L01 / TW-S2-W6-03 / SW-V7-S2-L02: Collect DAG-PB child leaf multihashes BEFORE unpinning
+            # root CIDs; if Kubo /api/v0/refs fails transiently, mark cycle incomplete & defer unpinning!
+            gdpr_child_mhs, pre_refs_ok = self._collect_dag_child_mhs_safe(cids_to_unpin)
+            if not pre_refs_ok:
+                reconcile_incomplete = True
+                continue
             pre_unpin_ts_by_cid: dict[str, int] = {}
             if target_mhs or target_shas:
                 for rc, _rmh, rts, _rsha in self._collect_tracked_rows_for_targets(target_mhs, target_shas):
@@ -5315,6 +6457,12 @@ class GdprErasureReconciler:
                     if (lc not in unpinned_ok_cids or was_refreshed or unprotected_by_sha) and lc not in seen_late:
                         seen_late.add(lc)
                         late_cids.append((lc, lts))
+                if late_cids:
+                    late_child_mhs, late_refs_ok = self._collect_dag_child_mhs_safe([lc for lc, _ in late_cids])
+                    gdpr_child_mhs.update(late_child_mhs)
+                    if not late_refs_ok:
+                        unpin_failed = True
+                        late_cids = []
                 for lc, lts in late_cids:
                     try:
                         if self.kubo_adapter.unpin_cid(lc):
@@ -5345,6 +6493,25 @@ class GdprErasureReconciler:
                     )
                 if target_mhs:
                     self._queue_provenance_purges(target_mhs)
+                candidate_leaf_mhs = gdpr_child_mhs - target_mhs - protected_mhs
+                if candidate_leaf_mhs:
+                    still_ref_mhs, still_ref_ok = self._collect_still_referenced_mhs(
+                        excluding_data_id=data_id,
+                        excluding_cids=set(unpinned_ok_cids),
+                        excluding_mhs=target_mhs,
+                        all_datasets=all_ds if all_ds else None,
+                    )
+                    # Queue unreferenced leaves (or all candidate leaves when still_ref_ok is False so
+                    # _flush_pending_provenance_purges() re-verifies fail-closed on the next healthy cycle
+                    # instead of leaking leaf provenance permanently once data_id enters erased_data_ids!).
+                    unreferenced_leaves = (candidate_leaf_mhs - still_ref_mhs) if still_ref_ok else candidate_leaf_mhs
+                    if unreferenced_leaves:
+                        revoked_owner_set = {a for a in (revoked_owner_l, revoked_creator_l) if a}
+                        self._queue_provenance_purges(
+                            unreferenced_leaves,
+                            leaf_only=True,
+                            owner_filter=",".join(sorted(revoked_owner_set)),
+                        )
             if valid_unshared_cids > 0:
                 # Guarantee at least one repo/gc pass even if CIDs were already unpinned before a restart/crash
                 self._gc_pending = True
@@ -5353,7 +6520,12 @@ class GdprErasureReconciler:
             # Persist erased dataset & gc_pending BEFORE run_gc() so crashes preserve retry state
             self._persist_state(newly_erased_id=data_id)
 
-        orphan_unpinned = self.reconcile_orphan_uploads()
+        try:
+            orphan_unpinned = self.reconcile_orphan_uploads()
+        except Exception as exc:
+            _log_gateway_error("GDPR reconciler orphan-upload cleanup failed", exc)
+            orphan_unpinned = []
+            reconcile_incomplete = True
 
         with self._lock:
             db_gc_pending, db_gc_gen = self._read_gc_generation_locked()
@@ -5430,6 +6602,209 @@ def render_gateway_metrics(metrics: dict) -> str:
     return "\n".join(lines) + "\n"
 
 
+class _HalfCloseSocketReaper:
+    """
+    Bounded non-blocking RFC 9112 §9.6 half-close socket reaper (Nginx lingering_close pattern).
+
+    Eliminates Windows loopback WinError 10053 TCP RST races on early-aborted POST rejections
+    WITHOUT blocking HTTP worker threads:
+      - Worker thread writes HTTP response + SHUT_WR and returns immediately (< 1ms).
+      - shutdown_request() hands ownership of the already-SHUT_WR socket here.
+      - Single daemon thread owns a selectors.DefaultSelector() (epoll on Linux with zero 1024 FD cap,
+        kqueue on BSD/macOS, select on Windows) with strict caps (max 128 sockets, <= 50ms TTL,
+        <= 64 KiB non-blocking drain per socket) so any in-flight client body packet is silently
+        absorbed until peer FIN or deadline, preventing TCP RST without FD exhaustion or CPU spin.
+    """
+
+    def __init__(
+        self,
+        *,
+        max_sockets: int = 128,
+        linger_sec: float = POST_ECRECOVER_HALF_CLOSE_GRACE_SEC,
+        max_drain_bytes: int = UNAUTH_KERNEL_DRAIN_MAX_BYTES,
+    ):
+        self._max_sockets = max(8, int(max_sockets))
+        self._linger_sec = max(0.01, float(linger_sec))
+        self._max_drain_bytes = max(4096, int(max_drain_bytes))
+        self._lock = threading.Lock()
+        self._sockets: dict[socket.socket, list] = {}  # sock -> [deadline_mono, rem_bytes]
+        self._pending_add: list[tuple[socket.socket, float, int]] = []
+        self._wakeup = threading.Event()
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+
+    def hand_off(self, sock: socket.socket) -> bool:
+        if sock is None:
+            return False
+        try:
+            if sock.fileno() < 0:
+                return False
+        except OSError:
+            return False
+        with self._lock:
+            if self._stop.is_set() or (len(self._sockets) + len(self._pending_add)) >= self._max_sockets:
+                return False
+            try:
+                sock.setblocking(False)
+            except OSError:
+                return False
+            self._pending_add.append((sock, time.monotonic() + self._linger_sec, self._max_drain_bytes))
+            if self._thread is None or not self._thread.is_alive():
+                self._thread = threading.Thread(
+                    target=self._run,
+                    name="GatewayHalfCloseReaper",
+                    daemon=True,
+                )
+                self._thread.start()
+            self._wakeup.set()
+            return True
+
+    @staticmethod
+    def _safe_close(sock: socket.socket) -> None:
+        try:
+            sock.close()
+        except OSError:
+            pass
+
+    @staticmethod
+    def _safe_unregister(sel: selectors.BaseSelector, sock: socket.socket) -> None:
+        try:
+            sel.unregister(sock)
+        except (KeyError, ValueError, OSError):
+            pass
+
+    def _run(self) -> None:
+        sel = selectors.DefaultSelector()
+        try:
+            while not self._stop.is_set():
+                now = time.monotonic()
+                to_close: list[socket.socket] = []
+                new_batch: list[tuple[socket.socket, float, int]] = []
+                with self._lock:
+                    if self._pending_add:
+                        new_batch = self._pending_add
+                        self._pending_add = []
+                for s, dl, rem in new_batch:
+                    try:
+                        if s.fileno() < 0:
+                            to_close.append(s)
+                            continue
+                        sel.register(s, selectors.EVENT_READ)
+                        with self._lock:
+                            self._sockets[s] = [dl, rem]
+                    except (OSError, ValueError, KeyError):
+                        to_close.append(s)
+
+                earliest_dl = now + 0.05
+                active_count = 0
+                with self._lock:
+                    for s, state in list(self._sockets.items()):
+                        dl = state[0]
+                        try:
+                            fd_ok = s.fileno() >= 0
+                        except OSError:
+                            fd_ok = False
+                        if (not fd_ok) or now >= dl or state[1] <= 0:
+                            self._sockets.pop(s, None)
+                            to_close.append(s)
+                        else:
+                            active_count += 1
+                            if dl < earliest_dl:
+                                earliest_dl = dl
+
+                for s in to_close:
+                    self._safe_unregister(sel, s)
+                    self._safe_close(s)
+
+                if active_count == 0:
+                    self._wakeup.wait(timeout=0.1)
+                    self._wakeup.clear()
+                    continue
+
+                wait_s = min(0.01, max(0.001, earliest_dl - time.monotonic()))
+                try:
+                    events = sel.select(timeout=wait_s)
+                except (OSError, ValueError):
+                    # Prune invalid FDs; if ValueError persists (e.g. OS FD limit), drain & close safely (zero CPU spin)
+                    prune: list[socket.socket] = []
+                    with self._lock:
+                        for s in list(self._sockets.keys()):
+                            try:
+                                if s.fileno() < 0:
+                                    self._sockets.pop(s, None)
+                                    prune.append(s)
+                            except OSError:
+                                self._sockets.pop(s, None)
+                                prune.append(s)
+                        if not prune:
+                            prune = list(self._sockets.keys())
+                            self._sockets.clear()
+                    for s in prune:
+                        self._safe_unregister(sel, s)
+                        self._safe_close(s)
+                    continue
+
+                close_now: list[socket.socket] = []
+                for key, _mask in events:
+                    s = key.fileobj
+                    with self._lock:
+                        st = self._sockets.get(s)
+                        if st is None:
+                            self._safe_unregister(sel, s)
+                            continue
+                        rem = int(st[1])
+                    done = False
+                    try:
+                        chunk = s.recv(min(4096, max(1, rem)))
+                        if not chunk:
+                            done = True
+                        else:
+                            rem -= len(chunk)
+                            if rem <= 0:
+                                done = True
+                    except BlockingIOError:
+                        pass
+                    except OSError:
+                        done = True
+                    with self._lock:
+                        if done:
+                            self._sockets.pop(s, None)
+                            close_now.append(s)
+                        elif s in self._sockets:
+                            self._sockets[s][1] = rem
+                for s in close_now:
+                    self._safe_unregister(sel, s)
+                    self._safe_close(s)
+        finally:
+            with self._lock:
+                remaining = list(self._sockets.keys()) + [item[0] for item in self._pending_add]
+                self._sockets.clear()
+                self._pending_add.clear()
+            for s in remaining:
+                self._safe_unregister(sel, s)
+                self._safe_close(s)
+            try:
+                sel.close()
+            except Exception:
+                pass
+
+    def stop(self) -> None:
+        self._stop.set()
+        self._wakeup.set()
+        t = self._thread
+        if t is not None and t.is_alive():
+            try:
+                t.join(timeout=1.0)
+            except Exception:
+                pass
+        with self._lock:
+            remaining = list(self._sockets.keys()) + [item[0] for item in self._pending_add]
+            self._sockets.clear()
+            self._pending_add.clear()
+        for s in remaining:
+            self._safe_close(s)
+
+
 class BoundedThreadingHTTPServer(ThreadingHTTPServer):
     """ThreadingHTTPServer bounded by a worker semaphore to prevent thread-exhaustion DoS."""
 
@@ -5447,7 +6822,28 @@ class BoundedThreadingHTTPServer(ThreadingHTTPServer):
         self._max_workers = max(4, int(max_workers))
         self._header_read_deadline_sec = max(0.1, float(header_read_deadline_sec))
         self._worker_sem = threading.BoundedSemaphore(self._max_workers)
+        self._half_close_reaper = _HalfCloseSocketReaper()
+        self._pending_reap_lock = threading.Lock()
+        self._pending_reap_ids: set[int] = set()
         super().__init__(server_address, RequestHandlerClass)
+
+    def mark_for_half_close_reap(self, sock: socket.socket) -> bool:
+        if sock is None:
+            return False
+        with self._pending_reap_lock:
+            if len(self._pending_reap_ids) >= self._max_workers * 4:
+                return False
+            self._pending_reap_ids.add(id(sock))
+            return True
+
+    def shutdown_request(self, request):
+        with self._pending_reap_lock:
+            should_reap = id(request) in self._pending_reap_ids
+            if should_reap:
+                self._pending_reap_ids.discard(id(request))
+        if should_reap and self._half_close_reaper.hand_off(request):
+            return
+        super().shutdown_request(request)
 
     def process_request(self, request, client_address):
         if not self._worker_sem.acquire(blocking=False):
@@ -5484,6 +6880,12 @@ class BoundedThreadingHTTPServer(ThreadingHTTPServer):
 
     def server_close(self):
         try:
+            self._half_close_reaper.stop()
+        except Exception:
+            pass
+        with self._pending_reap_lock:
+            self._pending_reap_ids.clear()
+        try:
             limiter = getattr(self, "gateway_upload_limiter", None)
             if limiter is not None:
                 limiter.close()
@@ -5517,6 +6919,8 @@ def create_gateway_server(
     state_db_path: str = ":memory:",
     max_uploads_per_hour: int = DEFAULT_MAX_UPLOADS_PER_HOUR,
     max_upload_bytes_per_hour: int = DEFAULT_MAX_UPLOAD_BYTES_PER_HOUR,
+    max_uploads_per_ip_per_hour: int | None = DEFAULT_MAX_UPLOADS_PER_IP_PER_HOUR,
+    max_upload_bytes_per_ip_per_hour: int | None = DEFAULT_MAX_UPLOAD_BYTES_PER_IP_PER_HOUR,
     max_global_upload_bytes_per_hour: int = DEFAULT_MAX_GLOBAL_UPLOAD_BYTES_PER_HOUR,
     max_total_pinned_bytes: int = DEFAULT_MAX_TOTAL_PINNED_BYTES,
     upload_policy: str = DEFAULT_UPLOAD_POLICY,
@@ -5544,8 +6948,10 @@ def create_gateway_server(
     catalog_wait_timeout_sec: float = DEFAULT_CATALOG_WAIT_TIMEOUT_SEC,
     ineligible_cache_ttl_sec: float = DEFAULT_INELIGIBLE_CACHE_TTL_SEC,
     auth_get_wallet_max_keys: int = 10_000,
+    expected_siwe_domain: str = "",
 ):
     """Create a BoundedThreadingHTTPServer serving /ipfs/<cid>, /api/v0/upload, /healthz, and /metrics."""
+    eff_expected_siwe_domain = str(expected_siwe_domain or "").strip().lower()
     eff_policy = str(upload_policy or DEFAULT_UPLOAD_POLICY).strip().lower()
     if eff_policy not in VALID_UPLOAD_POLICIES:
         raise ValueError(f"Invalid upload_policy '{upload_policy}': expected one of {VALID_UPLOAD_POLICIES}")
@@ -5626,6 +7032,8 @@ def create_gateway_server(
     upload_limiter = UploadRateLimiter(
         max_uploads_per_hour=max_uploads_per_hour,
         max_bytes_per_hour=max_upload_bytes_per_hour,
+        max_uploads_per_ip_per_hour=max_uploads_per_ip_per_hour,
+        max_bytes_per_ip_per_hour=max_upload_bytes_per_ip_per_hour,
         max_global_bytes_per_hour=max_global_upload_bytes_per_hour,
         max_total_pinned_bytes=max_total_pinned_bytes,
         db_path=effective_db,
@@ -5635,12 +7043,13 @@ def create_gateway_server(
         registry_adapter,
         refresh_ttl_sec=catalog_refresh_sec,
         min_forced_refresh_sec=min_forced_refresh_sec,
-        provenance_lookup=upload_limiter.get_upload_provenance,
+        provenance_lookup=upload_limiter.get_upload_provenance_with_verified,
         provenance_backfill=upload_limiter.backfill_upload_provenance,
         sha_provenance_lookup=upload_limiter.get_upload_provenance_by_sha,
         erased_sha_lookup=upload_limiter.get_erased_sha_owner,
         refresh_wait_timeout_sec=catalog_wait_timeout_sec,
         on_owners_updated=_invalidate_ineligible_owners,
+        kubo_adapter=kubo_adapter,
     )
     upload_limiter.set_first_registrant_lookup(catalog_index.get_first_registrant_info)
     upload_limiter.set_sha_revoked_lookup(catalog_index.is_revoked_sha)
@@ -5745,12 +7154,14 @@ def create_gateway_server(
                     signer_addr, min_wei=min_upload_wei, min_geno=min_upload_geno
                 )
             except Exception as exc:
-                return False, 502, f"On-chain upload eligibility check failed: {exc}"
+                _log_gateway_error("On-chain upload eligibility RPC check failed", exc)
+                return False, 502, "Upstream RPC unavailable during upload eligibility check."
         elif callable(checker):
             try:
                 ok_el, reason_el = checker(signer_addr, min_wei=min_upload_wei, min_geno=min_upload_geno)
             except Exception as exc:
-                return False, 502, f"On-chain upload eligibility check failed: {exc}"
+                _log_gateway_error("On-chain upload eligibility RPC check failed", exc)
+                return False, 502, "Upstream RPC unavailable during upload eligibility check."
         else:
             ok_el = False
             reason_el = "Signer does not satisfy on-chain upload eligibility (existing dataset owner, allowlist, approved lab, or minimum balance required)."
@@ -5761,7 +7172,7 @@ def create_gateway_server(
             return True, 200, reason_el
 
         if had_rpc_error:
-            return False, 502, reason_el or "On-chain upload eligibility RPC check encountered a transient error."
+            return False, 502, "Upstream RPC unavailable during upload eligibility check."
 
         ineligible_ip_limiter.record(client_ip)
         # ONLY negative-cache clean ineligible outcomes (0 RPC exceptions) so transient RPC faults never poison cache
@@ -5867,7 +7278,7 @@ def create_gateway_server(
                     self.send_header("Vary", "Origin")
                 self.send_header(
                     "Access-Control-Allow-Headers",
-                    "Content-Type, X-GenoChain-Data-Id, X-GenoChain-Address, X-GenoChain-Timestamp, X-GenoChain-Nonce, X-GenoChain-Signature, X-GenoChain-Content-Sha256, X-GenoChain-Filename",
+                    "Content-Type, X-GenoChain-Data-Id, X-GenoChain-Address, X-GenoChain-Timestamp, X-GenoChain-Nonce, X-GenoChain-Signature, X-GenoChain-Content-Sha256, X-GenoChain-Filename, X-GenoChain-Domain, X-GenoChain-Uri",
                 )
                 self.send_header(
                     "Access-Control-Expose-Headers",
@@ -5982,39 +7393,37 @@ def create_gateway_server(
                 if not early_abort_post:
                     raise
                 return
-            if early_abort_post and not drained_cleanly:
+            if early_abort_post:
                 sock = getattr(self, "connection", None)
                 if sock is not None and hasattr(sock, "shutdown"):
                     try:
                         sock.shutdown(socket.SHUT_WR)
                     except OSError:
                         pass
-                    # RFC 9112 §9.6 clean half-close: strictly ONLY when SIWE auth headers were supplied
-                    # (`_post_allow_half_close_grace`) or caller is eligible, drain tiny fixed-length
-                    # bodies (<= 64 KiB) for at most 3ms after SHUT_WR so loopback closesocket() does not emit
-                    # TCP RST before the client reads 401/429. Missing-header unauthenticated POSTs NEVER
-                    # enter this wait (strict 0ms non-blocking drain -> zero worker-pool exhaustion).
-                    rem_cl = getattr(self, "_post_unread_cl", None)
-                    allow_grace = bool(
-                        getattr(self, "_post_allow_half_close_grace", False)
-                        or getattr(self, "_post_eligible_for_active_drain", False)
-                    )
-                    if allow_grace and isinstance(rem_cl, int) and 0 < rem_cl <= UNAUTH_KERNEL_DRAIN_MAX_BYTES:
+                    # RFC 9112 §9.6 clean half-close + R18-08a Windows loopback stability:
+                    # Hand ownership of the already-SHUT_WR socket to BoundedThreadingHTTPServer's
+                    # non-blocking _HalfCloseSocketReaper (Nginx lingering_close pattern: <= 128 sockets,
+                    # <= 50ms TTL, <= 64 KiB drain) so the worker thread frees in < 0.1ms (zero DoS
+                    # blocking) while Windows closesocket() never emits WinError 10053 TCP RST on
+                    # in-flight client POST body segments before the client reads our 401/429 JSON.
+                    mark_reap = getattr(self.server, "mark_for_half_close_reap", None)
+                    reap_scheduled = bool(callable(mark_reap) and mark_reap(sock))
+                    if not reap_scheduled and hasattr(sock, "gettimeout") and hasattr(sock, "settimeout"):
+                        # Overload fallback: strict 0ms non-blocking kernel buffer sweep (NEVER block worker thread)
                         prev_to = None
                         try:
                             prev_to = sock.gettimeout()
-                            fin_dl = time.monotonic() + 0.003
-                            rem = rem_cl
-                            while rem > 0:
-                                left = fin_dl - time.monotonic()
-                                if left <= 0.0:
+                            sock.settimeout(0.0)
+                            swept = 0
+                            while swept < UNAUTH_KERNEL_DRAIN_MAX_BYTES:
+                                try:
+                                    chunk = sock.recv(min(4096, UNAUTH_KERNEL_DRAIN_MAX_BYTES - swept))
+                                except (BlockingIOError, socket.timeout):
                                     break
-                                sock.settimeout(min(0.003, left))
-                                chunk = sock.recv(min(4096, rem))
                                 if not chunk:
                                     break
-                                rem -= len(chunk)
-                        except (BlockingIOError, socket.timeout, OSError):
+                                swept += len(chunk)
+                        except OSError:
                             pass
                         finally:
                             try:
@@ -6108,11 +7517,12 @@ def create_gateway_server(
                 if callable(open_stream_fn):
                     try:
                         kubo_resp = open_stream_fn(cid)
-                    except FileNotFoundError as exc:
-                        self._send_json(404, {"error": str(exc)})
+                    except FileNotFoundError:
+                        self._send_json(404, {"error": "Requested CID not found in private storage."})
                         return
                     except Exception as exc:
-                        self._send_json(502, {"error": f"Private Kubo fetch failed: {exc}"})
+                        _log_gateway_error(f"Upstream Kubo stream fetch failed for CID {cid[:32]}", exc)
+                        self._send_json(502, {"error": "Upstream storage unavailable."})
                         return
 
                     try:
@@ -6180,11 +7590,12 @@ def create_gateway_server(
                 # Fallback for simple in-memory test doubles that only implement cat_cid()
                 try:
                     content = kubo_adapter.cat_cid(cid)
-                except FileNotFoundError as exc:
-                    self._send_json(404, {"error": str(exc)})
+                except FileNotFoundError:
+                    self._send_json(404, {"error": "Requested CID not found in private storage."})
                     return
                 except Exception as exc:
-                    self._send_json(502, {"error": f"Private Kubo fetch failed: {exc}"})
+                    _log_gateway_error(f"Upstream Kubo cat_cid failed for CID {cid[:32]}", exc)
+                    self._send_json(502, {"error": "Upstream storage unavailable."})
                     return
 
                 if len(content) > MAX_STREAM_BYTES:
@@ -6254,7 +7665,6 @@ def create_gateway_server(
             # a 0ms non-blocking kernel drain; active drain is gated behind eligible_ok == True.
             self._post_unread_cl: int | None = None
             self._post_eligible_for_active_drain: bool = False
-            self._post_allow_half_close_grace: bool = False
             _init_cl = self.headers.get_all("Content-Length") or []
             _init_te = self.headers.get_all("Transfer-Encoding") or []
             if len(_init_cl) == 1 and not _init_te:
@@ -6379,6 +7789,11 @@ def create_gateway_server(
                 self._send_json(429, {"error": err_up_sat}, early_abort_post=True)
                 return
 
+            claimed_domain = (self.headers.get("X-GenoChain-Domain") or "").strip()
+            claimed_uri = (self.headers.get("X-GenoChain-Uri") or "").strip()
+            req_host_hdr = (self.headers.get("Host") or "").strip().lower()
+            bound_domain_target = eff_expected_siwe_domain or (req_host_hdr if (claimed_domain or claimed_uri) else "")
+
             ok_sig, sig_reason, recovered_addr, norm_sha = verify_siwe_upload_request(
                 chain_id=chain_id,
                 registry_address=registry_address,
@@ -6390,6 +7805,11 @@ def create_gateway_server(
                 nonce_store=nonces,
                 now_ts=now_val,
                 consume_nonce=False,
+                claimed_domain=claimed_domain or None,
+                claimed_uri=claimed_uri or None,
+                expected_domain=bound_domain_target or None,
+                expected_path="/api/v0/upload",
+                require_domain_binding=bool(eff_expected_siwe_domain),
             )
             if not ok_sig or not recovered_addr or not norm_sha:
                 bad_auth_ip_limiter.record(client_ip)
@@ -6397,10 +7817,6 @@ def create_gateway_server(
                     metrics["requestsDenied"] += 1
                 self._send_json(401, {"error": sig_reason}, early_abort_post=True)
                 return
-
-            # R1-L1: Arm tightly bounded (<= 3ms) RFC 9112 half-close grace ONLY AFTER rate limiters,
-            # header format/skew/replay/capacity checks, AND cryptographic ecrecover succeed.
-            self._post_allow_half_close_grace = True
 
             # R2-H1: Atomic in-flight nonce reservation immediately after SIWE verification so two concurrent
             # uploads sharing (addr, nonce) NEVER both enter spooling (released unconditionally in finally).
@@ -6444,7 +7860,6 @@ def create_gateway_server(
 
             # Per-IP POST /api/v0/upload burst cap (applied after local SIWE check so bad-sig/unauth returns 401)
             if not upload_ip_limiter.allow(client_ip):
-                self._post_allow_half_close_grace = False
                 with metrics_lock:
                     metrics["requestsDenied"] += 1
                 self._send_json(
@@ -6457,7 +7872,6 @@ def create_gateway_server(
             # C-01: Read-only upload nonce capacity check BEFORE eligibility RPCs & body spooling (TOCTOU guard)
             up_cap_post = nonces.check_capacity(recovered_addr.lower(), now_ts=now_val, namespace="upload")
             if up_cap_post in ("wallet_saturated", "saturated"):
-                self._post_allow_half_close_grace = False
                 with metrics_lock:
                     metrics["requestsDenied"] += 1
                 err_up_sat = (
@@ -6472,7 +7886,6 @@ def create_gateway_server(
             try:
                 eligible_ok, eligible_status, eligible_reason = _check_upload_eligibility(recovered_addr, client_ip)
             except TimeoutError:
-                self._post_allow_half_close_grace = False
                 with metrics_lock:
                     metrics["requestsDenied"] += 1
                 self._send_json(
@@ -6482,7 +7895,6 @@ def create_gateway_server(
                 )
                 return
             if not eligible_ok:
-                self._post_allow_half_close_grace = False
                 with metrics_lock:
                     metrics["requestsDenied"] += 1
                 self._send_json(eligible_status, {"error": eligible_reason}, early_abort_post=True)
@@ -6572,7 +7984,6 @@ def create_gateway_server(
             if cap_err:
                 # 0ms non-blocking kernel drain on concurrency-cap 429 so stalled attackers cannot burn active/grace drain!
                 self._post_eligible_for_active_drain = False
-                self._post_allow_half_close_grace = False
                 with metrics_lock:
                     metrics["requestsDenied"] += 1
                 self._send_json(429, {"error": cap_err}, early_abort_post=True)
@@ -6621,7 +8032,7 @@ def create_gateway_server(
         ):
             # Atomically reserve upload slot + estimated bytes BEFORE spooling or consuming nonce
             allowed_quota, quota_reason, res_token = upload_limiter.reserve(
-                recovered_addr, content_length or 0, now_val
+                recovered_addr, content_length or 0, now_val, client_ip=client_ip
             )
             if not allowed_quota or not res_token:
                 # Eligible over-quota 429 intentionally retains bounded active drain
@@ -6651,6 +8062,7 @@ def create_gateway_server(
                         cid=None,
                         multihash=None,
                         fallback_address=recovered_addr,
+                        fallback_client_ip=client_ip,
                     )
                     committed = True
                 except Exception:
@@ -6696,7 +8108,6 @@ def create_gateway_server(
                     bytes_spooled = actual_len
                     if chunk_err_status is not None:
                         self._post_eligible_for_active_drain = False
-                        self._post_allow_half_close_grace = False
                         if chunk_err_status == 408:
                             self._post_unread_cl = None
                             # R2-H2: ALWAYS debit quota (even at 0 spooled bytes) AND consume upload nonce on 408 timeout!
@@ -6724,7 +8135,6 @@ def create_gateway_server(
                     ok_final_q, final_q_msg = upload_limiter.verify_streamed_quota(res_token, now_val)
                     if not ok_final_q:
                         self._post_eligible_for_active_drain = False
-                        self._post_allow_half_close_grace = False
                         _debit_aborted_spool(max(1, bytes_spooled))
                         with metrics_lock:
                             metrics["requestsDenied"] += 1
@@ -6754,7 +8164,6 @@ def create_gateway_server(
                             if time_left <= 0.0:
                                 self._post_unread_cl = None
                                 self._post_eligible_for_active_drain = False
-                                self._post_allow_half_close_grace = False
                                 timeout_now = max(now_val, int(clock()))
                                 _debit_aborted_spool(max(1, bytes_spooled))
                                 try:
@@ -6779,7 +8188,6 @@ def create_gateway_server(
                             except (TimeoutError, socket.timeout):
                                 self._post_unread_cl = None
                                 self._post_eligible_for_active_drain = False
-                                self._post_allow_half_close_grace = False
                                 timeout_now = max(now_val, int(clock()))
                                 _debit_aborted_spool(max(1, bytes_spooled))
                                 try:
@@ -6797,7 +8205,6 @@ def create_gateway_server(
                             except OSError:
                                 self._post_unread_cl = None
                                 self._post_eligible_for_active_drain = False
-                                self._post_allow_half_close_grace = False
                                 _debit_aborted_spool(max(1, bytes_spooled))
                                 if (time.monotonic() - body_read_started_mono) >= stall_eof_threshold_sec:
                                     try:
@@ -6817,7 +8224,6 @@ def create_gateway_server(
                             if not chunk:
                                 self._post_unread_cl = 0
                                 self._post_eligible_for_active_drain = False
-                                self._post_allow_half_close_grace = False
                                 _debit_aborted_spool(max(1, bytes_spooled))
                                 if (time.monotonic() - body_read_started_mono) >= stall_eof_threshold_sec:
                                     try:
@@ -6894,9 +8300,10 @@ def create_gateway_server(
                             pre_res = add_fn(spool, filename, content_length, cid_version=1)
                             already_pinned = True
                 except Exception as exc:
+                    _log_gateway_error("Upstream Kubo upload failed", exc)
                     with metrics_lock:
                         metrics["requestsDenied"] += 1
-                    self._send_json(502, {"error": f"Private Kubo upload failed: {exc}"})
+                    self._send_json(502, {"error": "Upstream storage upload failed."})
                     return
 
                 pin_res = pre_res
@@ -6911,15 +8318,32 @@ def create_gateway_server(
                     first_info = None
                     first_sha_info = None
                     sha_revoked = False
+                    snapshot_refresh_ok = True
+                    snapshot_incomplete_dag = False
                     try:
-                        first_info, first_sha_info, sha_revoked = catalog_index.get_upload_provenance_info(
-                            pin_mh, actual_sha, allow_authoritative_refresh=True
-                        )
+                        snap_fn = getattr(catalog_index, "get_upload_provenance_snapshot", None)
+                        if callable(snap_fn):
+                            (
+                                first_info,
+                                first_sha_info,
+                                sha_revoked,
+                                snapshot_refresh_ok,
+                                snapshot_incomplete_dag,
+                            ) = snap_fn(pin_mh, actual_sha, allow_authoritative_refresh=True)
+                        else:
+                            first_info, first_sha_info, sha_revoked = catalog_index.get_upload_provenance_info(
+                                pin_mh, actual_sha, allow_authoritative_refresh=True
+                            )
+                            snapshot_refresh_ok = catalog_index.last_refresh_succeeded()
+                            snapshot_incomplete_dag = catalog_index.has_incomplete_dag_refs()
                     except Exception:
                         onchain_ok = False
                     if (
                         not onchain_ok
-                        or (has_catalog_getter and not catalog_index.last_refresh_succeeded())
+                        or (
+                            has_catalog_getter
+                            and (not snapshot_refresh_ok or snapshot_incomplete_dag)
+                        )
                     ):
                         if already_pinned and upload_limiter.has_persisted_provenance_or_pin(pin_mh) is False:
                             _rollback_kubo_block(pre_res["cid"])
@@ -6953,6 +8377,7 @@ def create_gateway_server(
                             )
                         )
                     except Exception as exc:
+                        _log_gateway_error("Gateway provenance claim failed", exc)
                         if staged_unpinned:
                             try:
                                 upload_limiter.mark_gc_pending()
@@ -6960,7 +8385,7 @@ def create_gateway_server(
                                 pass
                         with metrics_lock:
                             metrics["requestsDenied"] += 1
-                        self._send_json(502, {"error": f"Gateway provenance claim failed: {exc}"})
+                        self._send_json(502, {"error": "Gateway provenance verification failed."})
                         return
                     if not claim_ok:
                         if staged_unpinned:
@@ -7033,12 +8458,13 @@ def create_gateway_server(
                         pin_res = add_fn(spool, filename, content_length, cid_version=1, pin=True)
                         wrote_or_pinned = True
                     except Exception as exc:
+                        _log_gateway_error("Upstream Kubo pin failed (only-hash mode)", exc)
                         _drain_and_rollback_deferred()
                         upload_limiter.release_rollback_guard(res_token)
                         upload_limiter.release(res_token)
                         with metrics_lock:
                             metrics["requestsDenied"] += 1
-                        self._send_json(502, {"error": f"Private Kubo pin failed: {exc}"})
+                        self._send_json(502, {"error": "Upstream storage pin failed."})
                         return
                     if pin_mh and _try_canonical_multihash(pin_res.get("cid")) != pin_mh:
                         actual_mh = _try_canonical_multihash(pin_res.get("cid"))
@@ -7059,6 +8485,7 @@ def create_gateway_server(
                             spool.seek(0)
                             pin_res = add_fn(spool, filename, content_length, cid_version=1, pin=True)
                         except Exception as exc:
+                            _log_gateway_error("Upstream Kubo pin failed (staged mode)", exc)
                             try:
                                 if (not pin_mh) or upload_limiter.acquire_rollback_eligibility(res_token, pin_mh):
                                     if (not pin_mh) or upload_limiter.has_persisted_provenance_or_pin(pin_mh) is False:
@@ -7072,8 +8499,53 @@ def create_gateway_server(
                                 _drain_and_rollback_deferred()
                                 upload_limiter.release_rollback_guard(res_token)
                                 upload_limiter.release(res_token)
-                            self._send_json(502, {"error": f"Private Kubo pin failed: {exc}"})
+                            self._send_json(502, {"error": "Upstream storage pin failed."})
                             return
+
+                # V4-S2-M1 / V5-S2-M1 / Wave 7: Evict any short-TTL absent-CID cache entry immediately once
+                # Kubo pins pin_res["cid"], then resolve UnixFS DAG-PB child leaf multihashes right after pinning
+                # so > 256 KiB leaf blocks receive uploader provenance atomically inside commit(). For codec == 0x70
+                # (DAG-PB) roots, do NOT silently swallow list_dag_refs failure: retry once, log redacted error, rollback & fail closed 502!
+                if pin_mh:
+                    catalog_index.invalidate_dag_refs_cache(pin_mh)
+                upload_child_mhs: set[str] = set()
+                if pin_res.get("cid") and pin_mh:
+                    list_refs_fn = getattr(kubo_adapter, "list_dag_refs", None)
+                    if callable(list_refs_fn):
+                        parsed_pin = _try_cid_mh_and_codec(pin_res["cid"])
+                        is_dag_pb = parsed_pin is not None and parsed_pin[1] == 0x70
+                        refs_list = None
+                        refs_err = None
+                        for _attempt in range(2 if is_dag_pb else 1):
+                            try:
+                                refs_list = list_refs_fn(pin_res["cid"])
+                                refs_err = None
+                                if refs_list is not None:
+                                    break
+                            except Exception as exc:
+                                refs_err = exc
+                        if is_dag_pb and (refs_err is not None or refs_list is None):
+                            _log_gateway_error(
+                                "Upstream Kubo DAG-PB refs lookup failed during upload",
+                                refs_err or "list_dag_refs returned None",
+                            )
+                            try:
+                                safe_to_rollback = upload_limiter.acquire_rollback_eligibility(res_token, pin_mh)
+                                if wrote_or_pinned and safe_to_rollback:
+                                    if (not pin_mh) or upload_limiter.has_persisted_provenance_or_pin(pin_mh) is False:
+                                        _rollback_kubo_block(pin_res["cid"])
+                            finally:
+                                _drain_and_rollback_deferred()
+                                upload_limiter.release_rollback_guard(res_token)
+                            with metrics_lock:
+                                metrics["requestsDenied"] += 1
+                            self._send_json(502, {"error": "Upstream storage DAG-PB refs verification failed."})
+                            return
+                        if refs_list:
+                            for rc in refs_list:
+                                cmh = _try_canonical_multihash(rc)
+                                if cmh and cmh != pin_mh:
+                                    upload_child_mhs.add(cmh)
 
                 # Atomic SQLite commit reusing verified on-chain provenance (0 extra RPC calls).
                 # L-PY-03: Use post-stream commit_now so slow multi-minute uploads do not get premature quota expiry.
@@ -7085,11 +8557,14 @@ def create_gateway_server(
                         commit_now,
                         cid=pin_res["cid"],
                         multihash=pin_mh,
+                        child_multihashes=upload_child_mhs or None,
                         content_sha256=actual_sha,
                         verified_onchain_provenance=(True, canonical_prov, allowed_owners),
+                        fallback_client_ip=client_ip,
                     )
                     committed = True
                 except Exception as exc:
+                    _log_gateway_error("Gateway provenance commit failed", exc)
                     try:
                         safe_to_rollback = upload_limiter.acquire_rollback_eligibility(res_token, pin_mh)
                         if wrote_or_pinned and safe_to_rollback:
@@ -7100,7 +8575,7 @@ def create_gateway_server(
                         upload_limiter.release_rollback_guard(res_token)
                     with metrics_lock:
                         metrics["requestsDenied"] += 1
-                    self._send_json(502, {"error": f"Gateway provenance commit failed: {exc}"})
+                    self._send_json(502, {"error": "Gateway provenance commit failed."})
                     return
 
                 if not commit_ok:
@@ -7138,6 +8613,8 @@ def create_gateway_server(
                         },
                     )
                     return
+                if pin_mh or upload_child_mhs:
+                    catalog_index.invalidate_dag_refs_cache(pin_mh, child_mhs=upload_child_mhs)
             finally:
                 _drain_and_rollback_deferred()
                 upload_limiter.release_rollback_guard(res_token)
@@ -7336,6 +8813,11 @@ def create_gateway_server(
                 self._send_json(429, {"error": err_dl_sat})
                 return
 
+            claimed_domain = (self.headers.get("X-GenoChain-Domain") or "").strip()
+            claimed_uri = (self.headers.get("X-GenoChain-Uri") or "").strip()
+            req_host_hdr = (self.headers.get("Host") or "").strip().lower()
+            bound_domain_target = eff_expected_siwe_domain or (req_host_hdr if (claimed_domain or claimed_uri) else "")
+
             # 1. Verify cryptographic SIWE signature & check replay WITHOUT consuming nonce yet
             ok_sig, sig_reason, recovered_addr = verify_siwe_request(
                 chain_id=chain_id,
@@ -7349,6 +8831,11 @@ def create_gateway_server(
                 nonce_store=nonces,
                 now_ts=now_val,
                 consume_nonce=False,
+                claimed_domain=claimed_domain or None,
+                claimed_uri=claimed_uri or None,
+                expected_domain=bound_domain_target or None,
+                expected_path=f"{prefix}{cid}",
+                require_domain_binding=bool(eff_expected_siwe_domain),
             )
             if not ok_sig or not recovered_addr:
                 bad_auth_ip_limiter.record(client_ip)
@@ -7412,7 +8899,7 @@ def create_gateway_server(
                     cid,
                     recovered_addr,
                     catalog_index=catalog_index,
-                    provenance_lookup=upload_limiter.get_upload_provenance,
+                    provenance_lookup=upload_limiter.get_upload_provenance_with_verified,
                 )
                 if not allowed:
                     if status_code in (403, 404):
@@ -7475,6 +8962,100 @@ def create_gateway_server(
     return server
 
 
+def connect_rpc_with_retry(
+    w3,
+    rpc_url: str,
+    *,
+    retries: int = DEFAULT_RPC_CONNECT_RETRIES,
+    initial_backoff_sec: float = DEFAULT_RPC_CONNECT_BACKOFF_SEC,
+    sleep_fn=time.sleep,
+) -> bool:
+    """Bounded startup RPC connection check with exponential backoff and redacted logs (F62, F52)."""
+    max_attempts = max(1, int(retries))
+    backoff = max(0.0, float(initial_backoff_sec))
+    safe_rpc = redact_sensitive_url_text(rpc_url)
+    for attempt in range(1, max_attempts + 1):
+        try:
+            if w3.is_connected():
+                return True
+        except Exception as exc:
+            _log_gateway_error(f"Startup RPC probe attempt {attempt}/{max_attempts} failed ({safe_rpc})", exc)
+        if attempt < max_attempts:
+            delay = min(4.0, backoff * (2 ** (attempt - 1)))
+            if delay > 0.0:
+                sleep_fn(delay)
+    return False
+
+
+def validate_startup_chain_and_registry(
+    w3,
+    addresses: dict,
+    *,
+    registry_override: str = "",
+    expected_chain_id_override: str | int | None = None,
+) -> tuple[int, str]:
+    """
+    F63: Fail-closed startup verification of live EVM chainId against contractAddresses.json /
+    EXPECTED_CHAIN_ID and non-empty deployed bytecode at GenomicsRegistry.
+    Returns (live_chain_id, checksum_registry_address) or raises ValueError.
+    """
+    live_chain_id = int(w3.eth.chain_id)
+    raw_reg_override = str(registry_override or "").strip()
+    if raw_reg_override:
+        if not Web3.is_address(raw_reg_override):
+            raise ValueError(f"Invalid --registry-address / REGISTRY_ADDRESS: {raw_reg_override}")
+        registry_address = Web3.to_checksum_address(raw_reg_override)
+    else:
+        raw_addr = str((addresses or {}).get("GenomicsRegistry") or "").strip()
+        if not raw_addr or not Web3.is_address(raw_addr):
+            raise ValueError("Missing or invalid GenomicsRegistry address in contractAddresses.json.")
+        registry_address = Web3.to_checksum_address(raw_addr)
+
+    expected_chain_id: int | None = None
+    raw_expected = str(expected_chain_id_override if expected_chain_id_override is not None else "").strip()
+    if raw_expected:
+        if not raw_expected.isdigit():
+            raise ValueError(f"Invalid --expected-chain-id / EXPECTED_CHAIN_ID: {raw_expected!r}")
+        expected_chain_id = int(raw_expected)
+    elif not raw_reg_override and isinstance(addresses, dict) and addresses.get("chainId") is not None:
+        raw_addr_cid = str(addresses.get("chainId")).strip()
+        if not raw_addr_cid.isdigit():
+            raise ValueError(f"Malformed chainId in contractAddresses.json: {addresses.get('chainId')!r}")
+        expected_chain_id = int(raw_addr_cid)
+
+    if expected_chain_id is not None and live_chain_id != expected_chain_id:
+        raise ValueError(
+            f"Chain ID mismatch at startup: live RPC chainId={live_chain_id} != expected chainId={expected_chain_id} "
+            f"(from {'EXPECTED_CHAIN_ID' if raw_expected else 'contractAddresses.json'}). "
+            "Mount the target network's contractAddresses.json into the container or set REGISTRY_ADDRESS + EXPECTED_CHAIN_ID."
+        )
+
+    get_code_fn = getattr(getattr(w3, "eth", None), "get_code", None)
+    if callable(get_code_fn):
+        try:
+            code = get_code_fn(registry_address)
+        except Exception as exc:
+            if live_chain_id not in (31337, 1337):
+                raise ValueError(
+                    f"Failed to verify deployed bytecode at GenomicsRegistry {registry_address} on chainId={live_chain_id}: "
+                    f"{redact_sensitive_url_text(exc)}"
+                ) from exc
+            code = None
+        if code is not None:
+            code_bytes = bytes(code)
+            if len(code_bytes) == 0 or (live_chain_id not in (31337, 1337) and code_bytes == b"\x00"):
+                raise ValueError(
+                    f"No contract bytecode deployed at GenomicsRegistry {registry_address} on live chainId={live_chain_id}. "
+                    "Verify REGISTRY_ADDRESS / mounted contractAddresses.json matches the target network."
+                )
+        elif live_chain_id not in (31337, 1337):
+            raise ValueError(
+                f"RPC returned empty getCode result for GenomicsRegistry {registry_address} on non-local chainId={live_chain_id}."
+            )
+
+    return live_chain_id, registry_address
+
+
 def main():
     import argparse
 
@@ -7509,6 +9090,18 @@ def main():
         type=int,
         default=int(os.getenv("GATEWAY_MAX_UPLOAD_BYTES_PER_HOUR", str(DEFAULT_MAX_UPLOAD_BYTES_PER_HOUR))),
         help=f"Per-signer hourly upload byte cap (default: {DEFAULT_MAX_UPLOAD_BYTES_PER_HOUR})",
+    )
+    parser.add_argument(
+        "--max-uploads-per-ip-per-hour",
+        type=int,
+        default=int(os.getenv("GATEWAY_MAX_UPLOADS_PER_IP_PER_HOUR", str(DEFAULT_MAX_UPLOADS_PER_IP_PER_HOUR))),
+        help=f"Per-IP hourly upload count cap blocking multi-EOA Sybil bursts (default: {DEFAULT_MAX_UPLOADS_PER_IP_PER_HOUR})",
+    )
+    parser.add_argument(
+        "--max-upload-bytes-per-ip-per-hour",
+        type=int,
+        default=int(os.getenv("GATEWAY_MAX_UPLOAD_BYTES_PER_IP_PER_HOUR", str(DEFAULT_MAX_UPLOAD_BYTES_PER_IP_PER_HOUR))),
+        help=f"Per-IP hourly upload byte cap blocking multi-EOA Sybil starvation (default: {DEFAULT_MAX_UPLOAD_BYTES_PER_IP_PER_HOUR})",
     )
     parser.add_argument(
         "--max-global-upload-bytes-per-hour",
@@ -7668,11 +9261,42 @@ def main():
         default=os.getenv("DEPLOYED_BLOCK", ""),
         help="Optional runtime override for GenomicsRegistry deployedBlock (defaults to contractAddresses.json)",
     )
+    parser.add_argument(
+        "--expected-chain-id",
+        default=os.getenv("EXPECTED_CHAIN_ID", ""),
+        help="Optional fail-closed expected EVM chainId (defaults to contractAddresses.json chainId when REGISTRY_ADDRESS is unset)",
+    )
+    parser.add_argument(
+        "--addresses-file",
+        default=os.getenv("CONTRACT_ADDRESSES_FILE", ""),
+        help="Optional runtime path to contractAddresses.json (defaults to frontend/src/contracts/contractAddresses.json)",
+    )
+    parser.add_argument(
+        "--rpc-connect-retries",
+        type=int,
+        default=int(os.getenv("GATEWAY_RPC_CONNECT_RETRIES", str(DEFAULT_RPC_CONNECT_RETRIES))),
+        help=f"Bounded startup RPC connect retry attempts with backoff (default: {DEFAULT_RPC_CONNECT_RETRIES})",
+    )
+    parser.add_argument(
+        "--rpc-connect-backoff-sec",
+        type=float,
+        default=float(os.getenv("GATEWAY_RPC_CONNECT_BACKOFF_SEC", str(DEFAULT_RPC_CONNECT_BACKOFF_SEC))),
+        help=f"Initial startup RPC retry backoff in seconds (default: {DEFAULT_RPC_CONNECT_BACKOFF_SEC})",
+    )
+    parser.add_argument(
+        "--siwe-domain",
+        default=os.getenv("SIWE_DOMAIN", ""),
+        help="Optional required SIWE host[:port] domain binding (e.g. ipfs.genochain.org); enforces V2 domain+URI SIWE when set.",
+    )
     args = parser.parse_args()
 
     base_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     contracts_dir = os.path.join(base_dir, "frontend", "src", "contracts")
-    addr_file = os.path.join(contracts_dir, "contractAddresses.json")
+    addr_file = (
+        os.path.abspath(str(args.addresses_file).strip())
+        if str(args.addresses_file or "").strip()
+        else os.path.join(contracts_dir, "contractAddresses.json")
+    )
     abi_file = os.path.join(contracts_dir, "GenomicsRegistryABI.json")
 
     with open(addr_file, "r", encoding="utf-8") as f:
@@ -7681,26 +9305,55 @@ def main():
         registry_abi = json.load(f)
 
     w3 = Web3(Web3.HTTPProvider(args.rpc_url, request_kwargs={"timeout": DEFAULT_RPC_TIMEOUT_SEC}))
-    if not w3.is_connected():
-        print(f"[!] Cannot connect to EVM RPC at {args.rpc_url}")
+    if not connect_rpc_with_retry(
+        w3,
+        args.rpc_url,
+        retries=args.rpc_connect_retries,
+        initial_backoff_sec=args.rpc_connect_backoff_sec,
+    ):
+        print(f"[!] Cannot connect to EVM RPC at {redact_sensitive_url_text(args.rpc_url)}")
         sys.exit(1)
 
-    chain_id = int(w3.eth.chain_id)
-    raw_reg_override = str(args.registry_address or "").strip()
-    if raw_reg_override:
-        if not Web3.is_address(raw_reg_override):
-            print(f"[!] Invalid --registry-address / REGISTRY_ADDRESS: {raw_reg_override}")
-            sys.exit(1)
-        registry_address = Web3.to_checksum_address(raw_reg_override)
-    else:
-        registry_address = addresses["GenomicsRegistry"]
+    try:
+        chain_id, registry_address = validate_startup_chain_and_registry(
+            w3,
+            addresses,
+            registry_override=args.registry_address,
+            expected_chain_id_override=args.expected_chain_id,
+        )
+    except ValueError as cfg_err:
+        print(f"[!] {redact_sensitive_url_text(cfg_err)}")
+        sys.exit(1)
+
     raw_dep_override = str(args.deployed_block or "").strip()
     start_block = max(
         0,
         int(raw_dep_override) if raw_dep_override.isdigit() else int(addresses.get("deployedBlock", 0) or 0),
     )
+    max_initial_lookback_blocks: int | None = None
+    allow_genesis_scan = str(os.getenv("GATEWAY_ALLOW_GENESIS_SCAN", "")).strip().lower() in ("1", "true", "yes")
+    if chain_id not in (31337, 1337) and start_block == 0 and not allow_genesis_scan:
+        try:
+            live_tip = int(w3.eth.block_number)
+        except Exception:
+            live_tip = 0
+        if live_tip > DEFAULT_LOG_CHUNK_SIZE * 2:
+            bounded_start = max(0, live_tip - DEFAULT_LOG_CHUNK_SIZE)
+            print(
+                f"[WARN] DEPLOYED_BLOCK / contractAddresses.json deployedBlock is 0 on non-local chainId={chain_id} "
+                f"(tip={live_tip}). Bounding initial GDPR log lookback to block {bounded_start} "
+                f"({DEFAULT_LOG_CHUNK_SIZE} blocks) to prevent genesis scan livelock. "
+                "Set DEPLOYED_BLOCK=<exact_deploy_block> in production!"
+            )
+            start_block = bounded_start
+        max_initial_lookback_blocks = DEFAULT_LOG_CHUNK_SIZE
+
     reg_adapter = Web3RegistryAdapter(w3, registry_address, registry_abi)
-    kubo_adapter = KuboHttpAdapter(args.kubo_rpc, gc_timeout_sec=args.gc_timeout)
+    kubo_adapter = KuboHttpAdapter(
+        args.kubo_rpc,
+        stream_timeout_sec=max(float(args.upload_body_deadline_sec), float(args.download_stream_deadline_sec)),
+        gc_timeout_sec=args.gc_timeout,
+    )
 
     state_db_path = args.state_db
     spool_dir = prepare_upload_spool_dir(state_db_path)
@@ -7719,6 +9372,8 @@ def main():
         state_db_path=state_db_path,
         max_uploads_per_hour=args.max_uploads_per_hour,
         max_upload_bytes_per_hour=args.max_upload_bytes_per_hour,
+        max_uploads_per_ip_per_hour=args.max_uploads_per_ip_per_hour,
+        max_upload_bytes_per_ip_per_hour=args.max_upload_bytes_per_ip_per_hour,
         max_global_upload_bytes_per_hour=args.max_global_upload_bytes_per_hour,
         max_total_pinned_bytes=args.max_total_pinned_bytes,
         upload_policy=args.upload_policy,
@@ -7745,6 +9400,7 @@ def main():
         ),
         health_cache_ttl_sec=args.health_cache_ttl_sec,
         catalog_wait_timeout_sec=args.catalog_wait_timeout_sec,
+        expected_siwe_domain=args.siwe_domain,
     )
     # REV-01 startup backfill: seed upload_provenance from already-anchored on-chain datasets
     try:
@@ -7759,6 +9415,7 @@ def main():
         orphan_pin_ttl_sec=args.orphan_pin_ttl_sec,
         catalog_index=server.gateway_catalog_index,
         upload_limiter=server.gateway_upload_limiter,
+        max_initial_lookback_blocks=max_initial_lookback_blocks,
     )
     stop_event = threading.Event()
     shutdown_requested = False
@@ -7783,7 +9440,7 @@ def main():
                 with server.gateway_metrics_lock:
                     server.gateway_metrics["rpcConnected"] = bool(reg_adapter.is_connected())
                     server.gateway_metrics["kuboConnected"] = bool(kubo_adapter.health_check())
-                print(f"[WARN] GDPR erasure reconciler error: {exc}")
+                print(f"[WARN] GDPR erasure reconciler error: {redact_sensitive_url_text(exc)}")
             stop_event.wait(max(5.0, float(args.gdpr_poll_sec)))
 
     gdpr_thread = threading.Thread(target=_gdpr_loop, daemon=True)
@@ -7815,7 +9472,8 @@ def main():
 
     print(
         f"[OK] GenoChain Private IPFS Gateway listening on http://{args.host}:{args.port} "
-        f"(chainId={chain_id}, registry={registry_address}, kubo={args.kubo_rpc}, stateDb={state_db_path}, uploadPolicy={args.upload_policy})"
+        f"(chainId={chain_id}, registry={registry_address}, kubo={redact_sensitive_url_text(args.kubo_rpc)}, "
+        f"stateDb={state_db_path}, uploadPolicy={args.upload_policy})"
     )
     try:
         server.serve_forever()

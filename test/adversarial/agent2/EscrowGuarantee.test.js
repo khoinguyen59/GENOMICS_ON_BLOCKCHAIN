@@ -59,6 +59,9 @@ describe("AGENT2 :: Escrow guarantee: capsule validity, counterparty binding, re
     expect((await reg.wait()).status).to.equal(1);
 
     await (await token.connect(buyer).approve(registry.target, price * 3n)).wait();
+    await (await registry.connect(buyer).registerResearcherPublicKey(
+      JSON.stringify({ kty: "RSA", alg: "RSA-OAEP-256", e: "AQAB", n: "A".repeat(342) })
+    )).wait();
     const dep = await capture(() =>
       registry.connect(buyer)["grantAccessWithEscrow(uint256,uint256,uint256)"](1n, DISPUTE, price)
     );
@@ -112,8 +115,11 @@ describe("AGENT2 :: Escrow guarantee: capsule validity, counterparty binding, re
     expect(dep.seller).to.equal(seller.address); // recorded at deposit time
 
     // seller dumps the NFT on an unrelated wallet, then the dispatcher delivers a good capsule
+    await (await registry.connect(owner).setCapsuleDispatcher(owner.address)).wait();
     await (await nft.connect(seller).transferFrom(seller.address, attacker.address, 1n)).wait();
     expect(await nft.ownerOf(1n)).to.equal(attacker.address);
+    // F19 auto-opts-out dispatcher on NFT transfer; new NFT owner re-enables dispatcher for this test
+    await (await registry.connect(attacker).setDispatcherOptOut(1n, false)).wait();
 
     const preAttacker = await token.balanceOf(attacker.address);
     const preRecordedSeller = await token.balanceOf(dep.seller);

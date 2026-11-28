@@ -256,8 +256,8 @@ async function runIndependentStressSuite() {
 
   const patientBalBefore = await token.balanceOf(patientDonor.address);
 
-  // Execute 5 concurrent purchases (capture receipts for live Test 2.7 single-transfer verification)
-  const primaryBuyTxs = await Promise.all(buyers.map((b) => registry.connect(b).grantAccess(1)));
+  // Execute 5 concurrent purchases with explicit slippage cap (F17)
+  const primaryBuyTxs = await Promise.all(buyers.map((b) => registry.connect(b).grantAccess(1, accessPrice)));
   const primaryBuyReceipt = await primaryBuyTxs[0].wait();
 
   const patientBalAfter = await token.balanceOf(patientDonor.address);
@@ -271,6 +271,8 @@ async function runIndependentStressSuite() {
   );
 
   // Test 2.3: Capsule storage and Revocation Enforcement (VULN-01 Fix Verification)
+  // Register buyer1 RSA public key on-chain before capsule delivery (F08)
+  await (await registry.connect(buyer1).registerResearcherPublicKey(JSON.stringify(pubAliceJwk))).wait();
   // Store capsule for buyer1
   const CAPSULE_FOR_BUYER_1 = JSON.stringify({
     version: "GENO-ASYM-RSA-OAEP-v2",
@@ -332,7 +334,7 @@ async function runIndependentStressSuite() {
   const creatorBalBeforeSecondary = await token.balanceOf(patientDonor.address);
   const sellerBalBeforeSecondary = await token.balanceOf(secondarySeller.address);
 
-  const secondaryBuyTx = await registry.connect(buyer6).grantAccess(1);
+  const secondaryBuyTx = await registry.connect(buyer6).grantAccess(1, accessPrice);
   const secondaryBuyReceipt = await secondaryBuyTx.wait();
 
   const creatorBalAfterSecondary = await token.balanceOf(patientDonor.address);

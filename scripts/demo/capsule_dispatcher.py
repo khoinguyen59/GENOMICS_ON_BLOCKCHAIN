@@ -30,6 +30,7 @@ import base64
 import time
 import signal
 import atexit
+import hmac
 import hashlib
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -56,6 +57,7 @@ if sys.platform == "win32":
 
 MIN_RSA_KEY_BITS = 2048
 MAX_RSA_KEY_BITS = 4096
+MIN_RSA_PUBLIC_EXPONENT = 65537
 MAX_RSA_PUBLIC_EXPONENT = 65537
 MAX_PEM_PUBKEY_BYTES = 4096
 MAX_JWK_PUBKEY_CHARS = 16384
@@ -72,7 +74,63 @@ DEFAULT_LOG_CHUNK_SIZE = 5000
 SHALLOW_REORG_THRESHOLD = 128
 VAULT_KDF_DOMAIN = "GENOCHAIN_SEED_VAULT_KDF_V2"
 VAULT_KDF_MIN_ITERATIONS = 210000
+VAULT_AAD_DOMAIN = "GENOCHAIN_SEED_VAULT_AAD_V3"
+KMS_ENVELOPE_MODE_V2 = "aws-kms-envelope-v2"
+KMS_ENVELOPE_MODE_V1 = "aws-kms-envelope-v1"
 DEFAULT_MAX_ROTATIONS_PER_HOUR = 20
+DEFAULT_RPC_CONNECT_RETRIES_WATCH = 5
+DEFAULT_RPC_CONNECT_BACKOFF_SEC = 0.5
+
+# F52 / V4-S2-L2 / BOOST-V5-L02: Redaction patterns for RPC URL credentials (http/https/ws/wss), provider API keys (/v2/<key>, 2-seg & 3-seg hex tokens, root tokens), query tokens & Bearer headers
+_URL_BASIC_AUTH_RE = re.compile(r"((?:https?|wss?)://)([^/\s:@]+):([^/\s@]+)@", re.I)
+_URL_PATH_APIKEY_RE = re.compile(r"(/(?:v[1-9]|api[_-]?key|apikey|rpc|eth|token|ws|wss)/)([A-Za-z0-9._~-]{8,})", re.I)
+_URL_THREE_SEG_HEX_RE = re.compile(
+    r"((?:https?|wss?)://[^/\s'\"]+/(?!ipfs/|v1/ipfs/)[A-Za-z0-9._~-]{1,64}/(?!ipfs/)[A-Za-z0-9._~-]{1,64}/)(?!Qm[1-9A-HJ-NP-Za-km-z]{44}\b|b[a-z2-7]{32,}\b)[0-9a-fA-F]{32,}(?=[/?#\s'\"\)\],;]|$)"
+)
+_URL_TWO_SEG_TOKEN_RE = re.compile(
+    r"((?:https?|wss?)://[^/\s'\"]+/(?!ipfs/|v1/ipfs/)[A-Za-z0-9._~-]{2,64}/)(?!Qm[1-9A-HJ-NP-Za-km-z]{44}\b|b[a-z2-7]{32,}\b)(?:[0-9a-fA-F]{16,}|(?=[A-Za-z0-9._~-]*\d)(?=[A-Za-z0-9._~-]*[A-Za-z])[A-Za-z0-9._~-]{20,})(?=[/?#\s'\"\)\],;]|$)"
+)
+_URL_ROOT_TOKEN_RE = re.compile(
+    r"((?:https?|wss?)://[^/\s'\"]+/(?!ipfs/|v1/|api/|healthz|metrics|Qm[1-9A-HJ-NP-Za-km-z]{44}\b|b[a-z2-7]{32,}\b))(?:[0-9a-fA-F]{16,}|[A-Za-z0-9._~-]{20,})(?=[/?#\s'\"\)\],;]|$)"
+)
+_URL_QUERY_SECRET_RE = re.compile(
+    r"([?&](?:api[_-]?key|apikey|key|token|access[_-]?token|auth|secret|password|passwd|pass|jwt|sig|signature|x-api-key)=)([^&\s'\"\)\],;]+)",
+    re.I,
+)
+_AUTH_HEADER_SECRET_RE = re.compile(r"\b(Bearer|Basic)\s+[A-Za-z0-9._+/=-]{8,}", re.I)
+
+
+def redact_sensitive_url_text(text) -> str:
+    """Redact URL credentials, API keys (/v2/<key>, 2-seg/3-seg provider tokens, wss:// tokens, root tokens, ?api_key=...), and auth tokens before logging/checkpointing (F52 / V4-S2-L2 / BOOST-V5-L02)."""
+    s = str(text or "")
+    if not s:
+        return ""
+    s = _URL_BASIC_AUTH_RE.sub(r"\1***:***@", s)
+    s = _URL_PATH_APIKEY_RE.sub(r"\1[REDACTED]", s)
+    s = _URL_THREE_SEG_HEX_RE.sub(r"\1[REDACTED]", s)
+    s = _URL_TWO_SEG_TOKEN_RE.sub(r"\1[REDACTED]", s)
+    s = _URL_ROOT_TOKEN_RE.sub(r"\1[REDACTED]", s)
+    s = _URL_QUERY_SECRET_RE.sub(r"\1[REDACTED]", s)
+    s = _AUTH_HEADER_SECRET_RE.sub(r"\1 [REDACTED]", s)
+    return s
+
+
+def build_vault_envelope_aad(
+    data_id: int,
+    key_role: str = "raw",
+    vault_version: int = 3,
+    *,
+    domain: str = VAULT_AAD_DOMAIN,
+) -> bytes:
+    """Build canonical UTF-8 AES-256-GCM AAD binding a seed vault envelope strictly to (dataId, keyRole, vaultVersion) (F59)."""
+    d_id = int(data_id)
+    if d_id <= 0:
+        raise ValueError(f"Invalid dataId for vault envelope AAD binding: {data_id!r}")
+    role = str(key_role or "raw").strip().lower()
+    if role not in ("raw", "summary"):
+        raise ValueError(f"Invalid keyRole for vault envelope AAD binding: {key_role!r}")
+    ver = int(vault_version)
+    return f"{domain}|dataId={d_id}|role={role}|vaultVersion={ver}".encode("utf-8")
 
 INFLIGHT_FIELDS = (
     "inFlightTxHash",
@@ -255,8 +313,11 @@ def kms_encrypt_seed_key(
     kms_key_id: str | None = None,
     kms_client=None,
     encryption_context: dict[str, str] | None = None,
+    *,
+    data_id: int | None = None,
+    key_role: str = "raw",
 ) -> dict:
-    """Wrap a 32-byte AES seed key using AWS KMS GenerateDataKey envelope encryption (AES-256-GCM)."""
+    """Wrap a 32-byte AES seed key using AWS KMS GenerateDataKey envelope encryption (AES-256-GCM + AAD & EncryptionContext binding, F59)."""
     key_id = (kms_key_id or os.environ.get("AWS_KMS_KEY_ID") or "").strip()
     if not key_id:
         raise ValueError("AWS_KMS_KEY_ID is required for KMS envelope encryption.")
@@ -264,7 +325,26 @@ def kms_encrypt_seed_key(
     raw_key = bytes.fromhex(clean_hex)
     if len(raw_key) != 32:
         raise ValueError(f"Expected 32-byte AES key hex, got {len(raw_key)} bytes.")
-    ctx = {str(k): str(v) for k, v in (encryption_context or {"app": "genochain-dispatcher"}).items()}
+    ctx: dict[str, str] = {"app": "genochain-dispatcher"}
+    if isinstance(encryption_context, dict):
+        for k, v in encryption_context.items():
+            ks = str(k).strip()
+            vs = str(v).strip()
+            if ks and vs:
+                ctx[ks] = vs
+    ctx.setdefault("app", "genochain-dispatcher")
+    if data_id is not None:
+        d_id = int(data_id)
+        if d_id <= 0:
+            raise ValueError(f"Invalid data_id for KMS envelope encryption: {data_id!r}")
+        role = str(key_role or "raw").strip().lower()
+        if role not in ("raw", "summary"):
+            raise ValueError(f"Invalid key_role for KMS envelope encryption: {key_role!r}")
+        ctx["dataId"] = str(d_id)
+        ctx["keyRole"] = role
+        aad = build_vault_envelope_aad(d_id, role, vault_version=3)
+    else:
+        aad = f"{VAULT_AAD_DOMAIN}|app={ctx['app']}".encode("utf-8")
     client = _get_kms_client(kms_client)
     resp = client.generate_data_key(KeyId=key_id, KeySpec="AES_256", EncryptionContext=ctx)
     plaintext_dek = bytes(resp["Plaintext"])
@@ -272,39 +352,119 @@ def kms_encrypt_seed_key(
     if len(plaintext_dek) != 32:
         raise ValueError("KMS returned invalid data key length.")
     nonce = os.urandom(12)
-    ciphertext = AESGCM(plaintext_dek).encrypt(nonce, raw_key, None)
-    return {
-        "mode": "aws-kms-envelope-v1",
+    ciphertext = AESGCM(plaintext_dek).encrypt(nonce, raw_key, aad)
+    out = {
+        "mode": KMS_ENVELOPE_MODE_V2,
         "kmsKeyId": key_id,
         "encryptedDataKeyB64": base64.b64encode(encrypted_dek).decode("ascii"),
         "nonceHex": nonce.hex(),
         "ciphertextHex": ciphertext.hex(),
         "encryptionContext": ctx,
+        "aadBound": True,
     }
+    if data_id is not None:
+        out["dataId"] = int(data_id)
+        out["keyRole"] = str(key_role or "raw").strip().lower()
+    return out
 
 
-def kms_decrypt_seed_key(envelope: dict, kms_client=None) -> str:
-    """Unwrap an AWS KMS envelope-encrypted 32-byte AES seed key into lowercase 64-char hex."""
-    if not isinstance(envelope, dict) or envelope.get("mode") != "aws-kms-envelope-v1":
-        raise ValueError("Invalid AWS KMS envelope format (expected mode='aws-kms-envelope-v1').")
+def kms_decrypt_seed_key(
+    envelope: dict,
+    kms_client=None,
+    *,
+    expected_kms_key_id: str | None = None,
+    expected_data_id: int | None = None,
+    key_role: str = "raw",
+    allow_legacy_v1: bool = False,
+) -> str:
+    """
+    Unwrap an AWS KMS envelope-encrypted 32-byte AES seed key into lowercase 64-char hex (F59):
+    - Enforces trusted AWS_KMS_KEY_ID env / expected_kms_key_id precedence over untrusted JSON kmsKeyId (rejects mismatch).
+    - Enforces non-empty EncryptionContext with required protocol tag ('app': 'genochain-dispatcher') and dataId binding.
+    - Enforces explicit AES-256-GCM AAD binding on aws-kms-envelope-v2 (blocks cross-dataset envelope swap).
+    """
+    if not isinstance(envelope, dict):
+        raise ValueError("Invalid AWS KMS envelope format: expected dict.")
+    mode = str(envelope.get("mode") or "").strip()
+    if mode == KMS_ENVELOPE_MODE_V1:
+        if not allow_legacy_v1:
+            raise ValueError(
+                "Legacy aws-kms-envelope-v1 without AAD binding is rejected by default; "
+                "re-encrypt with aws-kms-envelope-v2 or pass allow_legacy_v1=True explicitly."
+            )
+    elif mode != KMS_ENVELOPE_MODE_V2:
+        raise ValueError(
+            f"Invalid AWS KMS envelope format (expected mode='{KMS_ENVELOPE_MODE_V2}', got {mode!r})."
+        )
+
     encrypted_dek = base64.b64decode(str(envelope["encryptedDataKeyB64"]).encode("ascii"))
     nonce = bytes.fromhex(str(envelope["nonceHex"]))
     ciphertext = bytes.fromhex(str(envelope["ciphertextHex"]))
     if len(nonce) != 12 or len(ciphertext) < 16:
         raise ValueError("Malformed KMS AES-GCM nonce or ciphertext.")
-    ctx = envelope.get("encryptionContext") if isinstance(envelope.get("encryptionContext"), dict) else {}
-    kms_key_id = str(envelope.get("kmsKeyId") or os.environ.get("AWS_KMS_KEY_ID") or "").strip()
+
+    # F59: Trusted operator AWS_KMS_KEY_ID strictly takes precedence over untrusted JSON envelope["kmsKeyId"]
+    trusted_key_id = str(expected_kms_key_id or os.environ.get("AWS_KMS_KEY_ID") or "").strip()
+    envelope_key_id = str(envelope.get("kmsKeyId") or "").strip()
+    if trusted_key_id:
+        if envelope_key_id and envelope_key_id != trusted_key_id:
+            raise ValueError(
+                "KMS key ID mismatch: untrusted envelope kmsKeyId does not match configured AWS_KMS_KEY_ID."
+            )
+        effective_key_id = trusted_key_id
+    else:
+        if not envelope_key_id:
+            raise ValueError("KMS envelope missing kmsKeyId and AWS_KMS_KEY_ID is not configured.")
+        effective_key_id = envelope_key_id
+
+    # F59: Enforce mandatory non-empty EncryptionContext binding
+    raw_ctx = envelope.get("encryptionContext")
+    if not isinstance(raw_ctx, dict) or len(raw_ctx) == 0:
+        raise ValueError("KMS envelope missing required non-empty encryptionContext.")
+    ctx = {str(k).strip(): str(v).strip() for k, v in raw_ctx.items() if str(k).strip() and str(v).strip()}
+    if ctx.get("app") != "genochain-dispatcher":
+        raise ValueError(
+            f"KMS envelope encryptionContext missing or invalid protocol tag app={ctx.get('app')!r}."
+        )
+    role = str(key_role or "raw").strip().lower()
+    if expected_data_id is not None:
+        exp_did_str = str(int(expected_data_id))
+        if mode == KMS_ENVELOPE_MODE_V2 or "dataId" in ctx:
+            if ctx.get("dataId") != exp_did_str:
+                raise ValueError(
+                    f"KMS envelope encryptionContext dataId mismatch (got {ctx.get('dataId')!r}, expected {exp_did_str!r})."
+                )
+        if "keyRole" in ctx and ctx.get("keyRole") != role:
+            raise ValueError(
+                f"KMS envelope encryptionContext keyRole mismatch (got {ctx.get('keyRole')!r}, expected {role!r})."
+            )
+        if "dataId" in envelope and str(envelope.get("dataId")) != exp_did_str:
+            raise ValueError(
+                f"KMS envelope dataId field mismatch (got {envelope.get('dataId')!r}, expected {exp_did_str!r})."
+            )
+
     client = _get_kms_client(kms_client)
-    decrypt_kwargs = {"CiphertextBlob": encrypted_dek}
-    if ctx:
-        decrypt_kwargs["EncryptionContext"] = {str(k): str(v) for k, v in ctx.items()}
-    if kms_key_id:
-        decrypt_kwargs["KeyId"] = kms_key_id
+    decrypt_kwargs = {
+        "CiphertextBlob": encrypted_dek,
+        "EncryptionContext": ctx,
+        "KeyId": effective_key_id,
+    }
     resp = client.decrypt(**decrypt_kwargs)
     plaintext_dek = bytes(resp["Plaintext"])
     if len(plaintext_dek) != 32:
         raise ValueError("KMS decrypt returned invalid data key length.")
-    raw_key = AESGCM(plaintext_dek).decrypt(nonce, ciphertext, None)
+
+    if mode == KMS_ENVELOPE_MODE_V2:
+        if expected_data_id is not None:
+            aad = build_vault_envelope_aad(int(expected_data_id), role, vault_version=3)
+        elif "dataId" in ctx and ctx["dataId"].isdigit():
+            aad = build_vault_envelope_aad(int(ctx["dataId"]), ctx.get("keyRole", role), vault_version=3)
+        else:
+            aad = f"{VAULT_AAD_DOMAIN}|app={ctx['app']}".encode("utf-8")
+    else:
+        aad = None
+
+    raw_key = AESGCM(plaintext_dek).decrypt(nonce, ciphertext, aad)
     if len(raw_key) != 32:
         raise ValueError("Decrypted seed key length mismatch (expected 32 bytes).")
     return raw_key.hex()
@@ -341,18 +501,23 @@ def check_and_record_rotation_rate_limit(
 
 
 def emit_log(json_mode: bool, level: str, event: str, message: str, **fields) -> None:
-    """Emit structured JSON log line when --json-logs is active, otherwise concise plaintext."""
+    """Emit structured JSON log line when --json-logs is active, otherwise concise plaintext (F52 centrally redacted)."""
+    safe_msg = redact_sensitive_url_text(message)
     if json_mode:
+        safe_fields = {
+            k: (redact_sensitive_url_text(v) if isinstance(v, str) else v)
+            for k, v in fields.items()
+        }
         record = {
             "ts": int(time.time()),
             "level": level,
             "event": event,
-            "message": message,
-            **fields,
+            "message": safe_msg,
+            **safe_fields,
         }
         print(json.dumps(record, ensure_ascii=False, separators=(",", ":")))
     else:
-        print(message)
+        print(safe_msg)
 
 
 def render_prometheus_metrics(state: dict) -> str:
@@ -395,10 +560,22 @@ def render_prometheus_metrics(state: dict) -> str:
     return "\n".join(lines) + "\n"
 
 
+def _invoke_kms_decrypt(envelope: dict, *, expected_data_id: int, key_role: str) -> str:
+    """Invoke kms_decrypt_seed_key with dataId/keyRole binding (preserving 1-arg test double compatibility)."""
+    try:
+        return kms_decrypt_seed_key(envelope, expected_data_id=expected_data_id, key_role=key_role)
+    except TypeError as exc:
+        if "unexpected keyword argument" in str(exc) or "takes 1 positional argument" in str(exc):
+            return kms_decrypt_seed_key(envelope)
+        raise
+
+
 def load_vault_keys(vault_file: str, base_dir: str) -> tuple[dict[int, str], dict[int, str]]:
     """
     Load custodial dataset AES key envelopes (and optional summary key envelopes) from vault_file.
     Returns (seed_keys, seed_summary_keys). Blocks any plaintext aesKeyHex per INVARIANT-01.
+    Enforces explicit AES-256-GCM AAD binding (dataId + role + vaultVersion) on vaultVersion >= 3
+    or any vault declaring aadBinding (F59).
     """
     seed_keys: dict[int, str] = {}
     seed_summary_keys: dict[int, str] = {}
@@ -406,6 +583,8 @@ def load_vault_keys(vault_file: str, base_dir: str) -> tuple[dict[int, str], dic
         return seed_keys, seed_summary_keys
     with open(vault_file, "r", encoding="utf-8") as f:
         data = json.load(f)
+    vault_ver = int(data.get("vaultVersion", 1) or 1) if isinstance(data, dict) else 1
+    aad_required = bool(isinstance(data, dict) and (data.get("aadBinding") or vault_ver >= 3))
     seed_items = data.get("seeds", [])
     needs_local_vault_key = any(
         isinstance(item, dict)
@@ -425,27 +604,41 @@ def load_vault_keys(vault_file: str, base_dir: str) -> tuple[dict[int, str], dic
             continue
         d_id = int(item["dataId"])
         if "kmsKeyEnvelope" in item:
-            seed_keys[d_id] = kms_decrypt_seed_key(item["kmsKeyEnvelope"])
+            seed_keys[d_id] = _invoke_kms_decrypt(item["kmsKeyEnvelope"], expected_data_id=d_id, key_role="raw")
         elif "encryptedKeyEnvelopeHex" in item:
-            seed_keys[d_id] = unwrap_seed_key_envelope(item["encryptedKeyEnvelopeHex"], vault_key)
+            seed_keys[d_id] = unwrap_seed_key_envelope(
+                item["encryptedKeyEnvelopeHex"],
+                vault_key,
+                data_id=d_id,
+                key_role="raw",
+                vault_version=vault_ver,
+                allow_legacy_no_aad=(not aad_required),
+            )
         elif "aesKeyHex" in item:
             raise ValueError(
                 f"Plaintext aesKeyHex detected for dataId={item.get('dataId')} - blocked by INVARIANT-01."
             )
         if "kmsSummaryKeyEnvelope" in item:
-            seed_summary_keys[d_id] = kms_decrypt_seed_key(item["kmsSummaryKeyEnvelope"])
+            seed_summary_keys[d_id] = _invoke_kms_decrypt(
+                item["kmsSummaryKeyEnvelope"], expected_data_id=d_id, key_role="summary"
+            )
         elif "encryptedSummaryKeyEnvelopeHex" in item:
             seed_summary_keys[d_id] = unwrap_seed_key_envelope(
-                item["encryptedSummaryKeyEnvelopeHex"], vault_key
+                item["encryptedSummaryKeyEnvelopeHex"],
+                vault_key,
+                data_id=d_id,
+                key_role="summary",
+                vault_version=vault_ver,
+                allow_legacy_no_aad=(not aad_required),
             )
     return seed_keys, seed_summary_keys
 
 
-def get_vault_file_stat_sig(vault_file: str) -> tuple[int, int] | None:
-    """Return (st_mtime_ns, st_size) signature for vault hot-reload detection, or None if absent."""
+def get_vault_file_stat_sig(vault_file: str) -> tuple[int, int, int] | None:
+    """Return (st_mtime_ns, st_size, st_ino) signature for vault hot-reload detection, or None if absent (F59)."""
     try:
         st = os.stat(vault_file)
-        return (int(st.st_mtime_ns), int(st.st_size))
+        return (int(st.st_mtime_ns), int(st.st_size), int(st.st_ino))
     except OSError:
         return None
 
@@ -592,11 +785,35 @@ def start_health_server(
     return server, thread
 
 
-def unwrap_seed_key_envelope(envelope_hex: str, vault_key: bytes) -> str:
-    """Unwrap AES-256-GCM vault envelope into ephemeral session key hex in memory."""
-    blob = bytes.fromhex(envelope_hex.replace("0x", ""))
+def unwrap_seed_key_envelope(
+    envelope_hex: str,
+    vault_key: bytes,
+    *,
+    data_id: int | None = None,
+    key_role: str = "raw",
+    vault_version: int = 3,
+    allow_legacy_no_aad: bool = False,
+) -> str:
+    """
+    Unwrap AES-256-GCM vault envelope into ephemeral 32-byte session key hex in memory (F59).
+    Enforces explicit AES-256-GCM AAD binding (dataId + keyRole + vaultVersion) by default,
+    failing closed against cross-dataset envelope swaps. Legacy v1/v2 vaults without AAD are
+    permitted ONLY when vault_version < 3 and allow_legacy_no_aad=True.
+    """
+    blob = bytes.fromhex(str(envelope_hex or "").strip().removeprefix("0x").removeprefix("0X"))
+    if len(blob) < 12 + 16:
+        raise ValueError("Malformed seed key envelope: truncated nonce or GCM tag.")
     nonce, ct_and_tag = blob[:12], blob[12:]
-    raw_key = AESGCM(vault_key).decrypt(nonce, ct_and_tag, None)
+    ver = int(vault_version)
+    if ver >= 3 or not allow_legacy_no_aad:
+        if data_id is None:
+            raise ValueError("data_id is required to authenticate AES-256-GCM AAD for vault envelope.")
+        aad = build_vault_envelope_aad(int(data_id), key_role, ver)
+    else:
+        aad = None
+    raw_key = AESGCM(vault_key).decrypt(nonce, ct_and_tag, aad)
+    if len(raw_key) != 32:
+        raise ValueError(f"Decrypted seed key length mismatch (expected 32 bytes, got {len(raw_key)}).")
     return raw_key.hex()
 
 
@@ -669,7 +886,7 @@ def b64url_decode(b64_str: str) -> bytes:
 
 
 def _validate_rsa_pubkey(pub_key):
-    """Ensure imported public key is RSA with bounded modulus [2048, 4096] bits and odd exponent [3, 65537]."""
+    """Ensure imported public key is RSA with bounded modulus [2048, 4096] bits and odd exponent >= 65537."""
     if not isinstance(pub_key, RSAPublicKey):
         raise ValueError(f"Unsupported public key type: expected RSA public key, got {type(pub_key).__name__}")
     if pub_key.key_size < MIN_RSA_KEY_BITS or pub_key.key_size > MAX_RSA_KEY_BITS:
@@ -678,15 +895,15 @@ def _validate_rsa_pubkey(pub_key):
             f"(allowed [{MIN_RSA_KEY_BITS}, {MAX_RSA_KEY_BITS}] bits)."
         )
     e_val = int(pub_key.public_numbers().e)
-    if e_val < 3 or e_val > MAX_RSA_PUBLIC_EXPONENT or (e_val & 1) == 0:
+    if e_val < MIN_RSA_PUBLIC_EXPONENT or e_val > MAX_RSA_PUBLIC_EXPONENT or (e_val & 1) == 0:
         raise ValueError(
-            f"Invalid RSA public exponent e={e_val} (must be odd integer in [3, {MAX_RSA_PUBLIC_EXPONENT}])."
+            f"Invalid RSA public exponent e={e_val} (must be odd integer in [{MIN_RSA_PUBLIC_EXPONENT}, {MAX_RSA_PUBLIC_EXPONENT}])."
         )
     return pub_key
 
 
 def import_jwk_rsa_pubkey(jwk_str: str):
-    """Import and strictly validate an RSA (2048..4096-bit, odd e <= 65537) public key from JWK or SPKI PEM."""
+    """Import and strictly validate an RSA (2048..4096-bit, odd e in [65537, 65537]) public key from JWK or SPKI PEM."""
     if not jwk_str:
         raise ValueError("Empty public key string.")
     if isinstance(jwk_str, str) and jwk_str.strip().startswith("-----BEGIN"):
@@ -738,15 +955,51 @@ def import_jwk_rsa_pubkey(jwk_str: str):
         raise ValueError(
             f"Unsupported RSA JWK modulus bit length: {n_bits} bits (allowed [{MIN_RSA_KEY_BITS}, {MAX_RSA_KEY_BITS}])."
         )
-    if e_int < 3 or e_int > MAX_RSA_PUBLIC_EXPONENT or (e_int & 1) == 0:
+    if e_int < MIN_RSA_PUBLIC_EXPONENT or e_int > MAX_RSA_PUBLIC_EXPONENT or (e_int & 1) == 0:
         raise ValueError(
-            f"Invalid RSA public exponent e={e_int} (must be odd integer in [3, {MAX_RSA_PUBLIC_EXPONENT}])."
+            f"Invalid RSA public exponent e={e_int} (must be odd integer in [{MIN_RSA_PUBLIC_EXPONENT}, {MAX_RSA_PUBLIC_EXPONENT}])."
         )
     try:
         pub_key = RSAPublicNumbers(e_int, n_int).public_key()
     except (UnsupportedAlgorithm, ValueError, TypeError) as rsa_err:
         raise ValueError(f"Invalid RSA JWK public key parameters: {rsa_err}") from rsa_err
     return _validate_rsa_pubkey(pub_key)
+
+
+def _compute_capsule_envelope_mac(
+    raw_key_bytes: bytes,
+    *,
+    version: str,
+    algorithm: str,
+    owner: str,
+    recipient: str,
+    timestamp: int,
+    key_cipher_hex: str,
+    summary_key_cipher_hex: str = "",
+) -> str:
+    """Compute canonical domain-separated HMAC-SHA256 over capsule envelope metadata and ciphertexts (matches asymmetric.js)."""
+    clean_key = str(key_cipher_hex or "").strip().lower()
+    if clean_key.startswith("0x"):
+        clean_key = clean_key[2:]
+    clean_sum = str(summary_key_cipher_hex or "").strip().lower()
+    if clean_sum.startswith("0x"):
+        clean_sum = clean_sum[2:]
+    mac_key = hashlib.sha256(b"GENOCHAIN-CAPSULE-MAC-KEY-V1:" + raw_key_bytes).digest()
+    canonical = json.dumps(
+        [
+            "GENOCHAIN-CAPSULE-V2",
+            str(version or "").strip(),
+            str(algorithm or "").strip(),
+            str(owner or "").strip().lower(),
+            str(recipient or "").strip().lower(),
+            str(timestamp),
+            clean_key,
+            clean_sum,
+        ],
+        separators=(",", ":"),
+        ensure_ascii=False,
+    ).encode("utf-8")
+    return hmac.new(mac_key, canonical, hashlib.sha256).hexdigest()
 
 
 def package_rsa_capsule(
@@ -777,21 +1030,46 @@ def package_rsa_capsule(
             f"Generated keyCipher failed RFC 8017 length/non-zero check (len={len(key_cipher_hex)} < 512)."
         )
 
+    version = "GENO-ASYM-RSA-OAEP-v2"
+    algorithm = f"RSA-OAEP-{pubkey.key_size}/SHA-256"
+    timestamp_ms = int(time.time() * 1000)
     capsule = {
-        "version": "GENO-ASYM-RSA-OAEP-v2",
-        "algorithm": f"RSA-OAEP-{pubkey.key_size}/SHA-256",
+        "version": version,
+        "algorithm": algorithm,
+        "authMode": "hmac-v1",
         "owner": owner_addr,
         "recipient": buyer_addr,
         "keyCipher": key_cipher_hex,
-        "timestamp": int(time.time() * 1000),
+        "timestamp": timestamp_ms,
     }
-    if summary_key_hex:
-        clean_sum_hex = summary_key_hex.strip()
+    sum_cipher_hex = ""
+    if summary_key_hex is not None and str(summary_key_hex).strip() != "":
+        clean_sum_hex = str(summary_key_hex).strip()
         if clean_sum_hex.lower().startswith("0x"):
             clean_sum_hex = clean_sum_hex[2:]
-        if len(clean_sum_hex) == 64:
-            sum_ciphertext = pubkey.encrypt(bytes.fromhex(clean_sum_hex), oaep_padding)
-            capsule["summaryKeyCipher"] = sum_ciphertext.hex()
+        if len(clean_sum_hex) != 64:
+            raise ValueError(
+                f"Invalid summaryKeyHex length: expected 64 hex chars (32 bytes), got {len(clean_sum_hex)}."
+            )
+        try:
+            sum_key_bytes = bytes.fromhex(clean_sum_hex)
+        except ValueError as hex_err:
+            raise ValueError("Invalid summaryKeyHex: non-hex characters detected.") from hex_err
+        if len(sum_key_bytes) != 32:
+            raise ValueError(f"Invalid summaryKeyHex byte length: expected 32 bytes, got {len(sum_key_bytes)}.")
+        sum_ciphertext = pubkey.encrypt(sum_key_bytes, oaep_padding)
+        sum_cipher_hex = sum_ciphertext.hex()
+        capsule["summaryKeyCipher"] = sum_cipher_hex
+    capsule["envelopeMac"] = _compute_capsule_envelope_mac(
+        raw_key_bytes,
+        version=version,
+        algorithm=algorithm,
+        owner=owner_addr,
+        recipient=buyer_addr,
+        timestamp=timestamp_ms,
+        key_cipher_hex=key_cipher_hex,
+        summary_key_cipher_hex=sum_cipher_hex,
+    )
     return json.dumps(capsule, separators=(",", ":"))
 
 
@@ -1207,8 +1485,28 @@ def prune_rotation_history(rotation_history: dict, now_ts: int | None = None) ->
     return rotation_history
 
 
+def _sanitize_checkpoint_reasons(section: object) -> dict:
+    """Defense-in-depth V4-S2-L2 / BOOST-V5-L02: redact sensitive URL credentials/API keys from persisted checkpoint reasons."""
+    if not isinstance(section, dict):
+        return {}
+    sanitized: dict = {}
+    for k, v in section.items():
+        if isinstance(v, dict) and (
+            isinstance(v.get("reason"), str) or isinstance(v.get("inFlightCancelReason"), str)
+        ):
+            entry_copy = dict(v)
+            if isinstance(entry_copy.get("reason"), str):
+                entry_copy["reason"] = redact_sensitive_url_text(entry_copy["reason"])[:240]
+            if isinstance(entry_copy.get("inFlightCancelReason"), str):
+                entry_copy["inFlightCancelReason"] = redact_sensitive_url_text(entry_copy["inFlightCancelReason"])[:240]
+            sanitized[k] = entry_copy
+        else:
+            sanitized[k] = v
+    return sanitized
+
+
 def save_checkpoint(checkpoint_file: str, checkpoint: dict, latest_block: int) -> None:
-    """Atomically persist dispatcher checkpoint."""
+    """Atomically persist dispatcher checkpoint with URL/token-redacted reasons."""
     abs_path = os.path.abspath(checkpoint_file)
     os.makedirs(os.path.dirname(abs_path), exist_ok=True)
     last_blk_int = _parse_optional_int(latest_block, min_value=0) or 0
@@ -1218,9 +1516,9 @@ def save_checkpoint(checkpoint_file: str, checkpoint: dict, latest_block: int) -
         "genesisHash": checkpoint.get("genesisHash", ""),
         "lastBlock": last_blk_int,
         "updatedAt": int(time.time()),
-        "pendingOrders": checkpoint.get("pendingOrders", {}),
+        "pendingOrders": _sanitize_checkpoint_reasons(checkpoint.get("pendingOrders", {})),
         "dispatchedKeys": checkpoint.get("dispatchedKeys", {}),
-        "quarantined": checkpoint.get("quarantined", {}),
+        "quarantined": _sanitize_checkpoint_reasons(checkpoint.get("quarantined", {})),
         "rotationHistory": checkpoint.get("rotationHistory", {}),
     }
     init_start = _parse_optional_int(checkpoint.get("initialStartBlock"), min_value=0)
@@ -1408,7 +1706,7 @@ def mark_pending_order(
         "dataId": int(data_id),
         "buyer": buyer_addr,
         "isEscrow": bool(is_escrow_flag or (existing.get("isEscrow") if isinstance(existing, dict) else False)),
-        "reason": str(reason)[:240],
+        "reason": redact_sensitive_url_text(reason)[:240],
         "addedAt": existing_added_at if existing_added_at is not None else now_ts,
         "updatedAt": now_ts,
     }
@@ -1916,7 +2214,7 @@ def reconcile_inflight_tx(
                 entry["inFlightMaxFeePerGas"] = cap
                 entry["inFlightMaxPriorityFeePerGas"] = min(cap, attempted_prio)
                 entry.pop("inFlightGasPrice", None)
-                entry["reason"] = f"rbf_waiting_fee_cap_reached ({label}): {err_obj}"[:240]
+                entry["reason"] = redact_sensitive_url_text(f"rbf_waiting_fee_cap_reached ({label}): {err_obj}")[:240]
                 entry["updatedAt"] = now_ts
                 try:
                     save_checkpoint(checkpoint_file, checkpoint, saved_block)
@@ -1932,7 +2230,7 @@ def reconcile_inflight_tx(
                 entry["inFlightGasPrice"] = cap
                 entry.pop("inFlightMaxFeePerGas", None)
                 entry.pop("inFlightMaxPriorityFeePerGas", None)
-                entry["reason"] = f"rbf_waiting_fee_cap_reached ({label}): {err_obj}"[:240]
+                entry["reason"] = redact_sensitive_url_text(f"rbf_waiting_fee_cap_reached ({label}): {err_obj}")[:240]
                 entry["updatedAt"] = now_ts
                 try:
                     save_checkpoint(checkpoint_file, checkpoint, saved_block)
@@ -1943,13 +2241,14 @@ def reconcile_inflight_tx(
             entry.pop("inFlightMaxFeePerGas", None)
             entry.pop("inFlightMaxPriorityFeePerGas", None)
         entry["rbfAttempts"] = rbf_attempts + 1
-        entry["reason"] = f"{label}: {err_obj}"[:240]
+        safe_err_text = redact_sensitive_url_text(err_obj)
+        entry["reason"] = f"{label}: {safe_err_text}"[:240]
         entry["updatedAt"] = now_ts
         try:
             save_checkpoint(checkpoint_file, checkpoint, saved_block)
         except Exception:
             pass
-        return "waiting", f"{label}: {err_obj}"
+        return "waiting", f"{label}: {safe_err_text}"
 
     def _send_same_nonce_cancel(c_action: str, c_reason: str | None, c_pk_hash: str) -> tuple[str, object]:
         if int(max_gas_limit) < 21_000:
@@ -2003,10 +2302,10 @@ def reconcile_inflight_tx(
                 if "already known" in err_l:
                     if receipt_check_ok and nonce_check_ok:
                         return _persist_rejected_rbf_fee_floor(cancel_err, f"rbf_cancel_already_known ({c_reason})")
-                    return "waiting", f"rbf_cancel_already_known_unverified ({c_reason}): {cancel_err}"
+                    return "waiting", redact_sensitive_url_text(f"rbf_cancel_already_known_unverified ({c_reason}): {cancel_err}")
             if _is_underpriced_or_fee_too_low_error(err_l):
                 return _persist_rejected_rbf_fee_floor(cancel_err, f"rbf_cancel_underpriced ({c_reason})")
-            return "waiting", f"rbf_cancel_send_error ({c_reason}): {cancel_err}"
+            return "waiting", redact_sensitive_url_text(f"rbf_cancel_send_error ({c_reason}): {cancel_err}")
         cancel_tx_hex = Web3.to_hex(cancel_tx_hash)
         cancel_entry = record_inflight_tx(
             pending_orders,
@@ -2156,11 +2455,11 @@ def reconcile_inflight_tx(
             if "already known" in err_l:
                 if receipt_check_ok and nonce_check_ok:
                     return _persist_rejected_rbf_fee_floor(send_err, "rbf_already_known")
-                return "waiting", f"rbf_already_known_unverified: {send_err}"
-            return "waiting", f"rbf_nonce_too_low_pending: {send_err}"
+                return "waiting", redact_sensitive_url_text(f"rbf_already_known_unverified: {send_err}")
+            return "waiting", redact_sensitive_url_text(f"rbf_nonce_too_low_pending: {send_err}")
         if _is_underpriced_or_fee_too_low_error(err_l):
             return _persist_rejected_rbf_fee_floor(send_err, "rbf_underpriced")
-        return "waiting", f"rbf_send_error: {send_err}"
+        return "waiting", redact_sensitive_url_text(f"rbf_send_error: {send_err}")
 
     rbf_tx_hex = Web3.to_hex(rbf_tx_hash)
     in_flight_gas_limit = rbf_gas_limit
@@ -2189,6 +2488,117 @@ def reconcile_inflight_tx(
     except Exception:
         return "timeout_pending", rbf_tx_hex
     return _finalize_mined(rbf_receipt)
+
+
+def connect_rpc_with_retry(
+    w3,
+    rpc_url: str,
+    *,
+    retries: int = 1,
+    initial_backoff_sec: float = DEFAULT_RPC_CONNECT_BACKOFF_SEC,
+    sleep_fn=time.sleep,
+) -> bool:
+    """Bounded startup RPC connection check with exponential backoff (F62)."""
+    max_attempts = max(1, int(retries))
+    backoff = max(0.0, float(initial_backoff_sec))
+    for attempt in range(1, max_attempts + 1):
+        try:
+            if w3.is_connected():
+                return True
+        except Exception:
+            pass
+        if attempt < max_attempts:
+            delay = min(5.0, backoff * (2 ** (attempt - 1)))
+            if delay > 0.0:
+                sleep_fn(delay)
+    return False
+
+
+def validate_startup_chain_and_registry(
+    w3,
+    addresses: dict,
+    *,
+    registry_override: str = "",
+    expected_chain_id_override: str | int | None = None,
+) -> tuple[int, str]:
+    """
+    F63: Fail-closed startup verification of live EVM chainId against contractAddresses.json /
+    EXPECTED_CHAIN_ID and non-empty deployed bytecode at GenomicsRegistry.
+    Returns (live_chain_id, checksum_registry_address) or raises ValueError.
+    """
+    live_chain_id = int(w3.eth.chain_id)
+    raw_reg_override = str(registry_override or "").strip()
+    if raw_reg_override:
+        if not Web3.is_address(raw_reg_override):
+            raise ValueError(f"Dia chi --registry-address khong hop le: {raw_reg_override}")
+        registry_address = Web3.to_checksum_address(raw_reg_override)
+    else:
+        raw_addr = str((addresses or {}).get("GenomicsRegistry") or "").strip()
+        if not raw_addr or not Web3.is_address(raw_addr):
+            raise ValueError("Missing or invalid GenomicsRegistry address in contractAddresses.json.")
+        registry_address = Web3.to_checksum_address(raw_addr)
+
+    expected_chain_id: int | None = None
+    raw_expected = str(expected_chain_id_override if expected_chain_id_override is not None else "").strip()
+    if raw_expected:
+        if not raw_expected.isdigit():
+            raise ValueError(f"Invalid --expected-chain-id / EXPECTED_CHAIN_ID: {raw_expected!r}")
+        expected_chain_id = int(raw_expected)
+    elif not raw_reg_override and isinstance(addresses, dict) and addresses.get("chainId") is not None:
+        raw_addr_cid = str(addresses.get("chainId")).strip()
+        if not raw_addr_cid.isdigit():
+            raise ValueError(f"Malformed chainId in contractAddresses.json: {addresses.get('chainId')!r}")
+        expected_chain_id = int(raw_addr_cid)
+
+    if expected_chain_id is not None and live_chain_id != expected_chain_id:
+        raise ValueError(
+            f"Chain ID mismatch at startup: live RPC chainId={live_chain_id} != expected chainId={expected_chain_id} "
+            f"(from {'EXPECTED_CHAIN_ID' if raw_expected else 'contractAddresses.json'}). "
+            "Mount the target network's contractAddresses.json or set REGISTRY_ADDRESS + EXPECTED_CHAIN_ID."
+        )
+
+    get_code_fn = getattr(getattr(w3, "eth", None), "get_code", None)
+    if callable(get_code_fn):
+        try:
+            code = get_code_fn(registry_address)
+        except Exception as exc:
+            if live_chain_id not in (31337, 1337):
+                raise ValueError(
+                    f"Failed to verify deployed bytecode at GenomicsRegistry {registry_address} on chainId={live_chain_id}: "
+                    f"{redact_sensitive_url_text(exc)}"
+                ) from exc
+            code = None
+        if code is not None:
+            code_bytes = bytes(code)
+            if len(code_bytes) == 0 or (live_chain_id not in (31337, 1337) and code_bytes == b"\x00"):
+                raise ValueError(
+                    f"No contract bytecode deployed at GenomicsRegistry {registry_address} on live chainId={live_chain_id}. "
+                    "Verify REGISTRY_ADDRESS / mounted contractAddresses.json matches the target network."
+                )
+        elif live_chain_id not in (31337, 1337):
+            raise ValueError(
+                f"RPC returned empty getCode result for GenomicsRegistry {registry_address} on non-local chainId={live_chain_id}."
+            )
+
+    return live_chain_id, registry_address
+
+
+def check_delivered_same_key_status(w3, registry, cp_dispatched: dict, key: str, buyer_addr: str) -> str:
+    """
+    F58: Tri-state check distinguishing genuine not-delivered state from transient RPC faults
+    so transient RPC failures NEVER cause duplicate gas-wasting delivery transactions.
+    Returns 'delivered' | 'not_delivered' | 'rpc_error'.
+    """
+    prev = cp_dispatched.get(key)
+    if not isinstance(prev, dict) or not prev.get("pubkeyHash"):
+        return "not_delivered"
+    try:
+        cur_pk = fetch_researcher_pubkey_safe(w3, registry, buyer_addr)
+    except (UnicodeDecodeError, InvalidUtf8PubkeyError):
+        return "not_delivered"
+    except Exception:
+        return "rpc_error"
+    return "delivered" if bool(cur_pk and compute_pubkey_hash(cur_pk) == prev.get("pubkeyHash")) else "not_delivered"
 
 
 def main():
@@ -2249,6 +2659,28 @@ def main():
         "--deployed-block",
         default=os.getenv("DEPLOYED_BLOCK", ""),
         help="Ghi de deployedBlock tai runtime (mac dinh doc tu contractAddresses.json)",
+    )
+    parser.add_argument(
+        "--expected-chain-id",
+        default=os.getenv("EXPECTED_CHAIN_ID", ""),
+        help="Chain ID ky vong fail-closed (mac dinh doi chieu contractAddresses.json khi khong ghi de REGISTRY_ADDRESS)",
+    )
+    parser.add_argument(
+        "--addresses-file",
+        default=os.getenv("CONTRACT_ADDRESSES_FILE", ""),
+        help="Duong dan runtime toi contractAddresses.json (mac dinh frontend/src/contracts/contractAddresses.json)",
+    )
+    parser.add_argument(
+        "--rpc-connect-retries",
+        type=int,
+        default=None,
+        help="So lan thu ket noi RPC luc khoi dong voi exponential backoff (mac dinh: 5 khi --watch, 1 khi one-shot)",
+    )
+    parser.add_argument(
+        "--rpc-connect-backoff-sec",
+        type=float,
+        default=float(os.getenv("DISPATCHER_RPC_CONNECT_BACKOFF_SEC", str(DEFAULT_RPC_CONNECT_BACKOFF_SEC))),
+        help=f"Thoi gian nghi backoff khoi tao khi thu ket noi RPC (mac dinh: {DEFAULT_RPC_CONNECT_BACKOFF_SEC}s)",
     )
     parser.add_argument(
         "--watch",
@@ -2332,12 +2764,17 @@ def main():
     emit_log(json_logs, "info", "startup", "=" * 75)
 
     rpc_url = args.rpc_url
+    safe_rpc_url = redact_sensitive_url_text(rpc_url)
     w3 = Web3(Web3.HTTPProvider(rpc_url, request_kwargs={"timeout": DEFAULT_RPC_TIMEOUT_SEC}))
 
     base_dir = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
     contracts_dir = os.path.join(base_dir, "frontend", "src", "contracts")
 
-    addresses_file = os.path.join(contracts_dir, "contractAddresses.json")
+    addresses_file = (
+        os.path.abspath(str(args.addresses_file).strip())
+        if str(args.addresses_file or "").strip()
+        else os.path.join(contracts_dir, "contractAddresses.json")
+    )
     registry_abi_file = os.path.join(contracts_dir, "GenomicsRegistryABI.json")
     nft_abi_file = os.path.join(contracts_dir, "GenomicNFTABI.json")
     default_vault_dir = os.path.abspath(
@@ -2400,6 +2837,16 @@ def main():
             vaultFile=seed_vault_file,
         )
 
+    # F59: Warn clearly when deprecated --private-key CLI flag is supplied on argv (visible in ps / /proc/cmdline)
+    if any(arg == "--private-key" or arg.startswith("--private-key=") for arg in sys.argv[1:]):
+        emit_log(
+            json_logs,
+            "warn",
+            "deprecated_private_key_cli_flag",
+            "[WARN] DEPRECATED: --private-key CLI flag exposes secrets in process argv (ps / /proc/cmdline). "
+            "Migrate to --private-key-file or Docker secrets (/run/secrets/dispatcher_private_key).",
+        )
+
     # Fail fast on missing or malformed --private-key / --private-key-file BEFORE touching chain state
     resolved_private_key = (args.private_key or "").strip() or None
     if not resolved_private_key:
@@ -2455,8 +2902,21 @@ def main():
         )
         sys.exit(1)
 
-    if not w3.is_connected():
-        emit_log(json_logs, "error", "rpc_unreachable", f"[!] Node RPC tai {rpc_url} khong the ket noi.", rpcUrl=rpc_url)
+    env_retries_raw = str(os.getenv("DISPATCHER_RPC_CONNECT_RETRIES", "")).strip()
+    if args.rpc_connect_retries is not None:
+        eff_rpc_retries = max(1, int(args.rpc_connect_retries))
+    elif env_retries_raw.isdigit():
+        eff_rpc_retries = max(1, int(env_retries_raw))
+    else:
+        eff_rpc_retries = DEFAULT_RPC_CONNECT_RETRIES_WATCH if args.watch else 1
+
+    if not connect_rpc_with_retry(
+        w3,
+        rpc_url,
+        retries=eff_rpc_retries,
+        initial_backoff_sec=args.rpc_connect_backoff_sec,
+    ):
+        emit_log(json_logs, "error", "rpc_unreachable", f"[!] Node RPC tai {safe_rpc_url} khong the ket noi.", rpcUrl=safe_rpc_url)
         if not json_logs:
             print("[*] De khoi chay daemon:")
             print("    1. cmd /c npx hardhat node")
@@ -2464,8 +2924,23 @@ def main():
             print("    3. cmd /c python scripts/demo/capsule_dispatcher.py --unlocked-local-signer")
         sys.exit(1)
 
-    emit_log(json_logs, "info", "rpc_connected", "[OK] Da ket noi thanh cong voi EVM RPC Node!", rpcUrl=rpc_url)
-    live_chain_id = int(w3.eth.chain_id)
+    emit_log(json_logs, "info", "rpc_connected", "[OK] Da ket noi thanh cong voi EVM RPC Node!", rpcUrl=safe_rpc_url)
+    try:
+        live_chain_id, registry_address = validate_startup_chain_and_registry(
+            w3,
+            addresses,
+            registry_override=args.registry_address,
+            expected_chain_id_override=args.expected_chain_id,
+        )
+    except ValueError as cfg_err:
+        emit_log(
+            json_logs,
+            "error",
+            "startup_chain_or_registry_mismatch",
+            f"[!] {redact_sensitive_url_text(cfg_err)}",
+        )
+        sys.exit(1)
+
     if args.unlocked_local_signer:
         if live_chain_id not in (31337, 1337):
             emit_log(
@@ -2527,14 +3002,11 @@ def main():
         )
 
     def is_already_delivered_same_key(cp_dispatched: dict, key: str, buyer_addr: str) -> bool:
-        prev = cp_dispatched.get(key)
-        if not isinstance(prev, dict) or not prev.get("pubkeyHash"):
-            return False
-        try:
-            cur_pk = fetch_researcher_pubkey_safe(w3, registry, buyer_addr)
-            return bool(cur_pk and compute_pubkey_hash(cur_pk) == prev.get("pubkeyHash"))
-        except Exception:
-            return False
+        """Return True if already delivered for same pubkey; raise on transient RPC error (never conflate RPC error with False, F58)."""
+        st = check_delivered_same_key_status(w3, registry, cp_dispatched, key, buyer_addr)
+        if st == "rpc_error":
+            raise ConnectionError(f"Transient RPC error while checking researcher pubkey for {key}")
+        return st == "delivered"
 
     def prune_order_state(cp_pending: dict, cp_dispatched: dict, cp_quarantined: dict, key: str) -> None:
         cp_pending.pop(key, None)
@@ -2603,7 +3075,7 @@ def main():
                     )
 
             if not w3.is_connected():
-                raise ConnectionError(f"Lost RPC connectivity to {rpc_url}")
+                raise ConnectionError(f"Lost RPC connectivity to {safe_rpc_url}")
 
             # L-PY-01: Fetch latest block ONCE per cycle and reuse (number, timestamp, baseFeePerGas)
             latest_blk = w3.eth.get_block("latest")
@@ -3114,7 +3586,7 @@ def main():
                                 data_id,
                                 buyer,
                                 task["isEscrow"],
-                                f"getGenomicData_rpc_error: {gd_err}",
+                                redact_sensitive_url_text(f"getGenomicData_rpc_error: {gd_err}"),
                             )
                         skipped_count += 1
                         continue
@@ -3166,7 +3638,12 @@ def main():
                             if keep_paused_order:
                                 # Always track an unfulfilled paused escrow (capsuleDelivered=False) even if
                                 # dispatched_keys holds a prior completed purchase under the same pubkey!
-                                if order_key not in quarantined and (needs_new_paused_escrow or not is_already_delivered_same_key(dispatched_keys, order_key, buyer)):
+                                paused_same_key_st = (
+                                    "not_delivered"
+                                    if needs_new_paused_escrow
+                                    else check_delivered_same_key_status(w3, registry, dispatched_keys, order_key, buyer)
+                                )
+                                if order_key not in quarantined and (needs_new_paused_escrow or paused_same_key_st == "not_delivered"):
                                     mark_pending_order(
                                         pending_orders,
                                         order_key,
@@ -3174,6 +3651,15 @@ def main():
                                         buyer,
                                         paused_is_escrow,
                                         f"dataset_paused_status_{data_status}",
+                                    )
+                                elif paused_same_key_st == "rpc_error":
+                                    emit_log(
+                                        json_logs,
+                                        "warn",
+                                        "pubkey_check_rpc_error",
+                                        f"    [WARN] Loi RPC tam thoi khi kiem tra pubkey paused dataId={data_id}, buyer={buyer[:10]}... (bo qua chu ky nay)",
+                                        dataId=data_id,
+                                        buyer=buyer,
                                     )
                             else:
                                 prune_order_state(pending_orders, dispatched_keys, quarantined, order_key)
@@ -3234,15 +3720,28 @@ def main():
                             if lock_dl > 0 and latest_chain_ts >= lock_dl:
                                 if not has_active_grant:
                                     prune_order_state(pending_orders, dispatched_keys, quarantined, order_key)
-                                elif not is_already_delivered_same_key(dispatched_keys, order_key, buyer):
-                                    mark_pending_order(
-                                        pending_orders,
-                                        order_key,
-                                        data_id,
-                                        buyer,
-                                        True,
-                                        "awaiting_escrow_release_for_rotation",
+                                else:
+                                    rot_same_key_st = check_delivered_same_key_status(
+                                        w3, registry, dispatched_keys, order_key, buyer
                                     )
+                                    if rot_same_key_st == "not_delivered":
+                                        mark_pending_order(
+                                            pending_orders,
+                                            order_key,
+                                            data_id,
+                                            buyer,
+                                            True,
+                                            "awaiting_escrow_release_for_rotation",
+                                        )
+                                    elif rot_same_key_st == "rpc_error":
+                                        emit_log(
+                                            json_logs,
+                                            "warn",
+                                            "pubkey_check_rpc_error",
+                                            f"    [WARN] Loi RPC tam thoi khi kiem tra pubkey post-lock dataId={data_id}, buyer={buyer[:10]}...",
+                                            dataId=data_id,
+                                            buyer=buyer,
+                                        )
                                 skipped_count += 1
                                 continue
                     else:
@@ -3279,17 +3778,43 @@ def main():
                                     buyer=buyer,
                                     optedOut=opted_out,
                                 )
-                                # Always track an unfulfilled escrow (capsuleDelivered=False) even if
-                                # dispatched_keys holds a prior completed purchase under the same pubkey!
-                                if order_key not in quarantined and ((is_pending_escrow and not escrow_delivered) or not is_already_delivered_same_key(dispatched_keys, order_key, buyer)):
-                                    mark_pending_order(
-                                        pending_orders,
-                                        order_key,
-                                        data_id,
-                                        buyer,
-                                        is_pending_escrow,
-                                        "opted_out" if opted_out else "worker_not_authorized",
+                                # F58: Evict opted_out orders cleanly from pendingOrders once fulfilled or non-escrow,
+                                # while preserving unfulfilled opted-out escrows (capsuleDelivered=False, L3-04 R18-06q)
+                                # so temporary opt-out toggles during an active escrow still deliver if re-enabled.
+                                if opted_out:
+                                    if is_pending_escrow and not escrow_delivered and order_key not in quarantined:
+                                        mark_pending_order(
+                                            pending_orders,
+                                            order_key,
+                                            data_id,
+                                            buyer,
+                                            True,
+                                            "opted_out",
+                                        )
+                                    else:
+                                        pending_orders.pop(order_key, None)
+                                else:
+                                    unauth_same_key_st = (
+                                        "not_delivered"
+                                        if (is_pending_escrow and not escrow_delivered)
+                                        else check_delivered_same_key_status(
+                                            w3, registry, dispatched_keys, order_key, buyer
+                                        )
                                     )
+                                    if order_key not in quarantined and (
+                                        (is_pending_escrow and not escrow_delivered)
+                                        or unauth_same_key_st == "not_delivered"
+                                    ):
+                                        mark_pending_order(
+                                            pending_orders,
+                                            order_key,
+                                            data_id,
+                                            buyer,
+                                            is_pending_escrow,
+                                            "worker_not_authorized",
+                                        )
+                                    elif unauth_same_key_st == "delivered":
+                                        pending_orders.pop(order_key, None)
                                 skipped_count += 1
                                 continue
 
@@ -3504,7 +4029,7 @@ def main():
                                     data_id,
                                     buyer,
                                     is_pending_escrow,
-                                    f"validateCapsule_rpc_error: {val_err}",
+                                    redact_sensitive_url_text(f"validateCapsule_rpc_error: {val_err}"),
                                 )
                                 skipped_count += 1
                                 emit_log(
@@ -3545,7 +4070,7 @@ def main():
                     try:
                         estimated_gas = tx_fn.estimate_gas({"from": worker_account})
                     except Exception as est_err:
-                        err_str = str(est_err)
+                        err_str = redact_sensitive_url_text(est_err)
                         est_action, decoded_err = classify_store_capsule_error(
                             est_err, error_selector_map, quarantine_unknown_revert=False
                         )
@@ -3785,7 +4310,7 @@ def main():
                             data_id,
                             buyer,
                             is_pending_escrow,
-                            f"receipt_timeout_pending_rbf: {wait_err}",
+                            redact_sensitive_url_text(f"receipt_timeout_pending_rbf: {wait_err}"),
                             clear_inflight=False,
                         )
                         try:
@@ -3916,7 +4441,7 @@ def main():
                             data_id,
                             buyer,
                             bool(task.get("isEscrow", False)),
-                            f"task_exception: {item_err}",
+                            redact_sensitive_url_text(f"task_exception: {item_err}"),
                         )
                     skipped_count += 1
 
@@ -3977,7 +4502,8 @@ def main():
                 metrics_state["rpcConnected"] = False
                 metrics_state["rpcErrorsTotal"] += 1
                 metrics_state["updatedAt"] = int(time.time())
-            emit_log(json_logs, "error", "cycle_error", f"[!] Loi chu ky #{cycle_num}: {e}", cycle=cycle_num, error=str(e)[:240])
+            safe_err = redact_sensitive_url_text(e)
+            emit_log(json_logs, "error", "cycle_error", f"[!] Loi chu ky #{cycle_num}: {safe_err}", cycle=cycle_num, error=safe_err[:240])
             if not args.watch:
                 _shutdown_health_server()
                 sys.exit(1)

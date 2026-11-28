@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.24;
 
+import { IERC20 } from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
+import { SafeERC20 } from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
 import { IGenomicsMetadataErrors } from "../interfaces/IGenomicsMetadataErrors.sol";
 import { IGenomicZkVerifier } from "../interfaces/IGenomicZkVerifier.sol";
 import { GenomicNFT } from "../GenomicNFT.sol";
@@ -15,6 +17,7 @@ import { GenomicsRegistryStorage } from "./GenomicsRegistryStorage.sol";
  *      and anti-front-running commit-reveal commitments from the financial escrow core with zero delegatecall surface.
  */
 contract GenomicsMetadataStore is IGenomicsMetadataErrors {
+    using SafeERC20 for IERC20;
     /// @notice Packed worker authorization record fitting in a single storage slot.
     struct WorkerAuth {
         bool authorized;
@@ -36,6 +39,8 @@ contract GenomicsMetadataStore is IGenomicsMetadataErrors {
     uint256 public constant MAX_BLIND_TAGS_PER_DATASET = 16;
     /// @notice Follow-on study reuse fee rate in basis points (500 = 5%).
     uint256 public constant REUSE_FEE_BPS = 500;
+    /// @notice Minimum permitted access duration (1 hour, prevents instant-expiry scams).
+    uint256 public constant MIN_ACCESS_DURATION = 1 hours;
     /// @notice Maximum permitted access duration (365 days).
     uint256 public constant MAX_ACCESS_DURATION = 365 days;
     /// @notice Maximum permitted dataset license price (100M $GENO).
@@ -141,7 +146,7 @@ contract GenomicsMetadataStore is IGenomicsMetadataErrors {
         uint256 accessDuration
     ) external onlyRegistry {
         if (price == 0 || price > MAX_PRICE) revert InvalidPrice();
-        if (accessDuration == 0 || accessDuration > MAX_ACCESS_DURATION) revert InvalidDuration();
+        if (accessDuration < MIN_ACCESS_DURATION || accessDuration > MAX_ACCESS_DURATION) revert InvalidDuration();
         itemCount = dataId;
         GenomicsRegistryStorage.GenomicDataCore storage item = _items[dataId];
         item.tokenId = tokenId;
@@ -507,11 +512,23 @@ contract GenomicsMetadataStore is IGenomicsMetadataErrors {
     /**
      * @notice Invalidate all authorized workers for a dataset in O(1) by incrementing its worker epoch.
      * @param dataId Dataset identifier.
+     * @return newEpoch Updated monotonic worker epoch.
      */
-    function incrementWorkerEpoch(uint256 dataId) external onlyRegistry {
+    function incrementWorkerEpoch(uint256 dataId) external onlyRegistry returns (uint256 newEpoch) {
         unchecked {
-            ++workerEpoch[dataId];
+            newEpoch = ++workerEpoch[dataId];
         }
+    }
+
+    /**
+     * @notice Rescue mistakenly sent ERC-20 tokens stuck on this non-custodial satellite store.
+     * @param tokenAddress ERC-20 token address to rescue.
+     * @param to Recipient address.
+     * @param amount Token amount in wei.
+     */
+    function rescueTokens(address tokenAddress, address to, uint256 amount) external onlyRegistry {
+        if (tokenAddress == address(0) || to == address(0)) revert InvalidRecipient();
+        IERC20(tokenAddress).safeTransfer(to, amount);
     }
 
     /**
@@ -654,8 +671,9 @@ contract GenomicsMetadataStore is IGenomicsMetadataErrors {
     }
 
     /**
-     * @notice Validate candidate ZK verifier interface compatibility, ensure no active bounties are orphaned,
-     *         and store the updated GenomicZkVerifier address.
+     * @notice Validate candidate ZK verifier interface compatibility and store the updated GenomicZkVerifier address.
+     * @dev Removes the F02 `ActiveBountiesExist()` governance deadlock: the previous verifier retains independent
+     *      custody of its escrowed `$GENO` bounties so sponsors can claim/close/refund directly on `oldVerifier`.
      * @param newVerifier Proposed replacement ZK verifier contract address.
      * @return oldVerifier Previously linked ZK verifier address (may be zero).
      */
@@ -666,17 +684,16 @@ contract GenomicsMetadataStore is IGenomicsMetadataErrors {
         );
         if (!ok || ret.length != 32 || abi.decode(ret, (uint256)) == type(uint256).max) revert InvalidRecipient();
         oldVerifier = zkVerifier;
-        if (oldVerifier != address(0) && oldVerifier != newVerifier && oldVerifier.code.length > 0) {
-            if (IGenomicZkVerifier(oldVerifier).activeBountyCount() > 0) revert ActiveBountiesExist();
-        }
         zkVerifier = newVerifier;
     }
 
     /**
-     * @notice Evaluate whether a registered active dataset's creator/owner has proven a specific trait + variant commitment.
+     * @notice Evaluate whether a registered active dataset's creator/owner holds a verified trait + witness commitment.
+     * @dev When `zkVerifier.requireLabAttestation()` is true (production default), enforces strict dataset-bound
+     *      `rawDataHash` isolation to prevent cross-dataset badge reuse across sibling datasets (F04).
      * @param dataId Target genomic dataset identifier.
      * @param traitId Identifier of the targeted genetic trait.
-     * @param variantCommitment Cryptographic commitment to the private genomic variant.
+     * @param variantCommitment MiMC-7 witness commitment hash.
      * @return verified True if verified in the active ZK verifier epoch.
      */
     function verifyDatasetTraitPossession(
@@ -688,9 +705,11 @@ contract GenomicsMetadataStore is IGenomicsMetadataErrors {
     }
 
     /**
-     * @notice Evaluate whether a registered active dataset's creator/owner has proven a genomic variant commitment.
+     * @notice Evaluate whether a registered active dataset's creator/owner holds a verified witness commitment.
+     * @dev When `zkVerifier.requireLabAttestation()` is true (production default), enforces strict dataset-bound
+     *      `rawDataHash` isolation to prevent cross-dataset badge reuse across sibling datasets (F04).
      * @param dataId Target genomic dataset identifier.
-     * @param variantCommitment Cryptographic commitment to the private genomic variant.
+     * @param variantCommitment MiMC-7 witness commitment hash.
      * @return verified True if verified in the active ZK verifier epoch.
      */
     function verifyDatasetTraitPossession(
@@ -701,7 +720,7 @@ contract GenomicsMetadataStore is IGenomicsMetadataErrors {
     }
 
     /**
-     * @notice Evaluate whether a registered active dataset's creator/owner has proven a dataset-bound lab-attested trait.
+     * @notice Evaluate whether a registered active dataset's creator/owner holds a dataset-bound lab-attested trait.
      * @param dataId Target genomic dataset identifier.
      * @param traitId Identifier of the targeted genetic trait.
      * @return verified True if verified in the active ZK verifier epoch.
@@ -733,8 +752,15 @@ contract GenomicsMetadataStore is IGenomicsMetadataErrors {
         (bool ok, bytes memory ret) = address(GENOMIC_NFT).staticcall(abi.encodeWithSelector(0x6352211e, d.tokenId));
         address nftOwner = (ok && ret.length == 32) ? abi.decode(ret, (address)) : d.currentOwner;
         if (nftOwner == address(0) || nftOwner != GENOMIC_NFT.originalCreatorOf(d.tokenId)) return false;
-        if (mode == 0) return IGenomicZkVerifier(zk).hasVerifiedTraitVariant(argA, argB, nftOwner);
-        if (mode == 1) return IGenomicZkVerifier(zk).hasVerifiedVariant(argA, nftOwner);
-        return IGenomicZkVerifier(zk).hasVerifiedDatasetTrait(d.rawDataHash, argB, nftOwner);
+        if (mode == 2) return IGenomicZkVerifier(zk).hasVerifiedDatasetTrait(d.rawDataHash, argB, nftOwner);
+        bool strictDatasetBound = IGenomicZkVerifier(zk).requireLabAttestation();
+        if (mode == 0) {
+            return strictDatasetBound
+                ? IGenomicZkVerifier(zk).hasVerifiedDatasetTraitVariant(d.rawDataHash, argA, argB, nftOwner)
+                : IGenomicZkVerifier(zk).hasVerifiedTraitVariant(argA, argB, nftOwner);
+        }
+        return strictDatasetBound
+            ? IGenomicZkVerifier(zk).hasVerifiedDatasetCommitment(d.rawDataHash, argA, nftOwner)
+            : IGenomicZkVerifier(zk).hasVerifiedVariant(argA, nftOwner);
     }
 }

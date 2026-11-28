@@ -1,7 +1,7 @@
 # HƯỚNG DẪN KIỂM TOÁN ĐỘC LẬP BẰNG AI BÊN NGOÀI (ZERO-CONTEXT ADVERSARIAL AUDIT GUIDE)
 
 > **Mục đích:** Hướng dẫn người dùng cách gửi mã nguồn GenoChain sang một AI độc lập hoàn toàn (ChatGPT, Claude, DeepSeek, v.v.) để nhận được báo cáo phản biện, vạch lỗi khách quan 100%, không bị ảnh hưởng bởi ngữ cảnh cũ hoặc các thiên kiến tự sinh.
-> **Tệp dữ liệu kèm theo (tạo tùy chọn khi cần gửi AI ngoài, gitignored):** `dist_clean_audit/CLEAN_GENOCHAIN_GROUND_TRUTH.md` (hoặc đính kèm trực tiếp mã nguồn từ `contracts/`, `crypto/`, `ipfs/`, `deploy/`, `frontend/src/`).
+> **Nguồn mã đầu vào khuyến nghị:** Đính kèm trực tiếp các thư mục mã nguồn sống trong kho (`contracts/`, `circuits/`, `crypto/`, `ipfs/`, `deploy/`, `scripts/`, `frontend/src/`, `.github/workflows/`).
 
 ---
 
@@ -11,9 +11,9 @@
 Mở một cửa sổ trò chuyện mới trên bất kỳ AI nào bạn muốn kiểm tra (ví dụ: Claude 3.5 Sonnet, ChatGPT-4o / o1, DeepSeek-R1). 
 *Lưu ý:* Bắt buộc phải là cửa sổ chat mới để AI không mang theo ký ức hay định kiến từ các cuộc trò chuyện trước.
 
-### BƯỚC 2: Tải lên hoặc dán tệp mã nguồn sạch
-* **Cách 1 (Nếu AI hỗ trợ đính kèm file):** Kéo thả trực tiếp tệp `dist_clean_audit/CLEAN_GENOCHAIN_GROUND_TRUTH.md` (hoặc chuyển đổi sang `.docx` / `.txt` nếu cần) vào cửa sổ chat.
-* **Cách 2 (Nếu AI nhận văn bản trực tiếp):** Mở tệp `dist_clean_audit/CLEAN_GENOCHAIN_GROUND_TRUTH.md`, sao chép toàn bộ nội dung và dán vào.
+### BƯỚC 2: Tải lên hoặc trỏ trực tiếp vào mã nguồn sạch của kho lưu trữ
+* **Cách 1 (Nếu AI hỗ trợ đính kèm file/thư mục):** Đính kèm trực tiếp các tệp mã nguồn từ `contracts/`, `circuits/`, `crypto/`, `ipfs/`, `deploy/`, `scripts/`, và `frontend/src/`.
+* **Cách 2 (Nếu AI chỉ nhận một tệp hợp nhất):** Tự tạo bản gộp cục bộ không theo dõi git từ các thư mục mã nguồn trên rồi dán nội dung vào cửa sổ chat.
 
 ### BƯỚC 3: Dán đoạn Prompt Đối Kháng (Adversarial Prompt) dưới đây
 

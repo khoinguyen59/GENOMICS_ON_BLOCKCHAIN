@@ -566,7 +566,8 @@ export default function LicensedDatasetsView({
                         const manualToggleDisabled =
                           busyEscrowId === item.dataId ||
                           item.escrowInfo.isDisputed ||
-                          item.status !== "Active" ||
+                          item.status === "Revoked" ||
+                          (item.escrowInfo.isManual && item.status !== "Active") ||
                           escrowWindowExpired;
                         return (
                           <button
@@ -660,7 +661,11 @@ export default function LicensedDatasetsView({
                         className="btn-terminal btn-terminal-success"
                         title={t("btnDecryptPayload")}
                         style={{ width: "100%", height: "38px", justifyContent: "center", fontSize: "13px" }}
-                        disabled={(item.escrowInfo?.isPending && !item.escrowInfo?.capsuleDelivered) || item.escrowInfo?.isDisputed || item.status !== "Active"}
+                        disabled={
+                          (item.escrowInfo?.isPending && !item.escrowInfo?.capsuleDelivered) ||
+                          item.escrowInfo?.isDisputed ||
+                          !(item.status === "Active" || (item.isOwner && item.status === "Paused"))
+                        }
                         onClick={() => onDecrypt?.(item.dataId)}
                       >
                         <InMemoryDecryptIcon size={15} />

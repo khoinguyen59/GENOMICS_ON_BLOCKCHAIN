@@ -39,12 +39,12 @@ def ensure_server(base_url: str):
         frontend_dir = str(Path(__file__).resolve().parents[2] / "frontend")
         if not os.path.exists(frontend_dir):
             frontend_dir = os.path.join(os.getcwd(), "frontend")
+        npx_bin = "npx.cmd" if os.name == "nt" else "npx"
         proc = subprocess.Popen(
-            f"cmd /c npm run dev -- --host {host} --port {port}",
+            [npx_bin, "vite", "--host", str(host), "--port", str(port)],
             cwd=frontend_dir,
-            shell=True,
             stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL
+            stderr=subprocess.DEVNULL,
         )
         for _ in range(30):
             time.sleep(1)
@@ -376,6 +376,7 @@ async def audit_scenario(page, axe_js: str, scenario_tag: str, save_shot: bool):
             ],
         })
     minor_or_mod = [v for v in violations if v.get("impact") not in ("critical", "serious")]
+    incomplete_checks = results.get("incomplete", [])
 
     if save_shot:
         THEME_CHECKS_DIR.mkdir(parents=True, exist_ok=True)
@@ -384,7 +385,7 @@ async def audit_scenario(page, axe_js: str, scenario_tag: str, save_shot: bool):
     print(
         f"  [{scenario_tag}] passes={len(results.get('passes', []))}, "
         f"blocking(all_impacts)={len(blocking)}, minor/mod={len(minor_or_mod)}, "
-        f"overflow={overflow_info['overflowPx']}px"
+        f"incomplete={len(incomplete_checks)}, overflow={overflow_info['overflowPx']}px"
     )
     for v in blocking:
         print(f"    [FAIL VIOLATION] {v['id']} ({v['impact']}): {v['description']}")
@@ -397,6 +398,8 @@ async def audit_scenario(page, axe_js: str, scenario_tag: str, save_shot: bool):
         "violations_count": len(blocking),
         "axe_violations_count": len(violations),
         "blocking_count": len(blocking),
+        "incomplete_count": len(incomplete_checks),
+        "incomplete_ids": [ic.get("id") for ic in incomplete_checks[:12]],
         "overflow_px": overflow_info["overflowPx"],
         "scroll_width": overflow_info["scrollWidth"],
         "client_width": overflow_info["clientWidth"],
@@ -1203,9 +1206,11 @@ async def run_audit():
 
     report_path = str(REPORT_OUTPUT_PATH)
     os.makedirs(os.path.dirname(os.path.abspath(report_path)), exist_ok=True)
+    incomplete_total = sum(int(s.get("incomplete_count", 0)) for s in all_scenarios)
     summary_report = {
         "scenarios_count": len(all_scenarios),
         "blocking_violations_total": blocking_failures,
+        "incomplete_checks_total": incomplete_total,
         "overflow_failures_total": overflow_failures,
         "wcag_live_checks": wcag_live_checks,
         "navbar_diagnostics": navbar_info,
@@ -1220,7 +1225,8 @@ async def run_audit():
     print("[*] Top Bar Layout & Font Diagnostics:")
     print(json.dumps(navbar_info, indent=2, ensure_ascii=False))
     print(
-        f"\n[SUMMARY] Scenarios={len(all_scenarios)} | BlockingViolations={blocking_failures} | OverflowFailures={overflow_failures}"
+        f"\n[SUMMARY] Scenarios={len(all_scenarios)} | BlockingViolations={blocking_failures} "
+        f"| IncompleteChecks={incomplete_total} | OverflowFailures={overflow_failures}"
     )
 
     if blocking_failures > 0 or overflow_failures > 0:
@@ -1256,7 +1262,18 @@ def main():
         if proc:
             print("[*] Cleaning up Vite dev server process...")
             try:
-                subprocess.run(f"taskkill /F /T /PID {proc.pid}", shell=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                if os.name == "nt":
+                    subprocess.run(
+                        ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                    )
+                else:
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
             except Exception:
                 pass
 

@@ -120,6 +120,9 @@ describe("zk-Genomics: Zero-Knowledge Genetic Variant Verification & Bounties", 
     return [BigInt(ethers.dataSlice(res, 0, 32)), BigInt(ethers.dataSlice(res, 32, 64))];
   }
 
+  // Legacy V1 1-public-input pairing unit-test helper using ephemeral test scalars.
+  // Production V2 3-public-input 366-constraint snarkjs Groth16 proving (setupVerificationKeyV2,
+  // zero setup scalars) is verified in test/RemediationRegression.test.js and test/Wave1RemediationVerification.test.js.
   async function configureEphemeralTestCeremony(targetVerifier = zkVerifier) {
     const alphaS = randomScalar();
     const betaS = randomScalar();
@@ -161,6 +164,8 @@ describe("zk-Genomics: Zero-Knowledge Genetic Variant Verification & Bounties", 
     const ZkVerifierFactory = await ethers.getContractFactory("GenomicZkVerifier");
     zkVerifier = await ZkVerifierFactory.deploy(token.target);
     await zkVerifier.waitForDeployment();
+    // Legacy unattested unit-test suites in this file explicitly opt out of F04 fail-closed lab attestation default
+    await (await zkVerifier.connect(deployer).setRequireLabAttestation(false)).wait();
 
     // 3. Fund researcher with tokens
     await token.faucet(researcher.address);
@@ -209,6 +214,7 @@ describe("zk-Genomics: Zero-Knowledge Genetic Variant Verification & Bounties", 
       const ZkVerifierFactory = await ethers.getContractFactory("GenomicZkVerifier");
       const freshZk = await ZkVerifierFactory.deploy(token.target);
       await freshZk.waitForDeployment();
+      await (await freshZk.connect(deployer).setRequireLabAttestation(false)).wait();
 
       await token.connect(researcher).approve(freshZk.target, ethers.parseEther("300"));
       await freshZk.connect(researcher).createZkBounty(

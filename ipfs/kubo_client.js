@@ -10,13 +10,94 @@ const COMPILE_TIME_NON_LOCAL =
 const DEFAULT_KUBO_RPC = COMPILE_TIME_NON_LOCAL ? "" : "http://127.0.0.1:5001";
 const DEFAULT_KUBO_GATEWAY = COMPILE_TIME_NON_LOCAL ? "" : "http://127.0.0.1:8080";
 const FORBIDDEN_URI_SCHEME_RE = /^(?:javascript|data|vbscript|file|blob|about):/i;
+const BLOCKED_LOOPBACK_SERVICE_PORTS = new Set([
+  "22",
+  "23",
+  "25",
+  "110",
+  "143",
+  "445",
+  "2375",
+  "2376",
+  "3306",
+  "5432",
+  "6379",
+  "9200",
+  "11211",
+  "27017",
+]);
+const BLOCKED_METADATA_HOSTNAMES = new Set([
+  "metadata.google.internal",
+  "metadata.goog",
+  "metadata.azure.internal",
+  "instance-data",
+  "100.100.100.200",
+]);
+
+function isBlockedSsrfHost(hostname) {
+  const h = String(hostname || "")
+    .trim()
+    .toLowerCase()
+    .replace(/^\[|\]$/g, "")
+    .replace(/\.+$/, "");
+  if (!h) return true;
+  if (BLOCKED_METADATA_HOSTNAMES.has(h)) return true;
+  // Unspecified IPv4 & link-local / cloud IMDS (0.0.0.0, 169.254.0.0/16, 100.100.100.200)
+  const ipv4Match = h.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  if (ipv4Match) {
+    const octs = ipv4Match.slice(1).map(Number);
+    if (octs.every((o) => o >= 0 && o <= 255)) {
+      if (octs[0] === 0 && octs[1] === 0 && octs[2] === 0 && octs[3] === 0) return true;
+      if (octs[0] === 169 && octs[1] === 254) return true;
+      if (octs[0] === 100 && octs[1] === 100 && octs[2] === 100 && octs[3] === 200) return true;
+    }
+  }
+  // BOOST-V5-L02 / NEW-W5-S5-01: Reuse canonical parseIpv6Hextets(h) to block unspecified (::),
+  // IPv6 link-local (fe80::/10), AWS IPv6 IMDS (fd00:ec2::/32), and embedded IPv4 0.0.0.0,
+  // 169.254.0.0/16 & 100.100.100.200 across IPv4-mapped, IPv4-compatible, SIIT, and NAT64 prefixes.
+  const hextets = parseIpv6Hextets(h);
+  if (hextets) {
+    const [h0, h1, h2, h3, h4, h5, h6, h7] = hextets;
+    const isZero = h0 === 0 && h1 === 0 && h2 === 0 && h3 === 0 && h4 === 0 && h5 === 0 && h6 === 0 && h7 === 0;
+    if (isZero) return true;
+    if ((h0 & 0xffc0) === 0xfe80) return true;
+    if (h0 === 0xfd00 && h1 === 0x0ec2) return true;
+    const isV4Mapped = h0 === 0 && h1 === 0 && h2 === 0 && h3 === 0 && h4 === 0 && h5 === 0xffff;
+    const isV4Compat = h0 === 0 && h1 === 0 && h2 === 0 && h3 === 0 && h4 === 0 && h5 === 0;
+    const isSiit = h0 === 0 && h1 === 0 && h2 === 0 && h3 === 0 && h4 === 0xffff && h5 === 0;
+    const isNat64WellKnown = h0 === 0x0064 && h1 === 0xff9b && h2 === 0 && h3 === 0 && h4 === 0 && h5 === 0;
+    const isNat64Local = h0 === 0x0064 && h1 === 0xff9b && h2 === 0x0001;
+    if (isV4Mapped || isV4Compat || isSiit || isNat64WellKnown || isNat64Local) {
+      const isEmbeddedZero = h6 === 0 && h7 === 0;
+      const isEmbeddedLinkLocal = h6 === 0xa9fe; // 169.254.0.0/16
+      const isEmbeddedAlibabaImds = h6 === 0x6464 && h7 === 0x64c8; // 100.100.100.200
+      if (isEmbeddedZero || isEmbeddedLinkLocal || isEmbeddedAlibabaImds) return true;
+    }
+  }
+  return false;
+}
+
+function isSchemelessLoopbackCandidate(stripped) {
+  // Extract authority before first '/', '?', '#'
+  const authority = stripped.split(/[/?#]/, 1)[0].trim().toLowerCase();
+  if (!authority) return false;
+  if (authority.startsWith("[")) {
+    const closeIdx = authority.indexOf("]");
+    const host = closeIdx > 0 ? authority.slice(0, closeIdx + 1) : authority;
+    return host === "[::1]";
+  }
+  const hostOnly = authority.split(":", 1)[0].replace(/\.+$/, "");
+  return hostOnly === "localhost" || /^127(?:\.\d{1,3}){3}$/.test(hostOnly);
+}
 
 /**
  * Normalize and validate a Kubo RPC or Gateway endpoint URL.
  * - Trims whitespace and strips trailing slashes
  * - Allows internal Vite relative proxy paths ("/ipfs-rpc", "/ipfs-gw")
- * - Prepends "http://" when no scheme is provided (e.g. "localhost:5009" -> "http://localhost:5009")
- * - Rejects non-http(s) schemes (e.g. "javascript:alert(1)", "file://", "ftp://") and malformed URLs
+ * - Prepends "http://" ONLY for schemeless loopback hosts ("localhost:5009", "127.0.0.1:8080")
+ *   and defaults schemeless remote hosts to "https://" (F44 cleartext transport protection)
+ * - Blocks SSRF cloud metadata / link-local IPs (169.254.169.254, fe80::/10, 0.0.0.0, ::),
+ *   embedded URL credentials, non-http(s) schemes, and non-IPFS sensitive loopback service ports (e.g. 6379)
  * @param {string} raw
  * @param {string|null} [fallback=null]
  * @returns {string|null}
@@ -48,12 +129,22 @@ export function normalizeKuboEndpoint(raw, fallback = null) {
     // Reject scheme:opaque payloads that are not host:port
     return fallback;
   } else {
-    candidate = `http://${stripped}`;
+    const scheme = isSchemelessLoopbackCandidate(stripped) ? "http" : "https";
+    candidate = `${scheme}://${stripped}`;
   }
 
   try {
     const parsed = new URL(candidate);
     if ((parsed.protocol !== "http:" && parsed.protocol !== "https:") || !parsed.hostname) {
+      return fallback;
+    }
+    if (parsed.username || parsed.password) {
+      return fallback;
+    }
+    if (isBlockedSsrfHost(parsed.hostname)) {
+      return fallback;
+    }
+    if (isLoopbackHostname(parsed.hostname) && parsed.port && BLOCKED_LOOPBACK_SERVICE_PORTS.has(parsed.port)) {
       return fallback;
     }
     const cleanPath = parsed.pathname === "/" ? "" : parsed.pathname.replace(/\/+$/, "");
@@ -104,9 +195,74 @@ export function isNonLocalConfiguredChain() {
   return true;
 }
 
-function isLoopbackHostname(hostname) {
-  const h = String(hostname || "").trim().toLowerCase();
-  return h === "127.0.0.1" || h === "localhost" || h === "[::1]" || h === "::1";
+function parseIpv6Hextets(host) {
+  if (!host || !host.includes(":")) return null;
+  const dblIdx = host.indexOf("::");
+  if (dblIdx !== -1 && host.indexOf("::", dblIdx + 2) !== -1) return null;
+  const parseSegmentList = (segStr, allowEmbeddedV4) => {
+    if (!segStr) return [];
+    const tokens = segStr.split(":");
+    const out = [];
+    for (let i = 0; i < tokens.length; i += 1) {
+      const tok = tokens[i];
+      if (!tok) return null;
+      if (allowEmbeddedV4 && i === tokens.length - 1 && tok.includes(".")) {
+        const octs = tok.split(".");
+        if (octs.length !== 4) return null;
+        const nums = octs.map((o) => (/^\d{1,3}$/.test(o) ? Number(o) : -1));
+        if (nums.some((n) => n < 0 || n > 255)) return null;
+        out.push(((nums[0] << 8) | nums[1]) >>> 0, ((nums[2] << 8) | nums[3]) >>> 0);
+      } else if (/^[0-9a-f]{1,4}$/i.test(tok)) {
+        out.push(parseInt(tok, 16));
+      } else {
+        return null;
+      }
+    }
+    return out;
+  };
+  if (dblIdx === -1) {
+    const groups = parseSegmentList(host, true);
+    return groups && groups.length === 8 ? groups : null;
+  }
+  const left = parseSegmentList(host.slice(0, dblIdx), false);
+  const right = parseSegmentList(host.slice(dblIdx + 2), true);
+  if (!left || !right || left.length + right.length >= 8) return null;
+  const zeros = new Array(8 - left.length - right.length).fill(0);
+  return [...left, ...zeros, ...right];
+}
+
+export function isLoopbackHostname(hostname) {
+  const h = String(hostname || "")
+    .trim()
+    .toLowerCase()
+    .replace(/^\[|\]$/g, "")
+    .replace(/\.+$/, "");
+  if (!h) return false;
+  if (h === "localhost" || h.endsWith(".localhost")) return true;
+  const ipv4Match = h.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  if (ipv4Match) {
+    const octets = ipv4Match.slice(1).map(Number);
+    if (octets.every((o) => o >= 0 && o <= 255)) {
+      return octets[0] === 127 || (octets[0] === 0 && octets[1] === 0 && octets[2] === 0 && octets[3] === 0);
+    }
+  }
+  const hextets = parseIpv6Hextets(h);
+  if (hextets) {
+    const [h0, h1, h2, h3, h4, h5, h6, h7] = hextets;
+    const isZero = h0 === 0 && h1 === 0 && h2 === 0 && h3 === 0 && h4 === 0 && h5 === 0 && h6 === 0 && h7 === 0;
+    const isLoop1 = h0 === 0 && h1 === 0 && h2 === 0 && h3 === 0 && h4 === 0 && h5 === 0 && h6 === 0 && h7 === 1;
+    if (isZero || isLoop1) return true;
+    const isV4LoopOrZero = (h6 >> 8) === 0x7f || (h6 === 0 && h7 === 0);
+    const isV4Mapped = h0 === 0 && h1 === 0 && h2 === 0 && h3 === 0 && h4 === 0 && h5 === 0xffff;
+    const isV4Compat = h0 === 0 && h1 === 0 && h2 === 0 && h3 === 0 && h4 === 0 && h5 === 0;
+    const isSiit = h0 === 0 && h1 === 0 && h2 === 0 && h3 === 0 && h4 === 0xffff && h5 === 0;
+    const isNat64WellKnown = h0 === 0x0064 && h1 === 0xff9b && h2 === 0 && h3 === 0 && h4 === 0 && h5 === 0;
+    const isNat64Local = h0 === 0x0064 && h1 === 0xff9b && h2 === 0x0001;
+    if ((isV4Mapped || isV4Compat || isSiit || isNat64WellKnown || isNat64Local) && isV4LoopOrZero) {
+      return true;
+    }
+  }
+  return false;
 }
 
 export function stripTrailingIpfsGatewaySuffix(url) {
@@ -374,20 +530,125 @@ function decodeBase32Rfc4648(str, uppercase = false) {
 }
 
 function readUnsignedVarint(bytes, offset) {
-  let val = 0;
-  let mult = 1;
+  if (!(bytes instanceof Uint8Array) || !Number.isInteger(offset) || offset < 0 || offset >= bytes.length) {
+    return null;
+  }
+  let val = 0n;
+  let shift = 0n;
   let pos = offset;
   while (pos < bytes.length) {
     const b = bytes[pos++];
+    // Reject non-minimal overlong varint encodings (trailing zero byte)
     if (b === 0 && pos > offset + 1) return null;
-    val += (b & 0x7f) * mult;
+    if (shift >= 56n) return null;
+    val |= BigInt(b & 0x7f) << shift;
     if ((b & 0x80) === 0) {
-      return { value: val, next: pos };
+      if (val > BigInt(Number.MAX_SAFE_INTEGER)) return null;
+      const numVal = Number(val);
+      if (!Number.isSafeInteger(numVal)) return null;
+      return { value: numVal, next: pos };
     }
-    mult *= 128;
-    if (mult > 2 ** 49) return null;
+    shift += 7n;
   }
   return null;
+}
+
+export const MAX_IPFS_PAYLOAD_BYTES = 525 * 1024 * 1024; // 525 MiB (covers 500 MiB GNC2 ciphertext + framing)
+export const MAX_IPFS_CATALOG_BYTES = 16 * 1024 * 1024; // 16 MiB cap for catalog metadata fetches
+export const MAX_IPFS_CONTROL_JSON_BYTES = 2 * 1024 * 1024; // 2 MiB cap for RPC/upload/error JSON responses
+export const MAX_IPFS_REFS_BYTES = 16 * 1024 * 1024; // 16 MiB cap for /api/v0/refs/local NDJSON
+
+/**
+ * Bounded streaming response body reader (F45 OOM DoS defense).
+ * Enforces Content-Length pre-check and hard byte cap while streaming chunks, cancelling
+ * the underlying ReadableStream immediately upon overflow.
+ * @param {Response} res
+ * @param {number} [maxBytes=MAX_IPFS_PAYLOAD_BYTES]
+ * @returns {Promise<Uint8Array>}
+ */
+export async function readResponseBytesBounded(res, maxBytes = MAX_IPFS_PAYLOAD_BYTES) {
+  if (!res) throw new Error("Missing HTTP response.");
+  const limit = Number.isInteger(maxBytes) && maxBytes > 0 ? maxBytes : MAX_IPFS_PAYLOAD_BYTES;
+  const clRaw = res.headers?.get?.("content-length");
+  if (clRaw !== null && clRaw !== undefined && String(clRaw).trim() !== "") {
+    const cl = Number(String(clRaw).trim());
+    if (Number.isFinite(cl) && cl > limit) {
+      try { await res.body?.cancel?.(); } catch {}
+      throw new Error(`IPFS response exceeds maximum allowed size (${cl} B > ${limit} B limit).`);
+    }
+  }
+  if (res.body && typeof res.body.getReader === "function") {
+    const reader = res.body.getReader();
+    const chunks = [];
+    let total = 0;
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value && value.byteLength > 0) {
+          const view =
+            value instanceof Uint8Array
+              ? value
+              : new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
+          total += view.byteLength;
+          if (total > limit) {
+            try { await reader.cancel("response_size_limit_exceeded"); } catch {}
+            throw new Error(`IPFS response stream exceeded maximum allowed size (> ${limit} B limit).`);
+          }
+          chunks.push(view);
+        }
+      }
+    } finally {
+      try { reader.releaseLock?.(); } catch {}
+    }
+    const out = new Uint8Array(total);
+    let off = 0;
+    for (const c of chunks) {
+      out.set(c, off);
+      off += c.byteLength;
+    }
+    return out;
+  }
+  // Fallback for mocked Response objects in tests without ReadableStream body
+  if (typeof res.arrayBuffer === "function") {
+    const buf = await res.arrayBuffer();
+    if (buf.byteLength > limit) {
+      throw new Error(`IPFS response exceeds maximum allowed size (${buf.byteLength} B > ${limit} B limit).`);
+    }
+    return new Uint8Array(buf);
+  }
+  if (typeof res.text === "function") {
+    const txt = await res.text();
+    const bytes = new TextEncoder().encode(txt);
+    if (bytes.byteLength > limit) {
+      throw new Error(`IPFS text response exceeds maximum allowed size (${bytes.byteLength} B > ${limit} B limit).`);
+    }
+    return bytes;
+  }
+  throw new Error("Unsupported HTTP Response object: cannot read body.");
+}
+
+export async function readResponseTextBounded(res, maxBytes = MAX_IPFS_CONTROL_JSON_BYTES) {
+  const bytes = await readResponseBytesBounded(res, maxBytes);
+  return new TextDecoder("utf-8", { fatal: false }).decode(bytes);
+}
+
+export async function readResponseJsonBounded(res, maxBytes = MAX_IPFS_CONTROL_JSON_BYTES) {
+  const text = await readResponseTextBounded(res, maxBytes);
+  return JSON.parse(text);
+}
+
+/**
+ * Validate that a CID string returned by an IPFS endpoint is a canonical CIDv0 (Qm...)
+ * or RFC 4648 Base32 CIDv1 (b.../B...) before trusting it.
+ * @param {string} cid
+ * @returns {boolean}
+ */
+export function isValidCanonicalIpfsCid(cid) {
+  if (typeof cid !== "string") return false;
+  const trimmed = cid.trim();
+  if (!trimmed || trimmed.length > 128) return false;
+  return extractSha256MultihashHex(trimmed) !== null || parseCidV1Components(trimmed) !== null;
 }
 
 function bytesToHex(bytes) {
@@ -502,7 +763,7 @@ export async function queryKuboLocalRefs(kuboRpc, isBrowser, isLocalRpc) {
           if (url.startsWith("/ipfs-rpc/") && ct.includes("text/html")) {
             continue;
           }
-          const text = await res.text();
+          const text = await readResponseTextBounded(res, MAX_IPFS_REFS_BYTES);
           const cids = new Set();
           for (const line of text.split(/\r?\n/)) {
             const trimmed = line.trim();
@@ -576,10 +837,134 @@ function generateRandomSiweNonce() {
   return bytesToHex(buf);
 }
 
+const HEADER_CTRL_RE = /[\r\n\x00-\x1f\x7f]/;
+
+function assertSafeHeaderToken(val, label) {
+  const s = String(val ?? "").trim();
+  if (!s || HEADER_CTRL_RE.test(s)) {
+    throw new Error(`Invalid SIWE ${label}: must be non-empty and free of CR/LF/control characters.`);
+  }
+  return s;
+}
+
+const SAFE_UPLOAD_FILENAME_BASENAME_RE =
+  /^(?:payload|report|metadata|summary|raw|pdf|cipher|artifact|DONOR_[0-9A-Fa-f]{8,64}(?:_[A-Za-z0-9-]+)*|genochain_[A-Za-z0-9_-]+|phenopacket_(?:DONOR_[0-9A-Fa-f]{8,64}|meta|seed\d+|cohort[A-Za-z0-9_-]*)|cohort_[A-Za-z0-9_-]+|dataset_[A-Za-z0-9_-]+|sample_[A-Za-z0-9_-]+|summary_[A-Za-z0-9_-]+|raw_[A-Za-z0-9_-]+|enc_[A-Za-z0-9_-]+|cipher_[A-Za-z0-9_-]+|seed\d+_[A-Za-z0-9_-]+)$/i;
+
+const PROHIBITED_FILENAME_PII_RE =
+  /(?:@|\b(?:patient|mrn|ssn|dob|hospital|clinic|realname|john|jane|smith|doe|nguyen|tran|pham)\b|\b\d{3}\s+\d{2}\s+\d{4}\b|\b(?:19|20)\d{2}\s*(?:0[1-9]|1[0-2])\s*(?:0[1-9]|[12]\d|3[01])\b)/i;
+
+function fnv1a32AliasHex(str) {
+  let h = 0x811c9dc5;
+  const input = `GENOCHAIN-FILENAME-ALIAS-V1:${String(str || "")}`;
+  for (let i = 0; i < input.length; i++) {
+    h ^= input.charCodeAt(i);
+    h = Math.imul(h, 0x01000193) >>> 0;
+  }
+  return h.toString(16).padStart(8, "0");
+}
+
+/**
+ * Enforce INV-01 non-PII filename hygiene at the IPFS upload module boundary (Teamwork S5-01).
+ * Strips directory paths, preserves strictly safe pseudonymized / generic prefixes (DONOR_<hex>,
+ * payload, report, metadata, cohort_*, genochain_*, phenopacket_DONOR_*), and deterministically
+ * replaces any raw personal/unpseudonymized filename with `genochain_artifact_<8hex><ext>`.
+ * @param {string|null|undefined} rawFileName
+ * @param {string} [defaultBase="payload"]
+ * @param {string} [requiredExt=""]
+ * @returns {string}
+ */
+export function sanitizeNonPiiUploadFilename(rawFileName, defaultBase = "payload", requiredExt = "") {
+  const normReqExt = typeof requiredExt === "string" && requiredExt.startsWith(".") ? requiredExt.toLowerCase() : "";
+  const safeFallbackBase = String(defaultBase || "payload").replace(/[^\w-]/g, "_") || "payload";
+  if (rawFileName === null || rawFileName === undefined) {
+    return `${safeFallbackBase}${normReqExt}`;
+  }
+  const rawStr = String(rawFileName).trim();
+  if (!rawStr) {
+    return `${safeFallbackBase}${normReqExt}`;
+  }
+  const leaf = rawStr.split(/[\\/]/).pop() || "";
+  const cleaned = leaf.replace(/[^\w.-]/g, "_").replace(/^\.+/, "").slice(0, 128);
+  if (!cleaned) {
+    return `${safeFallbackBase}${normReqExt}`;
+  }
+  let basePart = cleaned;
+  let extPart = "";
+  if (normReqExt) {
+    if (cleaned.toLowerCase().endsWith(normReqExt)) {
+      basePart = cleaned.slice(0, cleaned.length - normReqExt.length);
+    }
+    extPart = normReqExt;
+  } else {
+    const dotIdx = cleaned.lastIndexOf(".");
+    if (dotIdx > 0 && cleaned.length - dotIdx <= 13 && /^\.[A-Za-z0-9]{1,12}$/.test(cleaned.slice(dotIdx))) {
+      basePart = cleaned.slice(0, dotIdx);
+      extPart = cleaned.slice(dotIdx).toLowerCase();
+    }
+  }
+  const baseNoTrailingDot = basePart.replace(/\.+$/, "");
+  const spacedForPii = rawStr.replace(/[_./\\-]+/g, " ");
+  if (
+    baseNoTrailingDot &&
+    SAFE_UPLOAD_FILENAME_BASENAME_RE.test(baseNoTrailingDot) &&
+    !PROHIBITED_FILENAME_PII_RE.test(spacedForPii)
+  ) {
+    return `${baseNoTrailingDot}${extPart}`.slice(0, 128);
+  }
+  return `genochain_artifact_${fnv1a32AliasHex(rawStr)}${extPart}`;
+}
+
+function resolveSiweDomainAndUri({ gatewayUrl = "", domain = "", uri = "", action = "fetch", cid = "" }) {
+  let resolvedDomain = typeof domain === "string" ? domain.trim().toLowerCase() : "";
+  let resolvedUri = typeof uri === "string" ? uri.trim() : "";
+
+  if (!resolvedDomain || !resolvedUri) {
+    const rawGw = typeof gatewayUrl === "string" ? gatewayUrl.trim() : "";
+    let fullBase = "";
+    if (rawGw && /^https?:\/\//i.test(rawGw)) {
+      fullBase = rawGw.replace(/\/+$/, "");
+    } else if (
+      rawGw.startsWith("/") &&
+      typeof window !== "undefined" &&
+      window.location &&
+      typeof window.location.origin === "string" &&
+      /^https?:\/\//i.test(window.location.origin)
+    ) {
+      fullBase = `${window.location.origin.replace(/\/+$/, "")}${rawGw.replace(/\/+$/, "")}`;
+    }
+    if (fullBase) {
+      try {
+        const parsed = new URL(fullBase);
+        if (!resolvedDomain) resolvedDomain = parsed.host.toLowerCase();
+        if (!resolvedUri) {
+          const cleanPath = parsed.pathname === "/" ? "" : parsed.pathname.replace(/\/+$/, "");
+          const reqPath =
+            action === "upload"
+              ? `${cleanPath}/api/v0/upload`
+              : `${cleanPath}/ipfs/${encodeURIComponent(cid)}`;
+          resolvedUri = `${parsed.origin}${reqPath}`;
+        }
+      } catch {
+        // Ignore unparseable gatewayUrl here
+      }
+    }
+  }
+
+  if (resolvedDomain && HEADER_CTRL_RE.test(resolvedDomain)) {
+    throw new Error("Invalid SIWE domain: control characters are prohibited.");
+  }
+  if (resolvedUri && HEADER_CTRL_RE.test(resolvedUri)) {
+    throw new Error("Invalid SIWE URI: control characters are prohibited.");
+  }
+  return { resolvedDomain, resolvedUri };
+}
+
 /**
  * Build canonical EIP-191 SIWE authorization headers matching deploy/ipfs_access_gateway.py.
- * - action="fetch": signs GENOCHAIN_IPFS_GATEWAY_AUTH_V1 for GET /ipfs/<cid>
- * - action="upload": signs GENOCHAIN_IPFS_GATEWAY_UPLOAD_V1 for POST /api/v0/upload
+ * - When `gatewayUrl` or `domain`/`uri` is provided (standard production & browser flows),
+ *   emits domain/URI-bound `GENOCHAIN_IPFS_GATEWAY_{AUTH,UPLOAD}_V2` with `X-GenoChain-Domain`
+ *   and `X-GenoChain-Uri` headers preventing cross-gateway signature replay (F44).
+ * - Rejects CR/LF/control characters in all signed fields and headers.
  * @param {object} params
  * @returns {Promise<Record<string, string>>}
  */
@@ -595,18 +980,15 @@ export async function buildSiweGatewayHeaders({
   filename = "",
   nowSec = null,
   nonce = null,
+  gatewayUrl = "",
+  domain = "",
+  uri = "",
 }) {
   if (!signer || typeof signer.signMessage !== "function") {
     throw new Error("SIWE gateway auth requires an active EVM signer with signMessage().");
   }
-  const resolvedAddress = String(address || (await signer.getAddress()) || "").trim();
-  if (!resolvedAddress) {
-    throw new Error("SIWE gateway auth requires a valid EVM signer address.");
-  }
-  const resolvedRegistry = String(registryAddress || "").trim().toLowerCase();
-  if (!resolvedRegistry) {
-    throw new Error("SIWE gateway auth requires a GenomicsRegistry contract address.");
-  }
+  const resolvedAddress = assertSafeHeaderToken(address || (await signer.getAddress()) || "", "address");
+  const resolvedRegistry = assertSafeHeaderToken(registryAddress || "", "registryAddress").toLowerCase();
   let resolvedChainId = Number(chainId);
   if (!Number.isInteger(resolvedChainId) || resolvedChainId <= 0) {
     const net = await signer.provider?.getNetwork?.().catch(() => null);
@@ -616,23 +998,32 @@ export async function buildSiweGatewayHeaders({
     nowSec !== null && nowSec !== undefined && Number.isFinite(Number(nowSec))
       ? Math.floor(Number(nowSec))
       : Math.floor(Date.now() / 1000);
-  const resolvedNonce = nonce ? String(nonce).trim() : generateRandomSiweNonce();
+  const resolvedNonce = assertSafeHeaderToken(nonce ? String(nonce) : generateRandomSiweNonce(), "nonce");
 
   if (action === "upload") {
-    const cleanSha = String(contentSha256 || "").trim().replace(/^0x/i, "").toLowerCase();
+    const cleanSha = assertSafeHeaderToken(contentSha256, "contentSha256").replace(/^0x/i, "").toLowerCase();
     if (!/^[0-9a-f]{64}$/.test(cleanSha)) {
       throw new Error("SIWE upload auth requires a 64-char hex SHA-256 content digest.");
     }
-    const canonicalMsg = [
-      "GENOCHAIN_IPFS_GATEWAY_UPLOAD_V1",
+    const { resolvedDomain, resolvedUri } = resolveSiweDomainAndUri({
+      gatewayUrl,
+      domain,
+      uri,
+      action: "upload",
+    });
+    const useV2 = Boolean(resolvedDomain || resolvedUri);
+    const canonicalLines = [
+      useV2 ? "GENOCHAIN_IPFS_GATEWAY_UPLOAD_V2" : "GENOCHAIN_IPFS_GATEWAY_UPLOAD_V1",
+      ...(resolvedDomain ? [`domain:${resolvedDomain}`] : []),
+      ...(resolvedUri ? [`uri:${resolvedUri}`] : []),
       `chainId:${resolvedChainId}`,
       `registry:${resolvedRegistry}`,
       `contentSha256:${cleanSha}`,
       `address:${resolvedAddress.toLowerCase()}`,
       `timestamp:${ts}`,
       `nonce:${resolvedNonce}`,
-    ].join("\n");
-    const signature = await signer.signMessage(canonicalMsg);
+    ];
+    const signature = await signer.signMessage(canonicalLines.join("\n"));
     const headers = {
       "X-GenoChain-Address": resolvedAddress,
       "X-GenoChain-Timestamp": String(ts),
@@ -640,8 +1031,10 @@ export async function buildSiweGatewayHeaders({
       "X-GenoChain-Signature": signature,
       "X-GenoChain-Content-Sha256": cleanSha,
     };
+    if (resolvedDomain) headers["X-GenoChain-Domain"] = resolvedDomain;
+    if (resolvedUri) headers["X-GenoChain-Uri"] = resolvedUri;
     if (filename) {
-      headers["X-GenoChain-Filename"] = String(filename).replace(/[^\w.-]/g, "_").slice(0, 128);
+      headers["X-GenoChain-Filename"] = sanitizeNonPiiUploadFilename(filename, "payload");
     }
     return headers;
   }
@@ -650,12 +1043,19 @@ export async function buildSiweGatewayHeaders({
   if (!Number.isInteger(parsedDataId) || parsedDataId <= 0) {
     throw new Error("SIWE fetch auth requires a positive integer dataId.");
   }
-  const cleanCid = String(cid || "").trim();
-  if (!cleanCid) {
-    throw new Error("SIWE fetch auth requires a target IPFS CID.");
-  }
-  const canonicalMsg = [
-    "GENOCHAIN_IPFS_GATEWAY_AUTH_V1",
+  const cleanCid = assertSafeHeaderToken(cid, "cid");
+  const { resolvedDomain, resolvedUri } = resolveSiweDomainAndUri({
+    gatewayUrl,
+    domain,
+    uri,
+    action: "fetch",
+    cid: cleanCid,
+  });
+  const useV2 = Boolean(resolvedDomain || resolvedUri);
+  const canonicalLines = [
+    useV2 ? "GENOCHAIN_IPFS_GATEWAY_AUTH_V2" : "GENOCHAIN_IPFS_GATEWAY_AUTH_V1",
+    ...(resolvedDomain ? [`domain:${resolvedDomain}`] : []),
+    ...(resolvedUri ? [`uri:${resolvedUri}`] : []),
     `chainId:${resolvedChainId}`,
     `registry:${resolvedRegistry}`,
     `dataId:${parsedDataId}`,
@@ -663,15 +1063,18 @@ export async function buildSiweGatewayHeaders({
     `address:${resolvedAddress.toLowerCase()}`,
     `timestamp:${ts}`,
     `nonce:${resolvedNonce}`,
-  ].join("\n");
-  const signature = await signer.signMessage(canonicalMsg);
-  return {
+  ];
+  const signature = await signer.signMessage(canonicalLines.join("\n"));
+  const headers = {
     "X-GenoChain-Data-Id": String(parsedDataId),
     "X-GenoChain-Address": resolvedAddress,
     "X-GenoChain-Timestamp": String(ts),
     "X-GenoChain-Nonce": resolvedNonce,
     "X-GenoChain-Signature": signature,
   };
+  if (resolvedDomain) headers["X-GenoChain-Domain"] = resolvedDomain;
+  if (resolvedUri) headers["X-GenoChain-Uri"] = resolvedUri;
+  return headers;
 }
 
 /**
@@ -711,9 +1114,15 @@ export async function uploadToPrivateGateway(
       ? fileBytes
       : fileBytes instanceof ArrayBuffer
         ? new Uint8Array(fileBytes)
-        : typeof fileBytes === "string"
-          ? new TextEncoder().encode(fileBytes)
-          : new Uint8Array(fileBytes || 0);
+        : ArrayBuffer.isView(fileBytes)
+          ? new Uint8Array(fileBytes.buffer, fileBytes.byteOffset, fileBytes.byteLength)
+          : typeof fileBytes === "string"
+            ? new TextEncoder().encode(fileBytes)
+            : fileBytes === null || fileBytes === undefined
+              ? new Uint8Array(0)
+              : (() => {
+                  throw new TypeError("uploadToPrivateGateway: expected Uint8Array, ArrayBuffer, ArrayBufferView, or string.");
+                })();
 
   const cryptoApi =
     typeof window !== "undefined" && window.crypto
@@ -722,6 +1131,7 @@ export async function uploadToPrivateGateway(
   const digestBuf = await cryptoApi.subtle.digest("SHA-256", bytes);
   const contentSha256 = bytesToHex(new Uint8Array(digestBuf));
 
+  const safeGatewayFileName = sanitizeNonPiiUploadFilename(fileName, "payload");
   const siweHeaders = await buildSiweGatewayHeaders({
     signer,
     address: options.account || options.address,
@@ -729,7 +1139,10 @@ export async function uploadToPrivateGateway(
     registryAddress: options.registryAddress,
     action: "upload",
     contentSha256,
-    filename: fileName,
+    filename: safeGatewayFileName,
+    gatewayUrl: gateway,
+    domain: options.domain || "",
+    uri: options.uri || "",
   });
 
   const payloadSize = bytes.byteLength;
@@ -759,7 +1172,7 @@ export async function uploadToPrivateGateway(
   if (res.ok) {
     let json = null;
     try {
-      json = await res.json();
+      json = await readResponseJsonBounded(res, MAX_IPFS_CONTROL_JSON_BYTES);
     } catch (parseErr) {
       const parseFail = new Error(
         `Private IPFS Gateway returned malformed JSON on HTTP ${res.status} (${parseErr?.message || String(parseErr)}); fallback to unauthenticated Kubo RPC or Pinata is strictly disabled.`
@@ -769,16 +1182,16 @@ export async function uploadToPrivateGateway(
       parseFail.cause = parseErr;
       throw parseFail;
     }
-    if (json && typeof json.cid === "string" && json.cid.length > 0) {
+    if (json && typeof json.cid === "string" && isValidCanonicalIpfsCid(json.cid)) {
       clearKuboLocalRefsCache();
       return {
-        cid: json.cid,
+        cid: json.cid.trim(),
         size: Number(json.size ?? payloadSize),
         pinnedOn: "private-gateway",
       };
     }
     const missingCidErr = new Error(
-      `Private IPFS Gateway returned HTTP ${res.status} without a valid CID; fallback to unauthenticated Kubo RPC or Pinata is strictly disabled.`
+      `Private IPFS Gateway returned HTTP ${res.status} without a valid canonical CID; fallback to unauthenticated Kubo RPC or Pinata is strictly disabled.`
     );
     missingCidErr.status = res.status;
     missingCidErr.privateGatewayFailClosed = true;
@@ -786,7 +1199,7 @@ export async function uploadToPrivateGateway(
   }
   let errDetail = `HTTP ${res.status}`;
   try {
-    const errJson = await res.json();
+    const errJson = await readResponseJsonBounded(res, MAX_IPFS_CONTROL_JSON_BYTES);
     if (errJson?.error) errDetail = `${errDetail}: ${errJson.error}`;
   } catch (_) {}
   // Strictly fail closed whenever Private IPFS Gateway is configured (even if VITE_KUBO_RPC is also set):
@@ -816,10 +1229,11 @@ export async function pinFileToKubo(fileBytes, fileName, mimeType, customRpc = n
   const kuboRpc = normalizeKuboEndpoint(rawRpc, null);
   if (!kuboRpc) return null;
   try {
+    const safeFileName = sanitizeNonPiiUploadFilename(fileName, "payload");
     const buildFormData = () => {
       const fd = new FormData();
       const blob = new Blob([fileBytes], { type: mimeType });
-      fd.append("file", blob, fileName);
+      fd.append("file", blob, safeFileName);
       return fd;
     };
 
@@ -861,10 +1275,10 @@ export async function pinFileToKubo(fileBytes, fileName, mimeType, customRpc = n
     }
 
     if (res && res.ok) {
-      const json = await res.json();
-      if (json && typeof json.Hash === "string" && json.Hash.length > 0) {
+      const json = await readResponseJsonBounded(res, MAX_IPFS_CONTROL_JSON_BYTES);
+      if (json && typeof json.Hash === "string" && isValidCanonicalIpfsCid(json.Hash)) {
         clearKuboLocalRefsCache();
-        return { cid: json.Hash, pinnedOn: "local-kubo" };
+        return { cid: json.Hash.trim(), pinnedOn: "local-kubo" };
       }
     }
   } catch (err) {}
@@ -884,12 +1298,13 @@ export async function pinJsonToKubo(jsonData, fileName = "metadata.json", custom
   const kuboRpc = normalizeKuboEndpoint(rawRpc, null);
   if (!kuboRpc) return null;
   try {
+    const safeFileName = sanitizeNonPiiUploadFilename(fileName, "metadata", ".json");
     const jsonString = typeof jsonData === "string" ? jsonData : JSON.stringify(jsonData, null, 2);
     const jsonBytes = new TextEncoder().encode(jsonString);
     const buildFormData = () => {
       const fd = new FormData();
       const blob = new Blob([jsonBytes], { type: "application/json" });
-      fd.append("file", blob, fileName);
+      fd.append("file", blob, safeFileName);
       return fd;
     };
 
@@ -926,10 +1341,10 @@ export async function pinJsonToKubo(jsonData, fileName = "metadata.json", custom
     }
 
     if (res && res.ok) {
-      const json = await res.json();
-      if (json && typeof json.Hash === "string" && json.Hash.length > 0) {
+      const json = await readResponseJsonBounded(res, MAX_IPFS_CONTROL_JSON_BYTES);
+      if (json && typeof json.Hash === "string" && isValidCanonicalIpfsCid(json.Hash)) {
         clearKuboLocalRefsCache();
-        return { cid: json.Hash, pinnedOn: "local-kubo" };
+        return { cid: json.Hash.trim(), pinnedOn: "local-kubo" };
       }
     }
   } catch (err) {}
@@ -1006,7 +1421,11 @@ export async function fetchFromKuboGateway(cid, customGateway = null, options = 
             if (ct.includes("text/html")) {
               continue;
             }
-            const bytes = new Uint8Array(await rpcRes.arrayBuffer());
+            const maxReadBytes =
+              Number.isInteger(options?.maxBytes) && options.maxBytes > 0
+                ? options.maxBytes
+                : (fastOffline ? MAX_IPFS_CATALOG_BYTES : MAX_IPFS_PAYLOAD_BYTES);
+            const bytes = await readResponseBytesBounded(rpcRes, maxReadBytes);
             const head = new TextDecoder("utf-8", { fatal: false })
               .decode(bytes.subarray(0, 64))
               .trimStart()
@@ -1058,9 +1477,17 @@ export async function fetchFromKuboGateway(cid, customGateway = null, options = 
       chainId: options.chainId,
       registryAddress: options.registryAddress,
       action: "fetch",
+      gatewayUrl: gateway,
+      domain: options.domain || "",
+      uri: options.uri || "",
     });
     reqHeaders = { ...siweHdrs, ...reqHeaders };
   }
+
+  const maxReadBytes =
+    Number.isInteger(options?.maxBytes) && options.maxBytes > 0
+      ? options.maxBytes
+      : (fastOffline ? MAX_IPFS_CATALOG_BYTES : MAX_IPFS_PAYLOAD_BYTES);
 
   for (const url of candidateUrls) {
     let res = null;
@@ -1095,7 +1522,18 @@ export async function fetchFromKuboGateway(cid, customGateway = null, options = 
         }
         continue;
       }
-      const bytes = new Uint8Array(await res.arrayBuffer());
+      let bytes;
+      try {
+        bytes = await readResponseBytesBounded(res, maxReadBytes);
+      } catch (sizeErr) {
+        if (!isLocalDefault) {
+          sizeErr.status = 413;
+          sizeErr.nonRetryable = true;
+          sizeErr.privateGatewayFailClosed = true;
+          throw sizeErr;
+        }
+        continue;
+      }
       const head = new TextDecoder("utf-8", { fatal: false })
         .decode(bytes.subarray(0, 64))
         .trimStart()
@@ -1118,7 +1556,7 @@ export async function fetchFromKuboGateway(cid, customGateway = null, options = 
     if (!isLocalDefault) {
       let errDetail = `HTTP ${res.status}`;
       try {
-        const errJson = await res.json();
+        const errJson = await readResponseJsonBounded(res, MAX_IPFS_CONTROL_JSON_BYTES);
         if (errJson?.error) errDetail = `${errDetail}: ${errJson.error}`;
       } catch (_) {}
       const gwErr = new Error(

@@ -134,7 +134,11 @@ export function useDatasetDecryption({
           try {
             phenopacketJson = await fetchPhenopacketMetadata({
               metadataCid: ds.metadataCid,
-              expectedMetadataHash: ds.metadataHash
+              expectedMetadataHash: ds.metadataHash,
+              signer: activeSigner,
+              account: activeAccount,
+              contracts: activeContracts,
+              dataId: ds.dataId
             });
           } catch (e) {
             if (isStale()) {

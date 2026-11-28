@@ -134,6 +134,8 @@ export async function safePollReceipt(provider, txHash, maxWaitMs = 60000, pollI
 
 const FORBIDDEN_OBJECT_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 const VCF_SYMBOLIC_ALLELE_RE = /<(?:DEL|INS|DUP|INV|CNV|BND|NON_REF|STR)(?::[A-Za-z0-9_.:-]+)?>/g;
+// F77: Preserve flanking nucleotide substitution notation (e.g. A<G>T, C<T>G) without exempting HTML tags/attrs
+const NUCLEOTIDE_BRACKET_NOTATION_RE = /([ACGTUN])(<[ACGTUN]>)(?=[ACGTUN])/g;
 const SAFE_INLINE_FORMAT_TAG_RE = /^<\/?(?:b|i|em|strong|code|sub|sup)>$/i;
 const CONTROL_CHARS_RE = /[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/g;
 const TAB_LF_CR = "[\\t\\r\\n]*";
@@ -294,8 +296,65 @@ function stripHtmlTagsQuoteAware(input) {
   return out;
 }
 
+function stripDangerousMarkupFixedPoint(input) {
+  let s = input;
+  for (let pass = 0; pass < 64; pass++) {
+    const prev = s;
+    s = stripHtmlTagsQuoteAware(s)
+      .replace(DANGEROUS_SCHEME_RE, "")
+      .replace(DANGEROUS_DATA_URI_RE, "")
+      .replace(DOM_EVENT_HANDLER_ATTR_RE, "");
+    if (s === prev) break;
+  }
+  return s;
+}
+
+function pickAbsentSentinelPair(str) {
+  let open = "";
+  let close = "";
+  // Scan BMP Private Use Area (U+E000..U+F8FF) for two distinct single code units completely absent
+  // from `str`. Because downstream tag/scheme/handler stripping only deletes substrings (never inserts
+  // characters), an absent single code unit is mathematically impossible to synthesize via tag-splicing.
+  for (let cp = 0xe000; cp <= 0xf8ff; cp++) {
+    const ch = String.fromCharCode(cp);
+    if (!str.includes(ch)) {
+      if (!open) open = ch;
+      else {
+        close = ch;
+        return [open, close];
+      }
+    }
+  }
+  for (let cp = 0xfdd0; cp <= 0xfdef; cp++) {
+    const ch = String.fromCharCode(cp);
+    if (!str.includes(ch)) {
+      if (!open) open = ch;
+      else {
+        close = ch;
+        return [open, close];
+      }
+    }
+  }
+  // BOOST-V4-03 / S4-NEW-04: Guaranteed collision-free multi-char fallback when all 6,432 BMP PUA +
+  // noncharacter code units appear in `str`. Verifies absence from BOTH raw input AND stripped output
+  // so tag-splicing can never forge a sentinel and sanitization NEVER throws DoS exceptions.
+  const strippedBaseline = stripDangerousMarkupFixedPoint(str);
+  for (let n = 0; ; n++) {
+    const candOpen = `\uE000GNC_${n}_O\uE001`;
+    const candClose = `\uE000GNC_${n}_C\uE001`;
+    if (
+      !str.includes(candOpen) &&
+      !str.includes(candClose) &&
+      !strippedBaseline.includes(candOpen) &&
+      !strippedBaseline.includes(candClose)
+    ) {
+      return [candOpen, candClose];
+    }
+  }
+}
+
 /**
- * Plaintext-safe XSS & control-character sanitizer for IPFS / GA4GH genomic metadata (L-04 / M-03).
+ * Plaintext-safe XSS & control-character sanitizer for IPFS / GA4GH genomic metadata (L-04 / M-03 / F77).
  * Strips dangerous HTML/SVG/script tags (using O(N) quote-aware linear parsing), HTML comments
  * (closed & unclosed), any tag carrying attributes, inline event handlers, dangerous URI schemes
  * (including WHATWG tab/CR/LF obfuscated `java\tscript:`, `vbscript:`, `data:text/html`),
@@ -311,27 +370,38 @@ export function sanitizeGenomicMetadata(untrustedString) {
   }
   let s = untrustedString.replace(CONTROL_CHARS_RE, "");
 
-  // Preserve exact standard uppercase VCF 4.2 symbolic alleles before HTML tag stripping
-  const preservedAlleles = [];
-  s = s.replace(VCF_SYMBOLIC_ALLELE_RE, (match) => {
-    const idx = preservedAlleles.length;
-    preservedAlleles.push(match);
-    return `\uE000VCF_ALLELE_${idx}\uE001`;
-  });
-
-  // Fixed-point sanitization neutralizes arbitrarily nested obfuscations (e.g. <scr<script>ipt>, java\tscript:)
-  for (let pass = 0; pass < 64; pass++) {
-    const prev = s;
-    s = stripHtmlTagsQuoteAware(s)
-      .replace(DANGEROUS_SCHEME_RE, "")
-      .replace(DANGEROUS_DATA_URI_RE, "")
-      .replace(DOM_EVENT_HANDLER_ATTR_RE, "");
-    if (s === prev) break;
+  // BOOST-V4-03 / S4-NEW-04: Fast short-circuit without sentinel allocation when no VCF angle-bracket token exists
+  VCF_SYMBOLIC_ALLELE_RE.lastIndex = 0;
+  NUCLEOTIDE_BRACKET_NOTATION_RE.lastIndex = 0;
+  const hasVcfToken = VCF_SYMBOLIC_ALLELE_RE.test(s) || NUCLEOTIDE_BRACKET_NOTATION_RE.test(s);
+  VCF_SYMBOLIC_ALLELE_RE.lastIndex = 0;
+  NUCLEOTIDE_BRACKET_NOTATION_RE.lastIndex = 0;
+  if (!hasVcfToken) {
+    return stripDangerousMarkupFixedPoint(s);
   }
 
-  // Restore protected VCF 4.2 symbolic alleles
+  // F77: Allocate sentinels completely absent from untrusted input (and stripped output on PUA-saturated fallback)
+  // so neither raw PUA text nor tag-spliced PUA fragments (e.g. "\uE000GENO_<img src=x>VCF_0\uE001") can forge tokens.
+  const [sentinelOpen, sentinelClose] = pickAbsentSentinelPair(s);
+  const escapeRegExp = (lit) => lit.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+  // Preserve exact standard uppercase VCF 4.2 symbolic alleles & flanking nucleotide notation before HTML tag stripping
+  const preservedAlleles = [];
+  const registerToken = (token) => {
+    const idx = preservedAlleles.length;
+    preservedAlleles.push(token);
+    return `${sentinelOpen}${idx}${sentinelClose}`;
+  };
+  s = s.replace(VCF_SYMBOLIC_ALLELE_RE, (match) => registerToken(match));
+  s = s.replace(NUCLEOTIDE_BRACKET_NOTATION_RE, (_m, leadBase, bracketBase) => `${leadBase}${registerToken(bracketBase)}`);
+
+  // Fixed-point sanitization neutralizes arbitrarily nested obfuscations (e.g. <scr<script>ipt>, java\tscript:)
+  s = stripDangerousMarkupFixedPoint(s);
+
+  // Restore protected VCF 4.2 symbolic alleles & flanking nucleotide notation
   if (preservedAlleles.length > 0) {
-    s = s.replace(/\uE000VCF_ALLELE_(\d+)\uE001/g, (_, idxStr) => preservedAlleles[Number(idxStr)] || "");
+    const restoreRe = new RegExp(`${escapeRegExp(sentinelOpen)}(\\d+)${escapeRegExp(sentinelClose)}`, "g");
+    s = s.replace(restoreRe, (_, idxStr) => preservedAlleles[Number(idxStr)] || "");
   }
   return s;
 }

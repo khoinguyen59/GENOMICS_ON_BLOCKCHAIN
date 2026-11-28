@@ -15,6 +15,7 @@ export default function DonorPortal({
   onUpdatePrice,
   onGrantDirectAccess,
   onDispatchCapsule,
+  onStoreOwnerHandoff,
   onAuthorizeWorker,
   onUpdateBlindTags,
   onReleaseEscrow
@@ -70,6 +71,7 @@ export default function DonorPortal({
           onUpdatePrice={onUpdatePrice}
           onGrantDirectAccess={onGrantDirectAccess}
           onDispatchCapsule={onDispatchCapsule}
+          onStoreOwnerHandoff={onStoreOwnerHandoff}
           onAuthorizeWorker={onAuthorizeWorker}
           onUpdateBlindTags={onUpdateBlindTags}
           onReleaseEscrow={onReleaseEscrow}

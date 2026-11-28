@@ -120,7 +120,7 @@ describe("Assignment 06 Rubric & Security Audit Suite", function () {
       const hRaw = ethers.keccak256(ethers.toUtf8Bytes("bundle-raw"));
       const hSummary = ethers.keccak256(ethers.toUtf8Bytes("bundle-summary"));
       const hMeta = ethers.keccak256(ethers.toUtf8Bytes("bundle-meta"));
-      const blindTags = [ethers.keccak256(ethers.toUtf8Bytes("BRCA1")), ethers.keccak256(ethers.toUtf8Bytes("VN"))];
+      const blindTags = [ethers.keccak256(ethers.toUtf8Bytes("ALDH2_rs671")), ethers.keccak256(ethers.toUtf8Bytes("KHV"))];
 
       await (
         await registry
@@ -148,7 +148,7 @@ describe("Assignment 06 Rubric & Security Audit Suite", function () {
       expect(await registry.hasActiveAccess(dataId, buyer.address)).to.equal(false);
 
       await (await token.connect(buyer).approve(registry.target, PRICE)).wait();
-      await (await registry.connect(buyer)["grantAccess(uint256)"](dataId)).wait();
+      await (await registry.connect(buyer).grantAccess(dataId, PRICE)).wait();
 
       expect(await registry.hasActiveAccess(dataId, buyer.address)).to.equal(true);
       expect(await token.balanceOf(creator.address)).to.equal(PRICE);
@@ -167,7 +167,7 @@ describe("Assignment 06 Rubric & Security Audit Suite", function () {
 
       await (await token.connect(buyer).approve(registry.target, PRICE)).wait();
       await expect(
-        registry.connect(buyer)["grantAccess(uint256)"](dataId)
+        registry.connect(buyer).grantAccess(dataId, PRICE)
       ).to.be.revertedWithCustomError(registry, "DataNotActive");
 
       // Paused -> Active
@@ -183,7 +183,7 @@ describe("Assignment 06 Rubric & Security Audit Suite", function () {
       ).to.be.revertedWithCustomError(registry, "ConsentPermanentlyRevoked");
 
       await expect(
-        registry.connect(buyer)["grantAccess(uint256)"](dataId)
+        registry.connect(buyer).grantAccess(dataId, PRICE)
       ).to.be.revertedWithCustomError(registry, "DataNotActive");
     });
   });
@@ -226,18 +226,18 @@ describe("Assignment 06 Rubric & Security Audit Suite", function () {
 
       // Buyer without approval fails with ERC20InsufficientAllowance
       await expect(
-        registry.connect(buyer)["grantAccess(uint256)"](dataId)
+        registry.connect(buyer).grantAccess(dataId, PRICE)
       ).to.be.revertedWithCustomError(token, "ERC20InsufficientAllowance");
 
       // Stranger with approval but 0 $GENO balance fails with ERC20InsufficientBalance
       await (await token.connect(stranger).approve(registry.target, PRICE)).wait();
       await expect(
-        registry.connect(stranger)["grantAccess(uint256)"](dataId)
+        registry.connect(stranger).grantAccess(dataId, PRICE)
       ).to.be.revertedWithCustomError(token, "ERC20InsufficientBalance");
 
       // Owner cannot buy their own dataset
       await expect(
-        registry.connect(creator)["grantAccess(uint256)"](dataId)
+        registry.connect(creator).grantAccess(dataId, PRICE)
       ).to.be.revertedWithCustomError(registry, "OwnerCannotBuyOwnData");
     });
   });
@@ -252,7 +252,7 @@ describe("Assignment 06 Rubric & Security Audit Suite", function () {
 
       const buyerBefore = await token.balanceOf(buyer.address);
       await (await token.connect(buyer).approve(registry.target, PRICE)).wait();
-      await (await registry.connect(buyer)["grantAccessWithEscrow(uint256,uint256)"](dataId, DISPUTE_WINDOW)).wait();
+      await (await registry.connect(buyer).grantAccessWithEscrow(dataId, DISPUTE_WINDOW, PRICE)).wait();
 
       // Funds held inside GenomicsRegistry escrow
       expect(await token.balanceOf(registry.target)).to.equal(PRICE);
@@ -274,7 +274,7 @@ describe("Assignment 06 Rubric & Security Audit Suite", function () {
       const buyerBefore = await token.balanceOf(buyer.address);
 
       await (await token.connect(buyer).approve(registry.target, PRICE)).wait();
-      await (await registry.connect(buyer)["grantAccessWithEscrow(uint256,uint256)"](dataId, DISPUTE_WINDOW)).wait();
+      await (await registry.connect(buyer).grantAccessWithEscrow(dataId, DISPUTE_WINDOW, PRICE)).wait();
 
       // Cannot refund while delivery/dispute window is still open
       await expect(
@@ -298,7 +298,7 @@ describe("Assignment 06 Rubric & Security Audit Suite", function () {
       // Case A: Buyer disputes delivered capsule -> Arbiter resolves with 100% buyer refund
       const buyerBefore = await token.balanceOf(buyer.address);
       await (await token.connect(buyer).approve(registry.target, PRICE)).wait();
-      await (await registry.connect(buyer)["grantAccessWithEscrow(uint256,uint256)"](dataId, DISPUTE_WINDOW)).wait();
+      await (await registry.connect(buyer).grantAccessWithEscrow(dataId, DISPUTE_WINDOW, PRICE)).wait();
       await (await registry.connect(creator).storeTransformedCapsule(dataId, buyer.address, capsule)).wait();
       await (await registry.connect(buyer).disputeCapsule(dataId)).wait();
 
@@ -309,7 +309,7 @@ describe("Assignment 06 Rubric & Security Audit Suite", function () {
       // Case B: Buyer2 disputes and governance stalls -> 30-day timeout safety valve allows unilateral refund
       const buyer2Before = await token.balanceOf(buyer2.address);
       await (await token.connect(buyer2).approve(registry.target, PRICE)).wait();
-      await (await registry.connect(buyer2)["grantAccessWithEscrow(uint256,uint256)"](dataId, DISPUTE_WINDOW)).wait();
+      await (await registry.connect(buyer2).grantAccessWithEscrow(dataId, DISPUTE_WINDOW, PRICE)).wait();
       await (await registry.connect(creator).storeTransformedCapsule(dataId, buyer2.address, capsule2)).wait();
       await (await registry.connect(buyer2).disputeCapsule(dataId)).wait();
 
@@ -411,7 +411,7 @@ describe("Assignment 06 Rubric & Security Audit Suite", function () {
 
       // Secondary access purchase splits 90% to newOwner and 10% to original creator
       await (await token.connect(buyer).approve(registry.target, ethers.parseEther("500"))).wait();
-      await (await registry.connect(buyer)["grantAccess(uint256)"](dataId)).wait();
+      await (await registry.connect(buyer).grantAccess(dataId, PRICE)).wait();
 
       expect(await token.balanceOf(creator.address)).to.equal(PRICE / 10n);
       expect(await token.balanceOf(newOwner.address)).to.equal((PRICE * 9n) / 10n);
@@ -424,13 +424,13 @@ describe("Assignment 06 Rubric & Security Audit Suite", function () {
 
       // MEV slippage guard rejects if maxFee < reuseFee
       await expect(
-        registry.connect(buyer)["recordStudyReuse(uint256,bytes32,uint256)"](dataId, studyCommitment, expectedReuseFee - 1n)
+        registry.connect(buyer).recordStudyReuse(dataId, studyCommitment, expectedReuseFee - 1n)
       ).to.be.revertedWithCustomError(registry, "PriceExceedsMax");
 
       const creatorBeforeReuse = await token.balanceOf(creator.address);
       const ownerBeforeReuse = await token.balanceOf(newOwner.address);
       await (
-        await registry.connect(buyer)["recordStudyReuse(uint256,bytes32,uint256)"](dataId, studyCommitment, expectedReuseFee)
+        await registry.connect(buyer).recordStudyReuse(dataId, studyCommitment, expectedReuseFee)
       ).wait();
 
       expect(await token.balanceOf(creator.address) - creatorBeforeReuse).to.equal(expectedReuseFee / 10n);
@@ -438,7 +438,7 @@ describe("Assignment 06 Rubric & Security Audit Suite", function () {
 
       // Duplicate study receipt replay is blocked
       await expect(
-        registry.connect(buyer)["recordStudyReuse(uint256,bytes32)"](dataId, studyCommitment)
+        registry.connect(buyer).recordStudyReuse(dataId, studyCommitment, expectedReuseFee)
       ).to.be.revertedWithCustomError(registry, "StudyReuseAlreadyRecorded");
     });
   });
@@ -470,7 +470,7 @@ describe("Assignment 06 Rubric & Security Audit Suite", function () {
 
       await (await malToken.setRegistryAndTarget(malRegistry.target, 1n)).wait();
       await (await malToken.connect(buyer).approve(malRegistry.target, PRICE * 2n)).wait();
-      await (await malRegistry.connect(buyer)["grantAccess(uint256)"](1n)).wait();
+      await (await malRegistry.connect(buyer).grantAccess(1n, PRICE)).wait();
 
       expect(await malToken.attackInitiated()).to.equal(true);
       expect(await malToken.attackSucceeded()).to.equal(false);

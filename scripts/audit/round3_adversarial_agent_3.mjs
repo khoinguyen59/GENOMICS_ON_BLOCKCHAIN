@@ -51,24 +51,27 @@ async function main() {
   // ---------------------------------------------------------------------------
   console.log("\n--- TEST 1: ZkVerifier Groth16 Proof Bypass / Mock Backdoor (DEF3-3-01) ---");
   try {
-    // Fund sponsor and create a bounty of 500 GENO (5 claims of 100 GENO)
+    // Fund sponsor and create a lab-attested bounty of 500 GENO (5 claims of 100 GENO, Wave-1 F04 strict default)
+    await zkVerifier.connect(deployer).setApprovedLabAttestor(deployer.address, true);
     await token.connect(deployer).transfer(patientOwner.address, ethers.parseUnits("500", 18));
     await token.connect(patientOwner).approve(zkVerifier.target, ethers.parseUnits("500", 18));
     
     const traitId = ethers.keccak256(ethers.toUtf8Bytes("ALDH2_rs671_A_heterozygous"));
-    const bountyId = await zkVerifier.connect(patientOwner).createZkBounty.staticCall(
+    const bountyId = await zkVerifier.connect(patientOwner).createAttestedZkBounty.staticCall(
       traitId,
       "Aldehyde Dehydrogenase 2 Deficiency rs671",
       ethers.parseUnits("100", 18),
       5,
-      86400
+      86400,
+      deployer.address
     );
-    await zkVerifier.connect(patientOwner).createZkBounty(
+    await zkVerifier.connect(patientOwner).createAttestedZkBounty(
       traitId,
       "Aldehyde Dehydrogenase 2 Deficiency rs671",
       ethers.parseUnits("100", 18),
       5,
-      86400
+      86400,
+      deployer.address
     );
 
     // Attacker crafts a 100% BOGUS proof (arbitrary numbers that DO NOT satisfy pairing)
@@ -78,11 +81,29 @@ async function main() {
       c: [5n, 6n]
     };
     const fakeCommitment = ethers.keccak256(ethers.toUtf8Bytes("ATTACKER_FAKE_WITNESS"));
+    const latestBlockTs = Number((await ethers.provider.getBlock("latest")).timestamp);
+    const deadline = latestBlockTs + 3600;
+    const chainId = Number((await ethers.provider.getNetwork()).chainId);
+    const attDigest = ethers.keccak256(
+      ethers.AbiCoder.defaultAbiCoder().encode(
+        ["string", "uint256", "address", "uint256", "bytes32", "address", "bytes32", "uint256"],
+        ["GENOCHAIN_LAB_ATTESTATION_V1", BigInt(chainId), zkVerifier.target, BigInt(bountyId), traitId, maliciousAttacker.address, fakeCommitment, BigInt(deadline)]
+      )
+    );
+    const validLabSig = await deployer.signMessage(ethers.getBytes(attDigest));
 
     const attackerBalBefore = await token.balanceOf(maliciousAttacker.address);
 
-    // Call claimZkBounty with the bogus proof
-    await zkVerifier.connect(maliciousAttacker).claimZkBounty(bountyId, bogusProof, fakeCommitment);
+    // Call claimAttestedZkBounty with the bogus proof
+    await zkVerifier.connect(maliciousAttacker).claimAttestedZkBounty(
+      bountyId,
+      bogusProof.a,
+      bogusProof.b,
+      bogusProof.c,
+      fakeCommitment,
+      deadline,
+      validLabSig
+    );
 
     const attackerBalAfter = await token.balanceOf(maliciousAttacker.address);
     const stolenAmount = attackerBalAfter - attackerBalBefore;
@@ -94,8 +115,14 @@ async function main() {
       console.log("  ↳ Root cause: verifyProofInternal falls back to synthetic mock check when precompile fails.");
     }
   } catch (err) {
-    console.log("  [PASS #1] ZkVerifier rejected bogus proof:", err.message);
-    passCount++;
+    const msg = String(err?.message || err);
+    if (msg.includes("InvalidCurvePoint") || msg.includes("InvalidZkProof") || msg.includes("VerificationKeyNotSet")) {
+      console.log("  [PASS #1] ZkVerifier rejected bogus proof with expected ZK custom error:", msg);
+      passCount++;
+    } else {
+      defectCount++;
+      console.log("  [DEFECT] Unexpected non-ZK error during bogus proof test:", msg);
+    }
   }
 
   // ---------------------------------------------------------------------------
@@ -177,10 +204,10 @@ async function main() {
       1000
     );
 
-    // 2. Researcher deposits in escrow
+    // 2. Researcher deposits in escrow (Wave-1 F17 slippage-capped API)
     await token.connect(deployer).transfer(researcherBuyer.address, price);
     await token.connect(researcherBuyer).approve(registry.target, price);
-    await registry.connect(researcherBuyer).grantAccessWithEscrow(dataId, 3600); // 1-hour dispute window
+    await registry.connect(researcherBuyer).grantAccessWithEscrow(dataId, 3600, price); // 1-hour dispute window
 
     // 3. Fast-forward past dispute window WITHOUT capsule delivered
     await ethers.provider.send("evm_increaseTime", [3601]);
@@ -240,10 +267,12 @@ async function main() {
     const dataId = await registry.dataCount();
     const tokenId = (await registry.genomicDataItems(dataId)).tokenId;
 
-    // Researcher deposits in escrow
+    // Researcher registers RSA public key (Wave-1 F08) & deposits in escrow (Wave-1 F17 slippage-capped API)
+    const buyerKp = await generateAsymmetricKeyPair(false);
+    await registry.connect(researcherBuyer).registerResearcherPublicKey(JSON.stringify(await exportPublicKey(buyerKp.publicKey)));
     await token.connect(deployer).transfer(researcherBuyer.address, price);
     await token.connect(researcherBuyer).approve(registry.target, price);
-    await registry.connect(researcherBuyer).grantAccessWithEscrow(dataId, 86400);
+    await registry.connect(researcherBuyer).grantAccessWithEscrow(dataId, 86400, price);
 
     // PatientOwner transfers/sells NFT to ThirdParty BEFORE delivering capsule
     await nft.connect(patientOwner).transferFrom(patientOwner.address, thirdParty.address, tokenId);
@@ -280,11 +309,13 @@ async function main() {
       const secondaryBuyer = allSigners.find(
         (s) => s.address !== patientOwner.address && s.address !== thirdParty.address && s.address !== researcherBuyer.address && s.address !== deployer.address
       );
+      const secKp = await generateAsymmetricKeyPair(false);
+      await registry.connect(secondaryBuyer).registerResearcherPublicKey(JSON.stringify(await exportPublicKey(secKp.publicKey)));
       await token.connect(deployer).transfer(secondaryBuyer.address, price);
       await token.connect(secondaryBuyer).approve(registry.target, price);
       const tpBefore2 = await token.balanceOf(thirdParty.address);
       const crBefore2 = await token.balanceOf(patientOwner.address);
-      await registry.connect(secondaryBuyer).grantAccessWithEscrow(dataId, 86400);
+      await registry.connect(secondaryBuyer).grantAccessWithEscrow(dataId, 86400, price);
       await registry.connect(thirdParty).storeTransformedCapsule(dataId, secondaryBuyer.address, validCapsule);
       await registry.connect(secondaryBuyer).confirmCapsuleAndReleaseEscrow(dataId);
       expect((await token.balanceOf(thirdParty.address)) - tpBefore2).to.equal(ethers.parseUnits("90", 18));

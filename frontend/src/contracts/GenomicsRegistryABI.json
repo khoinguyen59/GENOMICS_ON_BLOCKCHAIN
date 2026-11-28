@@ -192,6 +192,11 @@
   },
   {
     "inputs": [],
+    "name": "LegacyRegistrationDisabled",
+    "type": "error"
+  },
+  {
+    "inputs": [],
     "name": "NotDataOwner",
     "type": "error"
   },
@@ -223,6 +228,11 @@
     "type": "error"
   },
   {
+    "inputs": [],
+    "name": "OwnershipRenunciationDisabled",
+    "type": "error"
+  },
+  {
     "inputs": [
       {
         "internalType": "uint256",
@@ -241,6 +251,11 @@
   {
     "inputs": [],
     "name": "ReentrancyGuardReentrantCall",
+    "type": "error"
+  },
+  {
+    "inputs": [],
+    "name": "ResearcherPublicKeyNotSet",
     "type": "error"
   },
   {
@@ -342,12 +357,56 @@
       },
       {
         "indexed": true,
+        "internalType": "uint256",
+        "name": "newEpoch",
+        "type": "uint256"
+      },
+      {
+        "indexed": true,
+        "internalType": "address",
+        "name": "nftOwner",
+        "type": "address"
+      }
+    ],
+    "name": "AuthorizedWorkersReset",
+    "type": "event"
+  },
+  {
+    "anonymous": false,
+    "inputs": [
+      {
+        "indexed": true,
+        "internalType": "uint256",
+        "name": "dataId",
+        "type": "uint256"
+      },
+      {
+        "indexed": true,
         "internalType": "bytes32",
         "name": "blindTag",
         "type": "bytes32"
       }
     ],
     "name": "BlindTagRegistered",
+    "type": "event"
+  },
+  {
+    "anonymous": false,
+    "inputs": [
+      {
+        "indexed": true,
+        "internalType": "uint256",
+        "name": "dataId",
+        "type": "uint256"
+      },
+      {
+        "indexed": true,
+        "internalType": "uint256",
+        "name": "tagCount",
+        "type": "uint256"
+      }
+    ],
+    "name": "BlindTagsUpdated",
     "type": "event"
   },
   {
@@ -786,6 +845,75 @@
     "inputs": [
       {
         "indexed": true,
+        "internalType": "bool",
+        "name": "disabled",
+        "type": "bool"
+      }
+    ],
+    "name": "LegacyRegistrationPolicyUpdated",
+    "type": "event"
+  },
+  {
+    "anonymous": false,
+    "inputs": [
+      {
+        "indexed": true,
+        "internalType": "uint256",
+        "name": "dataId",
+        "type": "uint256"
+      },
+      {
+        "indexed": true,
+        "internalType": "address",
+        "name": "buyer",
+        "type": "address"
+      },
+      {
+        "indexed": true,
+        "internalType": "bool",
+        "name": "manual",
+        "type": "bool"
+      }
+    ],
+    "name": "ManualEscrowReleaseUpdated",
+    "type": "event"
+  },
+  {
+    "anonymous": false,
+    "inputs": [
+      {
+        "indexed": true,
+        "internalType": "uint256",
+        "name": "dataId",
+        "type": "uint256"
+      },
+      {
+        "indexed": true,
+        "internalType": "address",
+        "name": "fromOwner",
+        "type": "address"
+      },
+      {
+        "indexed": true,
+        "internalType": "address",
+        "name": "nextOwner",
+        "type": "address"
+      },
+      {
+        "indexed": false,
+        "internalType": "bytes32",
+        "name": "capsuleHash",
+        "type": "bytes32"
+      }
+    ],
+    "name": "OwnerHandoffCapsuleStored",
+    "type": "event"
+  },
+  {
+    "anonymous": false,
+    "inputs": [
+      {
+        "indexed": true,
         "internalType": "address",
         "name": "previousOwner",
         "type": "address"
@@ -999,6 +1127,19 @@
   {
     "inputs": [],
     "name": "MAX_PRICE",
+    "outputs": [
+      {
+        "internalType": "uint256",
+        "name": "",
+        "type": "uint256"
+      }
+    ],
+    "stateMutability": "view",
+    "type": "function"
+  },
+  {
+    "inputs": [],
+    "name": "MIN_ACCESS_DURATION",
     "outputs": [
       {
         "internalType": "uint256",
@@ -1941,6 +2082,25 @@
         "type": "uint256"
       }
     ],
+    "name": "getOwnerHandoffCapsule",
+    "outputs": [
+      {
+        "internalType": "string",
+        "name": "",
+        "type": "string"
+      }
+    ],
+    "stateMutability": "view",
+    "type": "function"
+  },
+  {
+    "inputs": [
+      {
+        "internalType": "uint256",
+        "name": "dataId",
+        "type": "uint256"
+      }
+    ],
     "name": "getTransformedCapsule",
     "outputs": [
       {
@@ -1976,19 +2136,6 @@
         "internalType": "uint256",
         "name": "dataId",
         "type": "uint256"
-      }
-    ],
-    "name": "grantAccess",
-    "outputs": [],
-    "stateMutability": "nonpayable",
-    "type": "function"
-  },
-  {
-    "inputs": [
-      {
-        "internalType": "uint256",
-        "name": "dataId",
-        "type": "uint256"
       },
       {
         "internalType": "uint256",
@@ -1998,24 +2145,6 @@
       {
         "internalType": "uint256",
         "name": "maxPrice",
-        "type": "uint256"
-      }
-    ],
-    "name": "grantAccessWithEscrow",
-    "outputs": [],
-    "stateMutability": "nonpayable",
-    "type": "function"
-  },
-  {
-    "inputs": [
-      {
-        "internalType": "uint256",
-        "name": "dataId",
-        "type": "uint256"
-      },
-      {
-        "internalType": "uint256",
-        "name": "disputeWindow",
         "type": "uint256"
       }
     ],
@@ -2104,6 +2233,19 @@
       }
     ],
     "name": "isAuthorizedWorker",
+    "outputs": [
+      {
+        "internalType": "bool",
+        "name": "",
+        "type": "bool"
+      }
+    ],
+    "stateMutability": "view",
+    "type": "function"
+  },
+  {
+    "inputs": [],
+    "name": "legacyRegistrationDisabled",
     "outputs": [
       {
         "internalType": "bool",
@@ -2268,24 +2410,6 @@
         "internalType": "uint256",
         "name": "maxFee",
         "type": "uint256"
-      }
-    ],
-    "name": "recordStudyReuse",
-    "outputs": [],
-    "stateMutability": "nonpayable",
-    "type": "function"
-  },
-  {
-    "inputs": [
-      {
-        "internalType": "uint256",
-        "name": "dataId",
-        "type": "uint256"
-      },
-      {
-        "internalType": "bytes32",
-        "name": "studyCommitment",
-        "type": "bytes32"
       }
     ],
     "name": "recordStudyReuse",
@@ -2463,6 +2587,34 @@
   {
     "inputs": [],
     "name": "renounceOwnership",
+    "outputs": [],
+    "stateMutability": "view",
+    "type": "function"
+  },
+  {
+    "inputs": [
+      {
+        "internalType": "address",
+        "name": "satellite",
+        "type": "address"
+      },
+      {
+        "internalType": "address",
+        "name": "tokenAddress",
+        "type": "address"
+      },
+      {
+        "internalType": "address",
+        "name": "to",
+        "type": "address"
+      },
+      {
+        "internalType": "uint256",
+        "name": "amount",
+        "type": "uint256"
+      }
+    ],
+    "name": "rescueSatelliteTokens",
     "outputs": [],
     "stateMutability": "nonpayable",
     "type": "function"
@@ -2739,6 +2891,19 @@
   {
     "inputs": [
       {
+        "internalType": "bool",
+        "name": "disabled",
+        "type": "bool"
+      }
+    ],
+    "name": "setLegacyRegistrationDisabled",
+    "outputs": [],
+    "stateMutability": "nonpayable",
+    "type": "function"
+  },
+  {
+    "inputs": [
+      {
         "internalType": "uint256",
         "name": "dataId",
         "type": "uint256"
@@ -2763,6 +2928,29 @@
       }
     ],
     "name": "setZkVerifier",
+    "outputs": [],
+    "stateMutability": "nonpayable",
+    "type": "function"
+  },
+  {
+    "inputs": [
+      {
+        "internalType": "uint256",
+        "name": "dataId",
+        "type": "uint256"
+      },
+      {
+        "internalType": "address",
+        "name": "nextOwner",
+        "type": "address"
+      },
+      {
+        "internalType": "string",
+        "name": "capsule",
+        "type": "string"
+      }
+    ],
+    "name": "storeOwnerHandoffCapsule",
     "outputs": [],
     "stateMutability": "nonpayable",
     "type": "function"

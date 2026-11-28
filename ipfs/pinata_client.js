@@ -3,8 +3,16 @@
  * @description Pinata Cloud REST API client for decentralized pinning.
  */
 
+import {
+  MAX_IPFS_CONTROL_JSON_BYTES,
+  readResponseJsonBounded,
+  isValidCanonicalIpfsCid,
+  sanitizeNonPiiUploadFilename,
+} from "./kubo_client.js";
+
 /**
- * Retrieve configured Pinata JWT from sessionStorage or environment variables
+ * Retrieve configured Pinata JWT from runtime sessionStorage (browser) or server-side process.env.PINATA_JWT.
+ * F46: Never reads build-time VITE_PINATA_JWT to prevent static inlining of bearer secrets into client bundles!
  * @returns {string|null}
  */
 export function getPinataJwt() {
@@ -14,11 +22,6 @@ export function getPinataJwt() {
       if (sessionSaved && sessionSaved.trim().length > 0) return sessionSaved.trim();
     }
   }
-  try {
-    if (typeof import.meta !== "undefined" && import.meta.env?.VITE_PINATA_JWT) {
-      return import.meta.env.VITE_PINATA_JWT.trim();
-    }
-  } catch (e) {}
   if (typeof process !== "undefined" && process.env?.PINATA_JWT) {
     return process.env.PINATA_JWT.trim();
   }
@@ -56,9 +59,10 @@ export async function pinFileToPinata(fileBytes, fileName, mimeType, customJwt =
     return null;
   }
   try {
+    const safeFileName = sanitizeNonPiiUploadFilename(fileName, "payload");
     const formData = new FormData();
     const blob = new Blob([fileBytes], { type: mimeType });
-    formData.append("file", blob, fileName);
+    formData.append("file", blob, safeFileName);
 
     const payloadSize = fileBytes?.byteLength ?? fileBytes?.length ?? 0;
     const isJsonPayload = mimeType === "application/json";
@@ -76,12 +80,12 @@ export async function pinFileToPinata(fileBytes, fileName, mimeType, customJwt =
     });
 
     if (res.ok) {
-      const json = await res.json();
-      if (json && typeof json.IpfsHash === "string" && json.IpfsHash.length > 0) {
-        return { cid: json.IpfsHash, pinnedOn: "pinata-cloud" };
+      const json = await readResponseJsonBounded(res, MAX_IPFS_CONTROL_JSON_BYTES);
+      if (json && typeof json.IpfsHash === "string" && isValidCanonicalIpfsCid(json.IpfsHash)) {
+        return { cid: json.IpfsHash.trim(), pinnedOn: "pinata-cloud" };
       }
     }
-    console.warn(`Pinata API file upload failed (HTTP ${res.status}): falling back to local Kubo.`);
+    console.warn(`Pinata API file upload failed (HTTP ${res.status}).`);
   } catch (err) {
     console.warn("Pinata API file upload warning:", err.message);
   }
@@ -101,7 +105,8 @@ export async function pinJsonToPinata(jsonData, name = "metadata.json", customJw
   if (!jwt || typeof fetch === "undefined") {
     return null;
   }
+  const safeName = sanitizeNonPiiUploadFilename(name, "metadata", ".json");
   const canonicalJson = typeof jsonData === "string" ? jsonData : JSON.stringify(jsonData, null, 2);
   const jsonBytes = new TextEncoder().encode(canonicalJson);
-  return await pinFileToPinata(jsonBytes, name, "application/json", jwt);
+  return await pinFileToPinata(jsonBytes, safeName, "application/json", jwt);
 }

@@ -1,0 +1,5 @@
+# GenoChain Protocol - Optional AWS KMS Envelope Encryption Dependency (Pinned)
+# Installed ONLY when Dockerfile.dispatcher build arg INSTALL_BOTO3 is explicitly set to "true" or "1".
+# For air-gapped hash-verified builds, generate --hash=sha256 entries via:
+#   uv pip compile --generate-hashes deploy/requirements.dispatcher-kms.txt -o deploy/requirements.dispatcher-kms.lock.txt
+boto3==1.35.99

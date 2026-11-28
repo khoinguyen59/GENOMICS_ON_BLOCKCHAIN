@@ -88,16 +88,16 @@ describe("Authoritative Security Suite: DeFiHackLabs, Damn Vulnerable DeFi & Asy
 
       // Owner self-purchase still rejected cleanly
       await expect(
-        malRegistry.connect(creator).grantAccess(1)
+        malRegistry.connect(creator).grantAccess(1, price)
       ).to.be.revertedWithCustomError(malRegistry, "OwnerCannotBuyOwnData");
 
-      // Fund buyer & arm reentrancy callback into grantAccess(1) during payment transferFrom
+      // Fund buyer & arm reentrancy callback into grantAccess(1, price) during payment transferFrom
       await (await malToken.connect(owner).transfer(buyer.address, price * 2n)).wait();
       await (await malToken.connect(buyer).approve(malRegistry.target, price * 2n)).wait();
       await (await malToken.connect(owner).setRegistryAndTarget(malRegistry.target, 1n)).wait();
 
       // Outer grantAccess completes, while nested reentrant grantAccess MUST be rejected by EIP-1153 ReentrancyGuard
-      await expect(malRegistry.connect(buyer).grantAccess(1n)).to.emit(malRegistry, "AccessGranted");
+      await expect(malRegistry.connect(buyer).grantAccess(1n, price)).to.emit(malRegistry, "AccessGranted");
       expect(await malToken.attackInitiated()).to.equal(true);
       expect(await malToken.attackSucceeded()).to.equal(false);
       expect(await malToken.lastErrorMessage()).to.equal("ReentrancyGuardReentrantCall()");
@@ -132,7 +132,7 @@ describe("Authoritative Security Suite: DeFiHackLabs, Damn Vulnerable DeFi & Asy
       await token.connect(buyer).approve(registry.target, price);
 
       // Legitimate purchase must succeed despite foreign token balance on registry contract
-      await expect(registry.connect(buyer).grantAccess(1)).to.emit(registry, "AccessGranted");
+      await expect(registry.connect(buyer).grantAccess(1, price)).to.emit(registry, "AccessGranted");
       const hasAccess = await registry.hasActiveAccess(1, buyer.address);
       expect(hasAccess).to.be.true;
     });
@@ -171,7 +171,7 @@ describe("Authoritative Security Suite: DeFiHackLabs, Damn Vulnerable DeFi & Asy
       const sellerBefore = await token.balanceOf(secondarySeller.address);
       const registryBefore = await token.balanceOf(registry.target);
 
-      await expect(registry.connect(buyer).grantAccess(1n))
+      await expect(registry.connect(buyer).grantAccess(1n, price))
         .to.emit(registry, "RoyaltyPaid")
         .withArgs(1n, creator.address, quotedRoyalty);
 
@@ -270,7 +270,7 @@ describe("Authoritative Security Suite: DeFiHackLabs, Damn Vulnerable DeFi & Asy
     });
   });
 
-  describe("Section 5: a16z/Halmos SMT-Symbolic Calldata Boundary Emulation", function () {
+  describe("Section 5: Calldata Boundary Parameter Fuzzing (Custom Error Safety)", function () {
     it("5.1 [Boundary Parameter Fuzzing] Reverts with clean custom errors on extreme parameter boundaries without EVM panics", async function () {
       // Zero Hash -> revert with InvalidDataHashOrCid
       await expect(

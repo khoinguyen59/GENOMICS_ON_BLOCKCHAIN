@@ -98,8 +98,10 @@ def parse_genomic_metadata(content, filename):
         }
 
     # 4. VCF (Variant Call Format)
-    # Check known genes
+    # Check known genes (ordered with multi-locus KHV before ALDH2; skip ## comment lines per F35)
     gene_map = {
+        "khv": ("ALDH2 / ADH1B Multi-locus Loci (chr12)", "1000 Genomes Project - Kinh Cohort (KHV WGS)", "SO:0000694 - Population Genomic SNP Callset", "Vietnamese (Kinh)", "O+"),
+        "herc2": ("HERC2 / OCA2 (c.72+208A>G, rs12913832)", "Human Eye & Skin Pigmentation Variation (HERC2/OCA2)", "SO:0001627 - Regulatory Intronic Variant", "European & Global Panel", "A-"),
         "aldh2": ("ALDH2 (c.1510G>A, rs671)", "Alcohol Flush Reaction (Hội chứng đỏ mặt cồn)", "HP:0001945 - Vasomotor flush response", "Vietnamese (Kinh)", "O+"),
         "lct": ("MCM6 / LCT (c.-13910C>T, rs4988235)", "Adult Lactose Intolerance (Dung nạp đường sữa)", "HP:0004789 - Lactose intolerance", "Vietnamese (Kinh)", "B+"),
         "mcm6": ("MCM6 / LCT (c.-13910C>T, rs4988235)", "Adult Lactose Intolerance (Dung nạp đường sữa)", "HP:0004789 - Lactose intolerance", "Vietnamese (Kinh)", "B+"),
@@ -113,8 +115,8 @@ def parse_genomic_metadata(content, filename):
         "samtools": ("BCFtools Multi-locus Panel", "Multi-sample Variant Call Standard", "SO:0000694 - Reference Cohort", "Global Multi-ancestry", "A+"),
     }
 
-    content_upper = content.upper()
-    lower_all = (filename + " " + content[:2000]).lower()
+    data_lines = "\n".join(line for line in content.splitlines() if line.strip() and not line.startswith("#"))
+    lower_all = (filename + " " + data_lines[:2000]).lower()
     
     for k, v in gene_map.items():
         if k in lower_all:

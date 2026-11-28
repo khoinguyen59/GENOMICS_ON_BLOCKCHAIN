@@ -1,6 +1,10 @@
-# Thư viện Python cho scripts/demo/web3_demo.py và scripts/demo/capsule_dispatcher.py
-# Cài đặt: python -m pip install -r requirements.txt
-# Phiên bản khớp với .github/workflows/ci.yml
+# GenoChain Protocol - Runtime Python Dependencies (Exact Pins)
+# Used by scripts/demo/web3_demo.py, scripts/demo/capsule_dispatcher.py,
+# deploy/ipfs_access_gateway.py, and scripts/audit/live_chain_audit.py.
+# Install: python -m pip install -r requirements.txt
+# Dev / static-analysis / E2E audit tooling is separated into requirements-dev.txt.
+# For air-gapped VPS builds requiring --require-hashes lockfiles, compile platform-specific hashes via:
+#   uv pip compile --generate-hashes requirements.txt -o requirements.lock.txt
 web3==7.16.0
 cryptography==46.0.3
 eth-account==0.14.0

@@ -8,9 +8,12 @@ function parseEnvFlag(name) {
 }
 
 async function main() {
-  const targetNetwork = hre.network?.name || hre.globalOptions?.network || "localhost";
+  const targetNetwork =
+    process.env.DEPLOY_TARGET_NETWORK || hre.network?.name || hre.globalOptions?.network || "localhost";
   const connection = await hre.network.connect(targetNetwork);
   const { ethers } = connection;
+  const liveNetwork = await ethers.provider.getNetwork();
+  const liveChainId = Number(liveNetwork.chainId);
   const [signer] = await ethers.getSigners();
   const fastForwardLocal = parseEnvFlag("TIMELOCK_LOCAL_FAST_FORWARD");
 
@@ -23,6 +26,18 @@ async function main() {
   }
   const addresses = JSON.parse(fs.readFileSync(addrPath, "utf8"));
   const handoff = fs.existsSync(handoffPath) ? JSON.parse(fs.readFileSync(handoffPath, "utf8")) : null;
+
+  // F63: Fail-closed chainId verification against both contractAddresses.json and timelock_handoff.json
+  if (addresses?.chainId !== undefined && Number(addresses.chainId) !== liveChainId) {
+    throw new Error(
+      `[GOV] Chain ID mismatch: live network chainId=${liveChainId} != contractAddresses.json chainId=${addresses.chainId}.`
+    );
+  }
+  if (handoff?.chainId !== undefined && Number(handoff.chainId) !== liveChainId) {
+    throw new Error(
+      `[GOV] Chain ID mismatch: live network chainId=${liveChainId} != timelock_handoff.json chainId=${handoff.chainId}.`
+    );
+  }
 
   const timelockAddress = handoff?.timelockAddress || addresses.GenomicTimelock;
   if (!timelockAddress || !ethers.isAddress(timelockAddress)) {
@@ -78,7 +93,9 @@ async function main() {
       const nowTs = Number(latestBlock?.timestamp || Math.floor(Date.now() / 1000));
       const remaining = Math.max(0, readyTs - nowTs);
 
-      if (fastForwardLocal && (targetNetwork === "localhost" || targetNetwork === "hardhat")) {
+      const isLocalEvm =
+        liveChainId === 31337 && (targetNetwork === "localhost" || targetNetwork === "hardhat" || targetNetwork === "default");
+      if (fastForwardLocal && isLocalEvm) {
         console.log(`[GOV] TIMELOCK_LOCAL_FAST_FORWARD=1 -> advancing local EVM time by ${remaining + 2}s...`);
         await ethers.provider.send("evm_increaseTime", [remaining + 2]);
         await ethers.provider.send("evm_mine", []);

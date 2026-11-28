@@ -1,8 +1,10 @@
 /**
  * @file groth16_prover.js
  * @description Browser-native & Node-compatible BN254 Groth16 R1CS witness evaluator
- *              and proof formatter for GenoChain zk-Genomics (zero trapdoor secrets,
- *              zero unconstrained slack variables).
+ *              and proof formatter for GenoChain zk-Genomics (zero unconstrained slack variables;
+ *              proves MiMC-7 witnessSecret preimage knowledge and domain binding — biological
+ *              veracity derives from off-chain sequencing-lab ECDSA attestations; production
+ *              deployments require externally audited multi-party Powers-of-Tau / Phase 2 VK artifacts).
  *
  * Implements the exact 366-constraint R1CS circuit defined in
  * circuits/genomic_variant_proof.circom:
@@ -20,15 +22,96 @@
 import { ethers } from "ethers";
 
 export const R_MOD = 21888242871839275222246405745257275088548364400416034343698204186575808495617n;
+export const BN254_P_MOD = 21888242871839275222246405745257275088696311157297823662689037894645226208583n;
+const MAX_UINT256 = (1n << 256n) - 1n;
 export const MIMC_ROUNDS = 91;
 export const CIRCUIT_PUB_INPUTS = 3; // wires 1..3: variantCommitment, donorTraitBind, domainHash
 export const CIRCUIT_PRV_INPUTS = 2; // wires 4..5: witnessSecret, witnessSecretInv
 export const CIRCUIT_WIRES = 370;    // 0:ONE, 1..3:pubIn, 4..5:prvIn, 6..368:91 rounds MiMC-7, 369:domainBind
 export const CIRCUIT_CONSTRAINTS = 366; // 1 non-zero guard + 91*4 MiMC-7 gates + 1 domainBind gate
+// F77: SHA-256 digest of frontend/public/zk/genomic_variant.zkey (209,343 B) verified before browser/Node proving
+export const EXPECTED_ZKEY_SHA256 = "0xefac574fb364bae04410ce5761645482c71f87a767974c723c11a3cb4491879c";
+
+/**
+ * Verifies the SHA-256 integrity of a loaded Groth16 .zkey proving key buffer against
+ * a pinned 32-byte digest before feeding bytes into snarkjs.groth16.prove (F77).
+ * @param {Uint8Array|ArrayBuffer|ArrayBufferView} zkeyBytes
+ * @param {string} [expectedSha256=EXPECTED_ZKEY_SHA256]
+ * @returns {string} Verified lowercase 0x-prefixed SHA-256 digest
+ */
+export function verifyZkeyIntegrity(zkeyBytes, expectedSha256 = EXPECTED_ZKEY_SHA256) {
+  let view;
+  if (zkeyBytes instanceof Uint8Array) {
+    view = zkeyBytes;
+  } else if (zkeyBytes instanceof ArrayBuffer) {
+    view = new Uint8Array(zkeyBytes);
+  } else if (ArrayBuffer.isView(zkeyBytes)) {
+    view = new Uint8Array(zkeyBytes.buffer, zkeyBytes.byteOffset, zkeyBytes.byteLength);
+  } else {
+    throw new Error("Invalid Groth16 zkey payload: expected Uint8Array or ArrayBuffer.");
+  }
+  if (view.byteLength === 0) {
+    throw new Error("Invalid Groth16 zkey payload: empty buffer.");
+  }
+  const expected = assertBytes32Hex(expectedSha256, "expectedSha256").toLowerCase();
+  const actual = ethers.sha256(view).toLowerCase();
+  if (actual !== expected) {
+    throw new Error(
+      `Groth16 proving key integrity check failed: SHA-256 mismatch (expected ${expected}, got ${actual}).`
+    );
+  }
+  return actual;
+}
 
 export const MIMC_ROUND_CONSTANTS = Array.from({ length: MIMC_ROUNDS }, (_, i) =>
   BigInt(ethers.keccak256(ethers.toUtf8Bytes(`GENOCHAIN_MIMC7_BN254_R${i}`))) % R_MOD
 );
+
+function parseStrictUint256(val, label = "integer", { min = 0n, max = MAX_UINT256 } = {}) {
+  let parsed;
+  if (typeof val === "bigint") {
+    parsed = val;
+  } else if (typeof val === "number") {
+    if (!Number.isSafeInteger(val)) {
+      throw new Error(`Invalid ${label}: expected safe integer or BigInt (got ${val}).`);
+    }
+    parsed = BigInt(val);
+  } else if (typeof val === "string") {
+    const trimmed = val.trim();
+    if (!trimmed || !/^(?:0x[0-9a-fA-F]+|\d+)$/.test(trimmed)) {
+      throw new Error(`Invalid ${label}: expected non-negative integer string.`);
+    }
+    parsed = BigInt(trimmed);
+  } else {
+    throw new Error(`Invalid ${label}: expected non-negative integer, BigInt, or numeric string.`);
+  }
+  if (parsed < min || parsed > max) {
+    throw new Error(`Invalid ${label}: value ${parsed.toString()} outside allowed range [${min.toString()}, ${max.toString()}].`);
+  }
+  return parsed;
+}
+
+function toSafeJsonUint(valBig) {
+  return valBig <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(valBig) : valBig.toString();
+}
+
+function assertBytes32Hex(val, label = "bytes32") {
+  if (typeof val !== "string") {
+    throw new Error(`Valid ${label} (0x-prefixed 32-byte hex string) is required.`);
+  }
+  const trimmed = val.trim();
+  if (!/^0x[0-9a-fA-F]{64}$/.test(trimmed)) {
+    throw new Error(`Valid ${label} (0x-prefixed 32-byte hex string) is required.`);
+  }
+  return trimmed;
+}
+
+function assertEthAddress(val, label = "address") {
+  if (typeof val !== "string" || !ethers.isAddress(val.trim())) {
+    throw new Error(`Valid ${label} is required.`);
+  }
+  return ethers.getAddress(val.trim());
+}
 
 function frMod(x) {
   const r = x % R_MOD;
@@ -61,7 +144,7 @@ function writeUint32LE(buf, offset, val) {
 }
 
 function writeUint64LE(buf, offset, valBig) {
-  let v = BigInt(valBig);
+  let v = parseStrictUint256(valBig, "uint64", { min: 0n, max: (1n << 64n) - 1n });
   for (let i = 0; i < 8; i++) {
     buf[offset + i] = Number(v & 0xffn);
     v >>= 8n;
@@ -69,7 +152,10 @@ function writeUint64LE(buf, offset, valBig) {
 }
 
 export function writeBigIntLE(buf, offset, valBig) {
-  let v = BigInt(valBig);
+  if (!(buf instanceof Uint8Array) || !Number.isInteger(offset) || offset < 0 || offset + 32 > buf.length) {
+    throw new Error("Invalid target buffer or offset for writeBigIntLE (requires >= 32 bytes).");
+  }
+  let v = parseStrictUint256(valBig, "uint256");
   for (let i = 0; i < 32; i++) {
     buf[offset + i] = Number(v & 0xffn);
     v >>= 8n;
@@ -77,18 +163,21 @@ export function writeBigIntLE(buf, offset, valBig) {
 }
 
 export function writeFieldLE(buf, offset, fieldBig) {
-  writeBigIntLE(buf, offset, frMod(BigInt(fieldBig)));
+  const parsed = parseStrictUint256(fieldBig, "BN254 field element", { min: 0n, max: R_MOD - 1n });
+  writeBigIntLE(buf, offset, parsed);
 }
 
 /**
  * Derives a non-zero BN254 scalar field element from a donor's private witness secret string.
+ * Trims surrounding whitespace consistently with UI & CLI helpers (F41).
  */
 export function deriveWitnessSecretField(witnessSecret) {
   if (typeof witnessSecret !== "string" || witnessSecret.trim().length === 0) {
     throw new Error("Non-empty witnessSecret preimage is required to generate a Groth16 proof.");
   }
+  const cleanSecret = witnessSecret.trim();
   let s =
-    BigInt(ethers.keccak256(ethers.toUtf8Bytes(`GENOCHAIN_SECRET_FIELD_V1:${witnessSecret}`))) % R_MOD;
+    BigInt(ethers.keccak256(ethers.toUtf8Bytes(`GENOCHAIN_SECRET_FIELD_V1:${cleanSecret}`))) % R_MOD;
   if (s === 0n) s = 1n;
   return s;
 }
@@ -97,16 +186,12 @@ export function deriveWitnessSecretField(witnessSecret) {
  * Computes pub[1] = keccak256(targetTraitId || donorAddress) % R_MOD, matching GenomicZkVerifier.sol.
  */
 export function computeDonorTraitBind(donorAddress, targetTraitId) {
-  if (!donorAddress || !ethers.isAddress(donorAddress)) {
-    throw new Error("Valid donorAddress is required for ZK witness commitment.");
-  }
-  if (!targetTraitId || !/^0x[0-9a-fA-F]{64}$/.test(String(targetTraitId))) {
-    throw new Error("Valid bytes32 targetTraitId is required for ZK witness commitment.");
-  }
+  const normDonor = assertEthAddress(donorAddress, "donorAddress");
+  const normTrait = assertBytes32Hex(targetTraitId, "targetTraitId");
   return (
     BigInt(
       ethers.keccak256(
-        ethers.solidityPacked(["bytes32", "address"], [targetTraitId, ethers.getAddress(donorAddress)])
+        ethers.solidityPacked(["bytes32", "address"], [normTrait, normDonor])
       )
     ) % R_MOD
   );
@@ -116,23 +201,33 @@ export function computeDonorTraitBind(donorAddress, targetTraitId) {
  * Computes pub[2] = keccak256(targetTraitId || donor || bountyId || verifier || chainId || vkEpoch) % R_MOD,
  * matching GenomicZkVerifier.sol.
  */
-export function computeDomainHash({
-  targetTraitId,
-  donorAddress,
-  bountyId,
-  verifierAddress,
-  chainId = 31337,
-  vkEpoch = 1,
-}) {
+export function computeDomainHash(params = {}) {
+  if (!params || typeof params !== "object" || Array.isArray(params)) {
+    throw new Error("Valid domain hash parameters object is required.");
+  }
+  const {
+    targetTraitId,
+    donorAddress,
+    bountyId,
+    verifierAddress,
+    chainId = 31337,
+    vkEpoch = 1,
+  } = params;
+  const normTrait = assertBytes32Hex(targetTraitId, "targetTraitId");
+  const normDonor = assertEthAddress(donorAddress, "donorAddress");
+  const normVerifier = assertEthAddress(verifierAddress, "verifierAddress");
+  const parsedBountyId = parseStrictUint256(bountyId, "bountyId", { min: 0n });
+  const parsedChainId = parseStrictUint256(chainId, "chainId", { min: 1n });
+  const parsedVkEpoch = parseStrictUint256(vkEpoch, "vkEpoch", { min: 1n });
   const packed = ethers.solidityPacked(
     ["bytes32", "address", "uint256", "address", "uint256", "uint256"],
     [
-      targetTraitId,
-      ethers.getAddress(donorAddress),
-      BigInt(bountyId),
-      ethers.getAddress(verifierAddress),
-      BigInt(chainId),
-      BigInt(vkEpoch),
+      normTrait,
+      normDonor,
+      parsedBountyId,
+      normVerifier,
+      parsedChainId,
+      parsedVkEpoch,
     ]
   );
   return BigInt(ethers.keccak256(packed)) % R_MOD;
@@ -145,15 +240,17 @@ export function computeDomainHash({
  *   H = x_91 + donorTraitBind + witnessSecret  (mod R_MOD)
  */
 export function evalMimc7MiyaguchiPreneel(witnessSecretField, donorTraitBind) {
-  let curX = frMod(witnessSecretField + donorTraitBind);
+  const s = parseStrictUint256(witnessSecretField, "witnessSecretField", { min: 1n, max: R_MOD - 1n });
+  const d = parseStrictUint256(donorTraitBind, "donorTraitBind", { min: 0n, max: R_MOD - 1n });
+  let curX = frMod(s + d);
   for (let i = 0; i < MIMC_ROUNDS; i++) {
-    const u = frMod(curX + witnessSecretField + MIMC_ROUND_CONSTANTS[i]);
+    const u = frMod(curX + s + MIMC_ROUND_CONSTANTS[i]);
     const t2 = frMod(u * u);
     const t4 = frMod(t2 * t2);
     const t6 = frMod(t4 * t2);
     curX = frMod(t6 * u);
   }
-  return frMod(curX + donorTraitBind + witnessSecretField);
+  return frMod(curX + d + s);
 }
 
 /**
@@ -170,22 +267,8 @@ export function computeDonorWitnessCommitment(donorAddress, targetTraitId, witne
 /**
  * Backward-compatible alias for legacy callers computing domain context hash.
  */
-export function computePublicSignalBound({
-  targetTraitId,
-  donorAddress,
-  bountyId,
-  verifierAddress,
-  chainId = 31337,
-  vkEpoch = 1,
-}) {
-  return computeDomainHash({
-    targetTraitId,
-    donorAddress,
-    bountyId,
-    verifierAddress,
-    chainId,
-    vkEpoch,
-  });
+export function computePublicSignalBound(params = {}) {
+  return computeDomainHash(params);
 }
 
 /**
@@ -279,22 +362,27 @@ export function getCircuitR1csConstraints() {
  * Evaluates the witness assignment w[0..369], verifies all 366 R1CS constraints locally,
  * and serializes an iden3 v2 `.wtns` binary Uint8Array consumable by snarkjs.groth16.prove.
  */
-export function buildGenomicWitnessBinary({
-  donorAddress,
-  targetTraitId,
-  witnessSecret,
-  variantCommitment = null,
-  bountyId,
-  verifierAddress,
-  chainId = 31337,
-  vkEpoch = 1,
-}) {
-  if (!bountyId || Number(bountyId) < 1) {
-    throw new Error("Valid bountyId (>= 1) is required.");
+export function buildGenomicWitnessBinary(params = {}) {
+  if (!params || typeof params !== "object" || Array.isArray(params)) {
+    throw new Error("Valid witness parameter object is required.");
   }
-  if (!verifierAddress || !ethers.isAddress(verifierAddress)) {
-    throw new Error("Valid verifierAddress is required.");
-  }
+  const {
+    donorAddress,
+    targetTraitId,
+    witnessSecret,
+    variantCommitment = null,
+    bountyId,
+    verifierAddress,
+    chainId = 31337,
+    vkEpoch = 1,
+    standalone = false,
+  } = params;
+
+  const minBounty = standalone ? 0n : 1n;
+  const parsedBountyId = parseStrictUint256(bountyId, "bountyId", { min: minBounty });
+  const parsedChainId = parseStrictUint256(chainId, "chainId", { min: 1n });
+  const parsedVkEpoch = parseStrictUint256(vkEpoch, "vkEpoch", { min: 1n });
+  const normVerifier = assertEthAddress(verifierAddress, "verifierAddress");
 
   const secretField = deriveWitnessSecretField(witnessSecret);
   const witnessSecretInv = frInv(secretField);
@@ -302,11 +390,15 @@ export function buildGenomicWitnessBinary({
   const expectedCommitmentFr = evalMimc7MiyaguchiPreneel(secretField, donorTraitBind);
   const expectedCommitmentHex = ethers.zeroPadValue(ethers.toBeHex(expectedCommitmentFr), 32);
 
-  if (variantCommitment !== null && variantCommitment !== undefined && String(variantCommitment).trim() !== "") {
-    if (!/^0x[0-9a-fA-F]{64}$/.test(String(variantCommitment))) {
+  if (variantCommitment !== null && variantCommitment !== undefined && variantCommitment !== "") {
+    if (typeof variantCommitment !== "string" || !/^0x[0-9a-fA-F]{64}$/.test(variantCommitment.trim())) {
       throw new Error("Invalid variantCommitment: expected 32-byte 0x-prefixed hex.");
     }
-    if (String(variantCommitment).toLowerCase() !== expectedCommitmentHex.toLowerCase()) {
+    const cleanCommitment = variantCommitment.trim();
+    if (BigInt(cleanCommitment) >= R_MOD) {
+      throw new Error("Invalid variantCommitment: value must be strictly less than BN254 scalar field R_MOD.");
+    }
+    if (cleanCommitment.toLowerCase() !== expectedCommitmentHex.toLowerCase()) {
       throw new Error("Witness preimage binding failed: witnessSecret does not match variantCommitment.");
     }
   }
@@ -314,10 +406,10 @@ export function buildGenomicWitnessBinary({
   const domainHash = computeDomainHash({
     targetTraitId,
     donorAddress,
-    bountyId,
-    verifierAddress,
-    chainId,
-    vkEpoch,
+    bountyId: parsedBountyId,
+    verifierAddress: normVerifier,
+    chainId: parsedChainId,
+    vkEpoch: parsedVkEpoch,
   });
 
   const w = new Array(CIRCUIT_WIRES).fill(0n);
@@ -402,17 +494,26 @@ export function buildGenomicWitnessBinary({
  * Converts a snarkjs Groth16 proof object into GenomicZkVerifier.ZkProof (EIP-197 G2 order).
  */
 export function formatSnarkjsProofForSolidity(snarkProof) {
-  if (!snarkProof?.pi_a || !snarkProof?.pi_b || !snarkProof?.pi_c) {
+  if (
+    !snarkProof ||
+    typeof snarkProof !== "object" ||
+    !Array.isArray(snarkProof.pi_a) || snarkProof.pi_a.length < 2 ||
+    !Array.isArray(snarkProof.pi_b) || snarkProof.pi_b.length < 2 ||
+    !Array.isArray(snarkProof.pi_b[0]) || snarkProof.pi_b[0].length < 2 ||
+    !Array.isArray(snarkProof.pi_b[1]) || snarkProof.pi_b[1].length < 2 ||
+    !Array.isArray(snarkProof.pi_c) || snarkProof.pi_c.length < 2
+  ) {
     throw new Error("Invalid snarkjs Groth16 proof payload.");
   }
+  const toCoord = (v, label) => parseStrictUint256(v, label, { min: 0n, max: BN254_P_MOD - 1n }).toString();
   return {
-    a: [String(snarkProof.pi_a[0]), String(snarkProof.pi_a[1])],
+    a: [toCoord(snarkProof.pi_a[0], "pi_a[0]"), toCoord(snarkProof.pi_a[1], "pi_a[1]")],
     // snarkjs outputs G2 as [[x_re, x_im], [y_re, y_im]]; EIP-197 expects [[x_im, x_re], [y_im, y_re]]
     b: [
-      [String(snarkProof.pi_b[0][1]), String(snarkProof.pi_b[0][0])],
-      [String(snarkProof.pi_b[1][1]), String(snarkProof.pi_b[1][0])],
+      [toCoord(snarkProof.pi_b[0][1], "pi_b[0][1]"), toCoord(snarkProof.pi_b[0][0], "pi_b[0][0]")],
+      [toCoord(snarkProof.pi_b[1][1], "pi_b[1][1]"), toCoord(snarkProof.pi_b[1][0], "pi_b[1][0]")],
     ],
-    c: [String(snarkProof.pi_c[0]), String(snarkProof.pi_c[1])],
+    c: [toCoord(snarkProof.pi_c[0], "pi_c[0]"), toCoord(snarkProof.pi_c[1], "pi_c[1]")],
   };
 }
 
@@ -421,29 +522,40 @@ export function formatSnarkjsProofForSolidity(snarkProof) {
  */
 export function formatVerificationKeyForSolidity(vk) {
   if (
-    !vk?.vk_alpha_1 ||
-    !vk?.vk_beta_2 ||
-    !vk?.vk_gamma_2 ||
-    !vk?.vk_delta_2 ||
-    !Array.isArray(vk?.IC) ||
+    !vk ||
+    typeof vk !== "object" ||
+    !Array.isArray(vk.vk_alpha_1) || vk.vk_alpha_1.length < 2 ||
+    !Array.isArray(vk.vk_beta_2) || vk.vk_beta_2.length < 2 ||
+    !Array.isArray(vk.vk_gamma_2) || vk.vk_gamma_2.length < 2 ||
+    !Array.isArray(vk.vk_delta_2) || vk.vk_delta_2.length < 2 ||
+    !Array.isArray(vk.IC) ||
     vk.IC.length < 4
   ) {
     throw new Error("Invalid 3-public-input snarkjs verification_key.json structure (expected IC.length >= 4).");
   }
-  const g1 = (pt) => [BigInt(pt[0]), BigInt(pt[1])];
-  const g2Eip197 = (pt) => [
-    [BigInt(pt[0][1]), BigInt(pt[0][0])],
-    [BigInt(pt[1][1]), BigInt(pt[1][0])],
-  ];
+  const fpCoord = (v, label) => parseStrictUint256(v, label, { min: 0n, max: BN254_P_MOD - 1n });
+  const g1 = (pt, label) => {
+    if (!Array.isArray(pt) || pt.length < 2) throw new Error(`Invalid G1 point ${label} in verification key.`);
+    return [fpCoord(pt[0], `${label}[0]`), fpCoord(pt[1], `${label}[1]`)];
+  };
+  const g2Eip197 = (pt, label) => {
+    if (!Array.isArray(pt) || pt.length < 2 || !Array.isArray(pt[0]) || pt[0].length < 2 || !Array.isArray(pt[1]) || pt[1].length < 2) {
+      throw new Error(`Invalid G2 point ${label} in verification key.`);
+    }
+    return [
+      [fpCoord(pt[0][1], `${label}[0][1]`), fpCoord(pt[0][0], `${label}[0][0]`)],
+      [fpCoord(pt[1][1], `${label}[1][1]`), fpCoord(pt[1][0], `${label}[1][0]`)],
+    ];
+  };
   return {
-    alpha: g1(vk.vk_alpha_1),
-    beta: g2Eip197(vk.vk_beta_2),
-    gamma: g2Eip197(vk.vk_gamma_2),
-    delta: g2Eip197(vk.vk_delta_2),
-    ic0: g1(vk.IC[0]),
-    ic1: g1(vk.IC[1]),
-    ic2: g1(vk.IC[2]),
-    ic3: g1(vk.IC[3]),
+    alpha: g1(vk.vk_alpha_1, "vk_alpha_1"),
+    beta: g2Eip197(vk.vk_beta_2, "vk_beta_2"),
+    gamma: g2Eip197(vk.vk_gamma_2, "vk_gamma_2"),
+    delta: g2Eip197(vk.vk_delta_2, "vk_delta_2"),
+    ic0: g1(vk.IC[0], "IC[0]"),
+    ic1: g1(vk.IC[1], "IC[1]"),
+    ic2: g1(vk.IC[2], "IC[2]"),
+    ic3: g1(vk.IC[3], "IC[3]"),
   };
 }
 
@@ -464,32 +576,42 @@ export async function terminateGroth16Prover() {
 
 /**
  * Generates an authentic BN254 Groth16 proof via snarkjs using ONLY the public .zkey proving key
- * (zero trapdoor scalars) — runs identically in browser (vite dev & vite preview) and Node.js.
+ * (public proving key only; no setup scalars persisted on disk) — runs identically in browser
+ * (vite dev & vite preview) and Node.js.
  */
-export async function generateGroth16ProofWithZkey({
-  snarkjs,
-  zkeySource,
-  donorAddress,
-  targetTraitId,
-  witnessSecret,
-  variantCommitment = null,
-  bountyId,
-  verifierAddress,
-  chainId = 31337,
-  vkEpoch = 1,
-}) {
+export async function generateGroth16ProofWithZkey(params = {}) {
+  if (!params || typeof params !== "object" || Array.isArray(params)) {
+    throw new Error("Valid proof generation options object is required.");
+  }
+  const {
+    snarkjs,
+    zkeySource,
+    donorAddress,
+    targetTraitId,
+    witnessSecret,
+    variantCommitment = null,
+    bountyId,
+    verifierAddress,
+    chainId = 31337,
+    vkEpoch = 1,
+    standalone = false,
+  } = params;
   if (!snarkjs?.groth16?.prove) {
     throw new Error("snarkjs.groth16.prove is required to generate a Groth16 proof.");
   }
+  const parsedBountyId = parseStrictUint256(bountyId, "bountyId", { min: standalone ? 0n : 1n });
+  const parsedVkEpoch = parseStrictUint256(vkEpoch, "vkEpoch", { min: 1n });
+  const parsedChainId = parseStrictUint256(chainId, "chainId", { min: 1n });
   const { wtns, publicSignal, variantCommitment: boundCommitment } = buildGenomicWitnessBinary({
     donorAddress,
     targetTraitId,
     witnessSecret,
     variantCommitment,
-    bountyId,
+    bountyId: parsedBountyId,
     verifierAddress,
-    chainId,
-    vkEpoch,
+    chainId: parsedChainId,
+    vkEpoch: parsedVkEpoch,
+    standalone,
   });
 
   // Use singleThread mode so proving runs cleanly without COOP/COEP SharedArrayBuffer requirements
@@ -517,8 +639,8 @@ export async function generateGroth16ProofWithZkey({
     publicSignals,
     variantCommitment: boundCommitment,
     publicSignal: publicSignal.toString(),
-    bountyId: Number(bountyId),
-    vkEpoch: Number(vkEpoch),
+    bountyId: toSafeJsonUint(parsedBountyId),
+    vkEpoch: toSafeJsonUint(parsedVkEpoch),
     protocol: "groth16",
     curve: "bn128",
   };
@@ -537,10 +659,10 @@ export function parseExternalGroth16Proof(explicitProofInput) {
       throw new Error("Invalid External Groth16 Proof JSON: malformed JSON syntax.");
     }
   }
-  if (!rawObj || typeof rawObj !== "object") {
+  if (!rawObj || typeof rawObj !== "object" || Array.isArray(rawObj)) {
     throw new Error("Invalid External Groth16 Proof JSON: expected JSON object.");
   }
-  const p = rawObj.proof || rawObj;
+  const p = rawObj.proof && typeof rawObj.proof === "object" && !Array.isArray(rawObj.proof) ? rawObj.proof : rawObj;
   const isRawSnarkjs = !p.b && Boolean(p.pi_b);
   const a = p.a || p.pi_a;
   const b = p.b || p.pi_b;
@@ -552,44 +674,56 @@ export function parseExternalGroth16Proof(explicitProofInput) {
   ) {
     throw new Error("Invalid Groth16 proof structure: expected { proof: { a: [2], b: [[2],[2]], c: [2] } }.");
   }
+  const toCoord = (v, label) => parseStrictUint256(v, label, { min: 0n, max: BN254_P_MOD - 1n }).toString();
   // snarkjs outputs G2 as [[x_re, x_im], [y_re, y_im]]; EIP-197 expects [[x_im, x_re], [y_im, y_re]]
   const normalizedB = isRawSnarkjs
     ? [
-        [String(b[0][1]), String(b[0][0])],
-        [String(b[1][1]), String(b[1][0])],
+        [toCoord(b[0][1], "b[0][1]"), toCoord(b[0][0], "b[0][0]")],
+        [toCoord(b[1][1], "b[1][1]"), toCoord(b[1][0], "b[1][0]")],
       ]
     : [
-        [String(b[0][0]), String(b[0][1])],
-        [String(b[1][0]), String(b[1][1])],
+        [toCoord(b[0][0], "b[0][0]"), toCoord(b[0][1], "b[0][1]")],
+        [toCoord(b[1][0], "b[1][0]"), toCoord(b[1][1], "b[1][1]")],
       ];
-  const rawComm =
-    typeof rawObj.variantCommitment === "string" ? rawObj.variantCommitment.trim() : "";
-  let parsedCommitment =
-    /^0x[0-9a-fA-F]{64}$/.test(rawComm) && !/^0x0{64}$/.test(rawComm)
-      ? rawComm
-      : null;
-  if (!parsedCommitment && Array.isArray(rawObj.publicSignals) && rawObj.publicSignals.length >= 1) {
+  let parsedCommitment = null;
+  if (rawObj.variantCommitment !== undefined && rawObj.variantCommitment !== null && rawObj.variantCommitment !== "") {
+    if (typeof rawObj.variantCommitment !== "string") {
+      throw new Error("Invalid External Groth16 Proof JSON: variantCommitment must be a 32-byte 0x-prefixed hex string.");
+    }
+    const rawComm = rawObj.variantCommitment.trim();
+    if (!/^0x[0-9a-fA-F]{64}$/.test(rawComm) || /^0x0{64}$/.test(rawComm) || BigInt(rawComm) >= R_MOD) {
+      throw new Error("Invalid External Groth16 Proof JSON: variantCommitment must be non-zero 32-byte hex strictly less than R_MOD.");
+    }
+    parsedCommitment = rawComm;
+  } else if (Array.isArray(rawObj.publicSignals) && rawObj.publicSignals.length >= 1) {
     const rawPub0 = rawObj.publicSignals[0];
-    const cleanPub0 = typeof rawPub0 === "string" ? rawPub0.trim() : rawPub0;
-    if (cleanPub0 !== "" && cleanPub0 !== null && cleanPub0 !== undefined) {
-      try {
-        const pub0 = BigInt(cleanPub0);
-        if (pub0 > 0n && pub0 < R_MOD) {
-          parsedCommitment = `0x${pub0.toString(16).padStart(64, "0")}`;
-        }
-      } catch {}
+    if (rawPub0 !== "" && rawPub0 !== null && rawPub0 !== undefined) {
+      const pub0 = parseStrictUint256(rawPub0, "publicSignals[0]", { min: 1n, max: R_MOD - 1n });
+      parsedCommitment = `0x${pub0.toString(16).padStart(64, "0")}`;
     }
   }
+  const parseOptionalUint = (val, label, minVal = 0n) => {
+    if (val === undefined || val === null || val === "") return null;
+    return toSafeJsonUint(parseStrictUint256(val, label, { min: minVal }));
+  };
+  const parseOptionalNonEmptyString = (val, label) => {
+    if (val === undefined || val === null) return null;
+    if (typeof val !== "string") {
+      throw new TypeError(`Invalid External Groth16 Proof JSON: ${label} must be a string when provided.`);
+    }
+    const trimmed = val.trim();
+    return trimmed.length > 0 ? trimmed : null;
+  };
   return {
     proof: {
-      a: [String(a[0]), String(a[1])],
+      a: [toCoord(a[0], "a[0]"), toCoord(a[1], "a[1]")],
       b: normalizedB,
-      c: [String(c[0]), String(c[1])],
+      c: [toCoord(c[0], "c[0]"), toCoord(c[1], "c[1]")],
     },
     variantCommitment: parsedCommitment,
-    bountyId: rawObj.bountyId !== undefined ? Number(rawObj.bountyId) : null,
-    vkEpoch: rawObj.vkEpoch !== undefined ? Number(rawObj.vkEpoch) : null,
-    donorAddress: rawObj.donorAddress || null,
-    targetTraitId: rawObj.targetTraitId || null,
+    bountyId: parseOptionalUint(rawObj.bountyId, "bountyId", 1n),
+    vkEpoch: parseOptionalUint(rawObj.vkEpoch, "vkEpoch", 1n),
+    donorAddress: parseOptionalNonEmptyString(rawObj.donorAddress, "donorAddress"),
+    targetTraitId: parseOptionalNonEmptyString(rawObj.targetTraitId, "targetTraitId"),
   };
 }

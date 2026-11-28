@@ -66,8 +66,8 @@ abstract contract GenomicZkBountyStorage {
 
     /// @notice Total number of ZK bounties created.
     uint256 public bountyCount;
-    /// @notice True when strict clinical sequencing-lab ECDSA attestation is required globally.
-    bool public requireLabAttestation;
+    /// @notice True when strict clinical sequencing-lab ECDSA attestation is required globally (fail-closed default).
+    bool public requireLabAttestation = true;
     /// @notice Approved clinical sequencing-lab ECDSA attestor allowlist.
     mapping(address => bool) public approvedLabAttestors;
     /// @notice Bounty ID to ZkBounty details.
@@ -98,6 +98,19 @@ abstract contract GenomicZkBountyStorage {
      * @param updater Governance address that performed the VK ceremony update.
      */
     event VerificationKeyUpdated(address indexed updater);
+
+    /**
+     * @notice Emitted when governance pauses or unpauses new ZK bounty creation.
+     * @param paused True if new bounty creation is paused.
+     */
+    event BountyCreationPausedUpdated(bool indexed paused);
+
+    /**
+     * @notice Emitted when governance updates the linked GenomicsRegistry contract address.
+     * @param oldRegistry Previous registry address.
+     * @param newRegistry New registry address.
+     */
+    event GenomicsRegistryUpdated(address indexed oldRegistry, address indexed newRegistry);
 
     /**
      * @notice Emitted when mistakenly sent non-payment ERC-20 tokens are rescued by governance.

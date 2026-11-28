@@ -3,8 +3,11 @@ pragma solidity ^0.8.24;
 
 import { ERC20 } from "@openzeppelin/contracts/token/ERC20/ERC20.sol";
 import { ERC20Burnable } from "@openzeppelin/contracts/token/ERC20/extensions/ERC20Burnable.sol";
+import { IERC20 } from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
+import { SafeERC20 } from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
 import { Ownable } from "@openzeppelin/contracts/access/Ownable.sol";
 import { Ownable2Step } from "@openzeppelin/contracts/access/Ownable2Step.sol";
+import { ReentrancyGuard } from "@openzeppelin/contracts/utils/ReentrancyGuard.sol";
 import { ECDSA } from "@openzeppelin/contracts/utils/cryptography/ECDSA.sol";
 import { MessageHashUtils } from "@openzeppelin/contracts/utils/cryptography/MessageHashUtils.sol";
 import { IGenomicTokenFaucet } from "./interfaces/IGenomicTokenFaucet.sol";
@@ -20,7 +23,8 @@ import { IGenomicTokenFaucet } from "./interfaces/IGenomicTokenFaucet.sol";
  *      ERC-4337/EIP-7702 smart-account support) plus an owner shutdown switch.
  *      Inherits ERC20Burnable to enable token burning and control inflation.
  */
-contract GenomicToken is ERC20, ERC20Burnable, Ownable2Step, IGenomicTokenFaucet {
+contract GenomicToken is ERC20, ERC20Burnable, Ownable2Step, ReentrancyGuard, IGenomicTokenFaucet {
+    using SafeERC20 for IERC20;
     /// @notice Initial supply minted to the initial governance owner (10 million $GENO).
     uint256 public constant INITIAL_SUPPLY = 10_000_000 * 10 ** 18;
     /// @notice Absolute hard cap on total $GENO supply (100 million $GENO).
@@ -70,8 +74,18 @@ contract GenomicToken is ERC20, ERC20Burnable, Ownable2Step, IGenomicTokenFaucet
      */
     event FaucetConfigUpdated(bool indexed enabled, bool indexed voucherRequired, address indexed signer);
 
+    /**
+     * @notice Emitted when mistakenly sent ERC-20 tokens are rescued from the token contract.
+     * @param token Rescued ERC-20 token address.
+     * @param to Recipient address.
+     * @param amount Rescued token amount in wei.
+     */
+    event TokensRescued(address indexed token, address indexed to, uint256 indexed amount);
+
     /// @notice Thrown when a zero address is supplied for a recipient or required signer.
     error InvalidRecipient();
+    /// @notice Thrown when governance attempts to permanently renounce ownership to address(0).
+    error OwnershipRenunciationDisabled();
     /// @notice Thrown when caller or recipient is still inside the 1-hour faucet cooldown.
     /// @param remainingSeconds Seconds remaining until next eligible claim.
     error FaucetCooldownActive(uint256 remainingSeconds);
@@ -111,6 +125,25 @@ contract GenomicToken is ERC20, ERC20Burnable, Ownable2Step, IGenomicTokenFaucet
     function mint(address to, uint256 amount) external onlyOwner {
         if (amount > MAX_TOTAL_SUPPLY - totalSupply()) revert MaxSupplyExceeded();
         _mint(to, amount);
+    }
+
+    /**
+     * @notice Permanently disables single-tx ownership renunciation to prevent bricking protocol governance.
+     */
+    function renounceOwnership() public view override onlyOwner {
+        revert OwnershipRenunciationDisabled();
+    }
+
+    /**
+     * @notice Rescue mistakenly sent ERC-20 tokens stuck on the GenomicToken contract address.
+     * @param tokenAddress The ERC-20 token address to rescue.
+     * @param to The recipient address.
+     * @param amount The token amount in wei.
+     */
+    function rescueTokens(address tokenAddress, address to, uint256 amount) external onlyOwner nonReentrant {
+        if (tokenAddress == address(0) || to == address(0)) revert InvalidRecipient();
+        IERC20(tokenAddress).safeTransfer(to, amount);
+        emit TokensRescued(tokenAddress, to, amount);
     }
 
     /**

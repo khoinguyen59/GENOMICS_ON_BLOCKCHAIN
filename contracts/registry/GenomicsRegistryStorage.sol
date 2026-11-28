@@ -72,6 +72,8 @@ abstract contract GenomicsRegistryStorage is Ownable2Step, IGenomicsRegistryWork
     uint256 public constant MAX_BLIND_TAGS_PER_DATASET = 16;
     /// @notice Follow-on study reuse fee rate in basis points (500 = 5%).
     uint256 public constant REUSE_FEE_BPS = 500;
+    /// @notice Minimum permitted license duration per purchase (1 hour, prevents instant-expiry scams).
+    uint256 public constant MIN_ACCESS_DURATION = 1 hours;
     /// @notice Maximum permitted license duration per purchase (365 days).
     uint256 public constant MAX_ACCESS_DURATION = 365 days;
     /// @notice Maximum buyer-requested manual escrow confirmation hold extension (7 days).
@@ -87,7 +89,7 @@ abstract contract GenomicsRegistryStorage is Ownable2Step, IGenomicsRegistryWork
     /// @notice Raw ciphertext SHA-256 hash => true once registered (anti-clone guard).
     mapping(bytes32 => bool) public registeredRawDataHashes;
 
-    /// @notice Global authorized proxy re-encryption capsule dispatcher address.
+    /// @notice Global authorized proxy re-encryption capsule dispatcher address (address(0) by default).
     address public capsuleDispatcher;
 
     /// @notice Dataset ID => true if the dataset owner opted out of global capsuleDispatcher authority.
@@ -95,6 +97,9 @@ abstract contract GenomicsRegistryStorage is Ownable2Step, IGenomicsRegistryWork
 
     /// @notice ERC-721 tokenId to registry dataId reverse index.
     mapping(uint256 => uint256) public tokenToDataId;
+
+    /// @notice When true, deprecated unanchored legacy registration entrypoints revert (production strict 3-hash mode).
+    bool public legacyRegistrationDisabled;
 
     /**
      * @notice Emitted when mistakenly sent non-payment ERC-20 tokens are rescued by governance.
@@ -331,5 +336,48 @@ abstract contract GenomicsRegistryStorage is Ownable2Step, IGenomicsRegistryWork
         bytes32 indexed studyCommitment,
         uint256 totalFee,
         uint256 royaltyPaid
+    );
+
+    /**
+     * @notice Emitted when a buyer updates their +7-day manual escrow release preference.
+     * @param dataId Dataset identifier.
+     * @param buyer Buyer address.
+     * @param manual True if manual release hold is enabled, false if cleared.
+     */
+    event ManualEscrowReleaseUpdated(uint256 indexed dataId, address indexed buyer, bool indexed manual);
+
+    /**
+     * @notice Emitted when authorized capsule workers are reset in O(1) (e.g. on ERC-721 transfer).
+     * @param dataId Dataset identifier.
+     * @param newEpoch Incremented monotonic worker epoch.
+     * @param nftOwner Current live ERC-721 owner synced on the dataset.
+     */
+    event AuthorizedWorkersReset(uint256 indexed dataId, uint256 indexed newEpoch, address indexed nftOwner);
+
+    /**
+     * @notice Emitted whenever dataset blinded trait search tags are replaced or cleared to empty.
+     * @param dataId Dataset identifier.
+     * @param tagCount Resulting number of active blinded tags (0 when cleared).
+     */
+    event BlindTagsUpdated(uint256 indexed dataId, uint256 indexed tagCount);
+
+    /**
+     * @notice Emitted when governance enables or disables deprecated unanchored legacy registration functions.
+     * @param disabled True when legacy unanchored registration functions are disabled.
+     */
+    event LegacyRegistrationPolicyUpdated(bool indexed disabled);
+
+    /**
+     * @notice Emitted when a dataset owner stores an RSA-OAEP DEK handoff capsule for a secondary NFT owner.
+     * @param dataId Dataset identifier.
+     * @param fromOwner Current NFT owner storing the handoff capsule.
+     * @param nextOwner Target incoming NFT owner address.
+     * @param capsuleHash Keccak-256 digest of the stored handoff capsule string.
+     */
+    event OwnerHandoffCapsuleStored(
+        uint256 indexed dataId,
+        address indexed fromOwner,
+        address indexed nextOwner,
+        bytes32 capsuleHash
     );
 }

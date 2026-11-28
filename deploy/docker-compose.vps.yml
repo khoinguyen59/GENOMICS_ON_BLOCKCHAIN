@@ -95,16 +95,21 @@ services:
       - "${GATEWAY_AUTH_GET_IP_RATE_PER_MIN:-300}"
     environment:
       - RPC_URL=${RPC_URL}
+      - EXPECTED_CHAIN_ID=${EXPECTED_CHAIN_ID:-}
       - REGISTRY_ADDRESS=${REGISTRY_ADDRESS:-}
       - DEPLOYED_BLOCK=${DEPLOYED_BLOCK:-}
+      - CONTRACT_ADDRESSES_FILE=${CONTRACT_ADDRESSES_FILE:-}
       - KUBO_RPC_URL=http://kubo:5001
       - GATEWAY_BIND_HOST=0.0.0.0
       - GATEWAY_PORT=8090
+      - SIWE_DOMAIN=${SIWE_DOMAIN:-${GATEWAY_DOMAIN:-}}
       - CORS_ALLOWED_ORIGIN=${CORS_ALLOWED_ORIGIN:-https://genochain.example.com}
       - GDPR_POLL_SEC=${GDPR_POLL_SEC:-30}
       - KUBO_GC_TIMEOUT_SEC=${KUBO_GC_TIMEOUT_SEC:-180}
       - GATEWAY_MAX_UPLOADS_PER_HOUR=${GATEWAY_MAX_UPLOADS_PER_HOUR:-60}
       - GATEWAY_MAX_UPLOAD_BYTES_PER_HOUR=${GATEWAY_MAX_UPLOAD_BYTES_PER_HOUR:-2147483648}
+      - GATEWAY_MAX_UPLOADS_PER_IP_PER_HOUR=${GATEWAY_MAX_UPLOADS_PER_IP_PER_HOUR:-60}
+      - GATEWAY_MAX_UPLOAD_BYTES_PER_IP_PER_HOUR=${GATEWAY_MAX_UPLOAD_BYTES_PER_IP_PER_HOUR:-2147483648}
       - GATEWAY_MAX_GLOBAL_UPLOAD_BYTES_PER_HOUR=${GATEWAY_MAX_GLOBAL_UPLOAD_BYTES_PER_HOUR:-10737418240}
       - GATEWAY_MAX_TOTAL_PINNED_BYTES=${GATEWAY_MAX_TOTAL_PINNED_BYTES:-53687091200}
       - GATEWAY_UPLOAD_POLICY=${GATEWAY_UPLOAD_POLICY:-onchain-eligible}
@@ -119,6 +124,8 @@ services:
       - "127.0.0.1:8090:8090"
     volumes:
       - gateway_state:/var/lib/genochain
+      # F63: Mount target-network contractAddresses.json read-only (or override via REGISTRY_ADDRESS + EXPECTED_CHAIN_ID)
+      # - ./contractAddresses.production.json:/app/frontend/src/contracts/contractAddresses.json:ro
     depends_on:
       kubo:
         condition: service_healthy
@@ -139,7 +146,8 @@ services:
       context: ..
       dockerfile: deploy/Dockerfile.dispatcher
       args:
-        INSTALL_BOTO3: ${INSTALL_BOTO3_FLAG:-}
+        # F62: Allowlisted boolean only ("false" | "true"); installs pinned boto3==1.35.99 from requirements.dispatcher-kms.txt
+        INSTALL_BOTO3: ${INSTALL_BOTO3_FLAG:-false}
     image: genochain-capsule-dispatcher:local
     container_name: genochain-capsule-dispatcher
     restart: unless-stopped
@@ -178,8 +186,10 @@ services:
       - "8091"
     environment:
       - RPC_URL=${RPC_URL}
+      - EXPECTED_CHAIN_ID=${EXPECTED_CHAIN_ID:-}
       - REGISTRY_ADDRESS=${REGISTRY_ADDRESS:-}
       - DEPLOYED_BLOCK=${DEPLOYED_BLOCK:-}
+      - CONTRACT_ADDRESSES_FILE=${CONTRACT_ADDRESSES_FILE:-}
       - DISPATCHER_PRIVATE_KEY_FILE=/run/secrets/dispatcher_private_key
       - WORKER_PRIVATE_KEY_FILE=/run/secrets/worker_private_key
       - GENOCHAIN_SEED_VAULT_SECRET_FILE=/run/secrets/genochain_seed_vault_secret
@@ -203,6 +213,8 @@ services:
       - dispatcher_state:/var/lib/genochain
       # Directory mount (NOT single-file bind mount) so atomic mv hot-reload works across Linux inodes without exposing swarm.key
       - ${DISPATCHER_VAULT_DIR:-./secrets/vault}:/run/secrets/vault:ro
+      # F63: Mount target-network contractAddresses.json read-only (or override via REGISTRY_ADDRESS + EXPECTED_CHAIN_ID)
+      # - ./contractAddresses.production.json:/app/frontend/src/contracts/contractAddresses.json:ro
     networks:
       - genochain_egress
     healthcheck:
@@ -230,6 +242,7 @@ services:
       - GATEWAY_DOMAIN=${GATEWAY_DOMAIN:-ipfs.genochain.example.com}
       - ACME_EMAIL=${ACME_EMAIL:-ops@genochain.example.com}
       - METRICS_SCRAPER_CIDR=${METRICS_SCRAPER_CIDR:-127.0.0.1/32}
+      - METRICS_SCRAPER_CIDR_2=${METRICS_SCRAPER_CIDR_2:-127.0.0.1/32}
     volumes:
       - ./Caddyfile:/etc/caddy/Caddyfile:ro
       - caddy_data:/data

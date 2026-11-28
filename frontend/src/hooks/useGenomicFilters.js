@@ -22,13 +22,14 @@ export function localizeZygosity(zyg, lang = "vi") {
     return activeLang === "en" ? "Unspecified" : "Chưa xác định";
   }
   const low = str.toLowerCase();
-  if (str.includes("0/1") || str.includes("1/0") || str.includes("0|1") || str.includes("1|0") || low.includes("het")) {
+  const diploidMatch = str.match(/(?:^|[^0-9])(\d+)[/|](\d+)(?:$|[^0-9])/);
+  if (low.includes("het") || (diploidMatch && diploidMatch[1] !== diploidMatch[2])) {
     return activeLang === "en" ? "0/1 (Heterozygous)" : "Dị hợp tử (0/1)";
   }
-  if (str.includes("0/0") || str.includes("0|0") || (low.includes("hom") && low.includes("ref"))) {
+  if ((diploidMatch && diploidMatch[1] === "0" && diploidMatch[2] === "0") || (low.includes("hom") && low.includes("ref"))) {
     return activeLang === "en" ? "0/0 (Homozygous Ref)" : "Đồng hợp tử tham chiếu (0/0)";
   }
-  if (str.includes("1/1") || str.includes("1|1") || low.includes("hom")) {
+  if ((diploidMatch && diploidMatch[1] === diploidMatch[2]) || low.includes("hom")) {
     return activeLang === "en" ? "1/1 (Homozygous Alt)" : "Đồng hợp tử (1/1)";
   }
   return str;

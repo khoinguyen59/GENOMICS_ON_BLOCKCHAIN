@@ -2,7 +2,7 @@
 # Multi-arch OCI index verified via docker buildx imagetools inspect (linux/amd64 + linux/arm64/v8)
 FROM python:3.12.10-slim-bookworm@sha256:fd95fa221297a88e1cf49c55ec1828edd7c5a428187e67b5d1805692d11588db
 
-ARG INSTALL_BOTO3=""
+ARG INSTALL_BOTO3="false"
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
@@ -17,10 +17,19 @@ RUN groupadd --gid 10001 genochain \
 WORKDIR /app
 
 COPY deploy/requirements.dispatcher.txt /app/deploy/requirements.dispatcher.txt
+COPY deploy/requirements.dispatcher-kms.txt /app/deploy/requirements.dispatcher-kms.txt
+# F62: Strict allowlist on INSTALL_BOTO3 build-arg (ONLY "true"/"1" installs pinned boto3; arbitrary packages/URLs fail build)
 RUN pip install --no-cache-dir -r /app/deploy/requirements.dispatcher.txt \
-    && if [ -n "$INSTALL_BOTO3" ]; then pip install --no-cache-dir "$INSTALL_BOTO3"; fi
+    && case "$INSTALL_BOTO3" in \
+        ""|"false"|"0"|"FALSE") ;; \
+        "true"|"1"|"TRUE") pip install --no-cache-dir -r /app/deploy/requirements.dispatcher-kms.txt ;; \
+        *) echo "ERROR: Invalid INSTALL_BOTO3 value '$INSTALL_BOTO3' (allowed: false|0|true|1)" >&2; exit 1 ;; \
+       esac
 
-# Copy ONLY minimal dispatcher script and public contract ABI/address metadata (zero secrets or .local/)
+# Copy ONLY minimal dispatcher script and public contract ABI/address metadata (zero secrets or .local/).
+# F63: Production deployments MUST either mount the target network's contractAddresses.json read-only at
+# /app/frontend/src/contracts/contractAddresses.json (or CONTRACT_ADDRESSES_FILE) OR set REGISTRY_ADDRESS + EXPECTED_CHAIN_ID.
+# Startup fails closed if live RPC chainId mismatches expected chainId or GenomicsRegistry has zero bytecode.
 COPY --chown=genochain:genochain scripts/demo/capsule_dispatcher.py /app/scripts/demo/capsule_dispatcher.py
 COPY --chown=genochain:genochain frontend/src/contracts/contractAddresses.json /app/frontend/src/contracts/contractAddresses.json
 COPY --chown=genochain:genochain frontend/src/contracts/GenomicsRegistryABI.json /app/frontend/src/contracts/GenomicsRegistryABI.json

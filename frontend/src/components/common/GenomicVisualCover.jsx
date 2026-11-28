@@ -1,4 +1,4 @@
-import React, { useState } from "react";
+import React, { useState, useEffect } from "react";
 import { useLanguage } from "../../context/LanguageContext";
 import { VerifiedBadgeIcon, DnaHelixIcon } from "../icons/GenoIcons";
 
@@ -302,6 +302,10 @@ export default function GenomicVisualCover({
   const [imgError, setImgError] = useState(false);
   const dataId = Number(dataset?.dataId || 1);
   const rawCoverUrl = getDatasetCoverUrl(dataset);
+  // F81: Reset imgError whenever dataset cover URL changes so a subsequent valid cover renders
+  useEffect(() => {
+    setImgError(false);
+  }, [rawCoverUrl]);
   const hasRealImage = Boolean(rawCoverUrl && !imgError);
   const localizedCoverAlt =
     (lang === "en"

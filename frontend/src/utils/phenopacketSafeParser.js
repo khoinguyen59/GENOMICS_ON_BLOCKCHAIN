@@ -209,9 +209,13 @@ export function extractSafePhenopacketFields({
     const s = rawPhenoZyg;
     if (!s || s.toLowerCase() === "unspecified" || s.toLowerCase() === "n/a") return "";
     if (s.includes("0/1") || s.includes("1/1") || s.includes("0/0")) return s;
-    if (s.includes("1/0") || s.includes("0|1") || s.includes("1|0")) return "0/1 Heterozygous";
-    if (s.includes("1|1")) return "1/1 Homozygous Alt";
-    if (s.includes("0|0")) return "0/0 Homozygous Ref";
+    const diploidMatch = s.match(/(?:^|[^0-9])(\d+)[/|](\d+)(?:$|[^0-9])/);
+    if (diploidMatch) {
+      const [, a1, a2] = diploidMatch;
+      if (a1 === "0" && a2 === "0") return "0/0 Homozygous Ref";
+      if (a1 !== a2) return "0/1 Heterozygous";
+      return "1/1 Homozygous Alt";
+    }
     const low = s.toLowerCase();
     if (low.includes("hetero")) return "0/1 Heterozygous";
     if (low.includes("homo") && low.includes("ref")) return "0/0 Homozygous Ref";

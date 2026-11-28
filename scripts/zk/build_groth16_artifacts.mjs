@@ -1,13 +1,21 @@
 #!/usr/bin/env node
 /**
  * @file build_groth16_artifacts.mjs
- * @description Compiles circuits/genomic_variant_proof.circom's zero-slack 91-round BN254 MiMC-7
- *              Miyaguchi-Preneel R1CS constraint system (366 constraints, 370 wires, 3 public inputs)
- *              into iden3 .r1cs, runs a real BN254 Powers-of-Tau Phase 1 (power=9) + Groth16 Phase 2
- *              ceremony via snarkjs with random CSPRNG contributions + random beacons, verifies the
- *              zkey against the R1CS, exports ONLY the public proving key (.zkey) and verification
- *              key (verification_key.json) to frontend/public/zk/, and destroys all intermediate files
- *              (zero toxic waste scalars persisted anywhere on disk).
+ * @description Synchronizes circuits/genomic_variant_proof.circom's zero-slack 91-round BN254 MiMC-7
+ *              Miyaguchi-Preneel preimage R1CS constraint system (366 constraints, 370 wires, 3 public inputs)
+ *              into iden3 .r1cs (verified independently by scripts/zk/verify_circom_r1cs_parity.mjs), runs a
+ *              SINGLE-PROCESS LOCAL DEVELOPMENT BN254 Powers-of-Tau Phase 1 (power=9) + Groth16 Phase 2 setup
+ *              via snarkjs using local CSPRNG entropy, verifies the zkey against the R1CS, exports ONLY the
+ *              public proving key (.zkey) and verification key (verification_key.json) to frontend/public/zk/,
+ *              and deletes intermediate temporary files so no setup scalars are persisted on disk.
+ *
+ *              SECURITY / HONESTY NOTICE (INV-12):
+ *              Because Phase 1 & Phase 2 execute inside a single local Node.js process using local
+ *              crypto.randomBytes() entropy, these artifacts are for LOCAL DEVELOPMENT / ACADEMIC DEMO ONLY
+ *              and are NOT a trustless multi-party ceremony or verifiable public random beacon.
+ *              Production mainnet deployments MUST run or import a publicly audited multi-party Phase 1 PTAU
+ *              + multi-party Phase 2 ceremony finalized with a verifiable public random beacon (e.g. drand
+ *              or a future Ethereum blockhash) and install the resulting VK via setupVerificationKeyV2().
  */
 import crypto from "node:crypto";
 import fs from "node:fs";
@@ -39,10 +47,16 @@ function renderCircomSource() {
   return `pragma circom 2.0.0;
 
 /*
- * GenoChain Zero-Knowledge Genomic Variant Possession Circuit (Groth16 / BN254)
+ * GenoChain Zero-Knowledge Witness Commitment Circuit (Groth16 / BN254)
  *
  * Sound, zero-slack 91-round BN254 MiMC-7 (x^7, gcd(7, R_MOD - 1) == 1)
- * Miyaguchi-Preneel commitment circuit with strict domain separation.
+ * Miyaguchi-Preneel preimage commitment circuit with strict domain separation.
+ *
+ * Scope & Honesty Note (INV-12):
+ *   This R1CS circuit proves knowledge of a non-zero private \`witnessSecret\` preimage
+ *   matching \`variantCommitment\` bound to \`(donorTraitBind, domainHash)\`. It does NOT
+ *   parse raw VCF/DNA basepairs inside the circuit; biological veracity derives strictly
+ *   from off-chain certified sequencing-lab ECDSA attestations verified on-chain.
  *
  * Public inputs (verified on-chain via GenomicZkVerifier.setupVerificationKeyV2):
  *   wire 1 (pub[0]) : variantCommitment (< R_MOD, exact MiMC-7 MP output)
@@ -194,19 +208,19 @@ async function main() {
 
   let curve = null;
   try {
-    console.log("[2/5] Running BN254 Powers-of-Tau Phase 1 (power=9, 512-constraint capacity, CSPRNG contribution + beacon)...");
+    console.log("[2/5] Running LOCAL DEV BN254 Powers-of-Tau Phase 1 (power=9, single-process CSPRNG entropy — NOT a production MPC ceremony)...");
     curve = await getCurveFromName("bn128");
     await snarkjs.powersOfTau.newAccumulator(curve, 9, ptau0);
     await snarkjs.powersOfTau.contribute(
       ptau0,
       ptau1,
-      "GenoChain MiMC-7 Phase 1 Contribution",
+      "GenoChain MiMC-7 Local Dev Phase 1 Contribution",
       crypto.randomBytes(64).toString("hex")
     );
     await snarkjs.powersOfTau.beacon(
       ptau1,
       ptau2,
-      "GenoChain MiMC-7 Phase 1 Random Beacon",
+      "GenoChain MiMC-7 Local Dev Phase 1 Entropy Mix",
       crypto.randomBytes(32).toString("hex"),
       10
     );
@@ -214,18 +228,18 @@ async function main() {
     const ptauOk = await snarkjs.powersOfTau.verify(ptauFinal);
     if (!ptauOk) throw new Error("Powers-of-Tau Phase 1 verification failed!");
 
-    console.log("[3/5] Running Groth16 Phase 2 ceremony (newZKey -> contribute -> random beacon -> verifyFromR1cs)...");
+    console.log("[3/5] Running LOCAL DEV Groth16 Phase 2 setup (newZKey -> contribute -> local CSPRNG mix -> verifyFromR1cs)...");
     await snarkjs.zKey.newZKey(r1csPath, ptauFinal, zkey0);
     await snarkjs.zKey.contribute(
       zkey0,
       zkey1,
-      "GenoChain MiMC-7 Phase 2 Contribution",
+      "GenoChain MiMC-7 Local Dev Phase 2 Contribution",
       crypto.randomBytes(64).toString("hex")
     );
     await snarkjs.zKey.beacon(
       zkey1,
       finalZkeyPath,
-      "GenoChain MiMC-7 Phase 2 Random Beacon",
+      "GenoChain MiMC-7 Local Dev Phase 2 Entropy Mix",
       crypto.randomBytes(32).toString("hex"),
       10
     );
@@ -268,7 +282,7 @@ async function main() {
     }
 
     const zkeySize = fs.statSync(finalZkeyPath).size;
-    console.log(`[PASS] Zero-slack MiMC-7 Groth16 artifacts ready (zero trapdoor scalars stored):`);
+    console.log(`[PASS] Zero-slack MiMC-7 Groth16 local-dev artifacts ready (intermediate setup files deleted; production requires external MPC ceremony):`);
     console.log(`  - Circuit         : ${circomPath} (${CIRCUIT_CONSTRAINTS} constraints, ${CIRCUIT_WIRES} wires, 3 public inputs)`);
     console.log(`  - R1CS            : ${r1csPath} (${fs.statSync(r1csPath).size} bytes)`);
     console.log(`  - Proving Key     : ${finalZkeyPath} (${zkeySize} bytes)`);

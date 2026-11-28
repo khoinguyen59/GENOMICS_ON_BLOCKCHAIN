@@ -60,6 +60,9 @@ describe("AGENT5 :: Independent Adversarial Suite", function () {
     await registry.waitForDeployment();
 
     await nft.connect(deployer).setRegistryContract(registry.target);
+    await registry.connect(buyer1).registerResearcherPublicKey(
+      JSON.stringify({ kty: "RSA", alg: "RSA-OAEP-256", e: "AQAB", n: "A".repeat(342) })
+    );
 
     enc = await encryptGenomicData(SAMPLE_VCF);
     HASH = enc.rawDataHash;
@@ -162,8 +165,8 @@ describe("AGENT5 :: Independent Adversarial Suite", function () {
       ["claimEscrowRefund(uint256)", (r, id) => r.claimEscrowRefund(id)],
       ["releaseEscrow(uint256,address)", (r, id) => r.releaseEscrow(id, stranger.address)],
       ["resetAuthorizedWorkers(uint256)", (r, id) => r.resetAuthorizedWorkers(id)],
-      ["grantAccess(uint256)", (r, id) => r["grantAccess(uint256)"](id)],
-      ["grantAccessWithEscrow(uint256,uint256)", (r, id) => r["grantAccessWithEscrow(uint256,uint256)"](id, 86400)],
+      ["grantAccess(uint256,uint256)", (r, id) => r.grantAccess(id, 100n * E18)],
+      ["grantAccessWithEscrow(uint256,uint256,uint256)", (r, id) => r.grantAccessWithEscrow(id, 86400, 100n * E18)],
       ["updateDataStatus(uint256,uint8)", (r, id) => r.updateDataStatus(id, 1)],
       ["updateDataPrice(uint256,uint256)", (r, id) => r.updateDataPrice(id, 1n)],
       ["grantDirectAccess(uint256,address)", (r, id) => r.grantDirectAccess(id, stranger.address)],
@@ -195,7 +198,7 @@ describe("AGENT5 :: Independent Adversarial Suite", function () {
       // second dataset so that 0 < offset < total is reachable
       const h2 = await computeDataHash("pkg-pagination-second");
       await registry.connect(owner).registerGenomicData(
-        h2, CID_V0, CID_V0_B, CID_V0_C, "u", 10n * E18, DURATION, 1000n).then((t) => t.wait());
+        h2, CID_V0, CID_V0_B, CID_V0_C, "ipfs://u", 10n * E18, DURATION, 1000n).then((t) => t.wait());
       const [items, total] = await registry.getDataItemsPaginated(0, 10);
       expect(total).to.equal(2n);
       expect(items.length).to.equal(2);
@@ -243,7 +246,7 @@ describe("AGENT5 :: Independent Adversarial Suite", function () {
 
     it("C1 [DEFENCE] Paused blocks purchase, direct grant and capsule delivery", async function () {
       await (await registry.connect(owner).updateDataStatus(dataId, 1)).wait(); // Paused
-      await expect(registry.connect(buyer1)["grantAccess(uint256)"](dataId))
+      await expect(registry.connect(buyer1).grantAccess(dataId, 100n * E18))
         .to.be.revertedWithCustomError(registry, "DataNotActive");
       await expect(registry.connect(owner).grantDirectAccess(dataId, buyer2.address))
         .to.be.revertedWithCustomError(registry, "DataNotActive");
@@ -263,7 +266,7 @@ describe("AGENT5 :: Independent Adversarial Suite", function () {
     });
 
     it("C3 [DEFENCE] Revoked is terminal and blocks every reader/writer", async function () {
-      await registry.connect(buyer1)["grantAccess(uint256)"](dataId).then((t) => t.wait());
+      await registry.connect(buyer1).grantAccess(dataId, 100n * E18).then((t) => t.wait());
       const wrappedCapsule = JSON.stringify({ version: "GENO-ASYM-RSA-OAEP-v2", tag: "wrapped-session-key", keyCipher: "ab".repeat(256) });
       await registry.connect(owner).storeTransformedCapsule(dataId, buyer1.address, wrappedCapsule)
         .then((t) => t.wait());
@@ -283,7 +286,7 @@ describe("AGENT5 :: Independent Adversarial Suite", function () {
     });
 
     it("C4 [PoC DEFECT DEF5-11] hasActiveAccess disagrees with getTransformedCapsule on a pending escrow", async function () {
-      await registry.connect(buyer1)["grantAccessWithEscrow(uint256,uint256)"](dataId, 3600).then((t) => t.wait());
+      await registry.connect(buyer1).grantAccessWithEscrow(dataId, 3600, 100n * E18).then((t) => t.wait());
       const access = await registry.hasActiveAccess(dataId, buyer1.address);
       const errName = (e) => {
         const m = String((e && (e.shortMessage || e.message)) || "");
@@ -310,7 +313,7 @@ describe("AGENT5 :: Independent Adversarial Suite", function () {
     });
 
     it("C5 [DEFENCE] expired grant is refused on capsule read AND write paths", async function () {
-      await registry.connect(buyer1)["grantAccess(uint256)"](dataId).then((t) => t.wait());
+      await registry.connect(buyer1).grantAccess(dataId, 100n * E18).then((t) => t.wait());
       await advanceAndMine(ethers, DURATION + 5);
       await expect(registry.connect(buyer1).getTransformedCapsule.staticCall(dataId, { from: buyer1.address }))
         .to.be.revertedWithCustomError(registry, "AccessExpired");
@@ -320,7 +323,7 @@ describe("AGENT5 :: Independent Adversarial Suite", function () {
     });
 
     it("C6 [PoC DEFECT DEF5-12] emitTransformedCapsule settles escrow but writes NOTHING to _buyerCapsules", async function () {
-      await registry.connect(buyer1)["grantAccessWithEscrow(uint256,uint256)"](dataId, 3600).then((t) => t.wait());
+      await registry.connect(buyer1).grantAccessWithEscrow(dataId, 3600, 100n * E18).then((t) => t.wait());
       const eventCapsule = JSON.stringify({ version: "GENO-ASYM-RSA-OAEP-v2", tag: "capsule-event-only", keyCipher: "ab".repeat(256) });
       await registry.connect(owner).emitTransformedCapsule(dataId, buyer1.address, eventCapsule)
         .then((t) => t.wait());
@@ -329,13 +332,13 @@ describe("AGENT5 :: Independent Adversarial Suite", function () {
       const stored = await registry.connect(buyer1).getTransformedCapsule.staticCall(dataId, { from: buyer1.address });
       expect(stored, "capsule must be readable from chain storage before confirmation").to.equal(eventCapsule);
       // buyerCapsules must be identical to getTransformedCapsule for the owner of the grant
-      expect(await registry.buyerCapsules(dataId, buyer1.address)).to.equal(stored);
+      expect(await registry.connect(buyer1).buyerCapsules(dataId, buyer1.address)).to.equal(stored);
       await registry.connect(buyer1).confirmCapsuleAndReleaseEscrow(dataId).then((t) => t.wait());
       expect(await token.balanceOf(registry.target)).to.equal(0n);
     });
 
     it("C7 [DEFENCE] refund path mirrors the delivery path", async function () {
-      await registry.connect(buyer1)["grantAccessWithEscrow(uint256,uint256)"](dataId, 3600).then((t) => t.wait());
+      await registry.connect(buyer1).grantAccessWithEscrow(dataId, 3600, 100n * E18).then((t) => t.wait());
       await advanceAndMine(ethers, 3601);
       const before = await token.balanceOf(buyer1.address);
       await registry.connect(buyer1).claimEscrowRefund(dataId).then((t) => t.wait());
@@ -358,7 +361,7 @@ describe("AGENT5 :: Independent Adversarial Suite", function () {
     it("D1 [DEFENCE] stranger cannot store or emit a capsule", async function () {
       await fund(buyer1.address, 1000n * E18);
       await token.connect(buyer1).approve(registry.target, 100n * E18);
-      await registry.connect(buyer1)["grantAccess(uint256)"](dataId).then((t) => t.wait());
+      await registry.connect(buyer1).grantAccess(dataId, 100n * E18).then((t) => t.wait());
       await expect(registry.connect(stranger).storeTransformedCapsule(dataId, buyer1.address, "steal"))
         .to.be.revertedWithCustomError(registry, "NotDataOwner");
       await expect(registry.connect(stranger).emitTransformedCapsule(dataId, buyer1.address, "steal"))
@@ -382,14 +385,14 @@ describe("AGENT5 :: Independent Adversarial Suite", function () {
     });
 
     it("D4 [DEFENCE] direct mint on the NFT is refused (onlyRegistry)", async function () {
-      await expect(nft.connect(attacker).mintGenomicNFT(attacker.address, "u", HASH, CID_V0, CID_V0, CID_V0, 1000))
+      await expect(nft.connect(attacker).mintGenomicNFT(attacker.address, "ipfs://u", HASH, CID_V0, CID_V0, CID_V0, 1000))
         .to.be.revertedWithCustomError(nft, "OnlyRegistry");
     });
 
     it("D5 [DEFENCE] owner cannot rescue the escrowed payment token out of the registry", async function () {
       await fund(buyer1.address, 1000n * E18);
       await token.connect(buyer1).approve(registry.target, 100n * E18);
-      await registry.connect(buyer1)["grantAccessWithEscrow(uint256,uint256)"](dataId, 86400).then((t) => t.wait());
+      await registry.connect(buyer1).grantAccessWithEscrow(dataId, 86400, 100n * E18).then((t) => t.wait());
       await expect(registry.connect(deployer).rescueTokens(token.target, deployer.address, 100n * E18))
         .to.be.revertedWithCustomError(registry, "CannotRescuePaymentToken");
       expect(await token.balanceOf(registry.target)).to.equal(100n * E18);
@@ -400,7 +403,7 @@ describe("AGENT5 :: Independent Adversarial Suite", function () {
       await registry.connect(owner).setAuthorizedCapsuleWorker(dataId, worker.address, false).then((t) => t.wait());
       await fund(buyer1.address, 1000n * E18);
       await token.connect(buyer1).approve(registry.target, 100n * E18);
-      await registry.connect(buyer1)["grantAccess(uint256)"](dataId).then((t) => t.wait());
+      await registry.connect(buyer1).grantAccess(dataId, 100n * E18).then((t) => t.wait());
       await expect(registry.connect(worker).storeTransformedCapsule(dataId, buyer1.address, "x"))
         .to.be.revertedWithCustomError(registry, "NotDataOwner");
     });
@@ -466,7 +469,7 @@ describe("AGENT5 :: Independent Adversarial Suite", function () {
 
     it("E1 [DEFENCE] primary sale pays the creator-seller exactly the price", async function () {
       const before = await token.balanceOf(owner.address);
-      await registry.connect(buyer1)["grantAccess(uint256)"](dataId).then((t) => t.wait());
+      await registry.connect(buyer1).grantAccess(dataId, PRICE).then((t) => t.wait());
       const after = await token.balanceOf(owner.address);
       expect(after - before).to.equal(PRICE);
       expect(await token.balanceOf(buyer1.address)).to.equal(900n * E18);
@@ -478,7 +481,7 @@ describe("AGENT5 :: Independent Adversarial Suite", function () {
       await nft.connect(owner).transferFrom(creator, buyer2.address, 1n).then((t) => t.wait());
       const sellerBefore = await token.balanceOf(buyer2.address);
       const creatorBefore = await token.balanceOf(creator);
-      await registry.connect(buyer1)["grantAccess(uint256)"](dataId).then((t) => t.wait());
+      await registry.connect(buyer1).grantAccess(dataId, PRICE).then((t) => t.wait());
       const sellerGain = (await token.balanceOf(buyer2.address)) - sellerBefore;
       const creatorGain = (await token.balanceOf(creator)) - creatorBefore;
       expect(sellerGain).to.equal(90n * E18);
@@ -490,18 +493,18 @@ describe("AGENT5 :: Independent Adversarial Suite", function () {
 
     it("E3 [DEFENCE] royaltyBps is capped at MAX_ROYALTY_BPS (5000 = 50%); >50% reverts", async function () {
       const h2 = await computeDataHash("pkg-bps-5000");
-      await registry.connect(owner).registerGenomicData(h2, CID_V0, CID_V0_B, CID_V0_C, "u", PRICE, DURATION, 5000n)
+      await registry.connect(owner).registerGenomicData(h2, CID_V0, CID_V0_B, CID_V0_C, "ipfs://u", PRICE, DURATION, 5000n)
         .then((t) => t.wait());
       const id2 = (await registry.dataCount()).toString();
       await expect(registry.connect(owner).registerGenomicData(
-        await computeDataHash("pkg-bps-5001"), CID_V0, CID_V0_B, CID_V0_C, "u", PRICE, DURATION, 5001n))
+        await computeDataHash("pkg-bps-5001"), CID_V0, CID_V0_B, CID_V0_C, "ipfs://u", PRICE, DURATION, 5001n))
         .to.be.revertedWithCustomError(nft, "ERC2981InvalidTokenRoyalty");
-      await registry.connect(buyer1)["grantAccess(uint256)"](id2).then((t) => t.wait());
+      await registry.connect(buyer1).grantAccess(id2, PRICE).then((t) => t.wait());
       expect(await token.balanceOf(buyer1.address)).to.equal(900n * E18);
     });
 
     it("E4 [DEFENCE] dispute window blocks early refund; 100% refund guaranteed after", async function () {
-      await registry.connect(buyer1)["grantAccessWithEscrow(uint256,uint256)"](dataId, 3600).then((t) => t.wait());
+      await registry.connect(buyer1).grantAccessWithEscrow(dataId, 3600, PRICE).then((t) => t.wait());
       expect(await token.balanceOf(registry.target)).to.equal(PRICE);
       await expect(registry.connect(buyer1).claimEscrowRefund(dataId))
         .to.be.revertedWithCustomError(registry, "DisputeWindowActive");
@@ -513,14 +516,14 @@ describe("AGENT5 :: Independent Adversarial Suite", function () {
     });
 
     it("E5 [DEFENCE] disputeWindow bounds [1h, 30d]", async function () {
-      await expect(registry.connect(buyer1)["grantAccessWithEscrow(uint256,uint256)"](dataId, 59))
+      await expect(registry.connect(buyer1).grantAccessWithEscrow(dataId, 59, PRICE))
         .to.be.revertedWithCustomError(registry, "InvalidDisputeWindow");
-      await expect(registry.connect(buyer1)["grantAccessWithEscrow(uint256,uint256)"](dataId, 31 * 86400))
+      await expect(registry.connect(buyer1).grantAccessWithEscrow(dataId, 31 * 86400, PRICE))
         .to.be.revertedWithCustomError(registry, "InvalidDisputeWindow");
     });
 
     it("E6 [DEFENCE] no double settlement: replaying release/refund after delivery & confirmation is refused", async function () {
-      await registry.connect(buyer1)["grantAccessWithEscrow(uint256,uint256)"](dataId, 3600).then((t) => t.wait());
+      await registry.connect(buyer1).grantAccessWithEscrow(dataId, 3600, PRICE).then((t) => t.wait());
       await registry.connect(owner).storeTransformedCapsule(dataId, buyer1.address, JSON.stringify({ version: "GENO-ASYM-RSA-OAEP-v2", tag: "cap", keyCipher: "ab".repeat(256) })).then((t) => t.wait());
       await expect(registry.connect(stranger).releaseEscrow(dataId, buyer1.address))
         .to.be.revertedWithCustomError(registry, "DisputeWindowActive");
@@ -547,7 +550,7 @@ describe("AGENT5 :: Independent Adversarial Suite", function () {
       for (const b of buyers) {
         await token.connect(deployer).mint(b.address, 1000n * E18);
         await token.connect(b).approve(registry.target, 1000n * E18);
-        const t = await registry.connect(b)["grantAccess(uint256)"](dataId);
+        const t = await registry.connect(b).grantAccess(dataId, PRICE);
         await t.wait();
       }
       const supplyBefore = await token.totalSupply();
@@ -560,13 +563,13 @@ describe("AGENT5 :: Independent Adversarial Suite", function () {
     });
 
     it("E9 [DEFENCE] owner cannot buy their own dataset", async function () {
-      await expect(registry.connect(owner)["grantAccess(uint256)"](dataId))
+      await expect(registry.connect(owner).grantAccess(dataId, PRICE))
         .to.be.revertedWithCustomError(registry, "OwnerCannotBuyOwnData");
     });
 
     it("E10 [DEFENCE] duplicate rawDataHash registration is refused", async function () {
       await expect(registry.connect(buyer2).registerGenomicData(
-        HASH, CID_V0, CID_V0_B, CID_V0_C, "u", 1n, DURATION, 1000n))
+        HASH, CID_V0, CID_V0_B, CID_V0_C, "ipfs://u", 1n, DURATION, 1000n))
         .to.be.revertedWithCustomError(registry, "DataAlreadyRegistered");
     });
 
@@ -589,19 +592,22 @@ describe("AGENT5 :: Independent Adversarial Suite", function () {
       const NST = await ethers.getContractFactory("NonStandardERC20");
       const nst = await NST.deploy(1_000_000n * E18);
       await nst.waitForDeployment();
+      const N = await ethers.getContractFactory("GenomicNFT");
+      const nft2 = await N.deploy(deployer.address, 1000);
+      await nft2.waitForDeployment();
       const R = await ethers.getContractFactory("GenomicsRegistry");
-      const reg2 = await R.deploy(nst.target, nft.target, deployer.address);
+      const reg2 = await R.deploy(nst.target, nft2.target, deployer.address);
       await reg2.waitForDeployment();
-      await nft.connect(deployer).setRegistryContract(reg2.target);
+      await nft2.connect(deployer).setRegistryContract(reg2.target);
 
       const e2 = await encryptGenomicData("alt-ciphertext-package");
       await reg2.connect(owner).registerGenomicData(
-        e2.rawDataHash, CID_V0, CID_V0_B, CID_V0_C, "u", 50n * E18, DURATION, 1000n).then((t) => t.wait());
+        e2.rawDataHash, CID_V0, CID_V0_B, CID_V0_C, "ipfs://u", 50n * E18, DURATION, 1000n).then((t) => t.wait());
       const id = (await reg2.dataCount()).toString();
 
       await nst.connect(deployer).transfer(buyer1.address, 1000n * E18);
       await nst.connect(buyer1).approve(reg2.target, 1000n * E18);
-      await reg2.connect(buyer1)["grantAccessWithEscrow(uint256,uint256)"](id, 3600).then((t) => t.wait());
+      await reg2.connect(buyer1).grantAccessWithEscrow(id, 3600, 50n * E18).then((t) => t.wait());
       expect(await nst.balanceOf(reg2.target)).to.equal(50n * E18);
 
       const before = await nst.balanceOf(buyer1.address);
@@ -615,7 +621,7 @@ describe("AGENT5 :: Independent Adversarial Suite", function () {
       const mal = await M.deploy(registry.target);
       await mal.waitForDeployment();
       const e3 = await encryptGenomicData("malicious-package");
-      await mal.registerWithRegistry(e3.rawDataHash, CID_V0, CID_V0_B, CID_V0_C, "u", 10n * E18, DURATION, 500n)
+      await mal.registerWithRegistry(e3.rawDataHash, CID_V0, CID_V0_B, CID_V0_C, "ipfs://u", 10n * E18, DURATION, 500n)
         .then((t) => t.wait());
 
       expect(await mal.attackSucceeded(), "reentrant mint must not succeed").to.equal(false);
@@ -632,21 +638,24 @@ describe("AGENT5 :: Independent Adversarial Suite", function () {
       const MT = await ethers.getContractFactory("MaliciousReentrantToken");
       const mt = await MT.deploy(deployer.address);
       await mt.waitForDeployment();
+      const N = await ethers.getContractFactory("GenomicNFT");
+      const nft3 = await N.deploy(deployer.address, 1000);
+      await nft3.waitForDeployment();
       const R = await ethers.getContractFactory("GenomicsRegistry");
-      const reg3 = await R.deploy(mt.target, nft.target, deployer.address);
+      const reg3 = await R.deploy(mt.target, nft3.target, deployer.address);
       await reg3.waitForDeployment();
-      await nft.connect(deployer).setRegistryContract(reg3.target);
+      await nft3.connect(deployer).setRegistryContract(reg3.target);
 
       const e4 = await encryptGenomicData("pkg-mt");
       await reg3.connect(owner).registerGenomicData(
-        e4.rawDataHash, CID_V0, CID_V0_B, CID_V0_C, "u", 10n * E18, DURATION, 1000n).then((t) => t.wait());
+        e4.rawDataHash, CID_V0, CID_V0_B, CID_V0_C, "ipfs://u", 10n * E18, DURATION, 1000n).then((t) => t.wait());
       const id = (await reg3.dataCount()).toString();
       await mt.setRegistryAndTarget(reg3.target, id);
       // Fund the buyer and grant the allowance the registry pulls against (OZ ERC20 needs approve).
       await (await mt.connect(deployer).transfer(buyer1.address, 1000n * E18)).wait();
       await (await mt.connect(buyer1).approve(reg3.target, 1000n * E18)).wait();
 
-      await reg3.connect(buyer1)["grantAccess(uint256)"](id).then((t) => t.wait());
+      await reg3.connect(buyer1).grantAccess(id, 10n * E18).then((t) => t.wait());
       expect(await mt.attackSucceeded(), "grantAccess reentry must not succeed").to.equal(false);
       expect(await reg3.dataCount()).to.equal(1n);
       const g = await reg3.accessGrants(id, buyer1.address);

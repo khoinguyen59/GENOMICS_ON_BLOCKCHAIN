@@ -72,6 +72,9 @@ describe("AGENT3 ADVERSARIAL: GenoChain Registry / Token / NFT / zk-Verifier", f
     await token.connect(deployer).mint(buyer.address, 1_000_000n * 10n ** 18n);
     await token.connect(deployer).mint(attacker.address, 1_000_000n * 10n ** 18n);
     await token.connect(deployer).mint(thirdParty.address, 1_000_000n * 10n ** 18n);
+    await registry.connect(buyer).registerResearcherPublicKey(
+      JSON.stringify({ kty: "RSA", alg: "RSA-OAEP-256", e: "AQAB", n: "A".repeat(342) })
+    );
 
     this.ethers = ethers;
     this.token = token;
@@ -183,8 +186,8 @@ describe("AGENT3 ADVERSARIAL: GenoChain Registry / Token / NFT / zk-Verifier", f
   // ==========================================================================
   describe("T2  dataId boundary must revert DataNotFound() (INV-16)", function () {
     const BOUNDARY_FUNCS = [
-      ["grantAccess(uint256)", (r, id) => r["grantAccess(uint256)"](id)],
-      ["grantAccessWithEscrow(uint256,uint256)", (r, id) => r["grantAccessWithEscrow(uint256,uint256)"](id, DISPUTE_WINDOW)],
+      ["grantAccess(uint256,uint256)", (r, id) => r.grantAccess(id, PRICE)],
+      ["grantAccessWithEscrow(uint256,uint256,uint256)", (r, id) => r.grantAccessWithEscrow(id, DISPUTE_WINDOW, PRICE)],
       ["claimEscrowRefund", (r, id) => r.claimEscrowRefund(id)],
       ["releaseEscrow", (r, id) => r.releaseEscrow(id, buyer.address)],
       ["updateDataStatus", (r, id) => r.updateDataStatus(id, 1)],
@@ -254,7 +257,7 @@ describe("AGENT3 ADVERSARIAL: GenoChain Registry / Token / NFT / zk-Verifier", f
       const { registry, token } = ctx;
       const { dataId } = await registerDataset(ctx);
       await approveCtx(ctx, buyer, PRICE);
-      await registry.connect(buyer)["grantAccessWithEscrow(uint256,uint256)"](dataId, DISPUTE_WINDOW);
+      await registry.connect(buyer).grantAccessWithEscrow(dataId, DISPUTE_WINDOW, PRICE);
 
       const attackerBalBefore = await token.balanceOf(attacker.address);
 
@@ -280,7 +283,7 @@ describe("AGENT3 ADVERSARIAL: GenoChain Registry / Token / NFT / zk-Verifier", f
       await registry
         .connect(dataOwner)
         .storeTransformedCapsule(dataId, buyer.address, CAPSULE_V1_LEGACY);
-      expect(await registry.buyerCapsules.staticCall(dataId, buyer.address)).to.equal(
+      expect(await registry.connect(buyer).buyerCapsules.staticCall(dataId, buyer.address)).to.equal(
         CAPSULE_V1_LEGACY
       );
 
@@ -289,7 +292,7 @@ describe("AGENT3 ADVERSARIAL: GenoChain Registry / Token / NFT / zk-Verifier", f
 
       // --- buyer pays for a NEW escrow-based purchase ---------------------
       await approveCtx(ctx, buyer, PRICE);
-      await registry.connect(buyer)["grantAccessWithEscrow(uint256,uint256)"](dataId, DISPUTE_WINDOW);
+      await registry.connect(buyer).grantAccessWithEscrow(dataId, DISPUTE_WINDOW, PRICE);
       const escrow = await registry.escrowDeposits(dataId, buyer.address);
       expect(escrow.amount).to.equal(PRICE);
       expect(escrow.released).to.equal(false);
@@ -319,7 +322,7 @@ describe("AGENT3 ADVERSARIAL: GenoChain Registry / Token / NFT / zk-Verifier", f
 
       await approveCtx(ctx, buyer, PRICE);
       const buyerBefore = await token.balanceOf(buyer.address);
-      await registry.connect(buyer)["grantAccessWithEscrow(uint256,uint256)"](dataId, DISPUTE_WINDOW);
+      await registry.connect(buyer).grantAccessWithEscrow(dataId, DISPUTE_WINDOW, PRICE);
       expect((await token.balanceOf(buyer.address)) - buyerBefore).to.equal(-PRICE);
 
       // Third party attempts to settle the escrow off-chain-of-intent using the stale capsule
@@ -365,7 +368,7 @@ describe("AGENT3 ADVERSARIAL: GenoChain Registry / Token / NFT / zk-Verifier", f
       const { registry } = ctx;
       const { dataId } = await registerDataset(ctx);
       await approveCtx(ctx, buyer, PRICE);
-      await registry.connect(buyer)["grantAccessWithEscrow(uint256,uint256)"](dataId, DISPUTE_WINDOW);
+      await registry.connect(buyer).grantAccessWithEscrow(dataId, DISPUTE_WINDOW, PRICE);
 
       const advertised = await registry.connect(buyer).hasActiveAccess.staticCall(dataId, buyer.address);
 
@@ -430,6 +433,9 @@ describe("AGENT3 ADVERSARIAL: GenoChain Registry / Token / NFT / zk-Verifier", f
       const reg2 = await RegF.deploy(nonStd.target, nft2.target, deployer.address);
       await reg2.waitForDeployment();
       await nft2.connect(deployer).setRegistryContract(reg2.target);
+      await reg2.connect(buyer).registerResearcherPublicKey(
+        JSON.stringify({ kty: "RSA", alg: "RSA-OAEP-256", e: "AQAB", n: "A".repeat(342) })
+      );
 
       await nonStd.connect(deployer).transfer(buyer.address, eth.parseEther("1000"));
       await nonStd.connect(deployer).transfer(thirdParty.address, eth.parseEther("1000"));
@@ -450,7 +456,7 @@ describe("AGENT3 ADVERSARIAL: GenoChain Registry / Token / NFT / zk-Verifier", f
       ).wait();
 
       await nonStd.connect(buyer).approve(reg2.target, PRICE);
-      await (await reg2.connect(buyer)["grantAccessWithEscrow(uint256,uint256)"](1, DISPUTE_WINDOW)).wait();
+      await (await reg2.connect(buyer).grantAccessWithEscrow(1, DISPUTE_WINDOW, PRICE)).wait();
 
       // registry holds the escrowed amount
       expect(await nonStd.balanceOf(reg2.target)).to.equal(PRICE);
@@ -543,7 +549,7 @@ describe("AGENT3 ADVERSARIAL: GenoChain Registry / Token / NFT / zk-Verifier", f
       await malTok.connect(buyer).approve(reg3.target, PRICE * 10n);
 
       const before = await reg3.getAllDataItems.staticCall();
-      await (await reg3.connect(buyer)["grantAccess(uint256)"](1)).wait();
+      await (await reg3.connect(buyer).grantAccess(1, PRICE)).wait();
       const after = await reg3.getAllDataItems.staticCall();
 
       expect(await malTok.attackSucceeded(), "token hook re-entered grantAccess").to.equal(false);
@@ -659,6 +665,7 @@ describe("AGENT3 ADVERSARIAL: GenoChain Registry / Token / NFT / zk-Verifier", f
       const ZkF = await ethers.getContractFactory("GenomicZkVerifier");
       const zk = await ZkF.deploy(token.target);
       await zk.waitForDeployment();
+      await zk.connect(deployer).setRequireLabAttestation(false);
 
       const REWARD = 100n * 10n ** 18n;
       const MAX_CLAIMS = 3n;
@@ -743,20 +750,20 @@ describe("AGENT3 ADVERSARIAL: GenoChain Registry / Token / NFT / zk-Verifier", f
       expect((await registry.getGenomicData.staticCall(dataId)).status).to.equal(2n);
 
       const probes = [
-        ["updateDataStatus(Active)", registry.connect(dataOwner).updateDataStatus(dataId, 0)],
-        ["updateDataStatus(Paused)", registry.connect(dataOwner).updateDataStatus(dataId, 1)],
-        ["updateDataPrice", registry.connect(dataOwner).updateDataPrice(dataId, PRICE * 2n)],
-        ["grantDirectAccess", registry.connect(dataOwner).grantDirectAccess(dataId, buyer.address)],
-        ["storeTransformedCapsule", registry.connect(dataOwner).storeTransformedCapsule(dataId, buyer.address, "x")],
-        ["emitTransformedCapsule", registry.connect(dataOwner).emitTransformedCapsule(dataId, buyer.address, "x")],
-        ["grantAccess", registry.connect(buyer)["grantAccess(uint256)"](dataId)],
-        ["grantAccessWithEscrow", registry.connect(buyer)["grantAccessWithEscrow(uint256,uint256)"](dataId, DISPUTE_WINDOW)],
+        ["updateDataStatus(Active)", () => registry.connect(dataOwner).updateDataStatus(dataId, 0)],
+        ["updateDataStatus(Paused)", () => registry.connect(dataOwner).updateDataStatus(dataId, 1)],
+        ["updateDataPrice", () => registry.connect(dataOwner).updateDataPrice(dataId, PRICE * 2n)],
+        ["grantDirectAccess", () => registry.connect(dataOwner).grantDirectAccess(dataId, buyer.address)],
+        ["storeTransformedCapsule", () => registry.connect(dataOwner).storeTransformedCapsule(dataId, buyer.address, "x")],
+        ["emitTransformedCapsule", () => registry.connect(dataOwner).emitTransformedCapsule(dataId, buyer.address, "x")],
+        ["grantAccess", () => registry.connect(buyer).grantAccess(dataId, PRICE)],
+        ["grantAccessWithEscrow", () => registry.connect(buyer).grantAccessWithEscrow(dataId, DISPUTE_WINDOW, PRICE)],
       ];
 
       const accepted = [];
       for (const [name, p] of probes) {
         try {
-          await p;
+          await p();
           accepted.push(name);
         } catch (_) {
           /* correctly rejected */
@@ -825,7 +832,7 @@ describe("AGENT3 ADVERSARIAL: GenoChain Registry / Token / NFT / zk-Verifier", f
       const { registry, token } = ctx;
       const { dataId } = await registerDataset(ctx);
       await approveCtx(ctx, buyer, PRICE);
-      await registry.connect(buyer)["grantAccessWithEscrow(uint256,uint256)"](dataId, DISPUTE_WINDOW);
+      await registry.connect(buyer).grantAccessWithEscrow(dataId, DISPUTE_WINDOW, PRICE);
       expect(await token.balanceOf(registry.target)).to.equal(PRICE);
 
       await expect(

@@ -123,6 +123,9 @@ describe("AGENT4 / PART2 — assertions of the required security invariants (fai
       await (await token.connect(owner).transfer(b.address, 10_000n * E18)).wait();
       await (await token.connect(b).approve(registry.target, 10_000n * E18)).wait();
     }
+    await (await registry.connect(buyerA).registerResearcherPublicKey(
+      JSON.stringify({ kty: "RSA", alg: "RSA-OAEP-256", e: "AQAB", n: "A".repeat(342) })
+    )).wait();
   });
 
   // ==================================================================
@@ -137,6 +140,7 @@ describe("AGENT4 / PART2 — assertions of the required security invariants (fai
       const ZkF = await ethers.getContractFactory("GenomicZkVerifier");
       zk = await ZkF.deploy(zkToken.target);
       await zk.waitForDeployment();
+      await (await zk.connect(owner).setRequireLabAttestation(false)).wait();
       await (await zkToken.connect(owner).transfer(sponsor.address, REWARD * MAX_CLAIMS)).wait();
       await (await zkToken.connect(sponsor).approve(zk.target, REWARD * MAX_CLAIMS)).wait();
       await (
@@ -244,7 +248,7 @@ describe("AGENT4 / PART2 — assertions of the required security invariants (fai
   describe("DEF4-04 / 05 / 06 / 07 — Task 2: INV-16 lifecycle symmetry & buyer protection", function () {
     it("DEF4-04: after emitTransformedCapsule the buyer must be able to read the capsule from CHAIN STATE while escrow remains fair-locked until confirmation", async function () {
       const dataId = await register("event-only");
-      await (await registry.connect(buyerA).grantAccessWithEscrow(dataId, 2n * 86400n)).wait();
+      await (await registry.connect(buyerA).grantAccessWithEscrow(dataId, 2n * 86400n, PRICE)).wait();
       const capsule = JSON.stringify({ version: "GNC1", keyCipher: "ab".repeat(512) });
       const seller0 = await token.balanceOf(owner.address);
       await (await registry.emitTransformedCapsule(dataId, buyerA.address, capsule)).wait();
@@ -268,7 +272,7 @@ describe("AGENT4 / PART2 — assertions of the required security invariants (fai
     it("DEF4-05: a buyer who paid through grantAccessWithEscrow and never received a capsule must recover 100% of the payment", async function () {
       const dataId = await register("no-show");
       const buyer0 = await token.balanceOf(buyerA.address);
-      await (await registry.connect(buyerA).grantAccessWithEscrow(dataId, 3600n)).wait();
+      await (await registry.connect(buyerA).grantAccessWithEscrow(dataId, 3600n, PRICE)).wait();
       const paid = buyer0 - (await token.balanceOf(buyerA.address));
       expect(paid).to.equal(PRICE);
 
@@ -290,7 +294,7 @@ describe("AGENT4 / PART2 — assertions of the required security invariants (fai
 
     it("DEF4-06: hasActiveAccess must never be true while capsule retrieval is impossible", async function () {
       const dataId = await register("phantom-access");
-      await (await registry.connect(buyerA).grantAccessWithEscrow(dataId, 2n * 86400n)).wait();
+      await (await registry.connect(buyerA).grantAccessWithEscrow(dataId, 2n * 86400n, PRICE)).wait();
       const flag = await registry.hasActiveAccess.staticCall(dataId, buyerA.address);
       let retrieval = "OK";
       try {
@@ -305,7 +309,7 @@ describe("AGENT4 / PART2 — assertions of the required security invariants (fai
 
     it("DEF4-07: buyerCapsules must stop returning the capsule to the owner path after the grant expires", async function () {
       const dataId = await register("post-expiry");
-      await (await registry.connect(buyerA).grantAccess(dataId)).wait();
+      await (await registry.connect(buyerA).grantAccess(dataId, PRICE)).wait();
       const capsule = JSON.stringify({ version: "GNC1", tag: "secret-capsule-payload", keyCipher: "ab".repeat(256) });
       await (await registry.storeTransformedCapsule(dataId, buyerA.address, capsule)).wait();
       await ethers.provider.send("evm_increaseTime", [Number(DURATION) + 60]);
@@ -342,7 +346,7 @@ describe("AGENT4 / PART2 — assertions of the required security invariants (fai
     it("DEF4-08: a paid-upon-delivery escrow must remain refundable until the buyer actually decrypts a stored capsule", async function () {
       const dataId = await register("refund-after-event");
       const buyer0 = await token.balanceOf(buyerA.address);
-      await (await registry.connect(buyerA).grantAccessWithEscrow(dataId, 3600n)).wait();
+      await (await registry.connect(buyerA).grantAccessWithEscrow(dataId, 3600n, PRICE)).wait();
       await expect(
         registry.emitTransformedCapsule(dataId, buyerA.address, "event-only-capsule")
       ).to.be.revertedWithCustomError(registry, "InvalidCapsuleFormat");

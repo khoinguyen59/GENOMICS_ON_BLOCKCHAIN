@@ -192,12 +192,14 @@ describe("AGENT6 :: royalty, escrow & reentrancy adversarial suite", function ()
       const mal = await MT.deploy(owner.address);
       await mal.waitForDeployment();
 
-      // a SECOND registry instance paid in the malicious token (source is read-only, so we
-      // re-point an existing deployment rather than editing contracts/mocks/)
+      // a SECOND registry instance paid in the malicious token with dedicated NFT (setRegistryContract is one-shot immutable per F22)
+      const NF2 = await ethers.getContractFactory("GenomicNFT");
+      const nft2 = await NF2.deploy(owner.address, BPS);
+      await nft2.waitForDeployment();
       const RF = await ethers.getContractFactory("GenomicsRegistry");
-      const reg2 = await RF.deploy(mal.target, nft.target, owner.address);
+      const reg2 = await RF.deploy(mal.target, nft2.target, owner.address);
       await reg2.waitForDeployment();
-      await nft.setRegistryContract(reg2.target);
+      await nft2.setRegistryContract(reg2.target);
 
       await (
         await reg2
@@ -238,10 +240,17 @@ describe("AGENT6 :: royalty, escrow & reentrancy adversarial suite", function ()
       nst = await NF2.deploy(ethers.parseUnits("1000000", 18));
       await nst.waitForDeployment();
 
+      const NF3 = await ethers.getContractFactory("GenomicNFT");
+      const nft3 = await NF3.deploy(owner.address, BPS);
+      await nft3.waitForDeployment();
+
       const RF = await ethers.getContractFactory("GenomicsRegistry");
-      reg3 = await RF.deploy(nst.target, nft.target, owner.address);
+      reg3 = await RF.deploy(nst.target, nft3.target, owner.address);
       await reg3.waitForDeployment();
-      await nft.setRegistryContract(reg3.target);
+      await nft3.setRegistryContract(reg3.target);
+      await reg3.connect(buyers[0]).registerResearcherPublicKey(
+        JSON.stringify({ kty: "RSA", alg: "RSA-OAEP-256", e: "AQAB", n: "A".repeat(342) })
+      );
 
       await (
         await reg3
@@ -263,7 +272,7 @@ describe("AGENT6 :: royalty, escrow & reentrancy adversarial suite", function ()
     });
 
     it("escrow deposit + delivery + refund all work with a void-return token (no silent skip)", async function () {
-      await (await reg3.connect(buyers[0])["grantAccessWithEscrow(uint256,uint256)"](1, 3600)).wait();
+      await (await reg3.connect(buyers[0]).grantAccessWithEscrow(1, 3600, PRICE())).wait();
       expect(await nst.balanceOf(reg3.target), "void-return transferFrom must really move funds").to.equal(
         PRICE()
       );
@@ -283,7 +292,7 @@ describe("AGENT6 :: royalty, escrow & reentrancy adversarial suite", function ()
     });
 
     it("refund path must also work for a void-return token", async function () {
-      await (await reg3.connect(buyers[0])["grantAccessWithEscrow(uint256,uint256)"](1, 3600)).wait();
+      await (await reg3.connect(buyers[0]).grantAccessWithEscrow(1, 3600, PRICE())).wait();
       const dep = await reg3.escrowDeposits(1, buyers[0].address);
       await ethers.provider.send("evm_setNextBlockTimestamp", [Number(dep.depositTime) + 3601]);
       const before = await nst.balanceOf(buyers[0].address);
@@ -300,7 +309,10 @@ describe("AGENT6 :: royalty, escrow & reentrancy adversarial suite", function ()
     it("DEFECT PROBE: escrow released with capsule present ONLY in logs => buyer has no on-chain recourse", async function () {
       await register("DNA_EMIT_ONLY", 86400);
       await fund(buyers[0], 2);
-      await (await registry.connect(buyers[0])["grantAccessWithEscrow(uint256,uint256)"](1, 86400)).wait();
+      await registry.connect(buyers[0]).registerResearcherPublicKey(
+        JSON.stringify({ kty: "RSA", alg: "RSA-OAEP-256", e: "AQAB", n: "A".repeat(342) })
+      );
+      await (await registry.connect(buyers[0]).grantAccessWithEscrow(1, 86400, PRICE())).wait();
 
       // dispatcher (here the data owner) uses the "gas-optimized" emission path
       const capsule = '{"version":"GENO-ASYM-RSA-OAEP-v2","keyCipher":"' + "ab".repeat(512) + '"}';

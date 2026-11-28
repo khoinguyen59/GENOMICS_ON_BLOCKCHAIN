@@ -105,6 +105,8 @@ describe("Full 40/40 Protocol Completion: 3-Artifact Anchoring, Blinded Trait Se
     for (const acct of [buyer, buyer2, attacker]) {
       await (await token.connect(deployer).transfer(acct.address, 2000n * 10n ** 18n)).wait();
       await (await token.connect(acct).approve(registry.target, 2000n * 10n ** 18n)).wait();
+      // Register researcher RSA public key before capsule delivery tests (F08)
+      await (await registry.connect(acct).registerResearcherPublicKey(`{"kty":"RSA","n":"pub_${acct.address}","e":"AQAB"}`)).wait();
     }
   });
 
@@ -193,7 +195,7 @@ describe("Full 40/40 Protocol Completion: 3-Artifact Anchoring, Blinded Trait Se
       const rawHash = makeHash("BUNDLE_RAW");
       const summaryHash = makeHash("BUNDLE_SUMMARY");
       const metadataHash = makeHash("BUNDLE_META");
-      const tag1 = makeTag("BRCA1_POS");
+      const tag1 = makeTag("ACTN3_R577X");
       const tag2 = makeTag("ETHNICITY_SEA");
 
       const tx = await registry.connect(seller).registerGenomicDataBundle(
@@ -354,7 +356,7 @@ describe("Full 40/40 Protocol Completion: 3-Artifact Anchoring, Blinded Trait Se
 
       // Different salt, key/value, or undomain-separated encoding must NOT collide
       const tagDifferentSalt = await registry.computeBlindTag("gene", "ALDH2_rs671", salt2);
-      const tagDifferentVal = await registry.computeBlindTag("gene", "BRCA1_185delAG", salt1);
+      const tagDifferentVal = await registry.computeBlindTag("gene", "ACTN3_rs1815739", salt1);
       const unseparatedTag = ethers.keccak256(
         ethers.AbiCoder.defaultAbiCoder().encode(
           ["string", "string", "bytes32"],
@@ -500,7 +502,7 @@ describe("Full 40/40 Protocol Completion: 3-Artifact Anchoring, Blinded Trait Se
       assertMethodExists(registry, "datasetReuseCount");
 
       const { dataId } = await registerLegacyDataset("M3_PRIMARY");
-      await (await registry.connect(buyer).grantAccess(dataId)).wait();
+      await (await registry.connect(buyer).grantAccess(dataId, PRICE)).wait();
 
       const reuseFee = await registry.quoteReuseFee(dataId);
       expect(reuseFee).to.equal(5n * 10n ** 18n);
@@ -510,7 +512,7 @@ describe("Full 40/40 Protocol Completion: 3-Artifact Anchoring, Blinded Trait Se
       const buyerBefore = await token.balanceOf(buyer.address);
       const sellerBefore = await token.balanceOf(seller.address);
 
-      const tx = await registry.connect(buyer).recordStudyReuse(dataId, studyCommitment);
+      const tx = await registry.connect(buyer).recordStudyReuse(dataId, studyCommitment, reuseFee);
       const receipt = await tx.wait();
       const parsedReuseLogs = receipt.logs
         .map((log) => {
@@ -549,7 +551,7 @@ describe("Full 40/40 Protocol Completion: 3-Artifact Anchoring, Blinded Trait Se
       expect(await nft.ownerOf(1n)).to.equal(newOwner.address);
 
       // Researcher purchases access on secondary market
-      await (await registry.connect(buyer).grantAccess(dataId)).wait();
+      await (await registry.connect(buyer).grantAccess(dataId, PRICE)).wait();
 
       const reuseFee = await registry.quoteReuseFee(dataId); // 5 GENO
       const [royaltyReceiver, royaltyAmount] = await nft.royaltyInfo(1n, reuseFee);
@@ -562,7 +564,7 @@ describe("Full 40/40 Protocol Completion: 3-Artifact Anchoring, Blinded Trait Se
       const ownerBefore = await token.balanceOf(newOwner.address);
       const studyCommitment = ethers.keccak256(ethers.toUtf8Bytes("STUDY_SECONDARY_SPLIT"));
 
-      await expect(registry.connect(buyer).recordStudyReuse(dataId, studyCommitment))
+      await expect(registry.connect(buyer).recordStudyReuse(dataId, studyCommitment, reuseFee))
         .to.emit(registry, "StudyReuseRecorded")
         .withArgs(dataId, buyer.address, studyCommitment, reuseFee, royaltyAmount);
 
@@ -582,32 +584,32 @@ describe("Full 40/40 Protocol Completion: 3-Artifact Anchoring, Blinded Trait Se
       const { dataId: id1 } = await registerLegacyDataset("M3_REPLAY_1");
       const { dataId: id2 } = await registerLegacyDataset("M3_REPLAY_2");
 
-      await (await registry.connect(buyer).grantAccess(id1)).wait();
-      await (await registry.connect(buyer2).grantAccess(id1)).wait();
-      await (await registry.connect(buyer).grantAccess(id2)).wait();
+      await (await registry.connect(buyer).grantAccess(id1, PRICE)).wait();
+      await (await registry.connect(buyer2).grantAccess(id1, PRICE)).wait();
+      await (await registry.connect(buyer).grantAccess(id2, PRICE)).wait();
 
       const buyerBefore = await token.balanceOf(buyer.address);
 
       // Zero studyCommitment reverts InvalidStudyCommitment
       await expect(
-        registry.connect(buyer).recordStudyReuse(id1, ethers.ZeroHash)
+        registry.connect(buyer).recordStudyReuse(id1, ethers.ZeroHash, PRICE)
       ).to.be.revertedWithCustomError(registry, "InvalidStudyCommitment");
       expect(await token.balanceOf(buyer.address)).to.equal(buyerBefore);
       expect(await registry.datasetReuseCount(id1)).to.equal(0n);
 
       // First valid study reuse succeeds
       const commitA = ethers.keccak256(ethers.toUtf8Bytes("STUDY_COMMIT_A"));
-      await (await registry.connect(buyer).recordStudyReuse(id1, commitA)).wait();
+      await (await registry.connect(buyer).recordStudyReuse(id1, commitA, PRICE)).wait();
       expect(await registry.datasetReuseCount(id1)).to.equal(1n);
 
       // Replay by same buyer or different buyer on same dataset reverts StudyReuseAlreadyRecorded
       const buyerAfterFirst = await token.balanceOf(buyer.address);
       const buyer2Before = await token.balanceOf(buyer2.address);
       await expect(
-        registry.connect(buyer).recordStudyReuse(id1, commitA)
+        registry.connect(buyer).recordStudyReuse(id1, commitA, PRICE)
       ).to.be.revertedWithCustomError(registry, "StudyReuseAlreadyRecorded");
       await expect(
-        registry.connect(buyer2).recordStudyReuse(id1, commitA)
+        registry.connect(buyer2).recordStudyReuse(id1, commitA, PRICE)
       ).to.be.revertedWithCustomError(registry, "StudyReuseAlreadyRecorded");
 
       expect(await token.balanceOf(buyer.address)).to.equal(buyerAfterFirst);
@@ -615,7 +617,7 @@ describe("Full 40/40 Protocol Completion: 3-Artifact Anchoring, Blinded Trait Se
       expect(await registry.datasetReuseCount(id1)).to.equal(1n);
 
       // Same studyCommitment on a DIFFERENT dataset (id2) is allowed (scoped per dataId)
-      await (await registry.connect(buyer).recordStudyReuse(id2, commitA)).wait();
+      await (await registry.connect(buyer).recordStudyReuse(id2, commitA, PRICE)).wait();
       expect(await registry.studyReuseReceipts(id2, commitA)).to.equal(true);
       expect(await registry.datasetReuseCount(id2)).to.equal(1n);
     });
@@ -629,32 +631,32 @@ describe("Full 40/40 Protocol Completion: 3-Artifact Anchoring, Blinded Trait Se
       const commit1 = ethers.keccak256(ethers.toUtf8Bytes("STUDY_ACCESS_1"));
 
       // Invalid dataId reverts DataNotFound
-      await expect(registry.connect(buyer).recordStudyReuse(0n, commit1)).to.be.revertedWithCustomError(
+      await expect(registry.connect(buyer).recordStudyReuse(0n, commit1, PRICE)).to.be.revertedWithCustomError(
         registry,
         "DataNotFound"
       );
-      await expect(registry.connect(buyer).recordStudyReuse(dataId + 1n, commit1)).to.be.revertedWithCustomError(
+      await expect(registry.connect(buyer).recordStudyReuse(dataId + 1n, commit1, PRICE)).to.be.revertedWithCustomError(
         registry,
         "DataNotFound"
       );
 
       // Unpurchased caller rejected without balance movement
       const attackerBefore = await token.balanceOf(attacker.address);
-      await expectAccessDeniedRevert(() => registry.connect(attacker).recordStudyReuse(dataId, commit1));
+      await expectAccessDeniedRevert(() => registry.connect(attacker).recordStudyReuse(dataId, commit1, PRICE));
       expect(await token.balanceOf(attacker.address)).to.equal(attackerBefore);
 
       // Pending-escrow buyer (capsule not yet delivered -> hasActiveAccess == false) rejected
-      await (await registry.connect(buyer2).grantAccessWithEscrow(dataId, DISPUTE_WINDOW)).wait();
+      await (await registry.connect(buyer2).grantAccessWithEscrow(dataId, DISPUTE_WINDOW, PRICE)).wait();
       expect(await registry.hasActiveAccess(dataId, buyer2.address)).to.equal(false);
       const buyer2AfterEscrow = await token.balanceOf(buyer2.address);
-      await expectAccessDeniedRevert(() => registry.connect(buyer2).recordStudyReuse(dataId, commit1));
+      await expectAccessDeniedRevert(() => registry.connect(buyer2).recordStudyReuse(dataId, commit1, PRICE));
       expect(await token.balanceOf(buyer2.address)).to.equal(buyer2AfterEscrow);
 
       // Grant buyer access, then pause dataset -> reverts DataNotActive
-      await (await registry.connect(buyer).grantAccess(dataId)).wait();
+      await (await registry.connect(buyer).grantAccess(dataId, PRICE)).wait();
       const buyerAfterGrant = await token.balanceOf(buyer.address);
       await (await registry.connect(seller).updateDataStatus(dataId, 1)).wait(); // Paused
-      await expect(registry.connect(buyer).recordStudyReuse(dataId, commit1)).to.be.revertedWithCustomError(
+      await expect(registry.connect(buyer).recordStudyReuse(dataId, commit1, PRICE)).to.be.revertedWithCustomError(
         registry,
         "DataNotActive"
       );
@@ -665,13 +667,13 @@ describe("Full 40/40 Protocol Completion: 3-Artifact Anchoring, Blinded Trait Se
       await ethers.provider.send("evm_increaseTime", [ACCESS_DURATION + 10]);
       await ethers.provider.send("evm_mine", []);
       expect(await registry.hasActiveAccess(dataId, buyer.address)).to.equal(false);
-      await expectAccessDeniedRevert(() => registry.connect(buyer).recordStudyReuse(dataId, commit1));
+      await expectAccessDeniedRevert(() => registry.connect(buyer).recordStudyReuse(dataId, commit1, PRICE));
       expect(await token.balanceOf(buyer.address)).to.equal(buyerAfterGrant);
 
       // Re-purchase fresh access, then permanently revoke dataset -> reverts DataNotActive
-      await (await registry.connect(buyer).grantAccess(dataId)).wait();
+      await (await registry.connect(buyer).grantAccess(dataId, PRICE)).wait();
       await (await registry.connect(seller).updateDataStatus(dataId, 2)).wait(); // Revoked
-      await expect(registry.connect(buyer).recordStudyReuse(dataId, commit1)).to.be.revertedWithCustomError(
+      await expect(registry.connect(buyer).recordStudyReuse(dataId, commit1, PRICE)).to.be.revertedWithCustomError(
         registry,
         "DataNotActive"
       );
@@ -719,7 +721,7 @@ describe("Full 40/40 Protocol Completion: 3-Artifact Anchoring, Blinded Trait Se
         registry.connect(seller).anchorArtifactHashes(dataId, sumHash, metaHash)
       ).to.be.revertedWithCustomError(registry, "NotDataOwner");
 
-      await (await registry.connect(buyer).grantAccess(dataId)).wait();
+      await (await registry.connect(buyer).grantAccess(dataId, PRICE)).wait();
       const validCapsule = JSON.stringify({
         version: "GENO-ASYM-RSA-OAEP-v2",
         keyCipher: "ab".repeat(256),
@@ -776,7 +778,7 @@ describe("Full 40/40 Protocol Completion: 3-Artifact Anchoring, Blinded Trait Se
       const pubJwk = await exportPublicKey(kp.publicKey);
       const capsule = await packageKeyCapsule(enc.keyHex, pubJwk, buyer.address, newOwner.address);
 
-      await (await registry.connect(buyer).grantAccessWithEscrow(dataId, DISPUTE_WINDOW)).wait();
+      await (await registry.connect(buyer).grantAccessWithEscrow(dataId, DISPUTE_WINDOW, PRICE)).wait();
       await (await registry.connect(newOwner).storeTransformedCapsule(dataId, buyer.address, capsule)).wait();
 
       const storedCapsule = await registry.connect(buyer).getTransformedCapsule.staticCall(dataId);
@@ -790,7 +792,7 @@ describe("Full 40/40 Protocol Completion: 3-Artifact Anchoring, Blinded Trait Se
       const newOwnerBefore = await token.balanceOf(newOwner.address);
       const studyCommitment = ethers.keccak256(ethers.toUtf8Bytes("E2E_META_ANALYSIS_2026"));
 
-      await (await registry.connect(buyer).recordStudyReuse(dataId, studyCommitment)).wait();
+      await (await registry.connect(buyer).recordStudyReuse(dataId, studyCommitment, reuseFee)).wait();
 
       expect((await token.balanceOf(seller.address)) - creatorBefore).to.equal(expectedRoyalty);
       expect((await token.balanceOf(newOwner.address)) - newOwnerBefore).to.equal(reuseFee - expectedRoyalty);

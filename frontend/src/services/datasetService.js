@@ -8,6 +8,9 @@ import {
   computeDonorWitnessCommitment,
   generateGroth16ProofWithZkey,
   parseExternalGroth16Proof,
+  terminateGroth16Prover,
+  verifyZkeyIntegrity,
+  EXPECTED_ZKEY_SHA256,
 } from "../../../crypto/zk/groth16_prover.js";
 import {
   encryptGenomicData,
@@ -36,7 +39,10 @@ async function loadBrowserZkeyBytes() {
         if (!resp.ok) {
           throw new Error(`Unable to fetch Groth16 proving key /zk/genomic_variant.zkey (HTTP ${resp.status}).`);
         }
-        return new Uint8Array(await resp.arrayBuffer());
+        const bytes = new Uint8Array(await resp.arrayBuffer());
+        // F77: Pin SHA-256 integrity of fetched .zkey proving key before passing bytes into snarkjs
+        verifyZkeyIntegrity(bytes, EXPECTED_ZKEY_SHA256);
+        return bytes;
       })
       .catch((err) => {
         cachedZkeyBytesPromise = null;
@@ -341,8 +347,25 @@ export async function waitForCommitRevealNextBlock(
 
   await readHeadSafe();
   if ((!Number.isFinite(curBlock) || curBlock <= targetCommitBlock) && typeof provider.send === "function") {
-    await provider.send("evm_mine", []).catch(() => {});
-    await readHeadSafe();
+    // F74: Restrict local dev-only evm_mine JSON-RPC call strictly to chainId 31337 / 1337 (never send on live networks)
+    let isLocalDevChain = false;
+    try {
+      if (typeof provider.getNetwork === "function") {
+        const net = await provider.getNetwork();
+        const cid = net?.chainId !== undefined && net?.chainId !== null ? BigInt(net.chainId) : 0n;
+        isLocalDevChain = cid === 31337n || cid === 1337n;
+      } else {
+        const compileNonLocal =
+          typeof __GENOCHAIN_NON_LOCAL_CHAIN__ !== "undefined" && __GENOCHAIN_NON_LOCAL_CHAIN__;
+        isLocalDevChain = !compileNonLocal && Number(contractAddresses?.chainId || 0) === 31337;
+      }
+    } catch {
+      isLocalDevChain = false;
+    }
+    if (isLocalDevChain) {
+      await provider.send("evm_mine", []).catch(() => {});
+      await readHeadSafe();
+    }
   }
 
   const safeTimeout = Math.max(0, Number(timeoutMs) || 0);
@@ -460,13 +483,60 @@ export async function publishGenomicDataset({
     ["rsid", rsIdMatch ? rsIdMatch[1] : ""],
     ...(Array.isArray(blindTraits) ? blindTraits.map((item) => [item?.key, item?.value]) : [])
   ];
+  const effectiveBlindTagSalt =
+    String(blindTagSalt || "GENOCHAIN_COHORT_SALT_V1").trim() || "GENOCHAIN_COHORT_SALT_V1";
+  const blindTagEntries = [];
+  const seenBlindPair = new Set();
   const blindTagSet = new Set();
   for (const [k, v] of rawTraits) {
-    if (k && v && String(v).trim().length > 0 && blindTagSet.size < 16) {
-      blindTagSet.add(computeBlindTagHex(k, v, blindTagSalt));
+    const cleanK = String(k || "").trim();
+    const cleanV = String(v || "").trim();
+    if (cleanK && cleanV && blindTagSet.size < 16) {
+      const pairKey = `${cleanK}\u0000${cleanV}`;
+      if (!seenBlindPair.has(pairKey)) {
+        seenBlindPair.add(pairKey);
+        blindTagEntries.push({ key: cleanK, value: cleanV });
+      }
+      blindTagSet.add(computeBlindTagHex(cleanK, cleanV, effectiveBlindTagSalt));
     }
   }
   const blindTags = Array.from(blindTagSet);
+
+  const persistMintedBlindTagsToSession = (receipt) => {
+    if (!sessionStore || !account) return null;
+    let mintedDataId = null;
+    try {
+      const logs = receipt?.logs || [];
+      for (const log of logs) {
+        try {
+          const parsed = registryWithSigner.interface.parseLog(log);
+          if (parsed && parsed.name === "GenomicDataRegistered") {
+            const rawId = parsed.args?.dataId ?? parsed.args?.[0];
+            if (rawId !== undefined && rawId !== null) {
+              mintedDataId = Number(rawId);
+              break;
+            }
+          }
+        } catch {}
+      }
+    } catch {}
+    if (mintedDataId && Number.isSafeInteger(mintedDataId) && mintedDataId > 0) {
+      try {
+        const storageKey = `genochain_blind_tags_session_v1_${String(account).toLowerCase()}`;
+        const existingRaw = sessionStore.getItem(storageKey);
+        const existingMap = existingRaw ? JSON.parse(existingRaw) : {};
+        const safeMap =
+          existingMap && typeof existingMap === "object" && !Array.isArray(existingMap) ? existingMap : {};
+        safeMap[mintedDataId] = {
+          entries: blindTagEntries.slice(0, 16),
+          salt: effectiveBlindTagSalt,
+          customSaltUsed: effectiveBlindTagSalt !== "GENOCHAIN_COHORT_SALT_V1",
+        };
+        sessionStore.setItem(storageKey, JSON.stringify(safeMap));
+      } catch {}
+    }
+    return mintedDataId;
+  };
 
   const resolvedClinicalSig = String(clinicalSignificance || "").trim() || "UNSPECIFIED";
   const resolvedZygosity = String(zygosity || "").trim() || "UNSPECIFIED";
@@ -529,6 +599,7 @@ export async function publishGenomicDataset({
         const resumedHashesBundle = [resumed.rawDataHash, resumed.summaryHash, resumed.metadataHash];
         const resumedCidsBundle = [resumed.rawCid, resumed.summaryCid, resumed.metadataCid, resumed.tokenURI];
         const resumedBlindTags = resumed.blindTags.length > 0 ? resumed.blindTags : blindTags;
+        let resumedReceipt = null;
         await executeSerializedTx(account, async () => {
           await waitForCommitRevealNextBlock(signer.provider, resumed.commitBlock);
           const revealTx = await registryWithSigner.revealAndRegisterGenomicDataBundle(
@@ -540,12 +611,14 @@ export async function publishGenomicDataset({
             resolvedRoyaltyBps,
             resumedBlindTags
           );
-          await revealTx.wait();
+          resumedReceipt = await revealTx.wait();
           try {
             sessionStore.removeItem(resumed.commitStorageKey);
           } catch {}
         });
+        const mintedDataId = persistMintedBlindTagsToSession(resumedReceipt);
         return {
+          dataId: mintedDataId,
           rawDataHash: resumed.rawDataHash,
           summaryDataHash: resumed.summaryHash,
           metadataHash: resumed.metadataHash,
@@ -596,7 +669,7 @@ export async function publishGenomicDataset({
     subjectId: safeSubjectId,
     disease: safeDiseaseStr,
     gene: safeGeneStr,
-    variant: "Verified Next-Gen Sequencing Variant"
+    variant: rsIdMatch?.[1] || "Verified Next-Gen Sequencing Variant"
   });
   const cryptoApi = typeof window !== "undefined" && window.crypto ? window.crypto : globalThis.crypto;
   const summaryKeyBytes = new Uint8Array(32);
@@ -689,6 +762,7 @@ export async function publishGenomicDataset({
   const hashesBundle = [encryptedRaw.rawDataHash, encryptedSummary.rawDataHash, metadataHash];
   const cidsBundle = [rawCid, summaryCid, metadataCid, tokenURI];
 
+  let mintReceipt = null;
   await executeSerializedTx(account, async () => {
     let tx;
     if (useCommitReveal && typeof registryWithSigner.revealAndRegisterGenomicDataBundle === "function") {
@@ -740,7 +814,7 @@ export async function publishGenomicDataset({
         resolvedRoyaltyBps,
         blindTags
       );
-      await tx.wait();
+      mintReceipt = await tx.wait();
       if (sessionStore) {
         try {
           sessionStore.removeItem(commitStorageKey);
@@ -768,10 +842,12 @@ export async function publishGenomicDataset({
         resolvedRoyaltyBps
       );
     }
-    await tx.wait();
+    mintReceipt = await tx.wait();
   });
 
+  const mintedDataId = persistMintedBlindTagsToSession(mintReceipt);
   return {
+    dataId: mintedDataId,
     rawDataHash: encryptedRaw.rawDataHash,
     summaryDataHash: encryptedSummary.rawDataHash,
     metadataHash,
@@ -834,6 +910,130 @@ export async function grantDirectDatasetAccess({ dataId, recipientAddress, accou
   });
 }
 
+async function fetchOnChainOwnerHandoffCapsule(registry, dataId, ownerAddress) {
+  if (!registry || dataId === undefined || dataId === null) return "";
+  try {
+    if (typeof registry.getOwnerHandoffCapsule === "function") {
+      const cap = await registry.getOwnerHandoffCapsule(dataId, ownerAddress ? { from: ownerAddress } : {});
+      if (typeof cap === "string" && cap.trim().length > 0) return cap;
+    }
+  } catch {
+    try {
+      if (typeof registry.getOwnerHandoffCapsule?.staticCall === "function") {
+        const cap = await registry.getOwnerHandoffCapsule.staticCall(
+          dataId,
+          ownerAddress ? { from: ownerAddress } : {}
+        );
+        if (typeof cap === "string" && cap.trim().length > 0) return cap;
+      }
+    } catch {}
+  }
+  return "";
+}
+
+async function recoverOwnerDatasetKeys({ dataId, rawCid, ownerAddress, ownerKeyPair = null, registry = null }) {
+  const effectiveKeyPair = ownerKeyPair || (ownerAddress ? await loadPersistentKeyPair(ownerAddress) : null);
+  let lastDecryptErr = null;
+  if (effectiveKeyPair?.privateKey) {
+    const localOwnerCapsule = rawCid ? await loadOwnerCapsulePersistent(rawCid, ownerAddress) : null;
+    if (localOwnerCapsule) {
+      try {
+        const recovered = await decryptKeyCapsule(localOwnerCapsule, effectiveKeyPair.privateKey);
+        if (recovered?.keyHex) {
+          return { keyHex: recovered.keyHex, summaryKeyHex: recovered.summaryKeyHex || null, source: "local" };
+        }
+      } catch (e) {
+        lastDecryptErr = e;
+      }
+    }
+    // NEW-CRITIC-01 / F19: Fallback to on-chain secondary-owner DEK handoff capsule when local vault lacks the DEK
+    if (registry && dataId !== undefined && dataId !== null) {
+      const handoffCapsule = await fetchOnChainOwnerHandoffCapsule(registry, dataId, ownerAddress);
+      if (handoffCapsule) {
+        try {
+          const recovered = await decryptKeyCapsule(handoffCapsule, effectiveKeyPair.privateKey);
+          if (recovered?.keyHex) {
+            if (rawCid && ownerAddress) {
+              try {
+                await saveOwnerCapsulePersistent(rawCid, handoffCapsule, ownerAddress);
+              } catch {}
+            }
+            return { keyHex: recovered.keyHex, summaryKeyHex: recovered.summaryKeyHex || null, source: "handoff" };
+          }
+        } catch (e) {
+          lastDecryptErr = e;
+        }
+      }
+    }
+  }
+  return { keyHex: null, summaryKeyHex: null, decryptError: lastDecryptErr, source: null };
+}
+
+/**
+ * Store an RSA-OAEP DEK handoff capsule on-chain for an incoming secondary NFT owner (F19 / NEW-CRITIC-01).
+ */
+export async function storeOwnerHandoffCapsule({
+  dataId,
+  nextOwnerAddress,
+  nextOwnerPublicKeyJwk = null,
+  rawCid,
+  ownerAddress,
+  account,
+  signer,
+  registryContract = null,
+  ownerKeyPair = null,
+}) {
+  if (!signer) throw new Error("Wallet not connected.");
+  const trimmedNext = String(nextOwnerAddress || "").trim();
+  if (!ethers.isAddress(trimmedNext) || trimmedNext === ethers.ZeroAddress) {
+    throw new Error("Invalid incoming secondary owner EVM address.");
+  }
+  const activeAccount = account || ownerAddress || (await signer.getAddress());
+  if (trimmedNext.toLowerCase() === activeAccount.toLowerCase()) {
+    throw new Error("Incoming secondary owner address must differ from the current owner.");
+  }
+  const registry =
+    registryContract || new ethers.Contract(contractAddresses.GenomicsRegistry, GenomicsRegistryABI, signer);
+
+  let targetPubKey = nextOwnerPublicKeyJwk;
+  if (!targetPubKey) {
+    targetPubKey = await registry.researcherPublicKeys(trimmedNext);
+  }
+  if (!targetPubKey || (typeof targetPubKey === "string" && targetPubKey.trim().length === 0)) {
+    throw new Error("Incoming secondary owner has not registered an RSA-OAEP public key on-chain yet.");
+  }
+
+  const { keyHex, summaryKeyHex, decryptError } = await recoverOwnerDatasetKeys({
+    dataId,
+    rawCid,
+    ownerAddress: ownerAddress || activeAccount,
+    ownerKeyPair,
+    registry,
+  });
+  if (!keyHex) {
+    if (decryptError) {
+      throw new Error(
+        `Unable to unwrap dataset DEK with this device's RSA private key: ${decryptError.name || decryptError.message}`
+      );
+    }
+    throw new Error("Dataset decryption key not found on this device or on-chain handoff capsule.");
+  }
+
+  const capsule = await packageKeyCapsule(
+    keyHex,
+    targetPubKey,
+    trimmedNext,
+    ownerAddress || activeAccount,
+    summaryKeyHex ? { summaryKeyHex } : null
+  );
+
+  return executeSerializedTx(activeAccount, async () => {
+    const tx = await registry.storeOwnerHandoffCapsule(dataId, trimmedNext, capsule);
+    await tx.wait();
+    return { tx, capsule };
+  });
+}
+
 /**
  * Dispatch Key Capsule to a buyer on-chain via storeTransformedCapsule or gas-optimized emitTransformedCapsule
  */
@@ -845,21 +1045,22 @@ export async function dispatchCapsuleToBuyer({
   ownerAddress,
   account,
   signer,
+  registryContract = null,
+  ownerKeyPair = null,
   useEventOnly = false
 }) {
   if (!signer) throw new Error("Wallet not connected.");
 
-  let keyHex = null;
-  let summaryKeyHex = null;
-  const ownerCapsule = await loadOwnerCapsulePersistent(rawCid, ownerAddress);
-  if (ownerCapsule) {
-    const ownerKeyPair = await loadPersistentKeyPair(ownerAddress);
-    if (ownerKeyPair) {
-      const recovered = await decryptKeyCapsule(ownerCapsule, ownerKeyPair.privateKey);
-      keyHex = recovered?.keyHex;
-      summaryKeyHex = recovered?.summaryKeyHex || null;
-    }
-  }
+  const activeAccount = account || ownerAddress || (await signer.getAddress());
+  const registry =
+    registryContract || new ethers.Contract(contractAddresses.GenomicsRegistry, GenomicsRegistryABI, signer);
+  const { keyHex, summaryKeyHex } = await recoverOwnerDatasetKeys({
+    dataId,
+    rawCid,
+    ownerAddress: ownerAddress || activeAccount,
+    ownerKeyPair,
+    registry,
+  });
 
   // Clean up legacy unencrypted key if present
   if (typeof window !== "undefined" && window.localStorage) {
@@ -876,13 +1077,11 @@ export async function dispatchCapsuleToBuyer({
     keyHex,
     recipientPublicKeyJwk,
     recipientAddress,
-    ownerAddress,
+    ownerAddress || activeAccount,
     summaryKeyHex ? { summaryKeyHex } : null
   );
 
-  const activeAccount = account || ownerAddress || (await signer.getAddress());
   return executeSerializedTx(activeAccount, async () => {
-    const registry = new ethers.Contract(contractAddresses.GenomicsRegistry, GenomicsRegistryABI, signer);
     let tx;
     if (useEventOnly && typeof registry.emitTransformedCapsule === "function") {
       // Persists capsule in on-chain storage AND emits CapsuleStored event log for off-chain indexers
@@ -896,7 +1095,8 @@ export async function dispatchCapsuleToBuyer({
 }
 
 /**
- * Purchase Access via Escrow and Auto-disburse EIP-2981 Royalty
+ * Direct Non-Escrow Access Purchase with Immediate EIP-2981 Royalty Settlement & Slippage Cap
+ * (Note: No timelocked escrow or refund guarantee; use purchaseDatasetWithEscrow for fair-exchange escrow.)
  */
 export async function purchaseDatasetAccess({ dataset, account, signer, researcherKeyPair }) {
   if (!account || !signer) throw new Error("Wallet not connected.");
@@ -922,10 +1122,8 @@ export async function purchaseDatasetAccess({ dataset, account, signer, research
       await approveTx.wait();
     }
 
-    // 2/2: Grant access with escrow settlement and slippage protection
-    const buyTx = await (registry["grantAccess(uint256,uint256)"]
-      ? registry["grantAccess(uint256,uint256)"](dataset.dataId, priceWei)
-      : registry.grantAccess(dataset.dataId));
+    // 2/2: Grant direct access with mandatory MEV slippage protection (F17)
+    const buyTx = await registry["grantAccess(uint256,uint256)"](dataset.dataId, priceWei);
     await buyTx.wait();
     return buyTx;
   });
@@ -957,10 +1155,15 @@ export async function purchaseDatasetWithEscrow({ dataset, disputeWindowDays = 1
       await approveTx.wait();
     }
 
-    const disputeWindowSeconds = Math.max(3600, disputeWindowDays * 86400);
-    const buyTx = await (registry["grantAccessWithEscrow(uint256,uint256,uint256)"]
-      ? registry["grantAccessWithEscrow(uint256,uint256,uint256)"](dataset.dataId, disputeWindowSeconds, priceWei)
-      : registry.grantAccessWithEscrow(dataset.dataId, disputeWindowSeconds));
+    // BOOST-V4-06 #1: Clamp disputeWindowSeconds strictly within [1h, min(30d, accessDurationSec)]
+    const rawAccessDur = Number(dataset.accessDurationSec ?? dataset.accessDuration ?? 0);
+    const maxAllowedWindow =
+      Number.isFinite(rawAccessDur) && rawAccessDur >= 3600
+        ? Math.min(30 * 86400, Math.floor(rawAccessDur))
+        : 30 * 86400;
+    const requestedWindow = Math.max(3600, Math.floor(Number(disputeWindowDays || 1) * 86400));
+    const disputeWindowSeconds = Math.max(3600, Math.min(requestedWindow, maxAllowedWindow));
+    const buyTx = await registry.grantAccessWithEscrow(dataset.dataId, disputeWindowSeconds, priceWei);
     await buyTx.wait();
     return buyTx;
   });
@@ -1088,10 +1291,11 @@ export async function checkDatasetEscrowStatus({ dataId, account, contracts }) {
 }
 
 /**
- * Internal helper to resolve the symmetric AES keys (raw + optional independent summaryKeyHex)
- * via on-chain buyer capsule, event-driven logs, portable buyer vault capsule, or persistent owner capsule.
+ * Resolve the symmetric AES keys (raw + optional independent summaryKeyHex)
+ * via on-chain buyer capsule, event-driven logs, portable buyer vault capsule,
+ * persistent owner capsule, or on-chain secondary-owner DEK handoff capsule (F19 / NEW-CRITIC-01).
  */
-async function resolveDatasetKeys({ dataset, account, contracts, researcherKeyPair }) {
+export async function resolveDatasetKeys({ dataset, account, contracts, researcherKeyPair }) {
   // 1. Try to fetch on-chain capsule stored for buyer from contract storage
   let capsuleJson = "";
   try {
@@ -1166,21 +1370,23 @@ async function resolveDatasetKeys({ dataset, account, contracts, researcherKeyPa
     }
   }
 
-  // 2. Check if caller is strictly the data owner with persistent capsule in IndexedDB or localStorage (HIGH-06 tenant isolation)
+  // 2. Check if caller is strictly the data owner with persistent capsule in IndexedDB OR on-chain owner handoff capsule (HIGH-06 / F19 / NEW-CRITIC-01)
   let ownerCapsuleDecryptError = null;
   const isOwner = Boolean(account && dataset.owner && account.toLowerCase() === dataset.owner.toLowerCase());
-  if (isOwner) {
-    const ownerCapsule = await loadOwnerCapsulePersistent(dataset.rawCid, account);
-    if (ownerCapsule && researcherKeyPair?.privateKey) {
-      try {
-        const recovered = await decryptKeyCapsule(ownerCapsule, researcherKeyPair.privateKey);
-        if (recovered?.keyHex) {
-          return { keyHex: recovered.keyHex, summaryKeyHex: recovered.summaryKeyHex || null };
-        }
-      } catch (e) {
-        ownerCapsuleDecryptError = e;
-        console.warn("Owner capsule recovery note:", e);
-      }
+  if (isOwner && researcherKeyPair?.privateKey) {
+    const recoveredOwner = await recoverOwnerDatasetKeys({
+      dataId: dataset.dataId,
+      rawCid: dataset.rawCid,
+      ownerAddress: account,
+      ownerKeyPair: researcherKeyPair,
+      registry: contracts?.registry || null,
+    });
+    if (recoveredOwner?.keyHex) {
+      return { keyHex: recoveredOwner.keyHex, summaryKeyHex: recoveredOwner.summaryKeyHex || null };
+    }
+    if (recoveredOwner?.decryptError) {
+      ownerCapsuleDecryptError = recoveredOwner.decryptError;
+      console.warn("Owner capsule recovery note:", ownerCapsuleDecryptError);
     }
   }
 
@@ -1611,10 +1817,7 @@ export async function recordDatasetStudyReuse({ dataId, studyTitleOrId, account,
     const studyCommitment = ethers.keccak256(
       ethers.toUtf8Bytes(`GENOCHAIN_STUDY_REUSE_V1:${dataId}:${activeAccount.toLowerCase()}:${label}`)
     );
-    const tx =
-      typeof registry["recordStudyReuse(uint256,bytes32,uint256)"] === "function"
-        ? await registry["recordStudyReuse(uint256,bytes32,uint256)"](dataId, studyCommitment, feeWei)
-        : await registry.recordStudyReuse(dataId, studyCommitment);
+    const tx = await registry.recordStudyReuse(dataId, studyCommitment, feeWei);
     await tx.wait();
     return {
       tx,
@@ -1626,11 +1829,24 @@ export async function recordDatasetStudyReuse({ dataId, studyTitleOrId, account,
 }
 
 /**
- * Retrieve and parse GA4GH Phenopacket v2 JSON metadata from IPFS with optional On-Chain Hash Check
+ * Retrieve and parse GA4GH Phenopacket v2 JSON metadata from IPFS with optional On-Chain Hash Check.
+ * F73: Accepts optional SIWE gateway auth context ({ signer, account, contracts, dataId }) so owners
+ * can authenticate to the Private IPFS Gateway even when a dataset is Paused.
  */
-export async function fetchPhenopacketMetadata({ metadataCid, expectedMetadataHash = null }) {
+export async function fetchPhenopacketMetadata({
+  metadataCid,
+  expectedMetadataHash = null,
+  signer = null,
+  account = "",
+  contracts = null,
+  dataId = null
+} = {}) {
   if (!metadataCid) throw new Error("Metadata CID is missing.");
-  const bytes = await smartReadWithRetry(() => retrieveFromIpfs(metadataCid));
+  const hasAuthContext = Boolean(signer || contracts?.signer || (dataId !== null && dataId !== undefined));
+  const gatewayAuth = hasAuthContext
+    ? await resolveGatewayAuthContext({ signer, account, contracts, dataId })
+    : {};
+  const bytes = await smartReadWithRetry(() => retrieveFromIpfs(metadataCid, undefined, gatewayAuth));
   if (expectedMetadataHash && /^0x[0-9a-fA-F]{64}$/.test(expectedMetadataHash) && expectedMetadataHash !== ethers.ZeroHash) {
     const computedHash = await computeDataHash(bytes);
     if (computedHash.toLowerCase() !== expectedMetadataHash.toLowerCase()) {
@@ -1934,7 +2150,7 @@ export async function claimZkTraitBounty({
   );
   const parsedExternal = explicitProof ? parseExternalGroth16Proof(explicitProof) : null;
   if (parsedExternal) {
-    if (parsedExternal.bountyId !== null && parsedExternal.bountyId !== Number(bountyId)) {
+    if (parsedExternal.bountyId !== null && BigInt(parsedExternal.bountyId) !== BigInt(bountyId)) {
       throw new Error(`External proof bountyId (${parsedExternal.bountyId}) does not match selected Bounty #${bountyId}.`);
     }
     if (parsedExternal.donorAddress && parsedExternal.donorAddress.toLowerCase() !== donorAddress.toLowerCase()) {
@@ -1982,7 +2198,7 @@ export async function claimZkTraitBounty({
     } else {
       variantCommitment =
         variantCommitment || computeDonorWitnessCommitment(donorAddress, targetTraitId, cleanSecret);
-      // Browser-native trapdoor-free Groth16 proving via snarkjs (identical in vite dev & production/preview builds)
+      // Browser-native BN254 Groth16 proving via snarkjs using SHA-256-verified public .zkey
       const net = await signer.provider?.getNetwork?.().catch(() => null);
       const chainId = net?.chainId ? Number(net.chainId) : Number(contractAddresses.chainId || 31337);
       const [snarkjsModule, zkeyBytes] = await Promise.all([
@@ -1990,18 +2206,23 @@ export async function claimZkTraitBounty({
         loadBrowserZkeyBytes()
       ]);
       const snarkjs = snarkjsModule?.groth16 ? snarkjsModule : snarkjsModule?.default || snarkjsModule;
-      const generated = await generateGroth16ProofWithZkey({
-        snarkjs,
-        zkeySource: zkeyBytes,
-        donorAddress,
-        targetTraitId,
-        witnessSecret: cleanSecret,
-        variantCommitment,
-        bountyId: Number(bountyId),
-        verifierAddress: targetZkAddr,
-        chainId,
-        vkEpoch
-      });
+      let generated;
+      try {
+        generated = await generateGroth16ProofWithZkey({
+          snarkjs,
+          zkeySource: zkeyBytes,
+          donorAddress,
+          targetTraitId,
+          witnessSecret: cleanSecret,
+          variantCommitment,
+          bountyId: typeof bountyId === "bigint" ? bountyId : BigInt(bountyId),
+          verifierAddress: targetZkAddr,
+          chainId,
+          vkEpoch
+        });
+      } finally {
+        await terminateGroth16Prover();
+      }
       proof = generated.proof;
       if (generated.variantCommitment && /^0x[0-9a-fA-F]{64}$/.test(generated.variantCommitment)) {
         variantCommitment = generated.variantCommitment;

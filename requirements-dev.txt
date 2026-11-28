@@ -1,0 +1,8 @@
+# GenoChain Protocol - Development, Static Analysis & Browser E2E Python Dependencies
+# Separated from runtime requirements.txt so production containers never ship audit/browser tooling.
+# Install inside .venv: python -m pip install -r requirements.txt -r requirements-dev.txt
+-r requirements.txt
+slither-analyzer==0.11.6
+solc-select==1.2.0
+playwright==1.65.2
+pytest==9.2.0

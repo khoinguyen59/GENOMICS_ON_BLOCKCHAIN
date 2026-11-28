@@ -34,17 +34,17 @@ Ethereum giới hạn kích thước runtime bytecode mỗi hợp đồng tối 
 
 ```mermaid
 flowchart TD
-    User["Data Owner / Researcher"] -->|"Gọi API thống nhất"| Reg["GenomicsRegistry (21,601 B)\nLưu ký 100% $GENO & EIP-1153 Lock"]
-    Reg -->|"Mint & EIP-2981 royaltyInfo"| NFT["GenomicNFT (17,775 B)"]
-    Reg -->|"Transfer / SafeERC20"| Token["GenomicToken $GENO (5,371 B)"]
-    Reg -->|"Ủy quyền trạng thái metadata & blind tags"| Meta["GenomicsMetadataStore (11,058 B)\nonlyRegistry"]
-    Reg -->|"Ủy quyền sổ cái escrow & grant"| Escrow["GenomicsEscrowEngine (8,735 B)\nonlyRegistry"]
-    Meta -->|"Kiểm tra bằng chứng Groth16"| ZK["GenomicZkVerifier (18,412 B)"]
+    User["Data Owner / Researcher"] -->|"Gọi API thống nhất"| Reg["GenomicsRegistry (23,104 B)\nLưu ký 100% $GENO & EIP-1153 Lock"]
+    Reg -->|"Mint & EIP-2981 royaltyInfo"| NFT["GenomicNFT (18,662 B)"]
+    Reg -->|"Transfer / SafeERC20"| Token["GenomicToken $GENO (5,626 B)"]
+    Reg -->|"Ủy quyền trạng thái metadata & blind tags"| Meta["GenomicsMetadataStore (11,519 B)\nonlyRegistry"]
+    Reg -->|"Ủy quyền sổ cái escrow & grant"| Escrow["GenomicsEscrowEngine (12,035 B)\nonlyRegistry"]
+    Meta -->|"Kiểm tra bằng chứng Groth16"| ZK["GenomicZkVerifier (19,639 B)"]
 ```
 
-- **`GenomicsMetadataStore` (11,058 B):** Lưu bản ghi metadata gọn, hash tài liệu (PDF + JSON), khóa công khai nhà nghiên cứu (kiểm soát ASCII in được `0x20..0x7E` + khoảng trắng hợp lệ chống tiêm `0xff`), blind tags và cam kết commit-reveal. Mọi hàm ghi đều gắn `onlyRegistry`.
-- **`GenomicsEscrowEngine` (8,735 B):** Quản lý bảng ghi ký quỹ `EscrowDeposit`, thời hạn `accessGrants`, và kho chứa `buyerCapsules`. Hợp đồng này **không giữ bất kỳ đồng `$GENO` nào** — toàn bộ việc chuyển tiền nằm ở `GenomicsRegistry`.
-- **Lợi ích:** Tổng headroom còn lại của `GenomicsRegistry` là **`2,975 bytes`** dưới ngưỡng EIP-170 (`GenomicNFT` còn **`6,801 bytes`**, `GenomicZkVerifier` còn **`6,164 bytes`**, `GenomicsMetadataStore` còn **`13,518 bytes`** sau gia cố kiểm định ASCII/UTF-8 RFC 3629 `R2-C1`, chống mô tả toàn khoảng trắng `B3-I1` & phân biệt multihash chuẩn tắc `R1-L2`), đồng thời giảm thiểu diện tích tấn công tài chính về duy nhất một hợp đồng lưu ký.
+- **`GenomicsMetadataStore` (11,519 B):** Lưu bản ghi metadata gọn, hash tài liệu (PDF + JSON), khóa công khai nhà nghiên cứu (kiểm soát ASCII in được `0x20..0x7E` + khoảng trắng hợp lệ chống tiêm `0xff`), blind tags và cam kết commit-reveal. Mọi hàm ghi đều gắn `onlyRegistry`.
+- **`GenomicsEscrowEngine` (12,035 B):** Quản lý bảng ghi ký quỹ `EscrowDeposit`, thời hạn `accessGrants`, và kho chứa `buyerCapsules`. Hợp đồng này **không giữ bất kỳ đồng `$GENO` nào** — toàn bộ việc chuyển tiền nằm ở `GenomicsRegistry`.
+- **Lợi ích:** Tổng headroom còn lại của `GenomicsRegistry` là **`1,472 bytes`** dưới ngưỡng EIP-170 và **`868 bytes`** dưới ngưỡng initcode EIP-3860 (`48,284 / 49,152 B`; `GenomicNFT` còn **`5,914 bytes`**, `GenomicZkVerifier` còn **`4,937 bytes`**, `GenomicsMetadataStore` còn **`13,057 bytes`**, `GenomicsEscrowEngine` còn **`12,541 bytes`**), đồng thời giảm thiểu diện tích tấn công tài chính về duy nhất một hợp đồng lưu ký.
 
 ---
 
@@ -124,13 +124,13 @@ flowchart TD
 
 ## 5. Kết Quả Kiểm Định Thực Tế Trên Workspace
 
-Tất cả công cụ dưới đây được chạy trực tiếp trên mã nguồn hiện tại sau khi hoàn tất Round 4:
+Tất cả công cụ dưới đây được chạy trực tiếp trên mã nguồn hiện tại sau khi hoàn tất Waves 1–7:
 
 | Công cụ / Bộ kiểm thử | Lệnh thực thi | Kết quả thực tế | Trạng thái |
 | :--- | :--- | :--- | :---: |
 | **Solhint Linter** | `npm run lint:sol` (`--max-warnings 0`) | `0` errors, `0` warnings trên toàn bộ `contracts/**/*.sol` | **PASS** |
-| **EIP-170 & EIP-3860 Size** | `python scripts/audit/check_eip170.py` | 7/7 hợp đồng đạt chuẩn (`GenomicsRegistry`: `21,601 / 24,576 B`, dư `2,975 B`; `GenomicNFT`: `17,775 / 24,576 B`, dư `6,801 B`; `GenomicZkVerifier`: `18,412 / 24,576 B`, dư `6,164 B`; `GenomicsMetadataStore`: `11,058 / 24,576 B`, dư `13,518 B`) | **PASS** |
-| **Slither Static Analysis** | `python scripts/audit/parse_slither.py docs/reports/slither_latest.json` | `0` High, `0` Medium trong toàn bộ `contracts/` sản xuất (`92` raw detectors) | **PASS** |
+| **EIP-170 & EIP-3860 Size** | `python scripts/audit/check_eip170.py` | 7/7 hợp đồng đạt chuẩn (`GenomicsRegistry`: `23,104 / 24,576 B`, dư `1,472 B`, init `48,284 / 49,152 B` dư `868 B`; `GenomicNFT`: `18,662 / 24,576 B`, dư `5,914 B`; `GenomicZkVerifier`: `19,639 / 24,576 B`, dư `4,937 B`; `GenomicsMetadataStore`: `11,519 / 24,576 B`, dư `13,057 B`; `GenomicsEscrowEngine`: `12,035 / 24,576 B`, dư `12,541 B`, init `12,309 / 49,152 B`) | **PASS** |
+| **Slither Static Analysis** | `python scripts/audit/parse_slither.py docs/reports/slither_latest.json` | `0` High, `0` Medium trong toàn bộ `contracts/` sản xuất (`99` raw detectors: `79` prod `0H/0M/44L/35I`, `20` excluded mocks) | **PASS** |
 | **Post-Deploy Verification** | `npx hardhat run scripts/deploy/verify_deployment.js --network localhost` | Kiểm tra node local (`chainId=31337`): `failures=0, warnings=0` | **PASS** |
 | **Rubric & Security Audit Tests** | `npx hardhat test test/RubricAndSecurityAudit.test.js` | `13 passing` (bao phủ trọn Nhóm 1–5) | **PASS** |
-| **Full Hardhat Test Suite** | `npm test` | **`541 passing`** (`34` tệp kiểm thử: `56` test hồi quy trong `RemediationRegression.test.js` gồm `R18-01..09d`, `R2-01..06`, `R3-01..04` & `R4-01..05`, cùng `13` test đối chiếu đề bài) | **PASS** |
+| **Full Hardhat Test Suite** | `npm test` | **`632 passing`** (`41` tệp kiểm thử: `56` test hồi quy trong `RemediationRegression.test.js` cùng `Wave1..Wave7RemediationVerification.test.js` & `13` test đối chiếu đề bài) | **PASS** |

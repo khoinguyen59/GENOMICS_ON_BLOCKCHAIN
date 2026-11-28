@@ -17,10 +17,35 @@ export function parseVcfMetadata(content, filename = "", lang = "vi") {
     ...res,
     detectedFormat: res.detectedFormat || "UNSPECIFIED",
     detectedDisease: res.detectedTrait,
-    detectedHpo: res.detectedVariantClass
+    detectedHpo: res.detectedVariantClass,
+    detectedBloodGroup: res.detectedBloodGroup || "N/A",
+    detectedClinicalSignificance: res.detectedClinicalSignificance || "UNSPECIFIED",
+    detectedZygosity: res.detectedZygosity || "UNSPECIFIED"
   });
 
   const safeStr = (val) => (typeof val === "string" && val.trim().length > 0 ? val.trim() : "");
+
+  const extractZygosityFromVcfLines = (linesArr) => {
+    for (const line of linesArr) {
+      if (!line || line.startsWith("#")) continue;
+      const cols = line.split("\t");
+      if (cols.length >= 10) {
+        const fmtTokens = String(cols[8] || "").split(":");
+        const gtIdx = fmtTokens.indexOf("GT");
+        const sampleTokens = String(cols[9] || "").split(":");
+        const rawGt = gtIdx >= 0 ? sampleTokens[gtIdx] : sampleTokens[0];
+        const gt = String(rawGt || "").trim();
+        const diploidMatch = gt.match(/^(\d+)[/|](\d+)$/);
+        if (diploidMatch) {
+          const [, a1, a2] = diploidMatch;
+          if (a1 === "0" && a2 === "0") return "0/0 Homozygous Ref";
+          if (a1 !== a2) return "0/1 Heterozygous";
+          return "1/1 Homozygous Alt";
+        }
+      }
+    }
+    return "UNSPECIFIED";
+  };
 
   // 0a. BINARY / COMPRESSED / SPECIALIZED GENOMIC CONTAINERS (detected strictly BEFORE generic VCF fallback — U-01)
   if (cleanFilename.endsWith(".c4gh")) {
@@ -83,24 +108,55 @@ export function parseVcfMetadata(content, filename = "", lang = "vi") {
         "GA4GH Phenopacket Genomic Characterization";
       const candidateSubj = safeStr(obj?.subject?.id);
       const subj = /^ANON_[0-9a-f]{32}$/.test(candidateSubj) ? candidateSubj : "SUBJECT_PHENOPACKET";
+      let detectedBg = "N/A";
+      if (Array.isArray(obj?.measurements)) {
+        const bgMeas = obj.measurements.find((m) => m?.assay?.id === "LOINC:882-1");
+        const bgLabel = safeStr(bgMeas?.value?.ontologyClass?.label).toUpperCase();
+        if (/^(?:O|A|B|AB)[+-]$/.test(bgLabel)) detectedBg = bgLabel;
+      }
+      const rawAllelic = safeStr(
+        obj?.interpretations?.[0]?.diagnosis?.genomicInterpretations?.[0]?.variantInterpretation?.variationDescriptor?.allelicState?.label
+      );
+      const rawAcmg = safeStr(
+        obj?.interpretations?.[0]?.diagnosis?.genomicInterpretations?.[0]?.variantInterpretation?.acmgPathogenicityClassification
+      );
+      const normAcmgUpper = rawAcmg.toUpperCase();
+      const mappedClinicalSig =
+        normAcmgUpper === "BENIGN" || normAcmgUpper === "LIKELY_BENIGN"
+          ? "Functional Variation"
+          : "UNSPECIFIED";
+      const lowAllelic = rawAllelic.toLowerCase();
+      const diploidMatch = lowAllelic.match(/(?:^|[^0-9])(\d+)[\/|](\d+)(?:$|[^0-9])/);
+      const mappedZygosity =
+        lowAllelic.includes("hetero") || (diploidMatch && diploidMatch[1] !== diploidMatch[2])
+          ? "0/1 Heterozygous"
+          : (diploidMatch && diploidMatch[1] === "0" && diploidMatch[2] === "0") ||
+              (lowAllelic.includes("homo") && lowAllelic.includes("ref"))
+            ? "0/0 Homozygous Ref"
+            : (diploidMatch && diploidMatch[1] === diploidMatch[2]) || lowAllelic.includes("homo")
+              ? "1/1 Homozygous Alt"
+              : "UNSPECIFIED";
       return formatResult({
         detectedFormat: "GA4GH JSON",
         detectedGene: gene,
         detectedTrait: trait,
         detectedVariantClass: "SO:0000694 - GA4GH Phenopacket v2",
         detectedRegion: "GA4GH Global Standard",
-        detectedSubject: subj
+        detectedSubject: subj,
+        detectedBloodGroup: detectedBg,
+        detectedClinicalSignificance: mappedClinicalSig,
+        detectedZygosity: mappedZygosity
       });
     } catch {}
   }
 
-  // 1. FASTQ RAW HIGH-THROUGHPUT SEQUENCING READS (incl. gzipped .fastq.gz / .fq.gz)
+  // 1. FASTQ RAW HIGH-THROUGHPUT SEQUENCING READS (incl. gzipped .fastq.gz / .fq.gz and +SEQ_ID separator lines)
   if (
     cleanFilename.endsWith(".fastq") ||
     cleanFilename.endsWith(".fq") ||
     cleanFilename.endsWith(".fastq.gz") ||
     cleanFilename.endsWith(".fq.gz") ||
-    (safeContent.startsWith("@") && /\r?\n\+\r?\n/.test(safeContent))
+    (safeContent.startsWith("@") && /\r?\n\+[^\r\n]*\r?\n/.test(safeContent))
   ) {
     return formatResult({
       detectedFormat: "FASTQ (Reads)",
@@ -112,13 +168,15 @@ export function parseVcfMetadata(content, filename = "", lang = "vi") {
         : "Human Whole Genome 30x Raw Sequencing Reads (Illumina NovaSeq FASTQ)",
       detectedVariantClass: "SO:0001483 - snv_sequencing_read (Q30 Quality)",
       detectedRegion: "Illumina Sequencing Platform",
-      detectedSubject: "RUN_FASTQ_LOCAL_01"
+      detectedSubject: "RUN_FASTQ_LOCAL_01",
+      detectedClinicalSignificance: "NGS Sequencing Reads",
+      detectedZygosity: "Multi-read Q30"
     });
   }
 
   // 2. FASTA REFERENCE CONTIG OR WHOLE CHROMOSOME
   if (cleanFilename.endsWith(".fa") || cleanFilename.endsWith(".fasta") || safeContent.startsWith(">")) {
-    const firstLine = safeContent.split("\n")[0] || ">CONTIG_1";
+    const firstLine = safeContent.split(/\r?\n/)[0] || ">CONTIG_1";
     const header = firstLine.replace(/^>/, "").trim();
     const rawContigToken = header.split(/\s+/)[0] || "";
     const isMito = /(?:^|\b)(?:chrm|chr_?mt|mitochon|nc_012920)/i.test(header);
@@ -138,15 +196,28 @@ export function parseVcfMetadata(content, filename = "", lang = "vi") {
         : (isVi ? `Trình Tự Đồng Thuận Nhiễm Sắc Thể ${safeContigId}` : `Chromosome Consensus Sequence ${safeContigId}`),
       detectedVariantClass: "SO:0000340 - chromosome_contig",
       detectedRegion: "GRCh38 / Ensembl Reference Standard",
-      detectedSubject: "REF_FASTA_LOCAL_01"
+      detectedSubject: "REF_FASTA_LOCAL_01",
+      detectedClinicalSignificance: "Reference Benchmark",
+      detectedZygosity: isMito ? "Haploid (chrM)" : "UNSPECIFIED"
     });
   }
 
   const isGvcf = cleanFilename.endsWith(".gvcf") || cleanFilename.endsWith(".g.vcf");
   const vcfFormatLabel = isGvcf ? "gVCF" : "VCF v4.2";
 
+  // F35: Skip ## header/comment lines before scanning variant/gene tokens so ##INFO descriptions
+  // mentioning another gene NEVER override the actual variant rows!
+  const allLines = safeContent.split(/\r?\n/);
+  const dataLinesOnly = allLines.filter((l) => l.trim().length > 0 && !l.startsWith("#"));
+  const vcfVariantText = dataLinesOnly.join("\n");
+  const parsedVcfZygosity = extractZygosityFromVcfLines(dataLinesOnly);
+
   // 3. 1000 GENOMES PROJECT VIETNAMESE (KHV) COHORT
-  if (cleanFilename.includes("khv") || safeContent.includes("1000Genomes_Phase3_KHV") || safeContent.includes("KHV_AF")) {
+  if (
+    cleanFilename.includes("khv") ||
+    /^##source=[^\r\n]*1000Genomes_Phase3_KHV/im.test(safeContent) ||
+    /\bKHV_AF\b/.test(vcfVariantText)
+  ) {
     return formatResult({
       detectedFormat: vcfFormatLabel,
       detectedGene: "ALDH2 / ADH1B Multi-locus Loci (chr12)",
@@ -155,12 +226,14 @@ export function parseVcfMetadata(content, filename = "", lang = "vi") {
         : "1000 Genomes Project - Kinh in Ho Chi Minh City (KHV Cohort WGS)",
       detectedVariantClass: "SO:0000694 - Population Genomic SNP Callset",
       detectedRegion: "Vietnamese Kinh (1000 Genomes: KHV)",
-      detectedSubject: "1000G_KHV_VN_01"
+      detectedSubject: "1000G_KHV_VN_01",
+      detectedClinicalSignificance: "Population Genetics",
+      detectedZygosity: parsedVcfZygosity
     });
   }
 
   // 4. ACTN3 (Muscle Performance / rs1815739)
-  if (/\b(ACTN3|rs1815739)\b/i.test(safeContent) || cleanFilename.includes("actn3")) {
+  if (/\b(ACTN3|rs1815739)\b/i.test(vcfVariantText) || cleanFilename.includes("actn3")) {
     return formatResult({
       detectedFormat: vcfFormatLabel,
       detectedGene: "ACTN3 (c.1729C>T, rs1815739, p.Arg577Ter)",
@@ -169,12 +242,14 @@ export function parseVcfMetadata(content, filename = "", lang = "vi") {
         : "Fast-Twitch Muscle Fiber & Athletic Sprint Performance (R577X Polymorphism)",
       detectedVariantClass: "SO:0001587 - Stop-Gained Nonsense Polymorphism",
       detectedRegion: "Global Multi-ethnic Cohort",
-      detectedSubject: "SUBJECT_VN_ACTN3"
+      detectedSubject: "SUBJECT_VN_ACTN3",
+      detectedClinicalSignificance: "Physical Traits & Performance",
+      detectedZygosity: parsedVcfZygosity
     });
   }
 
   // 5. HERC2 / OCA2 (Eye Color & Skin Pigmentation / rs12913832)
-  if (/\b(HERC2|OCA2|rs12913832)\b/i.test(safeContent) || cleanFilename.includes("herc2")) {
+  if (/\b(HERC2|OCA2|rs12913832)\b/i.test(vcfVariantText) || cleanFilename.includes("herc2")) {
     return formatResult({
       detectedFormat: vcfFormatLabel,
       detectedGene: "HERC2 / OCA2 (c.72+208A>G, rs12913832)",
@@ -183,12 +258,14 @@ export function parseVcfMetadata(content, filename = "", lang = "vi") {
         : "Human Eye & Skin Melanin Pigmentation Variation (HERC2/OCA2)",
       detectedVariantClass: "SO:0001627 - Regulatory Intronic Variant",
       detectedRegion: "European & Global Reference Panel",
-      detectedSubject: "SUBJECT_HERC2_01"
+      detectedSubject: "SUBJECT_HERC2_01",
+      detectedClinicalSignificance: "Physical Traits & Performance",
+      detectedZygosity: parsedVcfZygosity
     });
   }
 
   // 6. TAS2R38 (Bitter Taste Perception / rs713598)
-  if (/\b(TAS2R38|rs713598)\b/i.test(safeContent) || cleanFilename.includes("tas2r38")) {
+  if (/\b(TAS2R38|rs713598)\b/i.test(vcfVariantText) || cleanFilename.includes("tas2r38")) {
     return formatResult({
       detectedFormat: vcfFormatLabel,
       detectedGene: "TAS2R38 (c.145G>C, rs713598, p.Pro49Ala)",
@@ -197,12 +274,14 @@ export function parseVcfMetadata(content, filename = "", lang = "vi") {
         : "Bitter Taste Receptor Sensitivity (Phenylthiocarbamide Perception)",
       detectedVariantClass: "SO:0001583 - Missense Variant (Sensory Receptor)",
       detectedRegion: "East Asian & Southeast Asian",
-      detectedSubject: "SUBJECT_TAS2R38_VN"
+      detectedSubject: "SUBJECT_TAS2R38_VN",
+      detectedClinicalSignificance: "Sensory & Metabolism",
+      detectedZygosity: parsedVcfZygosity
     });
   }
 
   // 7. EDAR (East Asian Hair Thickness / rs3827760)
-  if (/\b(EDAR|rs3827760)\b/i.test(safeContent) || cleanFilename.includes("edar")) {
+  if (/\b(EDAR|rs3827760)\b/i.test(vcfVariantText) || cleanFilename.includes("edar")) {
     return formatResult({
       detectedFormat: vcfFormatLabel,
       detectedGene: "EDAR (c.1109T>C, rs3827760, p.Val370Ala)",
@@ -211,12 +290,14 @@ export function parseVcfMetadata(content, filename = "", lang = "vi") {
         : "East Asian Hair Thickness & Tooth Morphology Variation (Val370Ala)",
       detectedVariantClass: "SO:0001583 - Adaptive Missense Variant",
       detectedRegion: "East Asian & Southeast Asian",
-      detectedSubject: "SUBJECT_EA_EDAR"
+      detectedSubject: "SUBJECT_EA_EDAR",
+      detectedClinicalSignificance: "Physical Traits & Performance",
+      detectedZygosity: parsedVcfZygosity
     });
   }
 
   // 8. ALDH2 (Alcohol Flush Reaction / rs671)
-  if (/\b(ALDH2|rs671)\b/i.test(safeContent) || cleanFilename.includes("aldh2")) {
+  if (/\b(ALDH2|rs671)\b/i.test(vcfVariantText) || cleanFilename.includes("aldh2")) {
     return formatResult({
       detectedFormat: vcfFormatLabel,
       detectedGene: "ALDH2 (c.1510G>A, rs671, p.Glu504Lys)",
@@ -225,12 +306,14 @@ export function parseVcfMetadata(content, filename = "", lang = "vi") {
         : "Acetaldehyde & Alcohol Metabolic Clearance Rate (Alcohol Dehydrogenase Locus)",
       detectedVariantClass: "SO:0001583 - Missense Polymorphism",
       detectedRegion: "Vietnamese (Kinh Cohort)",
-      detectedSubject: "DONOR_VN_KINH_01"
+      detectedSubject: "DONOR_VN_KINH_01",
+      detectedClinicalSignificance: "Sensory & Metabolism",
+      detectedZygosity: parsedVcfZygosity
     });
   }
 
   // 9. MCM6 / LCT (Lactase Persistence / rs4988235)
-  if (/\b(MCM6|rs4988235)\b/i.test(safeContent) || cleanFilename.includes("lct")) {
+  if (/\b(MCM6|rs4988235)\b/i.test(vcfVariantText) || cleanFilename.includes("lct")) {
     return formatResult({
       detectedFormat: vcfFormatLabel,
       detectedGene: "MCM6 / LCT (c.-13910C>T, rs4988235)",
@@ -239,12 +322,14 @@ export function parseVcfMetadata(content, filename = "", lang = "vi") {
         : "Adult Lactase Persistence & Dairy Tolerance (Lactase Persistence Locus)",
       detectedVariantClass: "SO:0001627 - Intronic Enhancer Polymorphism",
       detectedRegion: "Vietnamese (Kinh Cohort)",
-      detectedSubject: "DONOR_VN_KINH_02"
+      detectedSubject: "DONOR_VN_KINH_02",
+      detectedClinicalSignificance: "Sensory & Metabolism",
+      detectedZygosity: parsedVcfZygosity
     });
   }
 
   // 10. ABCC11 (Dry Earwax Trait / rs17822931)
-  if (/\b(ABCC11|rs17822931)\b/i.test(safeContent) || cleanFilename.includes("abcc11")) {
+  if (/\b(ABCC11|rs17822931)\b/i.test(vcfVariantText) || cleanFilename.includes("abcc11")) {
     return formatResult({
       detectedFormat: vcfFormatLabel,
       detectedGene: "ABCC11 (c.538G>A, rs17822931, p.Gly180Arg)",
@@ -253,12 +338,14 @@ export function parseVcfMetadata(content, filename = "", lang = "vi") {
         : "East Asian Dry Earwax Type & Apocrine Gland Secretion",
       detectedVariantClass: "SO:0001583 - Missense Variant",
       detectedRegion: "Vietnamese (Kinh Cohort)",
-      detectedSubject: "DONOR_VN_KINH_04"
+      detectedSubject: "DONOR_VN_KINH_04",
+      detectedClinicalSignificance: "Physical Traits & Performance",
+      detectedZygosity: parsedVcfZygosity
     });
   }
 
   // 11. CYP1A2 (Caffeine Metabolism / rs762551)
-  if (/\b(CYP1A2|rs762551)\b/i.test(safeContent) || cleanFilename.includes("cyp1a2")) {
+  if (/\b(CYP1A2|rs762551)\b/i.test(vcfVariantText) || cleanFilename.includes("cyp1a2")) {
     return formatResult({
       detectedFormat: vcfFormatLabel,
       detectedGene: "CYP1A2 (c.-163A>C, rs762551)",
@@ -267,7 +354,9 @@ export function parseVcfMetadata(content, filename = "", lang = "vi") {
         : "Pharmacogenomics: Hepatic Caffeine Clearance Rate (CYP1A2*1F Inducibility)",
       detectedVariantClass: "SO:0001627 - Intronic Regulatory Variant",
       detectedRegion: "East Asian Panel",
-      detectedSubject: "DONOR_EA_03"
+      detectedSubject: "DONOR_EA_03",
+      detectedClinicalSignificance: "Pharmacogenomics",
+      detectedZygosity: parsedVcfZygosity
     });
   }
 
@@ -281,7 +370,9 @@ export function parseVcfMetadata(content, filename = "", lang = "vi") {
         : "NIST GIAB Golden Reference Genome (High-Confidence Benchmark Callset)",
       detectedVariantClass: "SO:0001483 - Benchmark Truth Callset (GIAB)",
       detectedRegion: "European (CEU Utah Trio)",
-      detectedSubject: "NIST_GIAB_NA12878"
+      detectedSubject: "NIST_GIAB_NA12878",
+      detectedClinicalSignificance: "Reference Benchmark",
+      detectedZygosity: parsedVcfZygosity
     });
   }
 
@@ -310,8 +401,7 @@ export function parseVcfMetadata(content, filename = "", lang = "vi") {
   let firstLocus = isGvcf ? "gVCF Reference Blocks" : "Unannotated VCF Callset";
   let sampleId = "SAMPLE_LOCAL_01";
 
-  const lines = safeContent.split("\n");
-  for (const line of lines) {
+  for (const line of allLines) {
     if (line.startsWith("#CHROM")) {
       const parts = line.split("\t");
       const col10 = parts.length >= 10 && parts[9] ? parts[9].trim() : "";
@@ -353,6 +443,8 @@ export function parseVcfMetadata(content, filename = "", lang = "vi") {
           : "dbSNP & Population Genomic Variant Callset"),
     detectedVariantClass: "SO:0000694 - Single Nucleotide Polymorphism (SNP)",
     detectedRegion: "1000 Genomes Reference Panel",
-    detectedSubject: sampleId
+    detectedSubject: sampleId,
+    detectedClinicalSignificance: "Reference Benchmark",
+    detectedZygosity: parsedVcfZygosity
   });
 }

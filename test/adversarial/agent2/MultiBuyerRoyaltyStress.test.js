@@ -79,7 +79,7 @@ describe("AGENT2 :: Concurrent Multi-Buyer Stress & Royalty Split Conservation (
     const preBuyer = await token.balanceOf(buyers[0].address);
 
     await (await token.connect(buyers[0]).approve(registryAddr, price)).wait();
-    const r = await capture(() => registry.connect(buyers[0])["grantAccess(uint256)"](1n));
+    const r = await capture(() => registry.connect(buyers[0]).grantAccess(1n, price));
     expect(r.ok, r.error).to.equal(true);
 
     expect(await token.balanceOf(registryAddr)).to.equal(preReg);           // no escrow left behind
@@ -189,8 +189,12 @@ describe("AGENT2 :: Concurrent Multi-Buyer Stress & Royalty Split Conservation (
     }
 
     // dispatcher delivers real capsules -> buyers confirm fair-exchange release -> 10% creator royalty
+    await (await registry.connect(owner).setCapsuleDispatcher(owner.address)).wait();
     const preCreator = await token.balanceOf(creator.address);
     for (const b of four) {
+      await (await registry.connect(b).registerResearcherPublicKey(
+        JSON.stringify({ kty: "RSA", alg: "RSA-OAEP-256", e: "AQAB", n: "A".repeat(342) })
+      )).wait();
       const t = await registry
         .connect(owner)
         .storeTransformedCapsule(1n, b.address, JSON.stringify({ version: "GENO-ASYM-RSA-OAEP-v2", capsule: `A2-REAL-${b.address}`, keyCipher: "ab".repeat(256) }));

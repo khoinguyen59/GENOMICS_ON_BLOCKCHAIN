@@ -1,6 +1,7 @@
 {
   "scenarios_count": 52,
   "blocking_violations_total": 0,
+  "incomplete_checks_total": 51,
   "overflow_failures_total": 0,
   "wcag_live_checks": {
     "htmlLangSync": {
@@ -111,6 +112,10 @@
       "violations_count": 0,
       "axe_violations_count": 0,
       "blocking_count": 0,
+      "incomplete_count": 1,
+      "incomplete_ids": [
+        "color-contrast"
+      ],
       "overflow_px": 0,
       "scroll_width": 1440,
       "client_width": 1440,
@@ -122,6 +127,10 @@
       "violations_count": 0,
       "axe_violations_count": 0,
       "blocking_count": 0,
+      "incomplete_count": 1,
+      "incomplete_ids": [
+        "color-contrast"
+      ],
       "overflow_px": 0,
       "scroll_width": 1440,
       "client_width": 1440,
@@ -133,6 +142,8 @@
       "violations_count": 0,
       "axe_violations_count": 0,
       "blocking_count": 0,
+      "incomplete_count": 0,
+      "incomplete_ids": [],
       "overflow_px": 0,
       "scroll_width": 1440,
       "client_width": 1440,
@@ -144,6 +155,10 @@
       "violations_count": 0,
       "axe_violations_count": 0,
       "blocking_count": 0,
+      "incomplete_count": 1,
+      "incomplete_ids": [
+        "color-contrast"
+      ],
       "overflow_px": 0,
       "scroll_width": 1440,
       "client_width": 1440,
@@ -155,6 +170,10 @@
       "violations_count": 0,
       "axe_violations_count": 0,
       "blocking_count": 0,
+      "incomplete_count": 1,
+      "incomplete_ids": [
+        "color-contrast"
+      ],
       "overflow_px": 0,
       "scroll_width": 1440,
       "client_width": 1440,
@@ -166,6 +185,10 @@
       "violations_count": 0,
       "axe_violations_count": 0,
       "blocking_count": 0,
+      "incomplete_count": 1,
+      "incomplete_ids": [
+        "color-contrast"
+      ],
       "overflow_px": 0,
       "scroll_width": 1440,
       "client_width": 1440,
@@ -177,6 +200,10 @@
       "violations_count": 0,
       "axe_violations_count": 0,
       "blocking_count": 0,
+      "incomplete_count": 1,
+      "incomplete_ids": [
+        "color-contrast"
+      ],
       "overflow_px": 0,
       "scroll_width": 1440,
       "client_width": 1440,
@@ -188,6 +215,10 @@
       "violations_count": 0,
       "axe_violations_count": 0,
       "blocking_count": 0,
+      "incomplete_count": 1,
+      "incomplete_ids": [
+        "color-contrast"
+      ],
       "overflow_px": 0,
       "scroll_width": 1440,
       "client_width": 1440,
@@ -199,6 +230,10 @@
       "violations_count": 0,
       "axe_violations_count": 0,
       "blocking_count": 0,
+      "incomplete_count": 1,
+      "incomplete_ids": [
+        "color-contrast"
+      ],
       "overflow_px": 0,
       "scroll_width": 1440,
       "client_width": 1440,
@@ -210,6 +245,10 @@
       "violations_count": 0,
       "axe_violations_count": 0,
       "blocking_count": 0,
+      "incomplete_count": 1,
+      "incomplete_ids": [
+        "color-contrast"
+      ],
       "overflow_px": 0,
       "scroll_width": 1440,
       "client_width": 1440,
@@ -221,6 +260,10 @@
       "violations_count": 0,
       "axe_violations_count": 0,
       "blocking_count": 0,
+      "incomplete_count": 1,
+      "incomplete_ids": [
+        "color-contrast"
+      ],
       "overflow_px": 0,
       "scroll_width": 1440,
       "client_width": 1440,
@@ -232,6 +275,10 @@
       "violations_count": 0,
       "axe_violations_count": 0,
       "blocking_count": 0,
+      "incomplete_count": 1,
+      "incomplete_ids": [
+        "color-contrast"
+      ],
       "overflow_px": 0,
       "scroll_width": 1440,
       "client_width": 1440,
@@ -243,6 +290,10 @@
       "violations_count": 0,
       "axe_violations_count": 0,
       "blocking_count": 0,
+      "incomplete_count": 1,
+      "incomplete_ids": [
+        "color-contrast"
+      ],
       "overflow_px": 0,
       "scroll_width": 1440,
       "client_width": 1440,
@@ -254,6 +305,10 @@
       "violations_count": 0,
       "axe_violations_count": 0,
       "blocking_count": 0,
+      "incomplete_count": 1,
+      "incomplete_ids": [
+        "color-contrast"
+      ],
       "overflow_px": 0,
       "scroll_width": 1440,
       "client_width": 1440,
@@ -265,6 +320,10 @@
       "violations_count": 0,
       "axe_violations_count": 0,
       "blocking_count": 0,
+      "incomplete_count": 1,
+      "incomplete_ids": [
+        "color-contrast"
+      ],
       "overflow_px": 0,
       "scroll_width": 1440,
       "client_width": 1440,
@@ -276,6 +335,10 @@
       "violations_count": 0,
       "axe_violations_count": 0,
       "blocking_count": 0,
+      "incomplete_count": 1,
+      "incomplete_ids": [
+        "color-contrast"
+      ],
       "overflow_px": 0,
       "scroll_width": 1440,
       "client_width": 1440,
@@ -287,6 +350,10 @@
       "violations_count": 0,
       "axe_violations_count": 0,
       "blocking_count": 0,
+      "incomplete_count": 1,
+      "incomplete_ids": [
+        "color-contrast"
+      ],
       "overflow_px": 0,
       "scroll_width": 1440,
       "client_width": 1440,
@@ -298,6 +365,10 @@
       "violations_count": 0,
       "axe_violations_count": 0,
       "blocking_count": 0,
+      "incomplete_count": 1,
+      "incomplete_ids": [
+        "color-contrast"
+      ],
       "overflow_px": 0,
       "scroll_width": 1440,
       "client_width": 1440,
@@ -309,6 +380,10 @@
       "violations_count": 0,
       "axe_violations_count": 0,
       "blocking_count": 0,
+      "incomplete_count": 1,
+      "incomplete_ids": [
+        "color-contrast"
+      ],
       "overflow_px": 0,
       "scroll_width": 1440,
       "client_width": 1440,
@@ -320,6 +395,10 @@
       "violations_count": 0,
       "axe_violations_count": 0,
       "blocking_count": 0,
+      "incomplete_count": 1,
+      "incomplete_ids": [
+        "color-contrast"
+      ],
       "overflow_px": 0,
       "scroll_width": 1440,
       "client_width": 1440,
@@ -331,6 +410,10 @@
       "violations_count": 0,
       "axe_violations_count": 0,
       "blocking_count": 0,
+      "incomplete_count": 1,
+      "incomplete_ids": [
+        "color-contrast"
+      ],
       "overflow_px": 0,
       "scroll_width": 1440,
       "client_width": 1440,
@@ -342,6 +425,10 @@
       "violations_count": 0,
       "axe_violations_count": 0,
       "blocking_count": 0,
+      "incomplete_count": 1,
+      "incomplete_ids": [
+        "color-contrast"
+      ],
       "overflow_px": 0,
       "scroll_width": 1440,
       "client_width": 1440,
@@ -353,6 +440,10 @@
       "violations_count": 0,
       "axe_violations_count": 0,
       "blocking_count": 0,
+      "incomplete_count": 1,
+      "incomplete_ids": [
+        "color-contrast"
+      ],
       "overflow_px": 0,
       "scroll_width": 1440,
       "client_width": 1440,
@@ -364,6 +455,10 @@
       "violations_count": 0,
       "axe_violations_count": 0,
       "blocking_count": 0,
+      "incomplete_count": 1,
+      "incomplete_ids": [
+        "color-contrast"
+      ],
       "overflow_px": 0,
       "scroll_width": 1440,
       "client_width": 1440,
@@ -375,6 +470,10 @@
       "violations_count": 0,
       "axe_violations_count": 0,
       "blocking_count": 0,
+      "incomplete_count": 1,
+      "incomplete_ids": [
+        "color-contrast"
+      ],
       "overflow_px": 0,
       "scroll_width": 1440,
       "client_width": 1440,
@@ -386,6 +485,10 @@
       "violations_count": 0,
       "axe_violations_count": 0,
       "blocking_count": 0,
+      "incomplete_count": 1,
+      "incomplete_ids": [
+        "color-contrast"
+      ],
       "overflow_px": 0,
       "scroll_width": 1440,
       "client_width": 1440,
@@ -397,6 +500,10 @@
       "violations_count": 0,
       "axe_violations_count": 0,
       "blocking_count": 0,
+      "incomplete_count": 1,
+      "incomplete_ids": [
+        "color-contrast"
+      ],
       "overflow_px": 0,
       "scroll_width": 1440,
       "client_width": 1440,
@@ -408,6 +515,10 @@
       "violations_count": 0,
       "axe_violations_count": 0,
       "blocking_count": 0,
+      "incomplete_count": 1,
+      "incomplete_ids": [
+        "color-contrast"
+      ],
       "overflow_px": 0,
       "scroll_width": 1440,
       "client_width": 1440,
@@ -419,6 +530,10 @@
       "violations_count": 0,
       "axe_violations_count": 0,
       "blocking_count": 0,
+      "incomplete_count": 1,
+      "incomplete_ids": [
+        "color-contrast"
+      ],
       "overflow_px": 0,
       "scroll_width": 1440,
       "client_width": 1440,
@@ -430,6 +545,10 @@
       "violations_count": 0,
       "axe_violations_count": 0,
       "blocking_count": 0,
+      "incomplete_count": 1,
+      "incomplete_ids": [
+        "color-contrast"
+      ],
       "overflow_px": 0,
       "scroll_width": 1440,
       "client_width": 1440,
@@ -441,6 +560,10 @@
       "violations_count": 0,
       "axe_violations_count": 0,
       "blocking_count": 0,
+      "incomplete_count": 1,
+      "incomplete_ids": [
+        "color-contrast"
+      ],
       "overflow_px": 0,
       "scroll_width": 1024,
       "client_width": 1024,
@@ -452,6 +575,10 @@
       "violations_count": 0,
       "axe_violations_count": 0,
       "blocking_count": 0,
+      "incomplete_count": 1,
+      "incomplete_ids": [
+        "color-contrast"
+      ],
       "overflow_px": 0,
       "scroll_width": 1024,
       "client_width": 1024,
@@ -463,6 +590,10 @@
       "violations_count": 0,
       "axe_violations_count": 0,
       "blocking_count": 0,
+      "incomplete_count": 1,
+      "incomplete_ids": [
+        "color-contrast"
+      ],
       "overflow_px": 0,
       "scroll_width": 1024,
       "client_width": 1024,
@@ -474,6 +605,10 @@
       "violations_count": 0,
       "axe_violations_count": 0,
       "blocking_count": 0,
+      "incomplete_count": 1,
+      "incomplete_ids": [
+        "color-contrast"
+      ],
       "overflow_px": 0,
       "scroll_width": 1024,
       "client_width": 1024,
@@ -485,6 +620,10 @@
       "violations_count": 0,
       "axe_violations_count": 0,
       "blocking_count": 0,
+      "incomplete_count": 1,
+      "incomplete_ids": [
+        "color-contrast"
+      ],
       "overflow_px": 0,
       "scroll_width": 390,
       "client_width": 390,
@@ -496,6 +635,10 @@
       "violations_count": 0,
       "axe_violations_count": 0,
       "blocking_count": 0,
+      "incomplete_count": 1,
+      "incomplete_ids": [
+        "color-contrast"
+      ],
       "overflow_px": 0,
       "scroll_width": 390,
       "client_width": 390,
@@ -507,6 +650,10 @@
       "violations_count": 0,
       "axe_violations_count": 0,
       "blocking_count": 0,
+      "incomplete_count": 1,
+      "incomplete_ids": [
+        "color-contrast"
+      ],
       "overflow_px": 0,
       "scroll_width": 390,
       "client_width": 390,
@@ -518,6 +665,10 @@
       "violations_count": 0,
       "axe_violations_count": 0,
       "blocking_count": 0,
+      "incomplete_count": 1,
+      "incomplete_ids": [
+        "color-contrast"
+      ],
       "overflow_px": 0,
       "scroll_width": 390,
       "client_width": 390,
@@ -529,6 +680,10 @@
       "violations_count": 0,
       "axe_violations_count": 0,
       "blocking_count": 0,
+      "incomplete_count": 1,
+      "incomplete_ids": [
+        "color-contrast"
+      ],
       "overflow_px": 0,
       "scroll_width": 390,
       "client_width": 390,
@@ -540,6 +695,10 @@
       "violations_count": 0,
       "axe_violations_count": 0,
       "blocking_count": 0,
+      "incomplete_count": 1,
+      "incomplete_ids": [
+        "color-contrast"
+      ],
       "overflow_px": 0,
       "scroll_width": 390,
       "client_width": 390,
@@ -551,6 +710,10 @@
       "violations_count": 0,
       "axe_violations_count": 0,
       "blocking_count": 0,
+      "incomplete_count": 1,
+      "incomplete_ids": [
+        "color-contrast"
+      ],
       "overflow_px": 0,
       "scroll_width": 390,
       "client_width": 390,
@@ -562,6 +725,10 @@
       "violations_count": 0,
       "axe_violations_count": 0,
       "blocking_count": 0,
+      "incomplete_count": 1,
+      "incomplete_ids": [
+        "color-contrast"
+      ],
       "overflow_px": 0,
       "scroll_width": 390,
       "client_width": 390,
@@ -573,6 +740,10 @@
       "violations_count": 0,
       "axe_violations_count": 0,
       "blocking_count": 0,
+      "incomplete_count": 1,
+      "incomplete_ids": [
+        "color-contrast"
+      ],
       "overflow_px": 0,
       "scroll_width": 1440,
       "client_width": 1440,
@@ -584,6 +755,10 @@
       "violations_count": 0,
       "axe_violations_count": 0,
       "blocking_count": 0,
+      "incomplete_count": 1,
+      "incomplete_ids": [
+        "color-contrast"
+      ],
       "overflow_px": 0,
       "scroll_width": 1440,
       "client_width": 1440,
@@ -595,6 +770,10 @@
       "violations_count": 0,
       "axe_violations_count": 0,
       "blocking_count": 0,
+      "incomplete_count": 1,
+      "incomplete_ids": [
+        "color-contrast"
+      ],
       "overflow_px": 0,
       "scroll_width": 1440,
       "client_width": 1440,
@@ -606,6 +785,10 @@
       "violations_count": 0,
       "axe_violations_count": 0,
       "blocking_count": 0,
+      "incomplete_count": 1,
+      "incomplete_ids": [
+        "color-contrast"
+      ],
       "overflow_px": 0,
       "scroll_width": 1440,
       "client_width": 1440,
@@ -617,6 +800,10 @@
       "violations_count": 0,
       "axe_violations_count": 0,
       "blocking_count": 0,
+      "incomplete_count": 1,
+      "incomplete_ids": [
+        "color-contrast"
+      ],
       "overflow_px": 0,
       "scroll_width": 390,
       "client_width": 390,
@@ -628,6 +815,10 @@
       "violations_count": 0,
       "axe_violations_count": 0,
       "blocking_count": 0,
+      "incomplete_count": 1,
+      "incomplete_ids": [
+        "color-contrast"
+      ],
       "overflow_px": 0,
       "scroll_width": 390,
       "client_width": 390,
@@ -639,6 +830,10 @@
       "violations_count": 0,
       "axe_violations_count": 0,
       "blocking_count": 0,
+      "incomplete_count": 1,
+      "incomplete_ids": [
+        "color-contrast"
+      ],
       "overflow_px": 0,
       "scroll_width": 1440,
       "client_width": 1440,
@@ -650,6 +845,10 @@
       "violations_count": 0,
       "axe_violations_count": 0,
       "blocking_count": 0,
+      "incomplete_count": 1,
+      "incomplete_ids": [
+        "color-contrast"
+      ],
       "overflow_px": 0,
       "scroll_width": 1440,
       "client_width": 1440,
@@ -661,6 +860,10 @@
       "violations_count": 0,
       "axe_violations_count": 0,
       "blocking_count": 0,
+      "incomplete_count": 1,
+      "incomplete_ids": [
+        "color-contrast"
+      ],
       "overflow_px": 0,
       "scroll_width": 390,
       "client_width": 390,
@@ -672,6 +875,10 @@
       "violations_count": 0,
       "axe_violations_count": 0,
       "blocking_count": 0,
+      "incomplete_count": 1,
+      "incomplete_ids": [
+        "color-contrast"
+      ],
       "overflow_px": 0,
       "scroll_width": 390,
       "client_width": 390,

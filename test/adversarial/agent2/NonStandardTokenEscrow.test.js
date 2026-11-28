@@ -51,6 +51,9 @@ describe("AGENT2 :: Non-Standard (void-return) ERC20 through the escrow lifecycl
     for (const b of [seller, buyer1, buyer2]) {
       await (await token.transfer(b.address, ethers.parseEther("1000"))).wait();
     }
+    await (await registry.connect(buyer1).registerResearcherPublicKey(
+      JSON.stringify({ kty: "RSA", alg: "RSA-OAEP-256", e: "AQAB", n: "A".repeat(342) })
+    )).wait();
 
     const reg = await registry.connect(seller).registerGenomicData(
       ethers.keccak256(ethers.toUtf8Bytes("NST_DS1")),
@@ -86,7 +89,7 @@ describe("AGENT2 :: Non-Standard (void-return) ERC20 through the escrow lifecycl
   it("A2-N02 void-return safeTransfer pays the seller on release and empties custody", async function () {
     const registryAddr = await registry.getAddress();
     await (await token.connect(buyer1).approve(registryAddr, price)).wait();
-    await (await registry.connect(buyer1)["grantAccessWithEscrow(uint256,uint256)"](1n, DISPUTE)).wait();
+    await (await registry.connect(buyer1).grantAccessWithEscrow(1n, DISPUTE, price)).wait();
 
     const preSeller = await token.balanceOf(seller.address);
     const t = await registry
@@ -106,7 +109,7 @@ describe("AGENT2 :: Non-Standard (void-return) ERC20 through the escrow lifecycl
   it("A2-N03 dispute-window expiry refunds 100% of a void-token deposit (no dust left behind)", async function () {
     const registryAddr = await registry.getAddress();
     await (await token.connect(buyer2).approve(registryAddr, price)).wait();
-    const dep0 = await (await registry.connect(buyer2)["grantAccessWithEscrow(uint256,uint256)"](1n, DISPUTE)).wait();
+    const dep0 = await (await registry.connect(buyer2).grantAccessWithEscrow(1n, DISPUTE, price)).wait();
     const depositTime = BigInt((await ethers.provider.getBlock(dep0.blockNumber)).timestamp);
 
     const preBuyer = await token.balanceOf(buyer2.address);

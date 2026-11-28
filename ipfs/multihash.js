@@ -14,10 +14,38 @@ export const MULTIHASH_BLAKE2B_256 = 0xb220;
 
 /** Encode bytes to Base58 string (IPFS / Bitcoin standard) */
 export function base58Encode(bytes) {
+  let buf;
+  if (bytes instanceof Uint8Array) {
+    buf = bytes;
+  } else if (bytes instanceof ArrayBuffer) {
+    buf = new Uint8Array(bytes);
+  } else if (ArrayBuffer.isView(bytes)) {
+    buf = new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  } else if (Array.isArray(bytes)) {
+    buf = new Uint8Array(bytes.length);
+    for (let i = 0; i < bytes.length; i++) {
+      const v = bytes[i];
+      if (!Number.isInteger(v) || v < 0 || v > 255) {
+        throw new TypeError(`base58Encode: invalid byte value at index ${i}.`);
+      }
+      buf[i] = v;
+    }
+  } else {
+    throw new TypeError("base58Encode: expected Uint8Array, ArrayBuffer, ArrayBufferView, or byte array.");
+  }
+
+  if (buf.length === 0) return "";
+
+  let leadingZeros = 0;
+  while (leadingZeros < buf.length && buf[leadingZeros] === 0) leadingZeros++;
+  if (leadingZeros === buf.length) {
+    return BASE58_ALPHABET[0].repeat(leadingZeros);
+  }
+
   const digits = [0];
-  for (let i = 0; i < bytes.length; i++) {
+  for (let i = leadingZeros; i < buf.length; i++) {
     for (let j = 0; j < digits.length; j++) digits[j] <<= 8;
-    digits[0] += bytes[i];
+    digits[0] += buf[i];
     let carry = 0;
     for (let j = 0; j < digits.length; j++) {
       digits[j] += carry;
@@ -29,21 +57,37 @@ export function base58Encode(bytes) {
       carry = (carry / 58) | 0;
     }
   }
-  let leadingZeros = 0;
-  for (let i = 0; i < bytes.length && bytes[i] === 0; i++) leadingZeros++;
-  let result = "";
-  for (let i = 0; i < leadingZeros; i++) result += BASE58_ALPHABET[0];
+  let result = BASE58_ALPHABET[0].repeat(leadingZeros);
   for (let i = digits.length - 1; i >= 0; i--) result += BASE58_ALPHABET[digits[i]];
   return result;
 }
 
 /** Encode bytes to RFC 4648 lowercase unpadded Base32 (IPFS CIDv1 `b...` multibase) */
 export function base32Encode(bytes) {
+  let buf;
+  if (bytes instanceof Uint8Array) {
+    buf = bytes;
+  } else if (bytes instanceof ArrayBuffer) {
+    buf = new Uint8Array(bytes);
+  } else if (ArrayBuffer.isView(bytes)) {
+    buf = new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  } else if (Array.isArray(bytes)) {
+    buf = new Uint8Array(bytes.length);
+    for (let i = 0; i < bytes.length; i++) {
+      const v = bytes[i];
+      if (!Number.isInteger(v) || v < 0 || v > 255) {
+        throw new TypeError(`base32Encode: invalid byte value at index ${i}.`);
+      }
+      buf[i] = v;
+    }
+  } else {
+    throw new TypeError("base32Encode: expected Uint8Array, ArrayBuffer, ArrayBufferView, or byte array.");
+  }
   let bits = 0;
   let value = 0;
   let out = "";
-  for (let i = 0; i < bytes.length; i++) {
-    value = (value << 8) | bytes[i];
+  for (let i = 0; i < buf.length; i++) {
+    value = (value << 8) | buf[i];
     bits += 8;
     while (bits >= 5) {
       bits -= 5;
@@ -218,8 +262,21 @@ export function blake2bDigest(data, outLen = 32) {
 }
 
 export function encodeVarint(val) {
+  let n;
+  if (typeof val === "bigint") {
+    if (val < 0n) {
+      throw new RangeError(`encodeVarint: unsigned varint cannot encode negative value (${val.toString()}).`);
+    }
+    n = val;
+  } else if (typeof val === "number") {
+    if (!Number.isSafeInteger(val) || val < 0) {
+      throw new RangeError(`encodeVarint: expected non-negative safe integer (got ${val}).`);
+    }
+    n = BigInt(val);
+  } else {
+    throw new TypeError("encodeVarint: expected non-negative integer or BigInt.");
+  }
   const bytes = [];
-  let n = BigInt(val);
   while (n >= 0x80n) {
     bytes.push(Number((n & 0x7fn) | 0x80n));
     n >>= 7n;
@@ -333,13 +390,13 @@ async function buildUnixFsInternalNode(children, mhCode = MULTIHASH_SHA2_256) {
 
 function normalizeInputBytes(data) {
   if (typeof data === "string") return new TextEncoder().encode(data);
+  if (data instanceof Uint8Array) return data;
   if (data instanceof ArrayBuffer) return new Uint8Array(data);
-  if (data?.buffer instanceof ArrayBuffer && typeof data.byteOffset === "number" && typeof data.byteLength === "number") {
+  if (ArrayBuffer.isView(data)) {
     return new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
   }
-  if (data instanceof Uint8Array) return data;
-  if (data) return new Uint8Array(data);
-  return new Uint8Array(0);
+  if (data === null || data === undefined) return new Uint8Array(0);
+  throw new TypeError("Expected Uint8Array, ArrayBuffer, ArrayBufferView, or string.");
 }
 
 function bytesToHex(bytes) {

@@ -47,6 +47,9 @@ describe("AGENT2 :: Access-control bypass & status-lifecycle symmetry", function
 
     await (await token.transfer(buyer.address, ethers.parseEther("500"))).wait();
     await (await token.transfer(stranger.address, ethers.parseEther("500"))).wait();
+    await (await registry.connect(buyer).registerResearcherPublicKey(
+      JSON.stringify({ kty: "RSA", alg: "RSA-OAEP-256", e: "AQAB", n: "A".repeat(342) })
+    )).wait();
 
     const reg = await registry.connect(seller).registerGenomicData(
       ethers.keccak256(ethers.toUtf8Bytes("ACL-DS")),
@@ -95,7 +98,7 @@ describe("AGENT2 :: Access-control bypass & status-lifecycle symmetry", function
   });
 
   it("A2-A02 an expired grant is revoked everywhere it matters (no stale capsule reads)", async function () {
-    await setup(120); // 120s access window
+    await setup(3600); // 1h minimum access window (F01)
     await buyDirect(buyer);
     const grant = await registry.accessGrants(1n, buyer.address);
     const expiresAt = grant.expiresAt;

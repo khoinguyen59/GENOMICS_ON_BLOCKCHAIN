@@ -17,6 +17,10 @@ import { runLocalGroth16Ceremony } from "../demo/zk_ceremony_helper.mjs";
 
 const VAULT_KDF_DOMAIN = "GENOCHAIN_SEED_VAULT_KDF_V2";
 const VAULT_KDF_ITERATIONS = 210000;
+const VAULT_AAD_DOMAIN = "GENOCHAIN_SEED_VAULT_AAD_V3";
+const MAINNET_CHAIN_IDS = new Set([1n, 8453n, 10n, 42161n, 137n]);
+const MIN_MAINNET_TIMELOCK_DELAY_SEC = 172800; // 48 hours
+const MIN_TESTNET_TIMELOCK_DELAY_SEC = 300;    // 5 minutes
 
 function parseEnvFlag(name) {
   const val = String(process.env[name] || "").trim().toLowerCase();
@@ -68,10 +72,26 @@ function loadOrCreateDispatcherVaultKey() {
   };
 }
 
-function wrapSeedKeyForVault(aesKeyHex, vaultKey) {
+function buildVaultEnvelopeAad(dataId, keyRole = "raw", vaultVersion = 3) {
+  const numericId = Number(dataId);
+  if (!Number.isInteger(numericId) || numericId <= 0) {
+    throw new Error(`[VAULT] Invalid dataId for AES-GCM AAD binding: ${dataId}`);
+  }
+  const role = String(keyRole || "raw").trim().toLowerCase();
+  if (role !== "raw" && role !== "summary") {
+    throw new Error(`[VAULT] Invalid keyRole for AES-GCM AAD binding: ${keyRole}`);
+  }
+  return Buffer.from(`${VAULT_AAD_DOMAIN}|dataId=${numericId}|role=${role}|vaultVersion=${Number(vaultVersion)}`, "utf8");
+}
+
+function wrapSeedKeyForVault(aesKeyHex, vaultKey, dataId, keyRole = "raw", vaultVersion = 3) {
   const nonce = crypto.randomBytes(12);
   const cipher = crypto.createCipheriv("aes-256-gcm", vaultKey, nonce);
+  cipher.setAAD(buildVaultEnvelopeAad(dataId, keyRole, vaultVersion));
   const rawBytes = Buffer.from(aesKeyHex.replace(/^0x/, ""), "hex");
+  if (rawBytes.length !== 32) {
+    throw new Error(`[VAULT] Expected 32-byte AES key hex, got ${rawBytes.length} bytes.`);
+  }
   const encrypted = Buffer.concat([cipher.update(rawBytes), cipher.final(), cipher.getAuthTag()]);
   return Buffer.concat([nonce, encrypted]).toString("hex");
 }
@@ -87,34 +107,150 @@ async function main() {
   const disableFaucet = parseEnvFlag("DISABLE_FAUCET");
   const allowOpenFaucet = parseEnvFlag("ALLOW_OPEN_FAUCET");
   const skipZkCeremony = parseEnvFlag("SKIP_ZK_CEREMONY");
+  const allowDevZkVkNonLocal = parseEnvFlag("ALLOW_DEV_ZK_VK_ON_NONLOCAL");
+  const verifiedZkCeremonyVkPath = String(process.env.VERIFIED_ZK_CEREMONY_VK_PATH || "").trim();
   const enableTimelock = parseEnvFlag("ENABLE_TIMELOCK");
+  const allowEoaOwnerNonLocal = parseEnvFlag("ALLOW_EOA_OWNER_NONLOCAL");
+  const allowShortTimelockTestnet = parseEnvFlag("ALLOW_SHORT_TIMELOCK_TESTNET");
+  const explicitEnableCommitReveal = parseEnvFlag("ENABLE_COMMIT_REVEAL");
+  const explicitDisableCommitReveal = parseEnvFlag("DISABLE_COMMIT_REVEAL");
   const rawFaucetVoucherSigner = String(process.env.FAUCET_VOUCHER_SIGNER || "").trim();
   const rawCapsuleDispatcher = String(process.env.CAPSULE_DISPATCHER_ADDRESS || "").trim();
   const rawInitialLabAttestor = String(process.env.INITIAL_LAB_ATTESTOR || "").trim();
 
   const targetNetwork =
     process.env.DEPLOY_TARGET_NETWORK || hre.network?.name || hre.globalOptions?.network || "localhost";
-  // C-05: Fail closed on localhost seeded deployments unless ALLOW_OFFLINE_IPFS=1 is explicitly opted in
-  const requireIpfs =
-    explicitRequireIpfs || (!skipSeeding && targetNetwork === "localhost" && !allowOfflineIpfs);
-  if (!skipSeeding && allowOfflineIpfs && !explicitRequireIpfs) {
-    console.warn("==============================================================================");
-    console.warn("[WARNING: ALLOW_OFFLINE_IPFS=1 MODE — LOCAL CACHE FALLBACK PERMITTED]");
-    console.warn("[WARNING: DO NOT USE THIS MODE FOR LIVE VERIFICATION OR PRODUCTION SEEDING]");
-    console.warn("==============================================================================");
-  }
   const connection = await hre.network.connect(targetNetwork);
   const { ethers } = connection;
   const liveNetwork = await ethers.provider.getNetwork();
   const liveChainIdBigInt = BigInt(liveNetwork.chainId);
   const liveChainId = Number(liveChainIdBigInt);
+  const isNonLocal = liveChainIdBigInt !== 31337n;
+  const isMainnet = MAINNET_CHAIN_IDS.has(liveChainIdBigInt);
+  const enableCommitReveal = explicitEnableCommitReveal || (isNonLocal && !explicitDisableCommitReveal);
+  // C-05 / NEW-W5-S1-03: Fail closed on all non-local seeded deploys AND localhost seeded deploys
+  // (unless ALLOW_OFFLINE_IPFS=1 is explicitly opted in on localhost only).
+  const requireIpfs =
+    explicitRequireIpfs ||
+    (!skipSeeding && (isNonLocal || (targetNetwork === "localhost" && !allowOfflineIpfs)));
+  if (!skipSeeding && !isNonLocal && allowOfflineIpfs && !explicitRequireIpfs) {
+    console.warn("==============================================================================");
+    console.warn("[WARNING: ALLOW_OFFLINE_IPFS=1 MODE — LOCAL CACHE FALLBACK PERMITTED]");
+    console.warn("[WARNING: DO NOT USE THIS MODE FOR LIVE VERIFICATION OR PRODUCTION SEEDING]");
+    console.warn("==============================================================================");
+  }
 
   // L-SC-05: Fail-fast on non-local chains unless faucet is explicitly disabled, voucher-gated, or opted in
-  if (liveChainIdBigInt !== 31337n && !disableFaucet && !rawFaucetVoucherSigner && !allowOpenFaucet) {
+  if (isNonLocal && !disableFaucet && !rawFaucetVoucherSigner && !allowOpenFaucet) {
     throw new Error(
       `[TOKEN] Refusing open faucet deployment on non-local chainId=${liveChainIdBigInt.toString()}. ` +
       `Set DISABLE_FAUCET=1, provide FAUCET_VOUCHER_SIGNER=0x..., or explicitly set ALLOW_OPEN_FAUCET=1.`
     );
+  }
+
+  // F64: Fail-fast on non-local chains unless GenomicTimelock governance is enabled (or explicit testnet EOA override)
+  if (isNonLocal && !enableTimelock) {
+    if (isMainnet || !allowEoaOwnerNonLocal) {
+      throw new Error(
+        `[GOV] Refusing non-local deployment (chainId=${liveChainIdBigInt.toString()}) without ENABLE_TIMELOCK=1. ` +
+        (isMainnet
+          ? "Mainnet deployments MUST enforce GenomicTimelock multisig ownership."
+          : "Set ENABLE_TIMELOCK=1 (recommended) or explicitly set ALLOW_EOA_OWNER_NONLOCAL=1 for scratch testnets.")
+      );
+    }
+    console.warn(
+      `[WARN] ALLOW_EOA_OWNER_NONLOCAL=1 active on testnet chainId=${liveChainIdBigInt.toString()} — EOA retains protocol ownership.`
+    );
+  }
+
+  // F64: Guard against deploying single-process local dev Groth16 VK on non-local chains
+  if (skipZkCeremony && verifiedZkCeremonyVkPath) {
+    throw new Error(
+      `[ZK] Conflicting flags: SKIP_ZK_CEREMONY=1 and VERIFIED_ZK_CEREMONY_VK_PATH="${verifiedZkCeremonyVkPath}" cannot both be set.`
+    );
+  }
+  if (isNonLocal && !skipZkCeremony && !verifiedZkCeremonyVkPath) {
+    if (isMainnet || !allowDevZkVkNonLocal) {
+      throw new Error(
+        `[ZK] Refusing to configure single-process local dev Groth16 VK on non-local chainId=${liveChainIdBigInt.toString()}. ` +
+        `Set SKIP_ZK_CEREMONY=1 (and submit an audited multi-party ceremony VK via GenomicTimelock), ` +
+        `provide VERIFIED_ZK_CEREMONY_VK_PATH=<path>, ` +
+        (isMainnet
+          ? "because single-process dev keys are strictly prohibited on mainnet."
+          : "or explicitly set ALLOW_DEV_ZK_VK_ON_NONLOCAL=1 for staging testnets only.")
+      );
+    }
+    console.warn(
+      `[WARN] ALLOW_DEV_ZK_VK_ON_NONLOCAL=1 active on testnet chainId=${liveChainIdBigInt.toString()} — single-process dev Groth16 VK permitted for staging only.`
+    );
+  }
+  const BN254_P_MOD = 21888242871839275222246405745257275088696311157297823662689037894645226208583n;
+  const parseBn254Coord = (rawVal, label) => {
+    if (typeof rawVal === "number" && !Number.isSafeInteger(rawVal)) {
+      throw new Error(`unsafe non-integer numeric BN254 coordinate for ${label}`);
+    }
+    const str = typeof rawVal === "bigint" || typeof rawVal === "number" ? String(rawVal) : String(rawVal ?? "").trim();
+    if (!/^(?:0x[0-9a-fA-F]+|\d+)$/.test(str)) {
+      throw new Error(`malformed BN254 field coordinate for ${label}`);
+    }
+    const coord = BigInt(str);
+    if (coord < 0n || coord >= BN254_P_MOD) {
+      throw new Error(`BN254 field coordinate out of range [0, p) for ${label}`);
+    }
+    return coord;
+  };
+  const parseG2Point = (rawPt, label) => {
+    if (
+      !Array.isArray(rawPt) || rawPt.length < 2 ||
+      !Array.isArray(rawPt[0]) || rawPt[0].length < 2 ||
+      !Array.isArray(rawPt[1]) || rawPt[1].length < 2
+    ) {
+      throw new Error(`malformed G2 point for ${label}`);
+    }
+    return [
+      [parseBn254Coord(rawPt[0][1], `${label}[0][1]`), parseBn254Coord(rawPt[0][0], `${label}[0][0]`)],
+      [parseBn254Coord(rawPt[1][1], `${label}[1][1]`), parseBn254Coord(rawPt[1][0], `${label}[1][0]`)],
+    ];
+  };
+  let parsedExternalVk = null;
+  if (verifiedZkCeremonyVkPath) {
+    if (!fs.existsSync(verifiedZkCeremonyVkPath)) {
+      throw new Error(`[ZK] VERIFIED_ZK_CEREMONY_VK_PATH does not exist: ${verifiedZkCeremonyVkPath}`);
+    }
+    try {
+      const extVk = JSON.parse(fs.readFileSync(verifiedZkCeremonyVkPath, "utf8"));
+      if (
+        !Array.isArray(extVk?.vk_alpha_1) || extVk.vk_alpha_1.length < 2 ||
+        !Array.isArray(extVk?.vk_beta_2) || extVk.vk_beta_2.length < 2 ||
+        !Array.isArray(extVk?.vk_gamma_2) || extVk.vk_gamma_2.length < 2 ||
+        !Array.isArray(extVk?.vk_delta_2) || extVk.vk_delta_2.length < 2 ||
+        !Array.isArray(extVk?.IC) || extVk.IC.length !== 4
+      ) {
+        throw new Error("missing required Groth16 VK fields (vk_alpha_1, vk_beta_2, vk_gamma_2, vk_delta_2, 4 IC points)");
+      }
+      parsedExternalVk = {
+        alpha: [
+          parseBn254Coord(extVk.vk_alpha_1[0], "vk_alpha_1[0]"),
+          parseBn254Coord(extVk.vk_alpha_1[1], "vk_alpha_1[1]"),
+        ],
+        beta: parseG2Point(extVk.vk_beta_2, "vk_beta_2"),
+        gamma: parseG2Point(extVk.vk_gamma_2, "vk_gamma_2"),
+        delta: parseG2Point(extVk.vk_delta_2, "vk_delta_2"),
+        ic: extVk.IC.map((pt, idx) => {
+          if (!Array.isArray(pt) || pt.length < 2) {
+            throw new Error(`malformed IC[${idx}] point entry`);
+          }
+          return [
+            parseBn254Coord(pt[0], `IC[${idx}][0]`),
+            parseBn254Coord(pt[1], `IC[${idx}][1]`),
+          ];
+        }),
+      };
+    } catch (vkErr) {
+      throw new Error(
+        `[ZK] Invalid VERIFIED_ZK_CEREMONY_VK_PATH (${verifiedZkCeremonyVkPath}): ${vkErr?.message || vkErr}`
+      );
+    }
   }
 
   // H-03 trap prevention: on liveChainId === 31337n, explicitly target local Kubo :5001 when no IPFS RPC/Gateway
@@ -195,7 +331,7 @@ async function main() {
   let timelockConfig = null;
   if (enableTimelock) {
     const rawDelayEnv = process.env.TIMELOCK_DELAY_SEC;
-    let minDelaySec = 172800;
+    let minDelaySec = MIN_MAINNET_TIMELOCK_DELAY_SEC;
     if (rawDelayEnv !== undefined && String(rawDelayEnv).trim() !== "") {
       const trimmedDelay = String(rawDelayEnv).trim();
       if (!/^\d+$/.test(trimmedDelay)) {
@@ -209,15 +345,45 @@ async function main() {
           `[GOV] Invalid TIMELOCK_DELAY_SEC="${rawDelayEnv}": must be a non-negative safe integer.`
         );
       }
-      if (parsedDelay < 60) {
-        console.warn(`[GOV] Clamping TIMELOCK_DELAY_SEC=${parsedDelay}s up to minimum safe delay 60s.`);
+      // F64: Never silently clamp unsafe TIMELOCK_DELAY_SEC down to 60s on non-local chains
+      if (isMainnet) {
+        if (parsedDelay < MIN_MAINNET_TIMELOCK_DELAY_SEC) {
+          throw new Error(
+            `[GOV] Refusing unsafe TIMELOCK_DELAY_SEC=${parsedDelay}s on mainnet chainId=${liveChainIdBigInt.toString()} ` +
+            `(minimum ${MIN_MAINNET_TIMELOCK_DELAY_SEC}s / 48h required).`
+          );
+        }
+        minDelaySec = parsedDelay;
+      } else if (isNonLocal) {
+        if (parsedDelay < MIN_TESTNET_TIMELOCK_DELAY_SEC) {
+          if (!allowShortTimelockTestnet || parsedDelay < 60) {
+            throw new Error(
+              `[GOV] Refusing short TIMELOCK_DELAY_SEC=${parsedDelay}s on non-local chainId=${liveChainIdBigInt.toString()} ` +
+              `(minimum ${MIN_TESTNET_TIMELOCK_DELAY_SEC}s required; for 60s..299s staging tests set ALLOW_SHORT_TIMELOCK_TESTNET=1).`
+            );
+          }
+          console.warn(
+            `[GOV] ALLOW_SHORT_TIMELOCK_TESTNET=1 active: permitting staging delay TIMELOCK_DELAY_SEC=${parsedDelay}s.`
+          );
+        }
+        minDelaySec = parsedDelay;
+      } else {
+        if (parsedDelay < 60) {
+          console.warn(`[GOV] Clamping local dev TIMELOCK_DELAY_SEC=${parsedDelay}s up to minimum 60s.`);
+        }
+        minDelaySec = Math.max(60, parsedDelay);
       }
-      minDelaySec = Math.max(60, parsedDelay);
     }
 
     const parseAddressListEnv = (envName, fallbackList, allowZeroAddress = false) => {
       const raw = process.env[envName];
       if (raw === undefined || String(raw).trim() === "") {
+        if (!fallbackList) {
+          throw new Error(
+            `[GOV] ${envName} is required on non-local chainId=${liveChainIdBigInt.toString()} ` +
+            `(refusing silent fallback to hot deployer EOA ${deployer.address}).`
+          );
+        }
         return fallbackList;
       }
       const list = String(raw)
@@ -246,8 +412,10 @@ async function main() {
       return deduped;
     };
 
-    const timelockProposers = parseAddressListEnv("TIMELOCK_PROPOSERS", [deployer.address], false);
-    const timelockExecutors = parseAddressListEnv("TIMELOCK_EXECUTORS", [deployer.address], true);
+    // F64: On non-local chains, NEVER silently fall back TIMELOCK_PROPOSERS/EXECUTORS to hot [deployer.address]
+    const localRoleFallback = isNonLocal ? null : [ethers.getAddress(deployer.address)];
+    const timelockProposers = parseAddressListEnv("TIMELOCK_PROPOSERS", localRoleFallback, false);
+    const timelockExecutors = parseAddressListEnv("TIMELOCK_EXECUTORS", localRoleFallback, true);
 
     let timelockAdmin = ethers.ZeroAddress;
     if (process.env.TIMELOCK_ADMIN !== undefined && String(process.env.TIMELOCK_ADMIN).trim() !== "") {
@@ -255,7 +423,12 @@ async function main() {
       if (!ethers.isAddress(rawAdmin)) {
         throw new Error(`[GOV] Invalid TIMELOCK_ADMIN address: "${rawAdmin}"`);
       }
-      timelockAdmin = rawAdmin;
+      timelockAdmin = ethers.getAddress(rawAdmin);
+      if (isMainnet && timelockAdmin.toLowerCase() === deployer.address.toLowerCase()) {
+        throw new Error(
+          `[GOV] Refusing hot deployer EOA (${timelockAdmin}) as TIMELOCK_ADMIN on mainnet; leave TIMELOCK_ADMIN empty for self-administered Timelock.`
+        );
+      }
     }
 
     timelockConfig = {
@@ -317,10 +490,12 @@ async function main() {
   await zkVerifier.waitForDeployment();
   console.log(`[OK] GenomicZkVerifier deployed at: ${zkVerifier.target}`);
 
-  // Link GenomicZkVerifier in GenomicsRegistry (zk-Genomics Verification Engine)
+  // Link GenomicZkVerifier <-> GenomicsRegistry two-way (F04: verifies registeredRawDataHashes on dataset-bound attestations)
   const linkZkTx = await registry.connect(deployer).setZkVerifier(zkVerifier.target);
   await linkZkTx.wait();
-  console.log(`[OK] GenomicsRegistry successfully linked to GenomicZkVerifier at: ${zkVerifier.target}`);
+  const linkRegTx = await zkVerifier.connect(deployer).setGenomicsRegistry(registry.target);
+  await linkRegTx.wait();
+  console.log(`[OK] GenomicsRegistry <-> GenomicZkVerifier two-way link completed (${zkVerifier.target}).`);
 
   // Least-privilege Capsule Dispatcher assignment:
   // - Under SKIP_SEEDING=1 (production), ONLY authorize CAPSULE_DISPATCHER_ADDRESS if explicitly configured.
@@ -344,8 +519,25 @@ async function main() {
     );
   }
 
-  // Run local BN254 Groth16 ceremony setup on GenomicZkVerifier (skip only if SKIP_ZK_CEREMONY=1)
-  if (!skipZkCeremony) {
+  // Run local BN254 Groth16 ceremony setup on GenomicZkVerifier (guarded on non-local chains per F64)
+  if (parsedExternalVk) {
+    await (
+      await zkVerifier
+        .connect(deployer)
+        .setupVerificationKeyV2(
+          parsedExternalVk.alpha,
+          parsedExternalVk.beta,
+          parsedExternalVk.gamma,
+          parsedExternalVk.delta,
+          parsedExternalVk.ic[0],
+          parsedExternalVk.ic[1],
+          parsedExternalVk.ic[2],
+          parsedExternalVk.ic[3]
+        )
+    ).wait();
+    const epochNow = await zkVerifier.vkEpoch();
+    console.log(`[OK] Configured external verified BN254 Groth16 VK from ${verifiedZkCeremonyVkPath} (vkEpoch=${epochNow}).`);
+  } else if (!skipZkCeremony) {
     const crsRecord = await runLocalGroth16Ceremony(zkVerifier, deployer);
     console.log(`[OK] Configured BN254 Groth16 Ceremony Verification Key (vkEpoch=${crsRecord.vkEpoch}).`);
   } else {
@@ -457,7 +649,7 @@ async function main() {
       disease: "1000 Genomes Project - Quần thể Hệ Gen Người Kinh TP.HCM (KHV Cohort WGS)",
       clinicalSignificance: "Population Genetics",
       consequence: "missense_variant",
-      zygosity: "0/1 (Heterozygous)",
+      zygosity: "0/1 Heterozygous",
       assembly: "GRCh38",
       ancestry: "Vietnamese Kinh (1000 Genomes: KHV, HANCESTRO:0021)",
       hpoTerm: "SO:0000694 (Population SNP Callset)",
@@ -482,7 +674,7 @@ async function main() {
       disease: "Đặc Tính Cấu Trúc Sợi Cơ Nhanh & Sức Bền Thể Thao (R577X Polymorphism)",
       clinicalSignificance: "Physical Traits & Performance",
       consequence: "stop_gained",
-      zygosity: "0/1 (Heterozygous)",
+      zygosity: "0/1 Heterozygous",
       assembly: "GRCh38",
       ancestry: "Global Multi-ethnic Cohort (HANCESTRO:0004)",
       hpoTerm: "SO:0001587 (Stop-gained)",
@@ -507,7 +699,7 @@ async function main() {
       disease: "Tốc Độ Chuyển Hóa Acetaldehyde & Cồn (Alcohol Dehydrogenase Locus)",
       clinicalSignificance: "Sensory & Metabolism",
       consequence: "missense_variant",
-      zygosity: "0/1 (Heterozygous)",
+      zygosity: "0/1 Heterozygous",
       assembly: "GRCh38",
       ancestry: "Vietnamese Kinh / East Asian (HANCESTRO:0021)",
       hpoTerm: "SO:0001583 (Missense)",
@@ -535,7 +727,7 @@ async function main() {
       disease: "Duy Trì Enzyme Lactase Ở Người Trưởng Thành (Lactase Persistence Locus)",
       clinicalSignificance: "Sensory & Metabolism",
       consequence: "regulatory_variant",
-      zygosity: "1/1 (Homozygous Alt)",
+      zygosity: "1/1 Homozygous Alt",
       assembly: "GRCh38",
       ancestry: "Vietnamese / Southeast Asian (HANCESTRO:0021)",
       hpoTerm: "SO:0001627 (Regulatory)",
@@ -562,7 +754,7 @@ async function main() {
       disease: "Dược Di Truyền: Tốc Độ Thanh Thải Cafein Ở Gan (CYP1A2 Inducibility)",
       clinicalSignificance: "Pharmacogenomics",
       consequence: "regulatory_variant",
-      zygosity: "0/1 (Heterozygous)",
+      zygosity: "0/1 Heterozygous",
       assembly: "GRCh38",
       ancestry: "East Asian (HANCESTRO:0009)",
       hpoTerm: "SO:0001627 (Regulatory)",
@@ -587,7 +779,7 @@ async function main() {
       disease: "Đặc Tính Ráy Tai Khô & Tuyến Tiết Mồ Hôi Apocrine Đông Á",
       clinicalSignificance: "Physical Traits & Performance",
       consequence: "missense_variant",
-      zygosity: "1/1 (Homozygous Alt)",
+      zygosity: "1/1 Homozygous Alt",
       assembly: "GRCh38",
       ancestry: "Vietnamese / East Asian (HANCESTRO:0021)",
       hpoTerm: "SO:0001583 (Missense)",
@@ -612,7 +804,7 @@ async function main() {
       disease: "Bộ Chuẩn Đối Chứng Hệ Gen Vàng NIST GIAB (High-Confidence Benchmark Callset)",
       clinicalSignificance: "Reference Benchmark",
       consequence: "synonymous_variant",
-      zygosity: "0/1 (Heterozygous)",
+      zygosity: "0/1 Heterozygous",
       assembly: "GRCh37",
       ancestry: "European CEPH / Utah Pedigree 1463 (HANCESTRO:0005)",
       hpoTerm: "SO:0001483 (Benchmark Truth)",
@@ -637,7 +829,7 @@ async function main() {
       disease: "Đặc Tính Đa Hình Sắc Tố Màu Mắt & Da (Human Eye Color Variation)",
       clinicalSignificance: "Physical Traits & Performance",
       consequence: "regulatory_variant",
-      zygosity: "0/1 (Heterozygous)",
+      zygosity: "0/1 Heterozygous",
       assembly: "GRCh38",
       ancestry: "European & Global Reference Panel (HANCESTRO:0005)",
       hpoTerm: "SO:0001627 (Regulatory)",
@@ -662,7 +854,7 @@ async function main() {
       disease: "Đặc Tính Cảm Nhận Vị Giác Đắng PTC / Rau Xanh (Phenylthiocarbamide Perception)",
       clinicalSignificance: "Sensory & Metabolism",
       consequence: "missense_variant",
-      zygosity: "0/1 (Heterozygous)",
+      zygosity: "0/1 Heterozygous",
       assembly: "GRCh38",
       ancestry: "East Asian & Southeast Asian (HANCESTRO:0021)",
       hpoTerm: "SO:0001583 (Missense)",
@@ -687,7 +879,7 @@ async function main() {
       disease: "Đặc Tính Độ Dày Sợi Tóc & Hình Thái Răng Đặc Trưng Đông Á (Val370Ala)",
       clinicalSignificance: "Physical Traits & Performance",
       consequence: "missense_variant",
-      zygosity: "1/1 (Homozygous Alt)",
+      zygosity: "1/1 Homozygous Alt",
       assembly: "GRCh38",
       ancestry: "Vietnamese / East Asian (HANCESTRO:0021)",
       hpoTerm: "SO:0001583 (Missense)",
@@ -793,8 +985,12 @@ async function main() {
   if (kuboReachable) {
     console.log(`[IPFS] Local Kubo daemon detected at ${kuboRpc}; seeded cohorts will be pinned.`);
   } else if (requireIpfs) {
+    const offlineHint =
+      liveChainIdBigInt === 31337n
+        ? " (default for seeded localhost deploys; set ALLOW_OFFLINE_IPFS=1 only for local offline testing)"
+        : " (non-local deployments require a reachable IPFS node or SKIP_SEEDING=1)";
     throw new Error(
-      `[IPFS] Fail-closed IPFS pinning is enabled (default for seeded localhost deploys; set ALLOW_OFFLINE_IPFS=1 only for offline testing), but local Kubo daemon is not reachable at ${kuboRpc}. Aborting deployment.`
+      `[IPFS] Fail-closed IPFS pinning is enabled${offlineHint}, but Kubo daemon is not reachable at ${kuboRpc}. Aborting deployment.`
     );
   } else {
     console.warn(
@@ -952,18 +1148,29 @@ async function main() {
       metadataHash: metaHash,
     });
 
-    // 7. Encapsulated seed key envelopes (AES-256-GCM wrapped under PBKDF2/keyfile vault key - zero plaintext AES keys on disk)
+    // 7. Encapsulated seed key envelopes (AES-256-GCM wrapped under PBKDF2/keyfile vault key with explicit dataId+role AAD - zero plaintext AES keys on disk)
     secretSeeds.push({
       dataId: c.dataId,
       rawCid: rawCid,
       summaryCid: summaryCid,
-      encryptedKeyEnvelopeHex: wrapSeedKeyForVault(enc.keyHex, dispatcherVault.key),
-      encryptedSummaryKeyEnvelopeHex: wrapSeedKeyForVault(summaryKeyHex, dispatcherVault.key),
+      encryptedKeyEnvelopeHex: wrapSeedKeyForVault(enc.keyHex, dispatcherVault.key, c.dataId, "raw", 3),
+      encryptedSummaryKeyEnvelopeHex: wrapSeedKeyForVault(summaryKeyHex, dispatcherVault.key, c.dataId, "summary", 3),
       rawDataHash: enc.rawDataHash,
     });
   }
   } else {
     console.log("\n[PROD] SKIP_SEEDING=1 -> Skipped demo funding, seed ZK bounties, and 13 demo genomic cohorts.");
+  }
+
+  // F22 & F64: Apply post-seeding production registration restrictions BEFORE optional GenomicTimelock handoff
+  // so both SKIP_SEEDING=1 and seeded staging/local deploys with ENABLE_COMMIT_REVEAL=1 succeed cleanly!
+  if (isNonLocal || skipSeeding) {
+    await (await registry.connect(deployer).setLegacyRegistrationDisabled(true)).wait();
+    console.log("[PROD] legacyRegistrationDisabled=true enforced on GenomicsRegistry (atomic 3-hash bundle required).");
+  }
+  if (enableCommitReveal) {
+    await (await registry.connect(deployer).setCommitRevealRequired(true)).wait();
+    console.log("[PROD] commitRevealRequired=true enforced on GenomicsRegistry (anti-front-running & CID clone protection).");
   }
 
   // 5b. Optional Production Governance Timelock Handoff (ENABLE_TIMELOCK=1)
@@ -1093,23 +1300,35 @@ async function main() {
   console.log(`[FILE] Public seed metadata catalog saved to ${seedMetadataOutPath} (${publicSeeds.length} Cohorts, Zero keys leaked)`);
 
   // Private key envelopes saved strictly to git-ignored .local/ dispatcher vault
+  // F64: Under SKIP_SEEDING=1, NEVER silently overwrite an existing dispatcher_seed_vault.json with seeds: []!
   const localVaultDir = path.resolve(process.env.LOCAL_VAULT_DIR || ".local");
   if (!fs.existsSync(localVaultDir)) {
     fs.mkdirSync(localVaultDir, { recursive: true, mode: 0o700 });
   }
-  const secretKeyStore = {
-    vaultVersion: 2,
-    vaultKdf: dispatcherVaultMeta,
-    deployerAddress: deployer.address,
-    seeds: secretSeeds,
-  };
   const vaultOutPath = path.join(localVaultDir, "dispatcher_seed_vault.json");
-  fs.writeFileSync(
-    vaultOutPath,
-    JSON.stringify(secretKeyStore, null, 2),
-    { mode: 0o600 }
-  );
-  console.log(`[SECURITY] Seed secret envelopes saved strictly to ${vaultOutPath} (vaultVersion=2, kdf=${dispatcherVaultMeta.algorithm})`);
+  if (!skipSeeding) {
+    const secretKeyStore = {
+      vaultVersion: 3,
+      aadBinding: VAULT_AAD_DOMAIN,
+      vaultKdf: dispatcherVaultMeta,
+      deployerAddress: deployer.address,
+      seeds: secretSeeds,
+    };
+    fs.writeFileSync(
+      vaultOutPath,
+      JSON.stringify(secretKeyStore, null, 2),
+      { mode: 0o600 }
+    );
+    console.log(
+      `[SECURITY] Seed secret envelopes saved strictly to ${vaultOutPath} (vaultVersion=3, aad=${VAULT_AAD_DOMAIN}, kdf=${dispatcherVaultMeta.algorithm})`
+    );
+  } else if (fs.existsSync(vaultOutPath)) {
+    console.log(
+      `[SECURITY] SKIP_SEEDING=1 -> preserved existing ${vaultOutPath} (refusing to overwrite with empty seeds: []).`
+    );
+  } else {
+    console.log(`[SECURITY] SKIP_SEEDING=1 -> skipped creating empty dispatcher seed vault (${vaultOutPath}).`);
+  }
 
   if (timelockHandoff) {
     timelockHandoff.chainId = liveChainId;

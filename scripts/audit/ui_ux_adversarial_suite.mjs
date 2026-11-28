@@ -9,8 +9,8 @@ const frontendDir = path.resolve(rootDir, 'frontend');
 const srcDir = path.resolve(frontendDir, 'src');
 
 console.log('='.repeat(80));
-console.log('[UI/UX AUDIT] STARTING AUTHORITATIVE UI/UX & ACCESSIBILITY AUDIT SUITE');
-console.log('   Framework Grounding: Deque axe-core (WCAG 2.2 AA) • Playwright • Stylelint • Memlab');
+console.log('[UI/UX STATIC AUDIT] STARTING STATIC JSX / CSS / ARIA / WEB3 PATTERN SUITE');
+console.log('   Scope: 15 deterministic static source & CSS scans (live Deque axe-core runs in audit_ui_ux_axe.py; live Playwright E2E runs in e2e_fullstack_playwright.py)');
 console.log('   Standards: WCAG 2.2 AA, ARIA Semantics, Responsive Breakpoints, Web3 UX State Invariants');
 console.log('='.repeat(80));
 
@@ -53,7 +53,7 @@ const jsxFiles = collectFiles(srcDir, ['.jsx', '.js']);
 const cssFiles = collectFiles(frontendDir, ['.css']);
 
 console.log('\n' + '-'.repeat(80));
-console.log('MODULE 1: Accessibility (A11y), WCAG 2.2 AA & ARIA Semantics (axe-core / W3C v.Nu)');
+console.log('MODULE 1: Static Accessibility (A11y), WCAG 2.2 AA & ARIA Source Scans');
 console.log('-'.repeat(80));
 
 // Brace- and quote-aware JSX tag scanner (prevents naive [^>]* regex from breaking on arrow functions `=>` in props)
@@ -230,7 +230,7 @@ assert(
 );
 
 console.log('\n' + '-'.repeat(80));
-console.log('MODULE 2: Responsive Viewports, Mobile Breakpoints & Layout Stress (Playwright / Responsively)');
+console.log('MODULE 2: Static Responsive CSS Breakpoints & Layout Scans');
 console.log('-'.repeat(80));
 
 // Test 5: Table horizontal overflow protection
@@ -261,7 +261,7 @@ assert(
 );
 
 console.log('\n' + '-'.repeat(80));
-console.log('MODULE 3: Web3 UX State Resilience, Loading Indicators & Error Boundaries (MSW / Web Vitals)');
+console.log('MODULE 3: Static Web3 UX State Resilience, Loading Indicators & Error Boundary Scans');
 console.log('-'.repeat(80));
 
 // Test 8: Asynchronous Transaction Loading & Disabled Button States

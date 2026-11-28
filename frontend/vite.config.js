@@ -24,21 +24,136 @@ function resolveBakedChainId() {
   return "";
 }
 
+const stripBrowserOriginHeaders = (proxy) => {
+  // F72: Kubo 0.32.1's RPC CSRF middleware rejects POST /api/v0/* with 403 Forbidden whenever
+  // Origin, Referer, OR a browser User-Agent ("Mozilla/...") is present and API.HTTPHeaders is empty.
+  // Vite's changeOrigin only rewrites Host, so strip browser Origin/Referer/Sec-Fetch-* headers and
+  // normalize User-Agent on the local dev/preview proxy.
+  proxy.on("proxyReq", (proxyReq) => {
+    proxyReq.removeHeader("origin");
+    proxyReq.removeHeader("referer");
+    proxyReq.removeHeader("sec-fetch-site");
+    proxyReq.removeHeader("sec-fetch-mode");
+    proxyReq.removeHeader("sec-fetch-dest");
+    proxyReq.setHeader("user-agent", "GenoChain-Vite-Proxy/1.0");
+  });
+};
+
 const ipfsProxyConfig = {
   "/ipfs-rpc": {
     target: "http://127.0.0.1:5001",
-    rewrite: (path) => path.replace(/^\/ipfs-rpc/, "/api/v0"),
+    rewrite: (reqPath) => reqPath.replace(/^\/ipfs-rpc/, "/api/v0"),
     changeOrigin: true,
+    configure: stripBrowserOriginHeaders,
   },
   "/ipfs-gw": {
     target: "http://127.0.0.1:8080",
-    rewrite: (path) => path.replace(/^\/ipfs-gw/, ""),
+    rewrite: (reqPath) => reqPath.replace(/^\/ipfs-gw/, ""),
     changeOrigin: true,
+    configure: stripBrowserOriginHeaders,
   },
 };
 
-function stripLoopbackCspForNonLocalChains(chainIdOrFlag) {
-  // R2-L4: Fail closed (strip loopback CSP origins) whenever chainId is non-31337 OR unknown/missing!
+function parseIpv6Hextets(host) {
+  if (!host || !host.includes(":")) return null;
+  const dblIdx = host.indexOf("::");
+  if (dblIdx !== -1 && host.indexOf("::", dblIdx + 2) !== -1) return null;
+  const parseSegmentList = (segStr, allowEmbeddedV4) => {
+    if (!segStr) return [];
+    const tokens = segStr.split(":");
+    const out = [];
+    for (let i = 0; i < tokens.length; i += 1) {
+      const tok = tokens[i];
+      if (!tok) return null;
+      if (allowEmbeddedV4 && i === tokens.length - 1 && tok.includes(".")) {
+        const octs = tok.split(".");
+        if (octs.length !== 4) return null;
+        const nums = octs.map((o) => (/^\d{1,3}$/.test(o) ? Number(o) : -1));
+        if (nums.some((n) => n < 0 || n > 255)) return null;
+        out.push(((nums[0] << 8) | nums[1]) >>> 0, ((nums[2] << 8) | nums[3]) >>> 0);
+      } else if (/^[0-9a-f]{1,4}$/i.test(tok)) {
+        out.push(parseInt(tok, 16));
+      } else {
+        return null;
+      }
+    }
+    return out;
+  };
+  if (dblIdx === -1) {
+    const groups = parseSegmentList(host, true);
+    return groups && groups.length === 8 ? groups : null;
+  }
+  const left = parseSegmentList(host.slice(0, dblIdx), false);
+  const right = parseSegmentList(host.slice(dblIdx + 2), true);
+  if (!left || !right || left.length + right.length >= 8) return null;
+  const zeros = new Array(8 - left.length - right.length).fill(0);
+  return [...left, ...zeros, ...right];
+}
+
+export function isLoopbackHost(hostname) {
+  const raw = String(hostname || "").trim().toLowerCase().replace(/\.+$/, "");
+  const h = raw.startsWith("[") && raw.endsWith("]") ? raw.slice(1, -1) : raw;
+  if (!h) return true;
+  if (h === "localhost" || h.endsWith(".localhost")) return true;
+  const ipv4Match = h.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  if (ipv4Match) {
+    const octets = ipv4Match.slice(1).map(Number);
+    if (octets.every((o) => o >= 0 && o <= 255)) {
+      return octets[0] === 127 || (octets[0] === 0 && octets[1] === 0 && octets[2] === 0 && octets[3] === 0);
+    }
+  }
+  const hextets = parseIpv6Hextets(h);
+  if (hextets) {
+    const [h0, h1, h2, h3, h4, h5, h6, h7] = hextets;
+    const isZero = h0 === 0 && h1 === 0 && h2 === 0 && h3 === 0 && h4 === 0 && h5 === 0 && h6 === 0 && h7 === 0;
+    const isLoop1 = h0 === 0 && h1 === 0 && h2 === 0 && h3 === 0 && h4 === 0 && h5 === 0 && h6 === 0 && h7 === 1;
+    if (isZero || isLoop1) return true;
+    const isV4LoopOrZero = (h6 >> 8) === 0x7f || (h6 === 0 && h7 === 0);
+    const isV4Mapped = h0 === 0 && h1 === 0 && h2 === 0 && h3 === 0 && h4 === 0 && h5 === 0xffff;
+    const isV4Compat = h0 === 0 && h1 === 0 && h2 === 0 && h3 === 0 && h4 === 0 && h5 === 0;
+    const isSiit = h0 === 0 && h1 === 0 && h2 === 0 && h3 === 0 && h4 === 0xffff && h5 === 0;
+    const isNat64WellKnown = h0 === 0x0064 && h1 === 0xff9b && h2 === 0 && h3 === 0 && h4 === 0 && h5 === 0;
+    const isNat64Local = h0 === 0x0064 && h1 === 0xff9b && h2 === 0x0001;
+    if ((isV4Mapped || isV4Compat || isSiit || isNat64WellKnown || isNat64Local) && isV4LoopOrZero) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function collectProductionConnectOrigins(env) {
+  const rawList = [
+    process.env.VITE_CSP_CONNECT_ALLOWLIST ?? env.VITE_CSP_CONNECT_ALLOWLIST ?? "",
+    process.env.VITE_CSP_CONNECT_ORIGINS ?? env.VITE_CSP_CONNECT_ORIGINS ?? "",
+    process.env.VITE_KUBO_GATEWAY ?? env.VITE_KUBO_GATEWAY ?? "",
+    process.env.VITE_KUBO_RPC ?? env.VITE_KUBO_RPC ?? "",
+    process.env.VITE_GATEWAY_URL ?? env.VITE_GATEWAY_URL ?? "",
+    process.env.VITE_PRIVATE_GATEWAY_URL ?? env.VITE_PRIVATE_GATEWAY_URL ?? "",
+    process.env.VITE_IPFS_GATEWAY_URL ?? env.VITE_IPFS_GATEWAY_URL ?? "",
+    process.env.VITE_RPC_URL ?? env.VITE_RPC_URL ?? "",
+  ]
+    .join(",")
+    .split(/[\s,]+/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+
+  const origins = new Set();
+  for (const item of rawList) {
+    try {
+      const parsed = new URL(item);
+      if ((parsed.protocol === "https:" || parsed.protocol === "wss:") && !isLoopbackHost(parsed.hostname)) {
+        origins.add(parsed.origin);
+      }
+    } catch {
+      // Ignore malformed origin entries so CSP directives can never be injected
+    }
+  }
+  return Array.from(origins);
+}
+
+function stripLoopbackCspForNonLocalChains(chainIdOrFlag, connectAllowlist = []) {
+  // R2-L4 / F76: Fail closed (strip loopback CSP origins) whenever chainId is non-31337 OR unknown/missing,
+  // and narrow connect-src from broad `https:` to explicit allowlisted origins when configured.
   const isNonLocal =
     typeof chainIdOrFlag === "boolean"
       ? chainIdOrFlag
@@ -50,11 +165,15 @@ function stripLoopbackCspForNonLocalChains(chainIdOrFlag) {
       return html.replace(
         /(<meta\s+http-equiv="Content-Security-Policy"\s+content=")([^"]+)(")/i,
         (_m, prefix, policy, suffix) => {
-          const cleaned = policy
+          let cleaned = policy
             .replace(/\s+(?:https?|wss?):\/\/(?:127\.0\.0\.1|localhost):(?:\*|\d+)/gi, "")
             .replace(/\s{2,}/g, " ")
             .replace(/;\s+/g, "; ")
             .trim();
+          if (Array.isArray(connectAllowlist) && connectAllowlist.length > 0) {
+            const narrowed = `connect-src 'self' ${connectAllowlist.join(" ")}`;
+            cleaned = cleaned.replace(/connect-src\s+[^;]+/i, narrowed);
+          }
           return `${prefix}${cleaned}${suffix}`;
         }
       );
@@ -63,7 +182,8 @@ function stripLoopbackCspForNonLocalChains(chainIdOrFlag) {
 }
 
 export default defineConfig(({ mode }) => {
-  const env = loadEnv(mode, process.cwd(), "");
+  // F70: Load frontend/.env* relative to __dirname (not process.cwd()) so repo-root builds work deterministically
+  const env = loadEnv(mode, __dirname, "");
   const rawProcessChainId = process.env.VITE_CHAIN_ID;
   const rawEnvChainId = String(
     rawProcessChainId !== undefined && String(rawProcessChainId).trim() !== ""
@@ -71,18 +191,37 @@ export default defineConfig(({ mode }) => {
       : (env.VITE_CHAIN_ID ?? "")
   ).trim();
   const envChainId = normalizePositiveChainId(rawEnvChainId);
+  const bakedChainId = resolveBakedChainId();
   // H-03 / R2-L4 / R1-L4: Explicit non-empty invalid VITE_CHAIN_ID (e.g. "0", "abc") MUST FAIL CLOSED
   // (never silently fall back to baked contractAddresses.json 31337!). Fall back to baked chainId ONLY when unset/empty.
   const hasExplicitInvalidEnvChainId = rawEnvChainId !== "" && envChainId === "";
   const effectiveChainId = hasExplicitInvalidEnvChainId
     ? ""
-    : (envChainId !== "" ? envChainId : resolveBakedChainId());
+    : (envChainId !== "" ? envChainId : bakedChainId);
   const isNonLocal = effectiveChainId !== "31337";
+  const isChainAddressMismatch = Boolean(envChainId && bakedChainId && envChainId !== bakedChainId);
+  if (isChainAddressMismatch) {
+    const mismatchMsg =
+      `[GenoChain Build Warning] Explicit VITE_CHAIN_ID=${envChainId} conflicts with baked ` +
+      `frontend/src/contracts/contractAddresses.json (chainId=${bakedChainId}). ` +
+      `Update contractAddresses.json for chain ${envChainId} before production deployment ` +
+      `(set STRICT_CHAIN_ADDRESS_CHECK=1 to abort builds on mismatch).`;
+    console.warn(mismatchMsg);
+    const strictCheck =
+      String(process.env.STRICT_CHAIN_ADDRESS_CHECK ?? env.STRICT_CHAIN_ADDRESS_CHECK ?? "").trim() === "1";
+    if (strictCheck) {
+      throw new Error(mismatchMsg);
+    }
+  }
+  const connectAllowlist = isNonLocal ? collectProductionConnectOrigins(env) : [];
   return {
     define: {
       __GENOCHAIN_NON_LOCAL_CHAIN__: JSON.stringify(isNonLocal),
+      __GENOCHAIN_TARGET_CHAIN_ID__: JSON.stringify(effectiveChainId),
+      __GENOCHAIN_BAKED_CHAIN_ID__: JSON.stringify(bakedChainId),
+      __GENOCHAIN_CHAIN_ADDRESS_MISMATCH__: JSON.stringify(isChainAddressMismatch),
     },
-    plugins: [react(), stripLoopbackCspForNonLocalChains(isNonLocal)],
+    plugins: [react(), stripLoopbackCspForNonLocalChains(isNonLocal, connectAllowlist)],
     resolve: {
       alias: {
         ethers: path.resolve(__dirname, "node_modules/ethers"),

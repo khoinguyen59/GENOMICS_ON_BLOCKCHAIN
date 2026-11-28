@@ -14,12 +14,16 @@ elif [ -d "${HOME:-}/AppData/Local/nvm/v22.15.0" ]; then
   export PATH="${HOME}/AppData/Local/nvm/v22.15.0:$PATH"
 fi
 
-if [ -x "$REPO_ROOT/.venv/Scripts/python.exe" ]; then
-  PYTHON_BIN="$REPO_ROOT/.venv/Scripts/python.exe"
+# F83: Preserve caller-supplied PYTHON_BIN when non-empty and export PYTHON_BIN for child processes (e.g. Hardhat tests)
+if [ -n "${PYTHON_BIN:-}" ]; then
+  export PYTHON_BIN
+elif [ -x "$REPO_ROOT/.venv/Scripts/python.exe" ]; then
+  export PYTHON_BIN="$REPO_ROOT/.venv/Scripts/python.exe"
 elif [ -x "$REPO_ROOT/.venv/bin/python" ]; then
-  PYTHON_BIN="$REPO_ROOT/.venv/bin/python"
+  export PYTHON_BIN="$REPO_ROOT/.venv/bin/python"
 else
   PYTHON_BIN="$(command -v python3 || command -v python)"
+  export PYTHON_BIN
 fi
 
 LOG_DIR=docs/reports/swarm_audit

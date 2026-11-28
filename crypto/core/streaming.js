@@ -10,11 +10,10 @@
 import {
   generateSymmetricKey,
   importKeyFromHex,
-  packCiphertextPayload,
-  unpackCiphertextPayload,
   computeDataHash,
   decryptGenomicPayload,
   consumeKeyInvocationBudget,
+  normalizeBinaryInput,
 } from "./symmetric.js";
 
 const cryptoObj =
@@ -35,8 +34,8 @@ function buildChunkAadV1(chunkIndex, chunkCount, totalPlaintextSize) {
   return aad;
 }
 
-function buildChunkAadV2(chunkSize, chunkIndex, chunkCount, totalPlaintextSize) {
-  // 25-byte AAD: magic[4] ("GNC2") || chunkSize[4] || chunkIndex[4] || chunkCount[4] || totalPlaintextSize[8] || isFinal[1]
+function buildChunkAadV2Legacy25B(chunkSize, chunkIndex, chunkCount, totalPlaintextSize) {
+  // Legacy 25-byte GNC2 AAD (pre-streamId archives; opt-in only via allowLegacyGnc2NoStreamId: true)
   const aad = new Uint8Array(25);
   aad.set([0x47, 0x4E, 0x43, 0x32], 0);
   const view = new DataView(aad.buffer);
@@ -48,40 +47,77 @@ function buildChunkAadV2(chunkSize, chunkIndex, chunkCount, totalPlaintextSize) 
   return aad;
 }
 
+function buildChunkAadV2(chunkSize, chunkIndex, chunkCount, totalPlaintextSize, streamId, extraAad = null) {
+  // 37-byte base AAD:
+  //   magic[4] ("GNC2") || chunkSize[4] || chunkIndex[4] || chunkCount[4] ||
+  //   totalPlaintextSize[8] || isFinal[1] || streamId[12] (chunk-0 random 96-bit stream nonce)
+  // Optional extraAad is appended length-prefixed for caller context binding.
+  if (!(streamId instanceof Uint8Array) || streamId.length !== 12) {
+    throw new Error("Invalid GNC2 streamId: expected 12-byte Uint8Array.");
+  }
+  const extraBytes =
+    extraAad !== null && extraAad !== undefined
+      ? normalizeBinaryInput(extraAad, { allowString: true, label: "additionalData" }).bytes
+      : null;
+  const aadLen = extraBytes ? 37 + 4 + extraBytes.length : 37;
+  const aad = new Uint8Array(aadLen);
+  aad.set([0x47, 0x4E, 0x43, 0x32], 0);
+  const view = new DataView(aad.buffer);
+  view.setUint32(4, chunkSize >>> 0, false);
+  view.setUint32(8, chunkIndex >>> 0, false);
+  view.setUint32(12, chunkCount >>> 0, false);
+  view.setBigUint64(16, BigInt(totalPlaintextSize), false);
+  aad[24] = chunkIndex === chunkCount - 1 ? 1 : 0;
+  aad.set(streamId, 25);
+  if (extraBytes) {
+    view.setUint32(37, extraBytes.length >>> 0, false);
+    aad.set(extraBytes, 41);
+  }
+  return aad;
+}
+
 /**
  * Production Chunked Encryption for Big Data Genomics (.vcf, .fastq, .bam).
  * Follows GA4GH Crypt4GH chunking principles:
- * Encrypts data in discrete blocks (default 64KB per chunk) with individual IVs.
- * Supports streaming processing with an onProgress callback so large files (>100MB / 1GB)
- * never lock up the browser UI thread!
- * 
- * @param {Uint8Array|string|ArrayBuffer} data Input data
+ * Encrypts data in discrete blocks (default 64KB per chunk) with individual 96-bit CSPRNG IVs,
+ * binding magic, chunkSize, chunkIndex, chunkCount, totalPlaintextSize, isFinal, and a random
+ * 96-bit per-stream streamId into every chunk's AES-256-GCM AAD to prevent cross-file splicing,
+ * chunk reordering, and truncation. Bounded by a 500MB in-memory reassembly safety ceiling.
+ *
+ * @param {Uint8Array|ArrayBuffer|ArrayBufferView|Blob|string} data Input data
  * @param {Object} [options]
  * @param {number} [options.chunkSize=65536] Chunk size in bytes (default 64KB)
  * @param {Function} [options.onProgress] Progress callback (fraction, processedBytes, totalBytes)
- * @param {CryptoKey} [options.key] Optional symmetric key
- * @returns {Promise<{ payload: Uint8Array, rawDataHash: string, keyHex: string, activeKey: CryptoKey, chunkCount: number, totalPlaintextSize: number }>}
+ * @param {CryptoKey|string} [options.key] Optional symmetric key
+ * @param {Uint8Array|string} [options.aad] Optional caller context AAD bound to every chunk
+ * @returns {Promise<{ payload: Uint8Array, rawDataHash: string, keyHex: string, activeKey: CryptoKey, chunkCount: number, totalPlaintextSize: number, streamIdHex: string }>}
  */
 const MAX_ALLOWED_PLAIN_BYTES = 500 * 1024 * 1024; // 500MB safety ceiling
 const MAX_CHUNK_SIZE_BYTES = 16 * 1024 * 1024; // 16MB per-chunk ceiling
 const MAX_CHUNK_COUNT = 500000; // Symmetric encrypt/decrypt chunk count ceiling (L-11)
 
+function bytesEqual12(a, b) {
+  for (let i = 0; i < 12; i++) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
 export async function encryptGenomicDataChunked(data, options = {}) {
-  const safeOptions = options || {};
+  const safeOptions = options && typeof options === "object" ? options : {};
   const chunkSize = safeOptions.chunkSize === undefined ? 64 * 1024 : safeOptions.chunkSize; // 64KB default chunks
   if (!Number.isInteger(chunkSize) || chunkSize <= 0 || chunkSize > MAX_CHUNK_SIZE_BYTES) {
     throw new Error(`Invalid chunkSize: expected integer between 1 and ${MAX_CHUNK_SIZE_BYTES} bytes`);
   }
-  const onProgress = safeOptions.onProgress || (() => {});
-  const activeKey =
-    typeof safeOptions.key === "string"
-      ? await importKeyFromHex(safeOptions.key)
-      : safeOptions.key || (await generateSymmetricKey());
+  const onProgress = typeof safeOptions.onProgress === "function" ? safeOptions.onProgress : () => {};
 
   const isBlobOrFile =
-    data &&
+    Boolean(data) &&
+    typeof data === "object" &&
     typeof data.slice === "function" &&
     typeof data.size === "number" &&
+    Number.isFinite(data.size) &&
+    data.size >= 0 &&
     typeof data.arrayBuffer === "function";
 
   let rawBytes = null;
@@ -90,33 +126,25 @@ export async function encryptGenomicDataChunked(data, options = {}) {
 
   if (isBlobOrFile) {
     totalBytes = data.size;
-  } else if (typeof data === "string") {
-    rawBytes = new TextEncoder().encode(data);
-    ownedRawBytes = true;
-    totalBytes = rawBytes.length;
-  } else if (data instanceof Uint8Array) {
-    rawBytes = data;
-    ownedRawBytes = false;
-    totalBytes = rawBytes.length;
-  } else if (data instanceof ArrayBuffer) {
-    rawBytes = new Uint8Array(data);
-    ownedRawBytes = false;
-    totalBytes = rawBytes.length;
-  } else if (data && typeof data.arrayBuffer === "function") {
+  } else if (data && typeof data === "object" && typeof data.arrayBuffer === "function") {
     rawBytes = new Uint8Array(await data.arrayBuffer());
     ownedRawBytes = true;
     totalBytes = rawBytes.length;
-  } else if (data && (typeof data.length === "number" || typeof data.byteLength === "number")) {
-    rawBytes = new Uint8Array(data);
-    ownedRawBytes = true;
-    totalBytes = rawBytes.length;
   } else {
-    rawBytes = new Uint8Array(0);
-    ownedRawBytes = true;
-    totalBytes = 0;
+    // F37: Preserve full byte range of ArrayBuffer & ArrayBufferView (Uint16Array, DataView, etc.)
+    // and reject plain objects ({ length: 5 }), null, undefined, or non-binary primitives with TypeError!
+    const norm = normalizeBinaryInput(data, { allowString: true, label: "plaintext data" });
+    rawBytes = norm.bytes;
+    ownedRawBytes = norm.owned;
+    totalBytes = rawBytes.length;
   }
 
   try {
+    const activeKey =
+      typeof safeOptions.key === "string"
+        ? await importKeyFromHex(safeOptions.key)
+        : safeOptions.key || (await generateSymmetricKey());
+
     if (totalBytes > MAX_ALLOWED_PLAIN_BYTES) {
       throw new Error("Plaintext size exceeds maximum allowed safe limit");
     }
@@ -139,11 +167,15 @@ export async function encryptGenomicDataChunked(data, options = {}) {
     const fullPayload = new Uint8Array(headerSize + totalCiphertextSize);
     const view = new DataView(fullPayload.buffer, fullPayload.byteOffset, fullPayload.byteLength);
 
-    // 'GNC2' = 0x47, 0x4E, 0x43, 0x32 (binds magic, chunkSize, chunkIndex, chunkCount, totalBytes, isFinal in AAD)
+    // 'GNC2' = 0x47, 0x4E, 0x43, 0x32 (binds magic, chunkSize, chunkIndex, chunkCount, totalBytes, isFinal, streamId in AAD)
     fullPayload.set([0x47, 0x4E, 0x43, 0x32], 0);
     view.setUint32(4, chunkSize, false);
     view.setUint32(8, chunkCount, false);
     view.setBigUint64(12, BigInt(totalBytes), false);
+
+    // Per-stream 96-bit CSPRNG streamId (stored as chunk 0's IV at bytes 24..36 and authenticated across ALL chunks)
+    const streamId = cryptoObj.getRandomValues(new Uint8Array(12));
+    const extraAad = safeOptions.aad ?? null;
 
     let offset = headerSize;
     for (let i = 0; i < chunkCount; i++) {
@@ -160,8 +192,16 @@ export async function encryptGenomicDataChunked(data, options = {}) {
         slice = rawBytes.subarray(start, end);
       }
 
-      const chunkIv = cryptoObj.getRandomValues(new Uint8Array(12));
-      const additionalData = buildChunkAadV2(chunkSize, i, chunkCount, totalBytes);
+      let chunkIv;
+      if (i === 0) {
+        chunkIv = streamId;
+      } else {
+        chunkIv = new Uint8Array(12);
+        do {
+          cryptoObj.getRandomValues(chunkIv);
+        } while (bytesEqual12(chunkIv, streamId));
+      }
+      const additionalData = buildChunkAadV2(chunkSize, i, chunkCount, totalBytes, streamId, extraAad);
       let encBuf;
       try {
         encBuf = await cryptoObj.subtle.encrypt(
@@ -188,6 +228,7 @@ export async function encryptGenomicDataChunked(data, options = {}) {
     }
 
     const rawDataHash = await computeDataHash(fullPayload);
+    const streamIdHex = Array.from(streamId).map((b) => b.toString(16).padStart(2, "0")).join("");
 
     return {
       payload: fullPayload,
@@ -196,6 +237,7 @@ export async function encryptGenomicDataChunked(data, options = {}) {
       activeKey,
       chunkCount,
       totalPlaintextSize: totalBytes,
+      streamIdHex,
       invocationSequence,
       nonceBudgetRemaining,
     };
@@ -209,29 +251,32 @@ export async function encryptGenomicDataChunked(data, options = {}) {
 /**
  * Decrypt a Chunked Genomic Package (GA4GH Crypt4GH style).
  * Safely parses chunks, decrypts each block, and reassembles the complete plaintext.
- * @param {Uint8Array} payloadBytes
+ * @param {Uint8Array|ArrayBuffer|ArrayBufferView} payloadBytes
  * @param {CryptoKey|string} key
  * @param {Object} [options]
  * @param {Function} [options.onProgress]
  * @param {boolean} [options.asString=true]
+ * @param {Uint8Array|string} [options.aad]
+ * @param {boolean} [options.allowLegacyGnc1=true]
  * @returns {Promise<string|Uint8Array>}
  */
 export async function decryptGenomicDataChunked(payloadBytes, key, options = {}) {
-  const safeOptions = options || {};
-  const onProgress = safeOptions.onProgress || (() => {});
+  const safeOptions = options && typeof options === "object" ? options : {};
+  const onProgress = typeof safeOptions.onProgress === "function" ? safeOptions.onProgress : () => {};
   const asString = safeOptions.asString !== false;
+
+  const { bytes } = normalizeBinaryInput(payloadBytes, {
+    allowString: false,
+    label: "chunked payload",
+  });
 
   let activeKey = key;
   if (typeof key === "string") {
     activeKey = await importKeyFromHex(key, { extractable: false, usages: ["decrypt"] });
   }
-
-  if (!payloadBytes) {
-    throw new Error("Invalid payload: payloadBytes is null or undefined");
+  if (!activeKey || typeof activeKey !== "object") {
+    throw new Error("Invalid AES-256 decryption key.");
   }
-  const bytes = payloadBytes instanceof Uint8Array
-    ? payloadBytes
-    : new Uint8Array(payloadBytes);
 
   // Check MAGIC 'GNC2' (current) or 'GNC1' (legacy backward-compatible)
   const isGncPrefix =
@@ -245,7 +290,14 @@ export async function decryptGenomicDataChunked(payloadBytes, key, options = {})
 
   if (!isChunked) {
     // Fallback to standard single-payload decryption for backward compatibility
-    return await decryptGenomicPayload(bytes, activeKey, asString);
+    return await decryptGenomicPayload(bytes, activeKey, asString, {
+      aad: safeOptions.aad,
+      allowLegacyUnauthenticatedAad: safeOptions.allowLegacyUnauthenticatedAad,
+    });
+  }
+
+  if (isGnc1 && safeOptions.allowLegacyGnc1 === false) {
+    throw new Error("Legacy GNC1 chunked payload rejected because allowLegacyGnc1=false.");
   }
 
   if (bytes.length < 20) {
@@ -274,6 +326,21 @@ export async function decryptGenomicDataChunked(payloadBytes, key, options = {})
     throw new Error("Corrupted chunked payload: declared plaintext size exceeds physical ciphertext length");
   }
 
+  let streamId = null;
+  if (isGnc2) {
+    if (bytes.length < 20 + 4 + 28) {
+      throw new Error("Corrupted GNC2 payload: truncated first chunk header/IV.");
+    }
+    const firstChunkLen = view.getUint32(20, false);
+    if (firstChunkLen < 28 || 20 + 4 + firstChunkLen > bytes.length) {
+      throw new Error("Corrupted GNC2 payload: invalid first chunk length.");
+    }
+    streamId = bytes.subarray(24, 36);
+  }
+  const extraAad = safeOptions.aad ?? null;
+  const allowLegacyGnc2NoStreamId = safeOptions.allowLegacyGnc2NoStreamId === true && extraAad === null;
+  let useLegacyGnc2Aad = false;
+
   const resultBytes = new Uint8Array(totalPlaintextSize);
   let readOffset = 20;
   let writeOffset = 0;
@@ -294,13 +361,31 @@ export async function decryptGenomicDataChunked(payloadBytes, key, options = {})
       readOffset += chunkLen;
 
       const additionalData = isGnc2
-        ? buildChunkAadV2(chunkSize, i, chunkCount, totalPlaintextSize)
+        ? useLegacyGnc2Aad
+          ? buildChunkAadV2Legacy25B(chunkSize, i, chunkCount, totalPlaintextSize)
+          : buildChunkAadV2(chunkSize, i, chunkCount, totalPlaintextSize, streamId, extraAad)
         : buildChunkAadV1(i, chunkCount, totalPlaintextSize);
-      const decBuf = await cryptoObj.subtle.decrypt(
-        { name: "AES-GCM", iv: chunkIv, additionalData },
-        activeKey,
-        chunkCiphertext
-      );
+      let decBuf;
+      try {
+        decBuf = await cryptoObj.subtle.decrypt(
+          { name: "AES-GCM", iv: chunkIv, additionalData },
+          activeKey,
+          chunkCiphertext
+        );
+      } catch (chunkErr) {
+        // Explicit opt-in backward-compatible decode ONLY on chunk 0 for pre-Wave-2 25-byte-AAD GNC2 archives
+        if (isGnc2 && i === 0 && !useLegacyGnc2Aad && allowLegacyGnc2NoStreamId) {
+          const legacyAad = buildChunkAadV2Legacy25B(chunkSize, i, chunkCount, totalPlaintextSize);
+          decBuf = await cryptoObj.subtle.decrypt(
+            { name: "AES-GCM", iv: chunkIv, additionalData: legacyAad },
+            activeKey,
+            chunkCiphertext
+          );
+          useLegacyGnc2Aad = true;
+        } else {
+          throw chunkErr;
+        }
+      }
       const plainChunk = new Uint8Array(decBuf);
       try {
         if (writeOffset + plainChunk.length > resultBytes.length) {

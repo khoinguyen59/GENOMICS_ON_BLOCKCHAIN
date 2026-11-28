@@ -1,2 +1,5 @@
+# GenoChain Protocol - Private IPFS Access Gateway Runtime Dependencies (Exact Pins)
+# For air-gapped hash-verified builds, generate platform lockfiles via:
+#   uv pip compile --generate-hashes deploy/requirements.gateway.txt -o deploy/requirements.gateway.lock.txt
 web3==7.16.0
 eth-account==0.14.0

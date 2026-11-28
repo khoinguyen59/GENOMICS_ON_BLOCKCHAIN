@@ -238,6 +238,9 @@ describe("Protocol Hardening: Canonical Key Capsule Validation, ZK Epoch Isolati
     return [BigInt(ethers.dataSlice(res, 0, 32)), BigInt(ethers.dataSlice(res, 32, 64))];
   }
 
+  // Legacy V1 1-public-input pairing unit-test helper using ephemeral test scalars.
+  // Production V2 3-public-input 366-constraint snarkjs Groth16 proving (setupVerificationKeyV2)
+  // is verified in test/RemediationRegression.test.js and test/Wave1RemediationVerification.test.js.
   async function configureEphemeralTestCeremony(targetVerifier = zkVerifier) {
     const alphaS = randomScalar();
     const betaS = randomScalar();
@@ -349,11 +352,15 @@ describe("Protocol Hardening: Canonical Key Capsule Validation, ZK Epoch Isolati
     const ZkVerifier = await ethers.getContractFactory("GenomicZkVerifier");
     zkVerifier = await ZkVerifier.deploy(token.target);
     await zkVerifier.waitForDeployment();
+    // Legacy unattested unit-test suites in this file explicitly opt out of F04 fail-closed lab attestation default
+    await (await zkVerifier.connect(owner).setRequireLabAttestation(false)).wait();
 
     for (const acct of [buyer, buyer2, attacker]) {
       await (await token.connect(owner).transfer(acct.address, 1000n * 10n ** 18n)).wait();
       await (await token.connect(acct).approve(registry.target, 1000n * 10n ** 18n)).wait();
       await (await token.connect(acct).approve(zkVerifier.target, 1000n * 10n ** 18n)).wait();
+      // Register researcher RSA public key on-chain before legitimate capsule deliveries (F08)
+      await (await registry.connect(acct).registerResearcherPublicKey(`{"kty":"RSA","n":"pub_${acct.address}","e":"AQAB"}`)).wait();
     }
   });
 
@@ -365,7 +372,7 @@ describe("Protocol Hardening: Canonical Key Capsule Validation, ZK Epoch Isolati
       const dataId = await registerSampleDataset("ESCROW_MALFORMED");
       const buyerBefore = await token.balanceOf(buyer.address);
 
-      await (await registry.connect(buyer).grantAccessWithEscrow(dataId, DISPUTE_WINDOW)).wait();
+      await (await registry.connect(buyer).grantAccessWithEscrow(dataId, DISPUTE_WINDOW, PRICE)).wait();
       expect(await token.balanceOf(registry.target)).to.equal(PRICE);
 
       for (const [label, badCapsule] of MALFORMED_CAPSULES) {
@@ -412,7 +419,7 @@ describe("Protocol Hardening: Canonical Key Capsule Validation, ZK Epoch Isolati
   describe("2. Malformed Capsule Rejection (Direct & Paid Grant Paths)", function () {
     it("rejects malformed capsules under grantAccess(dataId) and leaves capsule views empty", async function () {
       const dataId = await registerSampleDataset("PAID_MALFORMED");
-      await (await registry.connect(buyer).grantAccess(dataId)).wait();
+      await (await registry.connect(buyer).grantAccess(dataId, PRICE)).wait();
 
       for (const [label, badCapsule] of MALFORMED_CAPSULES) {
         await expect(
@@ -481,7 +488,7 @@ describe("Protocol Hardening: Canonical Key Capsule Validation, ZK Epoch Isolati
       const pubJwk1 = await exportPublicKey(kp1.publicKey);
       const realCapsule1 = await packageKeyCapsule(enc.keyHex, pubJwk1, buyer.address, seller.address);
 
-      await (await registry.connect(buyer).grantAccessWithEscrow(dataId, DISPUTE_WINDOW)).wait();
+      await (await registry.connect(buyer).grantAccessWithEscrow(dataId, DISPUTE_WINDOW, PRICE)).wait();
       const sellerBefore1 = await token.balanceOf(seller.address);
 
       await (await registry.connect(seller).storeTransformedCapsule(dataId, buyer.address, realCapsule1)).wait();
@@ -506,7 +513,7 @@ describe("Protocol Hardening: Canonical Key Capsule Validation, ZK Epoch Isolati
       const pubJwk2 = await exportPublicKey(kp2.publicKey);
       const realCapsule2 = await packageKeyCapsule(enc.keyHex, pubJwk2, buyer2.address, seller.address);
 
-      await (await registry.connect(buyer2).grantAccessWithEscrow(dataId, DISPUTE_WINDOW)).wait();
+      await (await registry.connect(buyer2).grantAccessWithEscrow(dataId, DISPUTE_WINDOW, PRICE)).wait();
       const sellerBefore2 = await token.balanceOf(seller.address);
 
       await expect(
@@ -535,7 +542,7 @@ describe("Protocol Hardening: Canonical Key Capsule Validation, ZK Epoch Isolati
       const capsule4096Store = makeValidCapsule("rsa4096-store", 1024);
       const capsule4096Emit = makeValidCapsule("rsa4096-emit", 1024);
 
-      await (await registry.connect(buyer).grantAccessWithEscrow(dataId, DISPUTE_WINDOW)).wait();
+      await (await registry.connect(buyer).grantAccessWithEscrow(dataId, DISPUTE_WINDOW, PRICE)).wait();
       await (await registry.connect(seller).storeTransformedCapsule(dataId, buyer.address, capsule4096Store)).wait();
       expect((await registry.escrowDeposits(dataId, buyer.address)).capsuleDelivered).to.equal(true);
       expect((await registry.escrowDeposits(dataId, buyer.address)).released).to.equal(false);
@@ -543,7 +550,7 @@ describe("Protocol Hardening: Canonical Key Capsule Validation, ZK Epoch Isolati
       await (await registry.connect(buyer).confirmCapsuleAndReleaseEscrow(dataId)).wait();
       expect((await registry.escrowDeposits(dataId, buyer.address)).released).to.equal(true);
 
-      await (await registry.connect(buyer2).grantAccessWithEscrow(dataId, DISPUTE_WINDOW)).wait();
+      await (await registry.connect(buyer2).grantAccessWithEscrow(dataId, DISPUTE_WINDOW, PRICE)).wait();
       await (await registry.connect(seller).emitTransformedCapsule(dataId, buyer2.address, capsule4096Emit)).wait();
       expect((await registry.escrowDeposits(dataId, buyer2.address)).capsuleDelivered).to.equal(true);
       expect((await registry.escrowDeposits(dataId, buyer2.address)).released).to.equal(false);
@@ -583,19 +590,20 @@ describe("Protocol Hardening: Canonical Key Capsule Validation, ZK Epoch Isolati
       expect(await zkVerifier.verifiedCommitments(commitment, donor1.address)).to.equal(true);
       expect(await zkVerifier.hasVerifiedTraitVariant(traitId, commitment, donor1.address)).to.equal(true);
 
-      // Owner CANNOT rotate VK while an active bounty with remaining escrow exists (BUG-SC-ZK-02 defense)
-      await expect(
-        configureEphemeralTestCeremony(zkVerifier)
-      ).to.be.revertedWithCustomError(zkVerifier, "ActiveBountiesExist");
-
-      // Donor 2 claims the 2nd claim, fully exhausting bounty 1 (remainingFunding becomes 0)
-      const proofEpoch0Donor2 = await createAuthenticZkProof(donor2.address, traitId, commitment);
-      await (await zkVerifier.connect(donor2).claimZkBounty(1n, proofEpoch0Donor2, commitment)).wait();
-
-      // Rotate the Verification Key via a fresh ceremony (now allowed because active bounties are exhausted)
+      // F02: Epoch-scoped VK rotation MUST succeed even while an active bounty exists (zero 1 $GENO Timelock deadlock),
+      // while superseding the prior-epoch bounty so claims against it revert and the sponsor can immediately recover 100%!
       await configureEphemeralTestCeremony(zkVerifier);
       const epoch1 = await zkVerifier.vkEpoch();
       expect(epoch1).to.equal(epoch0 + 1n);
+
+      // Prior-epoch bounty #1 cannot be claimed under rotated VK, and sponsor can immediately recover remaining funding
+      const proofEpoch0Donor2 = await createAuthenticZkProof(donor2.address, traitId, commitment);
+      await expect(
+        zkVerifier.connect(donor2).claimZkBounty(1n, proofEpoch0Donor2, commitment)
+      ).to.be.revertedWithCustomError(zkVerifier, "BountyExpiredOrInactive");
+      const sponsorBefore = await token.balanceOf(buyer.address);
+      await (await zkVerifier.connect(buyer).closeExpiredBounty(1n)).wait();
+      expect((await token.balanceOf(buyer.address)) - sponsorBefore).to.equal(reward);
 
       // Prior verified trait claims MUST be invalidated under the rotated VK epoch until re-proven!
       expect(await zkVerifier.hasVerifiedVariant(commitment, donor1.address)).to.equal(false);
@@ -642,8 +650,8 @@ describe("Protocol Hardening: Canonical Key Capsule Validation, ZK Epoch Isolati
       await configureEphemeralTestCeremony(zkVerifier);
 
       const provenTraitId = ethers.keccak256(ethers.toUtf8Bytes("ALDH2_rs671_A_heterozygous"));
-      const otherTraitId = ethers.keccak256(ethers.toUtf8Bytes("BRCA1_185delAG_pathogenic"));
-      const thirdTraitId = ethers.keccak256(ethers.toUtf8Bytes("APOE_rs429358_e4"));
+      const otherTraitId = ethers.keccak256(ethers.toUtf8Bytes("ACTN3_R577X_rs1815739"));
+      const thirdTraitId = ethers.keccak256(ethers.toUtf8Bytes("HERC2_rs12913832_pigmentation"));
       const commitment = ethers.keccak256(ethers.toUtf8Bytes("DONOR1_TRAIT_SCOPED_WITNESS"));
       const reward = ethers.parseEther("40");
 
@@ -712,7 +720,7 @@ describe("Protocol Hardening: Canonical Key Capsule Validation, ZK Epoch Isolati
   describe("7. Escrow State Transition Hardening & Self-Release Defense", function () {
     it("allows buyer manual release confirmation and prevents seller self-release during dispute window", async function () {
       const dataId = await registerSampleDataset("ESCROW_HARDENING_1");
-      await (await registry.connect(buyer).grantAccessWithEscrow(dataId, DISPUTE_WINDOW)).wait();
+      await (await registry.connect(buyer).grantAccessWithEscrow(dataId, DISPUTE_WINDOW, PRICE)).wait();
 
       // Buyer sets manual escrow release preference
       await (await registry.connect(buyer).setManualEscrowRelease(dataId, true)).wait();
@@ -751,7 +759,7 @@ describe("Protocol Hardening: Canonical Key Capsule Validation, ZK Epoch Isolati
 
     it("freezes escrow on post-delivery dispute, blocks unilateral buyer self-refund, and resolves via arbiter governance", async function () {
       const dataId = await registerSampleDataset("ESCROW_DISPUTE_ARBITER");
-      await (await registry.connect(buyer).grantAccessWithEscrow(dataId, DISPUTE_WINDOW)).wait();
+      await (await registry.connect(buyer).grantAccessWithEscrow(dataId, DISPUTE_WINDOW, PRICE)).wait();
 
       const validCapsule = makeValidCapsule("disputed_payload");
       await (await registry.connect(seller).storeTransformedCapsule(dataId, buyer.address, validCapsule)).wait();
@@ -871,7 +879,7 @@ describe("Protocol Hardening: Canonical Key Capsule Validation, ZK Epoch Isolati
       // Secondary transfer NFT from seller -> sellerAlt (donor2) so EIP-2981 splits 90% donor2 / 10% seller
       await (await nft.connect(seller).transferFrom(seller.address, donor2.address, dataId)).wait();
 
-      await (await registry.connect(buyer).grantAccessWithEscrow(dataId, DISPUTE_WINDOW)).wait();
+      await (await registry.connect(buyer).grantAccessWithEscrow(dataId, DISPUTE_WINDOW, PRICE)).wait();
       const cap = makeValidCapsule("valid_disputed");
       await (await registry.connect(donor2).storeTransformedCapsule(dataId, buyer.address, cap)).wait();
       await (await registry.connect(buyer).disputeCapsule(dataId)).wait();
@@ -903,11 +911,11 @@ describe("Protocol Hardening: Canonical Key Capsule Validation, ZK Epoch Isolati
       const study2 = ethers.keccak256(ethers.toUtf8Bytes("STUDY_SYM_2"));
 
       // 1. Pending escrow (undelivered): all 4 deny access
-      await (await registry.connect(buyer).grantAccessWithEscrow(dataId, DISPUTE_WINDOW)).wait();
+      await (await registry.connect(buyer).grantAccessWithEscrow(dataId, DISPUTE_WINDOW, PRICE)).wait();
       expect(await registry.hasActiveAccess(dataId, buyer.address)).to.equal(false);
       await expect(registry.connect(buyer).getTransformedCapsule.staticCall(dataId)).to.be.revertedWithCustomError(registry, "AccessNotGranted");
       await expect(registry.connect(buyer).buyerCapsules.staticCall(dataId, buyer.address)).to.be.revertedWithCustomError(registry, "AccessNotGranted");
-      await expect(registry.connect(buyer).recordStudyReuse(dataId, study1)).to.be.revertedWithCustomError(registry, "AccessNotGranted");
+      await expect(registry.connect(buyer).recordStudyReuse(dataId, study1, PRICE)).to.be.revertedWithCustomError(registry, "AccessNotGranted");
 
       // 2. Delivered escrow (pre-confirmation): all 4 allow buyer inspection & reuse consistently
       const cap = makeValidCapsule("sym_delivered");
@@ -915,21 +923,21 @@ describe("Protocol Hardening: Canonical Key Capsule Validation, ZK Epoch Isolati
       expect(await registry.hasActiveAccess(dataId, buyer.address)).to.equal(true);
       expect(await registry.connect(buyer).getTransformedCapsule.staticCall(dataId)).to.equal(cap);
       expect(await registry.connect(buyer).buyerCapsules.staticCall(dataId, buyer.address)).to.equal(cap);
-      await expect(registry.connect(buyer).recordStudyReuse(dataId, study1)).to.emit(registry, "StudyReuseRecorded");
+      await expect(registry.connect(buyer).recordStudyReuse(dataId, study1, PRICE)).to.emit(registry, "StudyReuseRecorded");
 
       // 3. Disputed escrow: all 4 freeze/deny identically
       await (await registry.connect(buyer).disputeCapsule(dataId)).wait();
       expect(await registry.hasActiveAccess(dataId, buyer.address)).to.equal(false);
       await expect(registry.connect(buyer).getTransformedCapsule.staticCall(dataId)).to.be.revertedWithCustomError(registry, "EscrowDisputedError");
       await expect(registry.connect(buyer).buyerCapsules.staticCall(dataId, buyer.address)).to.be.revertedWithCustomError(registry, "EscrowDisputedError");
-      await expect(registry.connect(buyer).recordStudyReuse(dataId, study2)).to.be.revertedWithCustomError(registry, "EscrowDisputedError");
+      await expect(registry.connect(buyer).recordStudyReuse(dataId, study2, PRICE)).to.be.revertedWithCustomError(registry, "EscrowDisputedError");
 
       // 4. Refunded escrow via arbiter: all 4 revoke identically
       await (await registry.connect(owner).resolveEscrowDispute(dataId, buyer.address, true)).wait();
       expect(await registry.hasActiveAccess(dataId, buyer.address)).to.equal(false);
       await expect(registry.connect(buyer).getTransformedCapsule.staticCall(dataId)).to.be.revertedWithCustomError(registry, "AccessNotGranted");
       await expect(registry.connect(buyer).buyerCapsules.staticCall(dataId, buyer.address)).to.be.revertedWithCustomError(registry, "AccessNotGranted");
-      await expect(registry.connect(buyer).recordStudyReuse(dataId, study2)).to.be.revertedWithCustomError(registry, "AccessNotGranted");
+      await expect(registry.connect(buyer).recordStudyReuse(dataId, study2, PRICE)).to.be.revertedWithCustomError(registry, "AccessNotGranted");
     });
 
     it("rejects non-Base58 Qm... chars (0, O, I, l, -, !) and invalid/short bafy... CIDs, while accepting valid CIDv0/CIDv1", async function () {
@@ -1032,13 +1040,13 @@ describe("Protocol Hardening: Canonical Key Capsule Validation, ZK Epoch Isolati
         )
       ).wait();
       const dataId = await registry.dataCount();
-      await expect(registry.connect(buyer)["grantAccess(uint256)"](dataId))
+      await expect(registry.connect(buyer)["grantAccess(uint256,uint256)"](dataId, 1n))
         .to.not.emit(registry, "RoyaltyPaid");
     });
 
     it("rejects late capsule delivery after disputeWindow expires and extends inspection grace on last-second delivery", async function () {
       const dataIdLate = await registerSampleDataset("LATE_DELIVERY_EXPIRED");
-      await (await registry.connect(buyer).grantAccessWithEscrow(dataIdLate, DISPUTE_WINDOW)).wait();
+      await (await registry.connect(buyer).grantAccessWithEscrow(dataIdLate, DISPUTE_WINDOW, PRICE)).wait();
 
       // Advance past disputeWindow without delivering capsule
       await ethers.provider.send("evm_increaseTime", [DISPUTE_WINDOW + 10]);
@@ -1054,9 +1062,9 @@ describe("Protocol Hardening: Canonical Key Capsule Validation, ZK Epoch Isolati
       await (await registry.connect(buyer).claimEscrowRefund(dataIdLate)).wait();
       expect(await token.balanceOf(buyer.address) - balBefore).to.equal(PRICE);
 
-      // Last-second delivery within final 15 minutes extends disputeWindow by 15 minutes so buyer can dispute
+      // Last-second delivery extends post-delivery inspection floor to 24 hours (F06) so buyer can inspect & dispute
       const dataIdSnipe = await registerSampleDataset("SNIPE_DELIVERY_GRACE");
-      await (await registry.connect(buyer2).grantAccessWithEscrow(dataIdSnipe, DISPUTE_WINDOW)).wait();
+      await (await registry.connect(buyer2).grantAccessWithEscrow(dataIdSnipe, DISPUTE_WINDOW, PRICE)).wait();
       await ethers.provider.send("evm_increaseTime", [DISPUTE_WINDOW - 5]);
       await ethers.provider.send("evm_mine", []);
 

@@ -103,7 +103,7 @@ describe("Adversarial Stress Testing & Edge Cases Audit (Genomics on Blockchain)
       await token.connect(researcher1).approve(registry.target, price);
 
       const ownerBefore = await token.balanceOf(owner.address);
-      await registry.connect(researcher1).grantAccess(1);
+      await registry.connect(researcher1).grantAccess(1, price);
       const ownerAfter = await token.balanceOf(owner.address);
 
       expect(ownerAfter - ownerBefore).to.equal(price);
@@ -126,7 +126,7 @@ describe("Adversarial Stress Testing & Edge Cases Audit (Genomics on Blockchain)
       await token.connect(researcher1).approve(registry.target, price);
 
       const ownerBefore = await token.balanceOf(owner.address);
-      await registry.connect(researcher1).grantAccess(1);
+      await registry.connect(researcher1).grantAccess(1, price);
       const ownerAfter = await token.balanceOf(owner.address);
 
       expect(ownerAfter - ownerBefore).to.equal(price);
@@ -162,7 +162,7 @@ describe("Adversarial Stress Testing & Edge Cases Audit (Genomics on Blockchain)
       await token.faucet(researcher1.address);
       await token.connect(researcher1).approve(registry.target, 1n);
 
-      await expect(registry.connect(researcher1).grantAccess(1)).to.not.be.rejected;
+      await expect(registry.connect(researcher1).grantAccess(1, 1n)).to.not.be.rejected;
       expect(await registry.hasActiveAccess(1, researcher1.address)).to.be.true;
     });
 
@@ -185,11 +185,11 @@ describe("Adversarial Stress Testing & Edge Cases Audit (Genomics on Blockchain)
       await token.connect(researcher1).approve(registry.target, price * 2n);
 
       // 1. Initial purchase
-      await registry.connect(researcher1).grantAccess(1);
+      await registry.connect(researcher1).grantAccess(1, price);
       expect(await registry.hasActiveAccess(1, researcher1.address)).to.be.true;
 
       // Cannot buy again while active
-      await expect(registry.connect(researcher1).grantAccess(1)).to.be.revertedWithCustomError(
+      await expect(registry.connect(researcher1).grantAccess(1, price)).to.be.revertedWithCustomError(
         registry,
         "AccessAlreadyActive"
       );
@@ -202,7 +202,7 @@ describe("Adversarial Stress Testing & Edge Cases Audit (Genomics on Blockchain)
       expect(await registry.hasActiveAccess(1, researcher1.address)).to.be.false;
 
       // 3. Renewal: should succeed now that previous grant has expired
-      await expect(registry.connect(researcher1).grantAccess(1)).to.not.be.rejected;
+      await expect(registry.connect(researcher1).grantAccess(1, price)).to.not.be.rejected;
       expect(await registry.hasActiveAccess(1, researcher1.address)).to.be.true;
     });
 
@@ -354,10 +354,11 @@ describe("Adversarial Stress Testing & Edge Cases Audit (Genomics on Blockchain)
         1000
       );
 
-      // Buy access
+      // Buy access with slippage cap (F17) & register RSA public key before capsule delivery (F08)
       await token.faucet(researcher1.address);
       await token.connect(researcher1).approve(registry.target, price);
-      await registry.connect(researcher1).grantAccess(1);
+      await registry.connect(researcher1).grantAccess(1, price);
+      await registry.connect(researcher1).registerResearcherPublicKey('{"kty":"RSA","n":"test_pub_key_r1","e":"AQAB"}');
 
       // Store capsule
       const sampleCapsule = JSON.stringify({ version: "GENO-ASYM-RSA-OAEP-v2", keyCipher: "ab".repeat(256) });

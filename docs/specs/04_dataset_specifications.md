@@ -11,7 +11,7 @@
 
 Hạ tầng GenoChain (Smart Contracts, WebCrypto Client-Side Encryption, IPFS Storage) được thiết kế theo mô hình **trừu tượng hóa dữ liệu (Data-Agnostic)**:
 1. **Tầng Blockchain (Smart Contracts):** Không giả định hay kiểm tra cấu trúc nội dung sinh học của tệp. Hợp đồng chỉ lưu trữ mã băm toàn vẹn `rawDataHash` (SHA-256), địa chỉ IPFS `rawCiphertextCid`, `summaryCiphertextCid`, `metadataCid`, giá `price`, thời hạn `accessDuration` và bản quyền tác giả `royaltyBps` (EIP-2981).
-2. **Tầng Mật Mã (Client-Side WebCrypto):** Thực hiện mã hóa đối xứng AES-GCM 256-bit (hỗ trợ cả khối đơn lẫn container phân đoạn `GNC2` `64 KB` với `25-byte AAD`, tương thích ngược giải mã `GNC1`) trên luồng nhị phân bất kỳ (ArrayBuffer) và bọc khóa phiên đối xứng bằng khóa công khai RSA-OAEP 2048-bit của người mua.
+2. **Tầng Mật Mã (Client-Side WebCrypto):** Thực hiện mã hóa đối xứng AES-GCM 256-bit (hỗ trợ cả khối đơn lẫn container phân đoạn `GNC2` `64 KB` với `37-byte AAD` ràng buộc `streamId`, tương thích ngược giải mã `GNC2` `25-byte` opt-in & `GNC1` `16-byte`) trên luồng nhị phân bất kỳ (ArrayBuffer) và bọc khóa phiên đối xứng bằng khóa công khai RSA-OAEP 2048-bit của người mua.
 3. **Tầng Lưu Trữ (IPFS Dual-Engine):** Lưu trữ ciphertext nhị phân nguyên vẹn với định dạng IPFS Multihash chuẩn (CIDv0 `Qm...` hoặc CIDv1 `bafy...`).
 
 ---
@@ -20,8 +20,8 @@ Hạ tầng GenoChain (Smart Contracts, WebCrypto Client-Side Encryption, IPFS S
 
 | Định Dạng | Mô Tả Kỹ Thuật | Phạm Vi Sử Dụng | Tiêu Chuẩn Tham Chiếu |
 | :--- | :--- | :--- | :--- |
-| **VCF v4.2 / VCF.GZ** | *Variant Call Format & BGZF Compressed VCF* | Lưu trữ các biến dị nucleotide đơn (SNP), đột biến thêm/mất đoạn (Indel) dạng văn bản hoặc nén nhị phân nguyên vẹn | GA4GH / HTSlib Specification |
-| **BAM / Crypt4GH** | *Binary Alignment Map & `.c4gh` Container* | Đóng gói và truyền tải luồng nhị phân căn chỉnh giải trình tự hoặc container mã hóa chuẩn y sinh mà không biến đổi UTF-8 | SAM/BAM & GA4GH Crypt4GH |
+| **VCF v4.2 / VCF.GZ** | *Variant Call Format & BGZF Compressed VCF* | Lưu trữ các biến dị nucleotide đơn (SNP), đột biến thêm/mất đoạn (Indel) dạng văn bản (`.vcf` có sẵn trong kho) hoặc nén nhị phân nguyên vẹn lúc tải lên (`.vcf.gz`) | GA4GH / HTSlib Specification |
+| **BAM / Crypt4GH** | *Binary Alignment Map & `.c4gh` Container (Runtime Upload Only)* | Đóng gói và truyền tải luồng nhị phân căn chỉnh giải trình tự hoặc container mã hóa chuẩn y sinh mà không biến đổi UTF-8 (**không** kèm sẵn tệp nhị phân `.bam`/`.c4gh`/`.bcf`/`.vcf.gz` tĩnh trong kho; chỉ kiểm chứng bảo toàn byte nhị phân lúc tải lên/giải mã) | SAM/BAM & GA4GH Crypt4GH |
 | **FASTQ** | *Raw NGS Sequencing Reads* | Chuỗi nucleotide đọc thô kèm thang điểm chất lượng Phred (+33 Q30) từ máy giải trình tự Illumina | Sequence Read Archive (SRA) |
 | **FASTA** | *Reference Contigs & Assemblies* | Trình tự nucleotide tham chiếu hệ gen ty thể (chrM) và các contig nhiễm sắc thể GRCh38 | NCBI / RefSeq Standards |
 | **JSON** | *GA4GH Phenopackets v2* | Metadata mô tả kiểu hình, tính trạng, cơ sở dữ liệu đối chiếu (dbSNP, ClinVar, Ensembl) | GA4GH Phenopacket Schema v2 |
@@ -31,12 +31,12 @@ Hạ tầng GenoChain (Smart Contracts, WebCrypto Client-Side Encryption, IPFS S
 
 ## 3. Danh Mục 13 Bộ Dữ Liệu Mẫu (Preset Catalog)
 
-Toàn bộ 13 dataset mẫu dưới đây được tích hợp sẵn trong hai thư mục tĩnh của Frontend — **`frontend/public/samples/`** (URL `/samples/`, 4 mẫu biến thể đơn lẻ: `ALDH2`, `LCT`, `ABCC11`, `CYP1A2`) và **`frontend/public/datasets/`** (URL `/datasets/`, 9 bộ đối chứng quần thể & giải trình tự: `KHV_1000G`, `NA12878_GIAB`, `ACTN3`, `HERC2`, `TAS2R38`, `EDAR`, `Illumina_WGS_reads_sample.fastq`, `GRCh38_chrM_mitochondrial.fa`, `SAMtools_bcftools_view.vcf`) — và ánh xạ đầy đủ qua `frontend/src/services/vcf/presetCatalog.js`:
+Toàn bộ 13 dataset mẫu dưới đây đều là tệp văn bản thuần (`.vcf`, `.fastq`, `.fa`; không có tệp nhị phân `.bam`/`.c4gh`/`.vcf.gz` tĩnh đóng gói sẵn trong kho) tích hợp trong hai thư mục tĩnh của Frontend — **`frontend/public/samples/`** (URL `/samples/`, 4 mẫu biến thể đơn lẻ: `ALDH2`, `LCT`, `ABCC11`, `CYP1A2`) và **`frontend/public/datasets/`** (URL `/datasets/`, 9 bộ đối chứng quần thể & giải trình tự: `KHV_1000G`, `NA12878_GIAB`, `ACTN3`, `HERC2`, `TAS2R38`, `EDAR`, `Illumina_WGS_reads_sample.fastq`, `GRCh38_chrM_mitochondrial.fa`, `SAMtools_bcftools_view.vcf`) — và ánh xạ đầy đủ qua `frontend/src/services/vcf/presetCatalog.js`:
 
 | ID Preset | Tên Dữ Liệu Mẫu | Gen / Locus | Biến Dị (rsId) | Phân Loại | Đường Dẫn Tĩnh | Giá ($GENO) | Thời Hạn | Quần Thể |
 | :--- | :--- | :--- | :--- | :--- | :--- | :---: | :---: | :--- |
 | `KHV_1000G` | 1000 Genomes Project Quần thể Kinh TP.HCM | ALDH2 / ADH1B | chr12 Callset | Population Genetics | `/datasets/` | 100 | 45 ngày | Vietnamese Kinh (KHV) |
-| `NA12878_GIAB` | Chuẩn Đối Chứng Hệ Gen Vàng NIST GIAB | GIAB NA12878 Chr20 Germline WGS | Benchmark Callset | Reference Benchmark | `/datasets/` | 110 | 90 ngày | European (CEU Utah) |
+| `NA12878_GIAB` | Chuẩn Đối Chứng Hệ Gen Vàng NIST GIAB | Broad / GIAB NIST Gold Standard Reference Genome (chr20 Callset) | Benchmark Callset | Reference Benchmark | `/datasets/` | 110 | 90 ngày | European (CEU Utah) |
 | `ACTN3_PERFORMANCE` | Cấu Trúc Sợi Cơ Co Nhanh & Tốc Độ Điền Kinh | ACTN3 (c.1729C>T) | rs1815739 (R577X) | Physical Traits & Performance | `/datasets/` | 85 | 30 ngày | Global Multi-ethnic |
 | `HERC2_PIGMENTATION` | Sắc Tố Màu Mắt & Tóc / Da | HERC2 / OCA2 | rs12913832 | Physical Traits & Performance | `/datasets/` | 70 | 30 ngày | European & Global Panel |
 | `TAS2R38_TASTE` | Cảm Nhận Vị Giác Đắng Hợp Chất PTC | TAS2R38 (p.Pro49Ala)| rs713598 | Sensory & Metabolism | `/datasets/` | 65 | 30 ngày | East & Southeast Asian |
@@ -45,7 +45,7 @@ Toàn bộ 13 dataset mẫu dưới đây được tích hợp sẵn trong hai t
 | `ALDH2_METABOLISM` | Đỏ Mặt Khi Uống Rượu & Chuyển Hóa Cồn | ALDH2 (p.Glu504Lys) | rs671 | Sensory & Metabolism | `/samples/` | 80 | 30 ngày | Vietnamese Kinh |
 | `ABCC11_EARWAX` | Đặc Tính Ráy Tai Khô & Mồ Hôi Tuyến Apocrine | ABCC11 (p.Gly180Arg)| rs17822931 | Physical Traits & Performance | `/samples/` | 60 | 30 ngày | Vietnamese Kinh |
 | `CYP1A2_CAFFEINE` | Dược Di Truyền: Tốc Độ Thanh Thải Cafein Gan | CYP1A2 (*1F) | rs762551 | Pharmacogenomics | `/samples/` | 90 | 45 ngày | East Asian Panel |
-| `WGS_FASTQ_READS` | Đọc Trình Tự Toàn Bộ Hệ Gen Người 30x | Whole Genome | NovaSeq Reads Q30 | Reference Benchmark | `/datasets/` | 120 | 30 ngày | Illumina Platform |
+| `WGS_FASTQ_READS` | Đọc Trình Tự Toàn Bộ Hệ Gen Người 30x | Whole Genome | NovaSeq Reads Q30 | NGS Sequencing Reads | `/datasets/` | 120 | 30 ngày | Illumina Platform |
 | `CHRM_MITOCHONDRIAL`| Hệ Gen Ty Thể Toàn Phần Tham Chiếu (16.5kb) | chrM Circular | NC_012920.1 | Reference Benchmark | `/datasets/` | 50 | 30 ngày | GRCh38 Standard |
 | `SAMTOOLS_REF_PANEL`| Bộ Biến Dị Đối Chứng Đa Mẫu Nhiễm Sắc Thể | Autosome & Allosome| Multi-Sample VCF | Reference Benchmark | `/datasets/` | 95 | 45 ngày | 1000G Trio Panel |
 

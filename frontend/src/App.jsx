@@ -21,6 +21,7 @@ import {
   updateDatasetPrice,
   grantDirectDatasetAccess,
   dispatchCapsuleToBuyer,
+  storeOwnerHandoffCapsule,
   setDatasetCapsuleWorker,
   updateDatasetBlindTags,
   purchaseDatasetAccess,
@@ -47,6 +48,8 @@ function AppContent() {
     rpcOnline,
     evmHealthStatus,
     hasValidChainConfig = true,
+    isChainAddressMismatch = false,
+    bakedContractChainId = 0,
     wrongChain,
     configuredChainId = CONFIGURED_CHAIN_ID,
     configuredChainName = CONFIGURED_CHAIN_NAME,
@@ -170,7 +173,9 @@ function AppContent() {
         recipientPublicKeyJwk: pubKeyJwk,
         rawCid,
         ownerAddress: account,
-        signer
+        account,
+        signer,
+        ownerKeyPair: researcherKeyPair
       });
       showToast(
         lang === "vi"
@@ -181,6 +186,28 @@ function AppContent() {
       return true;
     } catch (err) {
       showToast((lang === "vi" ? "Bàn giao khóa thất bại: " : "Dispatch capsule failed: ") + (err.shortMessage || err.message), "error");
+      return false;
+    }
+  };
+
+  // Store Encrypted DEK Owner Handoff Capsule for Secondary NFT Transfer (F19 / NEW-CRITIC-01)
+  const handleStoreOwnerHandoff = async ({ dataId, nextOwnerAddress, rawCid }) => {
+    try {
+      showToast(t("vaultHandoffSubmittingToast"), "info");
+      await storeOwnerHandoffCapsule({
+        dataId,
+        nextOwnerAddress,
+        rawCid,
+        ownerAddress: account,
+        account,
+        signer,
+        ownerKeyPair: researcherKeyPair
+      });
+      showToast(t("vaultHandoffSuccessToast"));
+      await refreshBalance(account);
+      return true;
+    } catch (err) {
+      showToast(`${t("vaultHandoffFailedPrefix")}${err.shortMessage || err.message}`, "error");
       return false;
     }
   };
@@ -390,19 +417,76 @@ function AppContent() {
 
       {/* Main Feature Layout */}
       <main className="terminal-main os2-main-content">
+        {isChainAddressMismatch && (
+          <div
+            id="chain-address-mismatch-banner"
+            role="alert"
+            style={{
+              margin: "12px 16px 0",
+              padding: "10px 14px",
+              borderRadius: "8px",
+              background: "#7f1d1d",
+              color: "#ffffff",
+              border: "1px solid #ef4444",
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "space-between",
+              gap: "12px",
+              fontSize: "13px"
+            }}
+          >
+            <div>
+              <strong style={{ display: "block", marginBottom: "2px" }}>
+                {t("chainAddressMismatchTitle")}
+              </strong>
+              <span>
+                {t("chainAddressMismatchDesc")} (target={configuredChainId}, baked={bakedContractChainId})
+              </span>
+            </div>
+          </div>
+        )}
+        {(() => {
+          const hasTamper = Boolean(datasets?.some((d) => d.metadataTampered));
+          if (!hasTamper) return null;
+          return (
+            <div
+              id="metadata-tamper-alert-banner"
+              role="alert"
+              style={{
+                margin: "12px 16px 0",
+                padding: "10px 14px",
+                borderRadius: "8px",
+                background: "#7f1d1d",
+                color: "#ffffff",
+                border: "1px solid #ef4444",
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "space-between",
+                gap: "12px",
+                fontSize: "13px"
+              }}
+            >
+              <div>
+                <strong style={{ display: "block", marginBottom: "2px" }}>
+                  {t("metadataTamperBannerTitle")}
+                </strong>
+                <span>{t("metadataTamperBannerDesc")}</span>
+              </div>
+            </div>
+          );
+        })()}
         {(() => {
           const evmTelemetry = resolveEvmTelemetryState({
             hasValidChainConfig,
             evmHealthStatus: evmHealthStatus || (rpcOnline ? "online" : "offline"),
             wrongChain,
           });
-          const hasTamper = Boolean(datasets?.some((d) => d.metadataTampered));
-          if (!evmTelemetry.showErrorBanner && !hasTamper) return null;
+          if (!evmTelemetry.showErrorBanner) return null;
           const isUnconfiguredBanner = evmTelemetry.mode === "unconfigured";
           const isWrongChainBanner = evmTelemetry.mode === "wrong_chain";
-          const isOfflineBanner = evmTelemetry.mode === "offline";
           return (
             <div
+              id="evm-network-alert-banner"
               role="alert"
               style={{
                 margin: "12px 16px 0",
@@ -424,18 +508,14 @@ function AppContent() {
                     ? t("evmUnconfiguredTitle")
                     : isWrongChainBanner
                       ? t("wrongChainTitle")
-                      : isOfflineBanner
-                        ? t("rpcOfflineTitle")
-                        : t("metadataTamperBannerTitle")}
+                      : t("rpcOfflineTitle")}
                 </strong>
                 <span>
                   {isUnconfiguredBanner
                     ? t("evmUnconfiguredDesc")
                     : isWrongChainBanner
                       ? formatConfiguredChainText(t("wrongChainDesc") || "", configuredChainId, configuredChainName)
-                      : isOfflineBanner
-                        ? formatConfiguredChainText(t("rpcOfflineDesc") || "", configuredChainId, configuredChainName)
-                        : t("metadataTamperBannerDesc")}
+                      : formatConfiguredChainText(t("rpcOfflineDesc") || "", configuredChainId, configuredChainName)}
                 </span>
               </div>
               {(evmTelemetry.allowSwitchCta || evmTelemetry.allowRetryCta) && (
@@ -533,6 +613,7 @@ function AppContent() {
             onUpdatePrice={handleUpdatePrice}
             onGrantDirectAccess={handleGrantDirectAccess}
             onDispatchCapsule={handleDispatchCapsule}
+            onStoreOwnerHandoff={handleStoreOwnerHandoff}
             onAuthorizeWorker={handleAuthorizeWorker}
             onUpdateBlindTags={handleUpdateBlindTags}
             onReleaseEscrow={handleReleaseEscrow}

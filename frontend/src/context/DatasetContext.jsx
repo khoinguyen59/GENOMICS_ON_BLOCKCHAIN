@@ -8,10 +8,10 @@ import { useDatasetDecryption } from "../hooks/useDatasetDecryption";
 const DatasetContext = createContext(null);
 
 export function DatasetProvider({ children }) {
-  const { account, signer, contracts, getContracts, researcherKeyPair, showToast } = useWeb3();
+  const { account, signer, contracts, getContracts, researcherKeyPair, showToast, chainEpoch = 0 } = useWeb3();
   const { lang } = useLanguage();
 
-  const catalog = useGenomicCatalog({ account, getContracts, lang });
+  const catalog = useGenomicCatalog({ account, getContracts, lang, chainEpoch });
   const filters = useGenomicFilters({ datasets: catalog.datasets });
   const decryption = useDatasetDecryption({
     datasets: catalog.datasets,
@@ -27,20 +27,23 @@ export function DatasetProvider({ children }) {
   const { setPurchasedData } = catalog;
   const { handleClearDecryptedData } = decryption;
 
-  // Memory Hygiene (VULN-04 / MED-02 Fixed): DatasetContext disconnect & wallet-switch memory clearance
+  // Memory Hygiene (VULN-04 / MED-02 / F79): Clear decrypted RAM buffers on disconnect, wallet switch, or chainChanged
   const prevAccountRef = useRef(account);
+  const prevChainEpochRef = useRef(chainEpoch);
   useEffect(() => {
     const prevAddr = prevAccountRef.current ? prevAccountRef.current.toLowerCase() : "";
     const nextAddr = account ? account.toLowerCase() : "";
+    const chainChanged = prevChainEpochRef.current !== chainEpoch;
     if (!account) {
       handleClearDecryptedData();
       setPurchasedData([]);
-    } else if (prevAddr !== nextAddr) {
+    } else if (prevAddr !== nextAddr || chainChanged) {
       handleClearDecryptedData();
       setPurchasedData([]);
     }
     prevAccountRef.current = account;
-  }, [account, handleClearDecryptedData, setPurchasedData]);
+    prevChainEpochRef.current = chainEpoch;
+  }, [account, chainEpoch, handleClearDecryptedData, setPurchasedData]);
 
   const value = useMemo(
     () => ({

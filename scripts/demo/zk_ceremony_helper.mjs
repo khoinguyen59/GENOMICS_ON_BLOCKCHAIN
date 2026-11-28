@@ -1,9 +1,10 @@
 #!/usr/bin/env node
 /**
  * @file zk_ceremony_helper.mjs
- * @description Trapdoor-free BN254 Groth16 verification key setup and proof generation helper.
- *              Consumes ONLY the public proving key (.zkey) and verification_key.json produced
- *              by scripts/zk/build_groth16_artifacts.mjs (zero toxic waste scalars persisted).
+ * @description BN254 Groth16 verification key setup and witness-preimage proof generation helper.
+ *              Consumes ONLY the public proving key (.zkey) and verification_key.json artifacts
+ *              (local-dev artifacts from scripts/zk/build_groth16_artifacts.mjs or externally audited
+ *              production multi-party ceremony artifacts) with zero setup scalars persisted on disk.
  */
 import fs from "node:fs";
 import path from "node:path";
@@ -89,6 +90,7 @@ export async function generateAuthenticGroth16Proof({
   verifierAddress,
   chainId = 31337,
   vkEpoch = 1,
+  standalone = false,
 }) {
   const absZkeyPath = path.resolve(zkeyPath);
   if (!fs.existsSync(absZkeyPath)) {
@@ -109,6 +111,7 @@ export async function generateAuthenticGroth16Proof({
       verifierAddress,
       chainId,
       vkEpoch,
+      standalone,
     });
 
     if (vkPath !== null && vkPath !== false) {

@@ -5,6 +5,8 @@
  */
 import {
   generateAsymmetricKeyPair,
+  importPublicKey,
+  importPrivateKey,
   packageKeyCapsule,
   decryptKeyCapsule,
   assertStrongRsaPublicKey,
@@ -21,9 +23,48 @@ const memCapsuleStore = new Map();
 let activeVaultAccount = "";
 export const DEFAULT_PBKDF2_ITERATIONS = 600_000;
 export const MAX_PBKDF2_ITERATIONS = 2_000_000;
+export const MIN_VAULT_PASSPHRASE_LENGTH = 12;
 const LEGACY_PBKDF2_ITERATIONS = 100_000;
 const WALLET_BACKUP_PBKDF2_ITERATIONS = 100_000;
 const BUYER_SCOPE_PREFIX = "buyer:";
+
+/**
+ * Enforce minimum passphrase strength at the library boundary (F32):
+ * - Must be a non-empty string with NFC-normalized length >= 12 characters.
+ * - Rejects whitespace-only or single-repeated-character strings (e.g. "aaaaaaaaaaaa").
+ * - Passphrases of 12..15 chars must span at least 2 distinct character classes
+ *   (lowercase, uppercase, digits, symbols); >= 16-char passphrases require >= 4 distinct chars.
+ * @param {string} password
+ * @returns {string} NFC-normalized passphrase
+ */
+export function validateVaultPassphrase(password) {
+  if (typeof password !== "string") {
+    throw new Error(`Weak vault passphrase: expected a string of at least ${MIN_VAULT_PASSPHRASE_LENGTH} characters.`);
+  }
+  const normalized = password.normalize("NFC");
+  if (normalized.trim().length < MIN_VAULT_PASSPHRASE_LENGTH || normalized.length < MIN_VAULT_PASSPHRASE_LENGTH) {
+    throw new Error(
+      `Weak vault passphrase rejected: passphrase must be at least ${MIN_VAULT_PASSPHRASE_LENGTH} non-whitespace characters.`
+    );
+  }
+  const uniqueChars = new Set(Array.from(normalized)).size;
+  if (uniqueChars < 4) {
+    throw new Error("Weak vault passphrase rejected: insufficient character diversity.");
+  }
+  if (normalized.length < 16) {
+    const classes =
+      (/[a-z]/.test(normalized) ? 1 : 0) +
+      (/[A-Z]/.test(normalized) ? 1 : 0) +
+      (/[0-9]/.test(normalized) ? 1 : 0) +
+      (/[^a-zA-Z0-9\s]/.test(normalized) ? 1 : 0);
+    if (classes < 2) {
+      throw new Error(
+        "Weak vault passphrase rejected: passphrases under 16 characters must include at least 2 character classes (e.g., letters + digits/symbols)."
+      );
+    }
+  }
+  return normalized;
+}
 
 function resolveBackupDomain() {
   if (
@@ -39,11 +80,16 @@ function resolveBackupDomain() {
 }
 const toHex = (arr) => Array.from(arr).map((b) => b.toString(16).padStart(2, "0")).join("");
 const fromHex = (hex) => {
-  if (!hex || typeof hex !== "string") return new Uint8Array(0);
-  const clean = hex.startsWith("0x") ? hex.slice(2) : hex;
-  if (clean.length === 0 || clean.length % 2 !== 0) return new Uint8Array(0);
+  if (typeof hex !== "string") {
+    throw new Error("Invalid hexadecimal string: expected non-empty hex string.");
+  }
+  const trimmed = hex.trim();
+  const clean = /^0x/i.test(trimmed) ? trimmed.slice(2) : trimmed;
+  if (clean.length === 0 || clean.length % 2 !== 0 || !/^[0-9a-fA-F]+$/.test(clean)) {
+    throw new Error("Invalid hexadecimal string: expected non-empty even-length hex characters.");
+  }
   const pairs = clean.match(/.{1,2}/g);
-  return pairs ? new Uint8Array(pairs.map((b) => parseInt(b, 16))) : new Uint8Array(0);
+  return new Uint8Array(pairs.map((b) => parseInt(b, 16)));
 };
 
 export function clearVaultMemoryCache() {
@@ -52,28 +98,59 @@ export function clearVaultMemoryCache() {
   activeVaultAccount = "";
 }
 
-function resolveScopeAccount(account) {
-  if (account && typeof account === "string" && account.trim().length > 0) {
-    activeVaultAccount = account.trim().toLowerCase();
-    return activeVaultAccount;
+function normalizeRequiredAccount(account, context = "vault operation") {
+  if (typeof account !== "string" || account.trim().length === 0) {
+    throw new Error(`Valid non-empty account string is required for ${context}.`);
+  }
+  return account.trim().toLowerCase();
+}
+
+function resolveScopeAccount(account, { mutateActive = true } = {}) {
+  if (account !== null && account !== undefined) {
+    if (typeof account !== "string" || account.trim().length === 0) {
+      throw new Error("Invalid account scope: expected a non-empty string.");
+    }
+    const norm = account.trim().toLowerCase();
+    if (mutateActive) {
+      activeVaultAccount = norm;
+    }
+    return norm;
   }
   return activeVaultAccount || "global";
 }
 
-function makeScopedCidKey(rawCid, account) {
-  const scope = resolveScopeAccount(account);
+function makeScopedCidKey(rawCid, account, options = {}) {
+  const scope = resolveScopeAccount(account, options);
   return `${scope}:${rawCid}`;
 }
 
 function normalizeVaultDataId(dataId) {
   if (dataId === null || dataId === undefined) return null;
-  const s = String(dataId).trim();
-  if (!s) return null;
-  if (/^\d+$/.test(s)) {
-    const n = Number(s);
-    if (Number.isSafeInteger(n) && n > 0) return String(n);
+  if (typeof dataId === "number") {
+    if (Number.isSafeInteger(dataId) && dataId > 0) return String(dataId);
+    throw new TypeError("Invalid vault dataId: expected a positive safe integer, bigint, numeric string, or null/undefined.");
   }
-  return s;
+  if (typeof dataId === "bigint") {
+    if (dataId > 0n) return dataId.toString();
+    throw new TypeError("Invalid vault dataId: expected a positive safe integer, bigint, numeric string, or null/undefined.");
+  }
+  if (typeof dataId === "string") {
+    const s = dataId.trim();
+    if (/^\+?\d+$/.test(s)) {
+      const n = BigInt(s);
+      if (n > 0n) return n.toString();
+    }
+    throw new TypeError("Invalid vault dataId: expected a positive safe integer, bigint, numeric string, or null/undefined.");
+  }
+  throw new TypeError("Invalid vault dataId: expected a positive safe integer, bigint, numeric string, or null/undefined.");
+}
+
+function toSafeVaultDataIdValue(idStr) {
+  if (/^\d+$/.test(idStr)) {
+    const num = Number(idStr);
+    if (Number.isSafeInteger(num) && num > 0) return num;
+  }
+  return idStr;
 }
 
 function formatBuyerItemKey(rawCid, dataId = null) {
@@ -88,16 +165,69 @@ function parseBuyerItemKey(itemKey) {
     if (sep > 0) {
       const idStr = rest.slice(0, sep);
       const rawCid = rest.slice(sep + 1);
-      const numId = /^\d+$/.test(idStr) ? Number(idStr) : idStr;
-      return { dataId: numId, rawCid };
+      return { dataId: toSafeVaultDataIdValue(idStr), rawCid };
     }
   }
   return { dataId: null, rawCid: itemKey };
 }
 
-function makeScopedBuyerKey(rawCid, account, dataId = null) {
-  const scope = resolveScopeAccount(account);
+function makeScopedBuyerKey(rawCid, account, dataId = null, options = {}) {
+  const scope = resolveScopeAccount(account, options);
   return `${BUYER_SCOPE_PREFIX}${scope}:${formatBuyerItemKey(rawCid, dataId)}`;
+}
+
+function buildSovereignVaultAad({
+  format,
+  account,
+  kdf,
+  domain = "",
+  iterations = 0,
+  saltHex = "",
+  ivHex = "",
+  capsuleCount = 0,
+  ownerCapsuleCount = 0,
+  buyerCapsuleCount = 0,
+  createdAt = 0,
+}) {
+  return new TextEncoder().encode(
+    JSON.stringify([
+      "GENOCHAIN-VAULT-AAD-V1",
+      String(format ?? ""),
+      String(account ?? "").trim().toLowerCase(),
+      String(kdf ?? ""),
+      String(domain ?? ""),
+      String(iterations ?? ""),
+      String(saltHex ?? "").trim().toLowerCase(),
+      String(ivHex ?? "").trim().toLowerCase(),
+      String(capsuleCount ?? 0),
+      String(ownerCapsuleCount ?? 0),
+      String(buyerCapsuleCount ?? 0),
+      String(createdAt ?? 0),
+    ])
+  );
+}
+
+function buildWalletBackupAad({
+  version,
+  account,
+  domain = "",
+  kdfSaltHex = "",
+  nonExtractableAnchored = false,
+  ivHex = "",
+  createdAt = 0,
+}) {
+  return new TextEncoder().encode(
+    JSON.stringify([
+      "GENOCHAIN-WALLET-BACKUP-AAD-V1",
+      String(version ?? ""),
+      String(account ?? "").trim().toLowerCase(),
+      String(domain ?? ""),
+      String(kdfSaltHex ?? "").trim().toLowerCase(),
+      nonExtractableAnchored ? "1" : "0",
+      String(ivHex ?? "").trim().toLowerCase(),
+      String(createdAt ?? 0),
+    ])
+  );
 }
 
 function openKeyDatabase() {
@@ -208,23 +338,40 @@ async function withStore(name, mode, fn, options = {}) {
   });
 }
 
-export async function saveOwnerCapsulePersistent(rawCid, capsule, account = null) {
-  if (!rawCid || !capsule) return false;
+export async function saveOwnerCapsulePersistent(rawCid, capsule, account = null, _internalOpts = null) {
+  if (typeof rawCid !== "string" || !rawCid.trim() || typeof capsule !== "string" || !capsule) return false;
+  if (account !== null && account !== undefined && (typeof account !== "string" || account.trim().length === 0)) {
+    return false;
+  }
   let ownerAccount = account;
+  let derivedFromUntrustedJson = false;
   if (!ownerAccount && typeof capsule === "string" && capsule.startsWith("{")) {
     try {
       const parsed = JSON.parse(capsule);
-      if (parsed && typeof parsed.owner === "string") ownerAccount = parsed.owner;
+      if (parsed && typeof parsed.owner === "string" && parsed.owner.trim()) {
+        ownerAccount = parsed.owner;
+        derivedFromUntrustedJson = true;
+      }
     } catch { /* ignore */ }
   }
-  const scopedKey = makeScopedCidKey(rawCid, ownerAccount);
+  // S5-RES-05 / BOOST-V4-06: Untrusted JSON `owner` field NEVER hijacks activeVaultAccount (even when ""),
+  // and activeVaultAccount updates strictly AFTER IndexedDB transaction commit succeeds.
+  const shouldUpdateActive =
+    !(_internalOpts && _internalOpts.preserveActiveAccount === true) &&
+    !derivedFromUntrustedJson &&
+    typeof account === "string" &&
+    account.trim().length > 0;
+  const scopedKey = makeScopedCidKey(rawCid, ownerAccount, { mutateActive: false });
   const res = await withStore("vault_capsules", "readwrite", (s) => s.put(capsule, scopedKey));
   memCapsuleStore.set(scopedKey, capsule);
+  if (shouldUpdateActive) {
+    activeVaultAccount = account.trim().toLowerCase();
+  }
   return res !== null ? res : true;
 }
 
 export async function loadOwnerCapsulePersistent(rawCid, account = null) {
-  if (!rawCid) return null;
+  if (typeof rawCid !== "string" || !rawCid.trim()) return null;
   if (account !== null && account !== undefined && (typeof account !== "string" || account.trim().length === 0)) {
     return null;
   }
@@ -239,26 +386,63 @@ export async function loadOwnerCapsulePersistent(rawCid, account = null) {
     if (typeof idb === "string" && idb.length > 0) return idb;
   } catch (e) { console.warn("IndexedDB capsule read error:", e); }
   if (memCapsuleStore.has(scopedKey)) return memCapsuleStore.get(scopedKey);
+
+  // S5-RES-05: Owner-verified legacy `global:` / unscoped fallback matching sibling getAllOwnerCapsulesPersistent
+  if (targetAccount !== "global") {
+    const legacyKeys = [`global:${rawCid}`, rawCid];
+    for (const legKey of legacyKeys) {
+      let cand = null;
+      try {
+        const idbLeg = await withStore("vault_capsules", "readonly", (s) => s.get(legKey));
+        if (typeof idbLeg === "string" && idbLeg.length > 0) cand = idbLeg;
+      } catch (e) { console.warn("IndexedDB legacy capsule read error:", e); }
+      if (!cand && memCapsuleStore.has(legKey)) cand = memCapsuleStore.get(legKey);
+      if (typeof cand === "string" && cand.startsWith("{")) {
+        try {
+          const parsed = JSON.parse(cand);
+          if (parsed && typeof parsed.owner === "string" && parsed.owner.trim().toLowerCase() === targetAccount) {
+            return cand;
+          }
+        } catch { /* ignore */ }
+      }
+    }
+  }
   return null;
 }
 
-export async function saveBuyerCapsulePersistent(rawCid, capsule, account = null, dataId = null) {
-  if (!rawCid || !capsule) return false;
+export async function saveBuyerCapsulePersistent(rawCid, capsule, account = null, dataId = null, _internalOpts = null) {
+  if (typeof rawCid !== "string" || !rawCid.trim() || typeof capsule !== "string" || !capsule) return false;
+  if (account !== null && account !== undefined && (typeof account !== "string" || account.trim().length === 0)) {
+    return false;
+  }
   let buyerAccount = account;
+  let derivedFromUntrustedJson = false;
   if (!buyerAccount && typeof capsule === "string" && capsule.startsWith("{")) {
     try {
       const parsed = JSON.parse(capsule);
-      if (parsed && typeof parsed.recipient === "string") buyerAccount = parsed.recipient;
+      if (parsed && typeof parsed.recipient === "string" && parsed.recipient.trim()) {
+        buyerAccount = parsed.recipient;
+        derivedFromUntrustedJson = true;
+      }
     } catch { /* ignore */ }
   }
-  const scopedKey = makeScopedBuyerKey(rawCid, buyerAccount, dataId);
+  // S5-RES-05: Never allow untrusted JSON recipient to hijack activeVaultAccount, and mutate strictly AFTER commit.
+  const shouldUpdateActive =
+    !(_internalOpts && _internalOpts.preserveActiveAccount === true) &&
+    !derivedFromUntrustedJson &&
+    typeof account === "string" &&
+    account.trim().length > 0;
+  const scopedKey = makeScopedBuyerKey(rawCid, buyerAccount, dataId, { mutateActive: false });
   const res = await withStore("vault_capsules", "readwrite", (s) => s.put(capsule, scopedKey));
   memCapsuleStore.set(scopedKey, capsule);
+  if (shouldUpdateActive) {
+    activeVaultAccount = account.trim().toLowerCase();
+  }
   return res !== null ? res : true;
 }
 
 export async function loadBuyerCapsulePersistent(rawCid, account = null, dataId = null) {
-  if (!rawCid) return null;
+  if (typeof rawCid !== "string" || !rawCid.trim()) return null;
   if (account !== null && account !== undefined && (typeof account !== "string" || account.trim().length === 0)) {
     return null;
   }
@@ -357,7 +541,7 @@ export async function getAllOwnerCapsulesPersistent(account = null) {
       if ((isLegacyGlobal || isLegacyUnscoped) && typeof capStr === "string" && capStr.startsWith("{")) {
         try {
           const parsed = JSON.parse(capStr);
-          if (parsed?.owner && `${parsed.owner.toLowerCase()}:` === scopePrefix) {
+          if (typeof parsed?.owner === "string" && `${parsed.owner.trim().toLowerCase()}:` === scopePrefix) {
             return {
               kind: "legacy",
               bareCid: isLegacyGlobal ? key.slice("global:".length) : key,
@@ -413,8 +597,31 @@ export async function getAllOwnerCapsulesPersistent(account = null) {
   return Array.from(mergedMap.entries()).map(([rawCid, capsule]) => ({ rawCid, capsule }));
 }
 
-async function deriveVaultKey(usage, { signer, account, password, salt, iterations = DEFAULT_PBKDF2_ITERATIONS, domain = null }) {
+function assertValidWalletSignatureHex(sig) {
+  if (typeof sig !== "string" || !/^0x[0-9a-fA-F]{130,}$/.test(sig.trim())) {
+    throw new Error(
+      "Invalid wallet signature returned by signer: expected >= 65-byte 0x-prefixed hex signature. Smart-contract (EIP-1271) or randomized MPC wallets MUST use passphrase PBKDF2 export instead of wallet-signature KDF."
+    );
+  }
+  return sig.trim();
+}
+
+async function deriveVaultKey(
+  usage,
+  {
+    signer,
+    account,
+    password,
+    salt,
+    iterations = DEFAULT_PBKDF2_ITERATIONS,
+    domain = null,
+    verifyDeterministicSignature = false,
+  }
+) {
   if (signer) {
+    if (typeof signer.signMessage !== "function") {
+      throw new Error("Valid EVM signer with signMessage() is required for wallet-signature vault KDF.");
+    }
     if (!salt || salt.length !== 16 || typeof domain !== "string" || domain.trim().length === 0) {
       throw new Error("Corrupted backup: Wallet-signature v2 vault requires a 16-byte salt and domain binding.");
     }
@@ -423,9 +630,16 @@ async function deriveVaultKey(usage, { signer, account, password, salt, iteratio
       Number.isInteger(iterations) && iterations >= LEGACY_PBKDF2_ITERATIONS && iterations <= MAX_PBKDF2_ITERATIONS
         ? iterations
         : WALLET_BACKUP_PBKDF2_ITERATIONS;
-    const sig = await signer.signMessage(
-      `GENOCHAIN_SOVEREIGN_KEY_VAULT_BACKUP:${account.toLowerCase()}:domain=${domain}:salt=${saltHex}:v2`
-    );
+    const challenge = `GENOCHAIN_SOVEREIGN_KEY_VAULT_BACKUP:${account.toLowerCase()}:domain=${domain}:salt=${saltHex}:v2`;
+    const sig = assertValidWalletSignatureHex(await signer.signMessage(challenge));
+    if (verifyDeterministicSignature && usage === "encrypt") {
+      const sig2 = assertValidWalletSignatureHex(await signer.signMessage(challenge));
+      if (sig.toLowerCase() !== sig2.toLowerCase()) {
+        throw new Error(
+          "Non-deterministic wallet signature detected (e.g., EIP-1271 smart wallet or randomized MPC signer). Wallet-signature KDF would permanently lock this backup; export with a strong PBKDF2 passphrase instead."
+        );
+      }
+    }
     const sigBytes = new TextEncoder().encode(sig);
     try {
       const baseKey = await cryptoObj.subtle.importKey("raw", sigBytes, "PBKDF2", false, ["deriveKey"]);
@@ -469,11 +683,11 @@ async function buildPortableRecords(normAccount, capsules, explicitKeyPair = nul
         let owner = normAccount;
         try {
           const parsed = typeof item.capsule === "string" ? JSON.parse(item.capsule) : item.capsule;
-          if (parsed?.owner && typeof parsed.owner === "string") owner = parsed.owner;
+          if (typeof parsed?.owner === "string" && parsed.owner.trim()) owner = parsed.owner.trim();
         } catch { /* ignore */ }
         const cleanId = normalizeVaultDataId(item.dataId);
         portable.push({
-          ...(cleanId ? { dataId: /^\d+$/.test(cleanId) ? Number(cleanId) : cleanId } : {}),
+          ...(cleanId ? { dataId: toSafeVaultDataIdValue(cleanId) } : {}),
           rawCid: item.rawCid,
           keyHex,
           ...(summaryKeyHex && summaryKeyHex.length === 64 ? { summaryKeyHex } : {}),
@@ -502,7 +716,7 @@ async function restoreCapsuleCollection(
         const cleanId = normalizeVaultDataId(rec.dataId);
         const mapKey = formatBuyerItemKey(rec.rawCid, cleanId);
         portableMap.set(mapKey, {
-          dataId: cleanId ? (/^\d+$/.test(cleanId) ? Number(cleanId) : cleanId) : null,
+          dataId: cleanId ? (toSafeVaultDataIdValue(cleanId)) : null,
           rawCid: rec.rawCid,
           keyHex: rec.keyHex,
           summaryKeyHex: typeof rec.summaryKeyHex === "string" && /^[0-9a-fA-F]{64}$/.test(rec.summaryKeyHex) ? rec.summaryKeyHex : null,
@@ -572,7 +786,8 @@ async function restoreCapsulesAcrossDevices(
   portableRecords,
   targetKeyPair,
   buyerCapsules = [],
-  portableBuyerRecords = []
+  portableBuyerRecords = [],
+  { preserveActiveAccount = true } = {}
 ) {
   let activePair = targetKeyPair || (await loadPersistentKeyPair(normAccount));
   let keyRotated = false;
@@ -581,7 +796,7 @@ async function restoreCapsulesAcrossDevices(
     (Array.isArray(portableBuyerRecords) && portableBuyerRecords.length > 0);
   if (!activePair && hasPortable) {
     activePair = await generateAsymmetricKeyPair(false);
-    await savePersistentKeyPair(normAccount, activePair);
+    await savePersistentKeyPair(normAccount, activePair, { preserveActiveAccount });
     keyRotated = true;
   }
 
@@ -590,14 +805,14 @@ async function restoreCapsulesAcrossDevices(
     capsules,
     portableRecords,
     activePair,
-    saveOwnerCapsulePersistent
+    (cid, cap, acct) => saveOwnerCapsulePersistent(cid, cap, acct, { preserveActiveAccount })
   );
   const buyerRes = await restoreCapsuleCollection(
     normAccount,
     buyerCapsules,
     portableBuyerRecords,
     activePair,
-    saveBuyerCapsulePersistent
+    (cid, cap, acct, dId) => saveBuyerCapsulePersistent(cid, cap, acct, dId, { preserveActiveAccount })
   );
 
   return {
@@ -607,12 +822,33 @@ async function restoreCapsulesAcrossDevices(
   };
 }
 
-export async function exportSovereignKeyVault({ signer, account, password = null, extraBuyerCapsules = [] }) {
-  if (!account) throw new Error("Account is required to export key vault.");
-  const normAccount = account.toLowerCase();
-  activeVaultAccount = normAccount;
-  const hasPassword = typeof password === "string" && password.length > 0;
-  const kdfType = hasPassword ? "pbkdf2" : (signer ? "wallet-signature" : null);
+/**
+ * Export encrypted Sovereign Key Vault (`GENOCHAIN-ENCRYPTED-KEY-VAULT-v2`).
+ * - Enforces minimum passphrase strength (>= 12 chars, complexity check) when using PBKDF2.
+ * - Binds outer envelope metadata (format, account, kdf, domain, iterations, saltHex, ivHex,
+ *   capsule counts, createdAt) via AES-256-GCM AAD (`aadVersion: 1`).
+ * - NEVER mutates module-global `activeVaultAccount` (F42 sibling sweep).
+ * - Caveat (F32): `wallet-signature` KDF requires a deterministic RFC 6979 EOA signer;
+ *   smart-contract (EIP-1271) and randomized MPC wallets MUST export with a PBKDF2 passphrase.
+ */
+export async function exportSovereignKeyVault(params = {}) {
+  if (!params || typeof params !== "object") {
+    throw new Error("Options object with account is required to export key vault.");
+  }
+  const {
+    signer = null,
+    account,
+    password = null,
+    extraBuyerCapsules = [],
+    verifyDeterministicSignature = false,
+  } = params;
+  const normAccount = normalizeRequiredAccount(account, "exportSovereignKeyVault");
+  const passwordProvided = password !== null && password !== undefined;
+  if (passwordProvided && typeof password !== "string") {
+    throw new Error("Invalid vault passphrase: expected string.");
+  }
+  const normalizedPassword = passwordProvided ? validateVaultPassphrase(password) : null;
+  const kdfType = passwordProvided ? "pbkdf2" : (signer ? "wallet-signature" : null);
   if (!kdfType) throw new Error("Signer or password required for secure vault export.");
   const capsules = await getAllOwnerCapsulesPersistent(normAccount);
   const storedBuyers = await getAllBuyerCapsulesPersistent(normAccount);
@@ -621,15 +857,16 @@ export async function exportSovereignKeyVault({ signer, account, password = null
   );
   if (Array.isArray(extraBuyerCapsules)) {
     for (const item of extraBuyerCapsules) {
-      if (item && item.rawCid && item.capsule) {
+      if (item && typeof item.rawCid === "string" && item.rawCid.trim() && typeof item.capsule === "string" && item.capsule) {
+        const cleanCid = item.rawCid.trim();
         const cleanId = normalizeVaultDataId(item.dataId);
-        const itemKey = formatBuyerItemKey(item.rawCid, cleanId);
+        const itemKey = formatBuyerItemKey(cleanCid, cleanId);
         if (!buyerMap.has(itemKey)) {
           buyerMap.set(
             itemKey,
             cleanId
-              ? { dataId: /^\d+$/.test(cleanId) ? Number(cleanId) : cleanId, rawCid: item.rawCid, capsule: item.capsule }
-              : { rawCid: item.rawCid, capsule: item.capsule }
+              ? { dataId: toSafeVaultDataIdValue(cleanId), rawCid: cleanCid, capsule: item.capsule }
+              : { rawCid: cleanCid, capsule: item.capsule }
           );
         }
       }
@@ -639,65 +876,101 @@ export async function exportSovereignKeyVault({ signer, account, password = null
   const portableRecords = await buildPortableRecords(normAccount, capsules);
   const portableBuyerRecords = await buildPortableRecords(normAccount, buyerCapsules);
   const backupDomain = kdfType === "wallet-signature" ? resolveBackupDomain() : undefined;
+  const createdAt = Date.now();
+  const capsuleCount = capsules.length + buyerCapsules.length;
+  const ownerCapsuleCount = capsules.length;
+  const buyerCapsuleCount = buyerCapsules.length;
   const payloadBytes = new TextEncoder().encode(JSON.stringify({
     version: "GENOCHAIN-SOVEREIGN-VAULT-v2",
     account: normAccount,
     ...(backupDomain ? { domain: backupDomain } : {}),
-    capsuleCount: capsules.length + buyerCapsules.length,
-    ownerCapsuleCount: capsules.length,
-    buyerCapsuleCount: buyerCapsules.length,
+    capsuleCount,
+    ownerCapsuleCount,
+    buyerCapsuleCount,
     capsules,
     portableRecords,
     buyerCapsules,
     portableBuyerRecords,
-    exportedAt: Date.now()
+    exportedAt: createdAt
   }));
   const salt = cryptoObj.getRandomValues(new Uint8Array(16));
   const iterations = kdfType === "pbkdf2" ? DEFAULT_PBKDF2_ITERATIONS : WALLET_BACKUP_PBKDF2_ITERATIONS;
+  const saltHex = toHex(salt);
   let encBuffer;
   const iv = cryptoObj.getRandomValues(new Uint8Array(12));
+  const ivHex = toHex(iv);
+  const aad = buildSovereignVaultAad({
+    format: "GENOCHAIN-ENCRYPTED-KEY-VAULT-v2",
+    account: normAccount,
+    kdf: kdfType,
+    domain: backupDomain || "",
+    iterations,
+    saltHex,
+    ivHex,
+    capsuleCount,
+    ownerCapsuleCount,
+    buyerCapsuleCount,
+    createdAt,
+  });
   try {
     const encKey = await deriveVaultKey("encrypt", {
       signer: kdfType === "wallet-signature" ? signer : null,
       account: normAccount,
-      password: kdfType === "pbkdf2" ? password : null,
+      password: kdfType === "pbkdf2" ? normalizedPassword : null,
       salt,
       iterations,
-      domain: backupDomain || null
+      domain: backupDomain || null,
+      verifyDeterministicSignature: Boolean(verifyDeterministicSignature),
     });
-    encBuffer = await cryptoObj.subtle.encrypt({ name: "AES-GCM", iv }, encKey, payloadBytes);
+    encBuffer = await cryptoObj.subtle.encrypt(
+      { name: "AES-GCM", iv, additionalData: aad },
+      encKey,
+      payloadBytes
+    );
   } finally {
     payloadBytes.fill(0);
   }
   return JSON.stringify({
     format: "GENOCHAIN-ENCRYPTED-KEY-VAULT-v2",
+    aadVersion: 1,
     account: normAccount,
     kdf: kdfType,
     ...(backupDomain ? { domain: backupDomain } : {}),
     ...(iterations ? { iterations } : {}),
-    saltHex: toHex(salt),
-    ivHex: toHex(iv),
+    saltHex,
+    ivHex,
     ciphertextHex: toHex(new Uint8Array(encBuffer)),
-    capsuleCount: capsules.length + buyerCapsules.length,
-    ownerCapsuleCount: capsules.length,
-    buyerCapsuleCount: buyerCapsules.length,
-    createdAt: Date.now(),
+    capsuleCount,
+    ownerCapsuleCount,
+    buyerCapsuleCount,
+    createdAt,
+    ...(kdfType === "wallet-signature"
+      ? {
+          kdfNotice:
+            "Wallet-signature KDF requires deterministic RFC 6979 EOA signing; EIP-1271 smart wallets or randomized MPC signers must use PBKDF2 passphrase export.",
+        }
+      : {}),
   }, null, 2);
 }
 
-export async function importSovereignKeyVault({ signer, account, backupData, password = null }) {
-  if (!account) throw new Error("Account is required to import key vault.");
-  const norm = account.toLowerCase();
-  activeVaultAccount = norm;
+export async function importSovereignKeyVault(params = {}) {
+  if (!params || typeof params !== "object") {
+    throw new Error("Options object with account and backupData is required to import key vault.");
+  }
+  const { signer = null, account, backupData, password = null } = params;
+  const norm = normalizeRequiredAccount(account, "importSovereignKeyVault");
   let b;
   try { b = typeof backupData === "string" ? JSON.parse(backupData) : backupData; } catch { throw new Error("Malformed backup file: Invalid JSON syntax."); }
-  if (!b || b.format !== "GENOCHAIN-ENCRYPTED-KEY-VAULT-v2") throw new Error("Invalid backup format: Not a Genochain Sovereign Key Vault backup.");
+  if (!b || typeof b !== "object" || Array.isArray(b) || b.format !== "GENOCHAIN-ENCRYPTED-KEY-VAULT-v2") {
+    throw new Error("Invalid backup format: Not a Genochain Sovereign Key Vault backup.");
+  }
   if (!b.account || typeof b.account !== "string") throw new Error("Corrupted backup: Missing account identifier.");
   if (b.account.toLowerCase() !== norm) throw new Error(`Account mismatch: This backup belongs to ${b.account}, but active wallet is ${account}.`);
   if (!b.ivHex || typeof b.ivHex !== "string" || b.ivHex.length !== 24 || !/^[0-9a-fA-F]{24}$/.test(b.ivHex)) throw new Error("Corrupted backup: Invalid IV parameter.");
   if (!b.ciphertextHex || typeof b.ciphertextHex !== "string" || b.ciphertextHex.length < 32 || b.ciphertextHex.length % 2 !== 0 || !/^[0-9a-fA-F]+$/.test(b.ciphertextHex)) throw new Error("Corrupted backup: Invalid ciphertext payload.");
   let decKey;
   let expectedWalletDomain = null;
+  let effectiveIterations = DEFAULT_PBKDF2_ITERATIONS;
   if (b.kdf === "wallet-signature") {
     if (!signer) throw new Error("Wallet signer required to restore signature-encrypted vault.");
     if (typeof b.saltHex !== "string" || !/^[0-9a-fA-F]{32}$/.test(b.saltHex)) {
@@ -723,6 +996,7 @@ export async function importSovereignKeyVault({ signer, account, backupData, pas
       }
       walletIters = b.iterations;
     }
+    effectiveIterations = walletIters;
     expectedWalletDomain = currentDomain;
     decKey = await deriveVaultKey("decrypt", {
       signer,
@@ -732,7 +1006,7 @@ export async function importSovereignKeyVault({ signer, account, backupData, pas
       domain: currentDomain
     });
   } else if (b.kdf === "pbkdf2") {
-    if (!password) throw new Error("Password required to restore PBKDF2-encrypted vault.");
+    if (!password || typeof password !== "string") throw new Error("Password required to restore PBKDF2-encrypted vault.");
     if (!b.saltHex || typeof b.saltHex !== "string" || b.saltHex.length < 16 || b.saltHex.length % 2 !== 0 || !/^[0-9a-fA-F]+$/.test(b.saltHex)) throw new Error("Corrupted backup: Invalid PBKDF2 salt parameter.");
     let pbkdf2Iterations = LEGACY_PBKDF2_ITERATIONS;
     if (b.iterations !== undefined) {
@@ -747,14 +1021,39 @@ export async function importSovereignKeyVault({ signer, account, backupData, pas
       }
       pbkdf2Iterations = b.iterations;
     }
+    effectiveIterations = pbkdf2Iterations;
     decKey = await deriveVaultKey("decrypt", { password, salt: fromHex(b.saltHex), iterations: pbkdf2Iterations });
   } else throw new Error(`Unsupported KDF algorithm: ${b.kdf}`);
 
+  if (b.aadVersion !== undefined && b.aadVersion !== 1) {
+    throw new Error(`Unsupported vault aadVersion: ${String(b.aadVersion)}.`);
+  }
+  const decryptParams =
+    b.aadVersion === 1
+      ? {
+          name: "AES-GCM",
+          iv: fromHex(b.ivHex),
+          additionalData: buildSovereignVaultAad({
+            format: b.format,
+            account: b.account,
+            kdf: b.kdf,
+            domain: b.domain || "",
+            iterations: b.iterations ?? effectiveIterations,
+            saltHex: b.saltHex,
+            ivHex: b.ivHex,
+            capsuleCount: b.capsuleCount ?? 0,
+            ownerCapsuleCount: b.ownerCapsuleCount ?? 0,
+            buyerCapsuleCount: b.buyerCapsuleCount ?? 0,
+            createdAt: b.createdAt ?? 0,
+          }),
+        }
+      : { name: "AES-GCM", iv: fromHex(b.ivHex) };
+
   let decBuffer;
   try {
-    decBuffer = await cryptoObj.subtle.decrypt({ name: "AES-GCM", iv: fromHex(b.ivHex) }, decKey, fromHex(b.ciphertextHex));
+    decBuffer = await cryptoObj.subtle.decrypt(decryptParams, decKey, fromHex(b.ciphertextHex));
   } catch {
-    throw new Error("Decryption failed: Incorrect password or signature challenge rejected (MAC check failed).");
+    throw new Error("Decryption failed: Incorrect password, tampered vault metadata, or signature challenge rejected (MAC check failed).");
   }
   const decView = new Uint8Array(decBuffer);
   let payload;
@@ -780,7 +1079,8 @@ export async function importSovereignKeyVault({ signer, account, backupData, pas
     payload.portableRecords,
     null,
     payload.buyerCapsules || [],
-    payload.portableBuyerRecords || []
+    payload.portableBuyerRecords || [],
+    { preserveActiveAccount: true }
   );
   return {
     restoredCount: restoredCids.length + restoredBuyerCids.length,
@@ -792,14 +1092,16 @@ export async function importSovereignKeyVault({ signer, account, backupData, pas
     requiresPublicKeyReRegistration: keyRotated,
   };
 }
-export async function savePersistentKeyPair(account, keyPair) {
-  if (!account || typeof account !== "string" || !account.trim()) {
-    throw new Error("Account address is required to persist key pair.");
+export async function savePersistentKeyPair(account, keyPair, _internalOpts = null) {
+  const norm = normalizeRequiredAccount(account, "savePersistentKeyPair");
+  if (!keyPair || typeof keyPair !== "object" || !keyPair.publicKey || !keyPair.privateKey) {
+    throw new Error("Valid asymmetric keyPair is required to persist key pair.");
   }
-  const norm = account.trim().toLowerCase();
   // Use withStore() for full tx.oncomplete/tx.onabort durability; mutate activeVaultAccount & memKeyStore strictly AFTER commit.
   await withStore("keypairs", "readwrite", (s) => s.put(keyPair, norm));
-  activeVaultAccount = norm;
+  if (!(_internalOpts && _internalOpts.preserveActiveAccount === true)) {
+    activeVaultAccount = norm;
+  }
   memKeyStore.set(norm, keyPair);
   return true;
 }
@@ -818,6 +1120,9 @@ export async function loadPersistentKeyPair(account) {
   return null;
 }
 async function deriveSigAesKeyLegacyV1(signer, account) {
+  if (!signer || typeof signer.signMessage !== "function") {
+    throw new Error("Valid EVM signer with signMessage() is required.");
+  }
   const sig = await signer.signMessage(`GENOMICS_IDENTITY_KEY_BACKUP:${account.toLowerCase()}:v1`);
   const sigBytes = new TextEncoder().encode(sig);
   let hKeyView = null;
@@ -830,9 +1135,21 @@ async function deriveSigAesKeyLegacyV1(signer, account) {
     if (hKeyView) hKeyView.fill(0);
   }
 }
-async function deriveSigAesKeyV2(signer, account, domain, kdfSaltHex) {
+async function deriveSigAesKeyV2(signer, account, domain, kdfSaltHex, { verifyDeterministicSignature = false } = {}) {
+  if (!signer || typeof signer.signMessage !== "function") {
+    throw new Error("Valid EVM signer with signMessage() is required.");
+  }
   const norm = account.toLowerCase();
-  const sig = await signer.signMessage(`GENOMICS_IDENTITY_KEY_BACKUP:${norm}:domain=${domain}:salt=${kdfSaltHex}:v2`);
+  const challenge = `GENOMICS_IDENTITY_KEY_BACKUP:${norm}:domain=${domain}:salt=${kdfSaltHex}:v2`;
+  const sig = assertValidWalletSignatureHex(await signer.signMessage(challenge));
+  if (verifyDeterministicSignature) {
+    const sig2 = assertValidWalletSignatureHex(await signer.signMessage(challenge));
+    if (sig.toLowerCase() !== sig2.toLowerCase()) {
+      throw new Error(
+        "Non-deterministic wallet signature detected (e.g., EIP-1271 smart wallet or randomized MPC signer). Use PBKDF2 passphrase vault export instead."
+      );
+    }
+  }
   const sigBytes = new TextEncoder().encode(sig);
   try {
     const baseKey = await cryptoObj.subtle.importKey("raw", sigBytes, "PBKDF2", false, ["deriveKey"]);
@@ -852,30 +1169,43 @@ async function deriveSigAesKeyV2(signer, account, domain, kdfSaltHex) {
     sigBytes.fill(0);
   }
 }
-export async function createWalletKeyBackup(signer, account, keyPair, extraBuyerCapsules = []) {
-  if (!account) throw new Error("Account is required for wallet key backup.");
-  if (!keyPair || !keyPair.publicKey || !keyPair.privateKey) throw new Error("Valid asymmetric keyPair is required.");
+/**
+ * Create a wallet-signature encrypted backup (`GENO-WALLET-BACKUP-v2`) with AES-256-GCM AAD
+ * over outer envelope metadata (`aadVersion: 1`). NEVER mutates module-global `activeVaultAccount`.
+ * Caveat (F32): Requires a deterministic RFC 6979 EOA signer (`personal_sign`); EIP-1271 smart
+ * wallets or randomized MPC signers should use passphrase-protected `exportSovereignKeyVault()`.
+ */
+export async function createWalletKeyBackup(signer, account, keyPair, extraBuyerCapsules = [], options = {}) {
+  const norm = normalizeRequiredAccount(account, "createWalletKeyBackup");
+  if (!keyPair || typeof keyPair !== "object" || !keyPair.publicKey || !keyPair.privateKey) {
+    throw new Error("Valid asymmetric keyPair is required.");
+  }
   assertStrongRsaPublicKey(keyPair.publicKey);
   assertStrongRsaPrivateKey(keyPair.privateKey);
-  const norm = account.toLowerCase();
   const pubJwk = await cryptoObj.subtle.exportKey("jwk", keyPair.publicKey);
   let privJwk = null;
   let nonExtractableAnchored = false;
   if (keyPair.privateKey.extractable) {
     privJwk = await cryptoObj.subtle.exportKey("jwk", keyPair.privateKey);
-    if (!pubJwk?.n || !privJwk?.n || pubJwk.n !== privJwk.n) {
-      throw new Error("RSA keypair mismatch: public and private key moduli do not match.");
+    if (!pubJwk?.n || !privJwk?.n || pubJwk.n !== privJwk.n || !pubJwk?.e || !privJwk?.e || pubJwk.e !== privJwk.e) {
+      throw new Error("RSA keypair mismatch: public and private key modulus/exponent do not match.");
     }
   } else {
-    if (!signer || typeof signer.getAddress !== "function") {
+    if (!signer || typeof signer.getAddress !== "function" || typeof signer.signMessage !== "function") {
       throw new Error("INVARIANT-09 Enforcement: Private key is not extractable");
     }
+    const signerAddr = String((await signer.getAddress()) || "").trim().toLowerCase();
+    if (!signerAddr || signerAddr !== norm) {
+      throw new Error(`Signer address mismatch: expected ${norm}, got ${signerAddr || "none"}.`);
+    }
     nonExtractableAnchored = true;
-    await savePersistentKeyPair(norm, keyPair);
+    await savePersistentKeyPair(norm, keyPair, { preserveActiveAccount: true });
   }
   const domain = resolveBackupDomain();
   const kdfSaltHex = toHex(cryptoObj.getRandomValues(new Uint8Array(16)));
-  const aesKey = await deriveSigAesKeyV2(signer, norm, domain, kdfSaltHex);
+  const aesKey = await deriveSigAesKeyV2(signer, norm, domain, kdfSaltHex, {
+    verifyDeterministicSignature: Boolean(options?.verifyDeterministicSignature),
+  });
   const capsules = await getAllOwnerCapsulesPersistent(norm);
   const storedBuyers = await getAllBuyerCapsulesPersistent(norm);
   const buyerMap = new Map(
@@ -883,15 +1213,16 @@ export async function createWalletKeyBackup(signer, account, keyPair, extraBuyer
   );
   if (Array.isArray(extraBuyerCapsules)) {
     for (const item of extraBuyerCapsules) {
-      if (item && item.rawCid && item.capsule) {
+      if (item && typeof item.rawCid === "string" && item.rawCid.trim() && typeof item.capsule === "string" && item.capsule) {
+        const cleanCid = item.rawCid.trim();
         const cleanId = normalizeVaultDataId(item.dataId);
-        const itemKey = formatBuyerItemKey(item.rawCid, cleanId);
+        const itemKey = formatBuyerItemKey(cleanCid, cleanId);
         if (!buyerMap.has(itemKey)) {
           buyerMap.set(
             itemKey,
             cleanId
-              ? { dataId: /^\d+$/.test(cleanId) ? Number(cleanId) : cleanId, rawCid: item.rawCid, capsule: item.capsule }
-              : { rawCid: item.rawCid, capsule: item.capsule }
+              ? { dataId: toSafeVaultDataIdValue(cleanId), rawCid: cleanCid, capsule: item.capsule }
+              : { rawCid: cleanCid, capsule: item.capsule }
           );
         }
       }
@@ -901,6 +1232,8 @@ export async function createWalletKeyBackup(signer, account, keyPair, extraBuyer
   const portableRecords = await buildPortableRecords(norm, capsules, keyPair);
   const portableBuyerRecords = await buildPortableRecords(norm, buyerCapsules, keyPair);
   const iv = cryptoObj.getRandomValues(new Uint8Array(12));
+  const ivHex = toHex(iv);
+  const createdAt = Date.now();
   const backupPlainBytes = new TextEncoder().encode(
     JSON.stringify({
       pubJwk,
@@ -914,10 +1247,19 @@ export async function createWalletKeyBackup(signer, account, keyPair, extraBuyer
       domain
     })
   );
+  const aad = buildWalletBackupAad({
+    version: "GENO-WALLET-BACKUP-v2",
+    account: norm,
+    domain,
+    kdfSaltHex,
+    nonExtractableAnchored,
+    ivHex,
+    createdAt,
+  });
   let enc;
   try {
     enc = await cryptoObj.subtle.encrypt(
-      { name: "AES-GCM", iv },
+      { name: "AES-GCM", iv, additionalData: aad },
       aesKey,
       backupPlainBytes
     );
@@ -926,13 +1268,14 @@ export async function createWalletKeyBackup(signer, account, keyPair, extraBuyer
   }
   return JSON.stringify({
     version: "GENO-WALLET-BACKUP-v2",
+    aadVersion: 1,
     account: norm,
     domain,
     kdfSaltHex,
     nonExtractableAnchored,
-    ivHex: toHex(iv),
+    ivHex,
     ciphertextHex: toHex(new Uint8Array(enc)),
-    createdAt: Date.now()
+    createdAt
   }, null, 2);
 }
 export async function restoreWalletKeyBackup(signer, account, backupData, options = {}) {
@@ -945,8 +1288,8 @@ export async function restoreWalletKeyBackup(signer, account, backupData, option
   } catch {
     throw new Error("Corrupted wallet backup envelope.");
   }
-  const norm = account.toLowerCase();
-  if (!backup || typeof backup !== "object" || typeof backup.account !== "string") {
+  const norm = account.trim().toLowerCase();
+  if (!backup || typeof backup !== "object" || Array.isArray(backup) || typeof backup.account !== "string") {
     throw new Error("Corrupted wallet backup envelope.");
   }
   if (backup.account.toLowerCase() !== norm) throw new Error("Backup does not match current wallet address.");
@@ -993,7 +1336,26 @@ export async function restoreWalletKeyBackup(signer, account, backupData, option
   } else {
     aesKey = await deriveSigAesKeyLegacyV1(signer, norm);
   }
-  const dec = await cryptoObj.subtle.decrypt({ name: "AES-GCM", iv: fromHex(backup.ivHex) }, aesKey, fromHex(backup.ciphertextHex));
+  if (isV2 && backup.aadVersion !== undefined && backup.aadVersion !== 1) {
+    throw new Error(`Unsupported wallet backup aadVersion: ${String(backup.aadVersion)}.`);
+  }
+  const decryptParams =
+    isV2 && backup.aadVersion === 1
+      ? {
+          name: "AES-GCM",
+          iv: fromHex(backup.ivHex),
+          additionalData: buildWalletBackupAad({
+            version: backup.version,
+            account: backup.account,
+            domain: backup.domain,
+            kdfSaltHex: backup.kdfSaltHex,
+            nonExtractableAnchored: Boolean(backup.nonExtractableAnchored),
+            ivHex: backup.ivHex,
+            createdAt: backup.createdAt ?? 0,
+          }),
+        }
+      : { name: "AES-GCM", iv: fromHex(backup.ivHex) };
+  const dec = await cryptoObj.subtle.decrypt(decryptParams, aesKey, fromHex(backup.ciphertextHex));
   const decView = new Uint8Array(dec);
   let parsed;
   try {
@@ -1006,7 +1368,7 @@ export async function restoreWalletKeyBackup(signer, account, backupData, option
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
     throw new Error("Corrupted wallet backup payload: Expected decrypted JSON object.");
   }
-  if (parsed.account && String(parsed.account).toLowerCase() !== norm) {
+  if (parsed.account && String(parsed.account).trim().toLowerCase() !== norm) {
     throw new Error("Account mismatch in decrypted wallet backup payload.");
   }
   if (expectedDomain && (typeof parsed.domain !== "string" || parsed.domain !== expectedDomain)) {
@@ -1016,19 +1378,17 @@ export async function restoreWalletKeyBackup(signer, account, backupData, option
   if (!pubJwk || typeof pubJwk !== "object" || Array.isArray(pubJwk) || typeof pubJwk.n !== "string" || !pubJwk.n) {
     throw new Error("Corrupted wallet backup payload: Missing or invalid RSA public JWK.");
   }
-  let publicKey = await cryptoObj.subtle.importKey("jwk", pubJwk, { name: "RSA-OAEP", hash: "SHA-256" }, true, ["encrypt"]);
-  assertStrongRsaPublicKey(publicKey);
+  let publicKey = await importPublicKey(pubJwk);
   let privateKey = null;
   let keyRotated = false;
   if (privJwk !== undefined && privJwk !== null) {
     if (typeof privJwk !== "object" || Array.isArray(privJwk) || typeof privJwk.n !== "string" || !privJwk.n) {
       throw new Error("Corrupted wallet backup payload: Invalid RSA private JWK.");
     }
-    if (privJwk.n !== pubJwk.n) {
-      throw new Error("RSA keypair mismatch in wallet backup: public and private key moduli do not match.");
+    if (privJwk.n !== pubJwk.n || (privJwk.e && pubJwk.e && privJwk.e !== pubJwk.e)) {
+      throw new Error("RSA keypair mismatch in wallet backup: public and private key modulus/exponent do not match.");
     }
-    privateKey = await cryptoObj.subtle.importKey("jwk", privJwk, { name: "RSA-OAEP", hash: "SHA-256" }, false, ["decrypt"]);
-    assertStrongRsaPrivateKey(privateKey);
+    privateKey = await importPrivateKey(privJwk);
   } else {
     const existing = await loadPersistentKeyPair(norm);
     if (existing && existing.privateKey) {
@@ -1037,7 +1397,7 @@ export async function restoreWalletKeyBackup(signer, account, backupData, option
         publicKey = existing.publicKey;
         try {
           const existingPubJwk = await cryptoObj.subtle.exportKey("jwk", existing.publicKey);
-          if (!existingPubJwk?.n || existingPubJwk.n !== pubJwk.n) {
+          if (!existingPubJwk?.n || existingPubJwk.n !== pubJwk.n || !existingPubJwk?.e || !pubJwk?.e || existingPubJwk.e !== pubJwk.e) {
             keyRotated = true;
           }
         } catch {
@@ -1053,14 +1413,15 @@ export async function restoreWalletKeyBackup(signer, account, backupData, option
       keyRotated = true;
     }
   }
-  if (privateKey) await savePersistentKeyPair(norm, { publicKey, privateKey });
+  if (privateKey) await savePersistentKeyPair(norm, { publicKey, privateKey }, { preserveActiveAccount: true });
   const { restoredCids, restoredBuyerCids, keyRotated: capsulesKeyRotated } = await restoreCapsulesAcrossDevices(
     norm,
     capsules,
     portableRecords,
     privateKey ? { publicKey, privateKey } : null,
     buyerCapsules || [],
-    portableBuyerRecords || []
+    portableBuyerRecords || [],
+    { preserveActiveAccount: true }
   );
   const effectiveKeyRotated = keyRotated || Boolean(capsulesKeyRotated);
   return {

@@ -6,6 +6,7 @@ import {
   encryptGenomicData,
   decryptGenomicData,
   generateAsymmetricKeyPair,
+  exportPublicKey,
   packageKeyCapsule,
   decryptKeyCapsule,
   computeDataHash
@@ -146,11 +147,12 @@ describe("Diverse Genomic Datasets EVM & Cryptographic Compatibility (GA4GH, GAT
       // Verify NFT minted to dataOwner
       expect(await genomicNFT.ownerOf(tokenId)).to.equal(dataOwner.address);
 
-      // 4. Researcher generates keypair and purchases access via grantAccess
+      // 4. Researcher generates keypair, registers public key (F08), and purchases access with slippage cap (F17)
       const researcherKeypair = await generateAsymmetricKeyPair(false);
+      await (await genomicsRegistry.connect(researcher).registerResearcherPublicKey(JSON.stringify(await exportPublicKey(researcherKeypair.publicKey)))).wait();
 
       const ownerBalanceBefore = await genomicToken.balanceOf(dataOwner.address);
-      const txBuy = await genomicsRegistry.connect(researcher).grantAccess(dataId);
+      const txBuy = await genomicsRegistry.connect(researcher).grantAccess(dataId, ds.priceGeno);
       await txBuy.wait();
 
       // Verify grant is active

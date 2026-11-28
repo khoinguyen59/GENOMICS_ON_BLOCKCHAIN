@@ -362,6 +362,15 @@ export default function DragDropMintingStudio({ onPublishSuccess }) {
         const headerText = event.target.result;
         parseVcfAndAutofill(headerText, file.name, file.size, true, seq);
       };
+      reader.onerror = () => {
+        if (uploadSeqRef.current !== seq) return;
+        showToast(
+          langRef.current === "vi"
+            ? `Không thể đọc phần đầu tệp ${file.name}. Vui lòng kiểm tra quyền truy cập tệp.`
+            : `Failed to read header slice of ${file.name}. Please check file permissions.`,
+          "error"
+        );
+      };
       reader.readAsText(headerSlice);
     } else {
       setIsChunkedMode(false);
@@ -372,6 +381,15 @@ export default function DragDropMintingStudio({ onPublishSuccess }) {
         const text = event.target.result;
         setRawFileText(text);
         parseVcfAndAutofill(text, file.name, file.size, false, seq);
+      };
+      reader.onerror = () => {
+        if (uploadSeqRef.current !== seq) return;
+        showToast(
+          langRef.current === "vi"
+            ? `Không thể đọc tệp ${file.name}. Vui lòng thử lại.`
+            : `Failed to read file ${file.name}. Please try again.`,
+          "error"
+        );
       };
       reader.readAsText(file);
     }
@@ -596,7 +614,16 @@ export default function DragDropMintingStudio({ onPublishSuccess }) {
             </span>
           </div>
 
-          {/* INTERACTIVE DRAG & DROP ZONE */}
+          {/* INTERACTIVE DRAG & DROP ZONE (F81: hidden file input kept as sibling, never nested inside role="button") */}
+          <input
+            type="file"
+            id="genomic-file-input"
+            aria-label={t("dragDropBoxTitle")}
+            ref={fileInputRef}
+            style={{ display: "none" }}
+            accept=".vcf,.vcf.gz,.bcf,.gvcf,.g.vcf,.gvcf.gz,.bam,.c4gh,.fastq,.fastq.gz,.fq,.fq.gz,.fasta,.fa,.json,.txt"
+            onChange={handleFileInputChange}
+          />
           <div
             className={`drag-drop-zone ${isDragging ? "dragging-active" : ""}`}
             role="button"
@@ -622,15 +649,6 @@ export default function DragDropMintingStudio({ onPublishSuccess }) {
               }
             }}
           >
-            <input
-              type="file"
-              id="genomic-file-input"
-              aria-label={t("dragDropBoxTitle")}
-              ref={fileInputRef}
-              style={{ display: "none" }}
-              accept=".vcf,.vcf.gz,.bcf,.gvcf,.g.vcf,.gvcf.gz,.bam,.c4gh,.fastq,.fastq.gz,.fq,.fq.gz,.fasta,.fa,.json,.txt"
-              onChange={handleFileInputChange}
-            />
             <div className="drop-icon-wrap">
               <SealedCipherIcon size={32} color={isDragging ? "var(--accent-emerald)" : "var(--accent-cyan)"} />
             </div>
@@ -859,6 +877,7 @@ export default function DragDropMintingStudio({ onPublishSuccess }) {
                   <option value="Physical Traits & Performance">{t("catTraits")}</option>
                   <option value="Sensory & Metabolism">{t("catSensory")}</option>
                   <option value="Population Genetics">{t("cat1000G")}</option>
+                  <option value="NGS Sequencing Reads">{t("sigNgsReads")}</option>
                 </select>
               </div>
               <div className="form-field">
@@ -876,6 +895,9 @@ export default function DragDropMintingStudio({ onPublishSuccess }) {
                   <option value="0/1 Heterozygous">{t("zygHet")}</option>
                   <option value="1/1 Homozygous Alt">{t("zygHomAlt")}</option>
                   <option value="0/0 Homozygous Ref">{t("zygHomRef")}</option>
+                  <option value="Multi-read Q30">{t("zygMultiRead")}</option>
+                  <option value="Haploid (chrM)">{t("zygHaploid")}</option>
+                  <option value="Multi-sample (0/1, 1/1)">{t("zygMultiSample")}</option>
                 </select>
               </div>
             </div>

@@ -94,6 +94,7 @@ describe("AGENT2 :: GenomicZkVerifier BN254 proof forgery (fake trusted setup)",
     const Z = await ethers.getContractFactory("GenomicZkVerifier");
     zk = await Z.deploy(token.target);
     await zk.waitForDeployment();
+    await (await zk.connect(sponsor).setRequireLabAttestation(false)).wait();
 
     const fund = reward * maxClaims;
     await (await token.connect(sponsor).approve(zk.target, fund)).wait();

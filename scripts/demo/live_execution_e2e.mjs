@@ -514,7 +514,10 @@ async function main() {
   );
 
   const escrowRecord = await registryContract.escrowDeposits(escrowDataId, researcher.address);
-  console.log(`    Escrow Deposit Verified: ${ethers.formatEther(escrowRecord.amount || escrowRecord[2])} $GENO, disputeWindow=${escrowRecord.disputeWindow || escrowRecord[4]}s`);
+  if (escrowRecord.amount === undefined || escrowRecord.disputeWindow === undefined) {
+    throw new Error("Unexpected escrowDeposits return struct: missing named fields amount/disputeWindow.");
+  }
+  console.log(`    Escrow Deposit Verified: ${ethers.formatEther(escrowRecord.amount)} $GENO, disputeWindow=${escrowRecord.disputeWindow}s`);
 
   // --------------------------------------------------------------------------
   // STEP 9: ADVERSARIAL ATTACK PREVENTION (ZERO-TRUST CONFIRMATION)

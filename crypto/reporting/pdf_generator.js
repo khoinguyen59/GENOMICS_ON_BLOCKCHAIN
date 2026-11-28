@@ -7,34 +7,189 @@
 /**
  * Cleanly normalize Vietnamese diacritics and special characters to their
  * clean Latin equivalents for standard PDF-1.4 Type1 / Helvetica font rendering,
- * eliminating corrupt UTF-8 multi-byte mojibake and broken escape sequences.
- * @param {string} str 
+ * eliminating corrupt UTF-8 multi-byte mojibake, CR/LF stream injection, and broken escape sequences.
+ * Preserves falsy numeric values such as 0 (F40).
+ * @param {string|number} str 
  * @returns {string}
  */
 export function normalizeVietnameseText(str) {
-  if (!str) return "";
+  if (str === null || str === undefined) return "";
   return String(str)
+    .replace(/\u2014/g, "--")
+    .replace(/\u2013/g, "-")
     .normalize("NFD")
     .replace(/[\u0300-\u036f]/g, "")
     .replace(/[đĐ]/g, (c) => (c === "đ" ? "d" : "D"))
+    .replace(/[\r\n\t\x00-\x1f\x7f]+/g, " ")
     .replace(/[^\x20-\x7E\xA0-\xFF]/g, " ");
 }
 
 /**
- * Escape string for PDF literal text formatting with full UTF-8 / Vietnamese protection
- * @param {string} str 
+ * Escape string for PDF literal text formatting with full UTF-8 / Vietnamese / CR-LF protection.
+ * Preserves falsy numeric values such as 0 (F40).
+ * @param {string|number} str 
  * @returns {string}
  */
 export function escapePdfLiteral(str) {
-  if (!str) return "";
-  const emDashReplaced = String(str)
-    .replace(/\u2014/g, "--")
-    .replace(/\u2013/g, "-");
-  const normalized = normalizeVietnameseText(emDashReplaced);
+  if (str === null || str === undefined) return "";
+  const normalized = normalizeVietnameseText(str);
   return normalized
     .replace(/\\/g, "\\\\")
     .replace(/\(/g, "\\(")
     .replace(/\)/g, "\\)");
+}
+
+/**
+ * Conservative Type1 Helvetica string width estimator in PDF points (1/72 in)
+ * for MediaBox [0 0 612 792] line-wrapping (50pt left/right margins => 512pt usable width).
+ * Uses AFM-safe upper bounds (e.g. '@' = 1.02 em, 'W' = 0.96 em) so even worst-case strings stay <= 512pt.
+ * @param {string} text Normalized unescaped text
+ * @param {number} [fontSize=11]
+ * @returns {number}
+ */
+export function estimateHelveticaLineWidthPt(text, fontSize = 11) {
+  const s = String(text ?? "");
+  let emUnits = 0;
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i];
+    if ("ilI1.,:;!|' ".includes(ch)) emUnits += 0.30;
+    else if ("fjrt()[]{}-/\\".includes(ch)) emUnits += 0.38;
+    else if (ch === "@") emUnits += 1.02;
+    else if (ch === "W") emUnits += 0.96;
+    else if ("Mmw#%&".includes(ch)) emUnits += 0.90;
+    else if (ch >= "A" && ch <= "Z") emUnits += 0.72;
+    else if (ch >= "0" && ch <= "9") emUnits += 0.58;
+    else emUnits += 0.58;
+  }
+  return emUnits * fontSize;
+}
+
+/**
+ * Wrap normalized text cleanly onto lines strictly fitting within `maxWidthPt` (<= 512pt for MediaBox 612pt),
+ * hard-breaking uninterrupted >=90-char tokens so no text ever clips past the page margin (F40 / Gate 19).
+ * @param {string} text
+ * @param {number} [fontSize=11]
+ * @param {number} [maxWidthPt=496]
+ * @returns {string[]}
+ */
+export function wrapPdfTextLines(text, fontSize = 11, maxWidthPt = 496) {
+  const clean = normalizeVietnameseText(text).replace(/\s+/g, " ").trim();
+  if (!clean) return [""];
+  const words = clean.split(" ");
+  const lines = [];
+  let current = "";
+
+  const pushHardBrokenToken = (token) => {
+    let chunk = "";
+    for (let i = 0; i < token.length; i++) {
+      const next = chunk + token[i];
+      if (chunk && estimateHelveticaLineWidthPt(next, fontSize) > maxWidthPt) {
+        lines.push(chunk);
+        chunk = token[i];
+      } else {
+        chunk = next;
+      }
+    }
+    return chunk;
+  };
+
+  for (const word of words) {
+    if (!current) {
+      if (estimateHelveticaLineWidthPt(word, fontSize) <= maxWidthPt) {
+        current = word;
+      } else {
+        current = pushHardBrokenToken(word);
+      }
+      continue;
+    }
+    const candidate = `${current} ${word}`;
+    if (estimateHelveticaLineWidthPt(candidate, fontSize) <= maxWidthPt) {
+      current = candidate;
+    } else {
+      lines.push(current);
+      if (estimateHelveticaLineWidthPt(word, fontSize) <= maxWidthPt) {
+        current = word;
+      } else {
+        current = pushHardBrokenToken(word);
+      }
+    }
+  }
+  if (current) lines.push(current);
+  return lines;
+}
+
+function resolveCohortInterpretationBullets(rawInfo = {}) {
+  const { gene, disease, variant } = rawInfo && typeof rawInfo === "object" ? rawInfo : {};
+  const context = `${String(gene ?? "")} ${String(disease ?? "")} ${String(variant ?? "")}`.toLowerCase();
+
+  if (/\b(fastq|novaseq|wgs\s*reads|sequencing\s*read|srr\d+)\b/.test(context)) {
+    return [
+      "1. High-throughput short-read sequencing dataset (FASTQ format, Phred Q30 quality profile).",
+      "2. Raw sequencing reads prepared for reference alignment, QC, and population genomics research.",
+      "3. Sequencing data is client-side encrypted with AES-256-GCM and pinned to private IPFS.",
+    ];
+  }
+  if (/\b(fasta|chrm|nc_012920|mitochondrial|contig)\b/.test(context)) {
+    return [
+      "1. Reference nucleotide sequence assembly (FASTA format, GRCh38 / RefSeq benchmark standard).",
+      "2. Structural reference contig suitable for read alignment and comparative sequence analysis.",
+      "3. Sequence payload is client-side encrypted with AES-256-GCM and pinned to private IPFS.",
+    ];
+  }
+  if (/\b(herc2|oca2|rs12913832|eye\s*color|pigment|melanin)\b/.test(context)) {
+    return [
+      "1. Non-pathological regulatory polymorphism catalogued in dbSNP / 1000 Genomes reference panels.",
+      "2. Intronic enhancer locus associated with human iris and melanin pigmentation variation.",
+      "3. Sequencing data is client-side encrypted with AES-256-GCM and pinned to private IPFS.",
+    ];
+  }
+  if (/\b(actn3|rs1815739|r577x|muscle|sprint)\b/.test(context)) {
+    return [
+      "1. Non-pathological structural gene polymorphism catalogued in dbSNP / population genomics panels.",
+      "2. Alpha-actinin-3 (ACTN3) locus associated with fast-twitch skeletal muscle fiber composition.",
+      "3. Sequencing data is client-side encrypted with AES-256-GCM and pinned to private IPFS.",
+    ];
+  }
+  if (/\b(tas2r38|rs713598|bitter|ptc|taste)\b/.test(context)) {
+    return [
+      "1. Non-pathological sensory receptor polymorphism catalogued in dbSNP / population panels.",
+      "2. Taste receptor TAS2R38 locus associated with phenylthiocarbamide (PTC) bitter taste perception.",
+      "3. Sequencing data is client-side encrypted with AES-256-GCM and pinned to private IPFS.",
+    ];
+  }
+  if (/\b(edar|rs3827760|val370ala|hair\s*thick)\b/.test(context)) {
+    return [
+      "1. Non-pathological adaptive missense polymorphism catalogued in East Asian population panels.",
+      "2. Ectodysplasin A receptor (EDAR) locus associated with hair shaft thickness and dental morphology.",
+      "3. Sequencing data is client-side encrypted with AES-256-GCM and pinned to private IPFS.",
+    ];
+  }
+  if (/\b(abcc11|rs17822931|earwax|cerumen|apocrine)\b/.test(context)) {
+    return [
+      "1. Non-pathological missense polymorphism catalogued in East Asian / global reference panels.",
+      "2. ABCC11 transporter locus associated with human cerumen (earwax) type and apocrine traits.",
+      "3. Sequencing data is client-side encrypted with AES-256-GCM and pinned to private IPFS.",
+    ];
+  }
+  if (/\b(na12878|giab|samtools|bcftools|multi-sample|benchmark|callset)\b/.test(context)) {
+    return [
+      "1. Multi-locus germline reference benchmark callset (NIST GIAB / SAMtools / 1000 Genomes).",
+      "2. Standard truth-set variants for bioinformatics pipeline validation and benchmarking.",
+      "3. Variant callset is client-side encrypted with AES-256-GCM and pinned to private IPFS.",
+    ];
+  }
+  if (/\b(aldh2|adh1b|rs671|lct|mcm6|rs4988235|cyp1a2|rs762551|cyp2c19|alcohol|lactase|caffeine)\b/.test(context)) {
+    return [
+      "1. Non-pathological molecular variant catalogued in 1000 Genomes Project & dbSNP benchmark.",
+      "2. Functional metabolic / pharmacogenomic polymorphism associated with enzyme activity.",
+      "3. Sequencing data is client-side encrypted with AES-256-GCM and pinned to private IPFS.",
+    ];
+  }
+  return [
+    "1. Non-pathological molecular genomic record structured under GA4GH Phenopackets v2 standards.",
+    "2. Annotated population/reference genomic locus prepared for privacy-preserving cohort research.",
+    "3. Genomic payload is client-side encrypted with AES-256-GCM and pinned to private IPFS.",
+  ];
 }
 
 /**
@@ -56,61 +211,63 @@ export function encodeWinAnsiBytes(str) {
 
 /**
  * Generate a valid, renderable PDF 1.4 clinical genomic summary report
+ * with cohort-accurate molecular annotations and MediaBox [0 0 612 792] (<= 512pt) line wrapping.
  * @param {Object} params
- * @param {string} [params.subjectId="1000G_KHV_01"] Patient pseudonym
- * @param {string} [params.disease="1000 Genomes Project - Population Genomic Variation (KHV Cohort)"] Indication or condition
- * @param {string} [params.gene="ALDH2"] Analyzed gene
- * @param {string} [params.variant="rs671 (c.1510G>A, p.Glu504Lys)"] Benign/functional variant notation
- * @param {string} [params.date] Report issue date
+ * @param {string|number} [params.subjectId="1000G_KHV_01"] Patient pseudonym
+ * @param {string|number} [params.disease="1000 Genomes Project - Population Genomic Variation (KHV Cohort)"] Indication or condition
+ * @param {string|number} [params.gene="ALDH2"] Analyzed gene
+ * @param {string|number} [params.variant="rs671 (c.1510G>A, p.Glu504Lys)"] Benign/functional variant notation
+ * @param {string|number} [params.date] Report issue date
  * @param {string} [params.fontName="Helvetica"] Base Type1 font name
  * @returns {Uint8Array} Valid ISO 32000 / PDF-1.4 binary bytes
  */
-export function generateClinicalPdfReport({
-  subjectId = "1000G_KHV_01",
-  disease = "1000 Genomes Project - Population Genomic Variation (KHV Cohort)",
-  gene = "ALDH2",
-  variant = "rs671 (c.1510G>A, p.Glu504Lys)",
-  date = new Date().toISOString().split("T")[0],
-  fontName = "Helvetica",
-} = {}) {
-  const safeSubjectId = escapePdfLiteral(subjectId);
-  const safeDisease = escapePdfLiteral(disease);
-  const safeGene = escapePdfLiteral(gene);
-  const safeVariant = escapePdfLiteral(variant);
-  const safeDate = escapePdfLiteral(date);
+export function generateClinicalPdfReport(rawParams = {}) {
+  const params = rawParams && typeof rawParams === "object" && !Array.isArray(rawParams) ? rawParams : {};
+  const {
+    subjectId = "1000G_KHV_01",
+    disease = "1000 Genomes Project - Population Genomic Variation (KHV Cohort)",
+    gene = "ALDH2",
+    variant = "rs671 (c.1510G>A, p.Glu504Lys)",
+    date = new Date().toISOString().split("T")[0],
+    fontName = "Helvetica",
+  } = params;
   const safeFontName = String(fontName || "Helvetica").replace(/[^A-Za-z0-9-]/g, "") || "Helvetica";
+  const maxWidthPt = 496; // Strictly <= 512pt usable width inside MediaBox [0 0 612 792] (50pt L/R margins)
 
-  const content = [
+  const ops = [
     "BT",
-    "/F1 18 Tf",
+    "/F1 16 Tf",
     "50 740 Td",
     "(MOLECULAR GENOMICS & BIO-INFORMATICS SUMMARY) Tj",
-    "0 -30 Td",
-    "/F1 11 Tf",
-    `(Report Date: ${safeDate}) Tj`,
-    "0 -20 Td",
-    `(Sample Pseudonym ID: ${safeSubjectId}) Tj`,
-    "0 -20 Td",
-    `(Genomic Cohort / Trait: ${safeDisease}) Tj`,
-    "0 -20 Td",
-    `(Target Locus / Gene: ${safeGene}) Tj`,
-    "0 -20 Td",
-    `(Identified Molecular Variant: ${safeVariant}) Tj`,
-    "0 -30 Td",
-    "/F1 12 Tf",
-    "(MOLECULAR INTERPRETATION & ANNOTATION:) Tj",
-    "0 -20 Td",
-    "/F1 10 Tf",
-    "(1. Molecular variant catalogued in 1000 Genomes Project & dbSNP benchmark.) Tj",
-    "0 -18 Td",
-    "(2. Functional metabolic polymorphism associated with enzyme activity.) Tj",
-    "0 -18 Td",
-    "(3. Sequencing data is client-side encrypted with AES-256-GCM and pinned to IPFS.) Tj",
-    "0 -30 Td",
-    "/F1 9 Tf",
-    "(Integrity Verification: SHA-256 Authenticated Ciphertext on EVM Blockchain) Tj",
-    "ET",
-  ].join("\n");
+  ];
+  let cursorY = 740;
+  const emitWrapped = (rawText, fontSize, gapBefore = 16, lineStep = 14) => {
+    const lines = wrapPdfTextLines(rawText, fontSize, maxWidthPt);
+    ops.push(`/F1 ${fontSize} Tf`);
+    for (let i = 0; i < lines.length; i++) {
+      const step = i === 0 ? gapBefore : lineStep;
+      if (cursorY - step < 48) break;
+      cursorY -= step;
+      ops.push(`0 -${step} Td`);
+      ops.push(`(${escapePdfLiteral(lines[i])}) Tj`);
+    }
+  };
+
+  emitWrapped(`Report Date: ${date ?? ""}`, 11, 28, 15);
+  emitWrapped(`Sample Pseudonym ID: ${subjectId ?? ""}`, 11, 18, 15);
+  emitWrapped(`Genomic Cohort / Trait: ${disease ?? ""}`, 11, 18, 15);
+  emitWrapped(`Target Locus / Gene: ${gene ?? ""}`, 11, 18, 15);
+  emitWrapped(`Identified Molecular Variant: ${variant ?? ""}`, 11, 18, 15);
+
+  emitWrapped("MOLECULAR INTERPRETATION & ANNOTATION:", 12, 26, 16);
+  const bullets = resolveCohortInterpretationBullets({ gene, disease, variant });
+  for (let idx = 0; idx < bullets.length; idx++) {
+    emitWrapped(bullets[idx], 10, idx === 0 ? 18 : 16, 14);
+  }
+
+  emitWrapped("Integrity Verification: SHA-256 Authenticated Ciphertext on EVM Blockchain", 9, 26, 13);
+  ops.push("ET");
+  const content = ops.join("\n");
 
   const getByteLen = (str) => encodeWinAnsiBytes(str).length;
   const streamBytes = encodeWinAnsiBytes(content);

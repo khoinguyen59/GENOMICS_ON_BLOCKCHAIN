@@ -35,7 +35,7 @@ const PRESET_BY_DATA_ID = {
   13: PRESET_CATALOG.SAMTOOLS_REF_PANEL
 };
 
-export function useGenomicCatalog({ account, getContracts, lang }) {
+export function useGenomicCatalog({ account, getContracts, lang, chainEpoch = 0 }) {
   const [rawDatasets, setRawDatasets] = useState([]);
   const [catalogError, setCatalogError] = useState(null);
   const [rawPurchasedData, setRawPurchasedData] = useState([]);
@@ -249,7 +249,11 @@ export function useGenomicCatalog({ account, getContracts, lang }) {
           let metadataSource = "unavailable";
           if (raw.metadataCid) {
             try {
-              const bytes = await retrieveFromIpfs(raw.metadataCid, undefined, { fastCatalog: true });
+              const bytes = await retrieveFromIpfs(raw.metadataCid, undefined, {
+                fastCatalog: true,
+                expectedSha256: hasAnchorHash ? resolvedMetadataHash : null,
+                verifyCid: !hasAnchorHash,
+              });
               if (bytes?.length) {
                 if (hasAnchorHash) {
                   const computedHash = ethers.sha256(bytes);
@@ -281,7 +285,10 @@ export function useGenomicCatalog({ account, getContracts, lang }) {
                 metadataSource = seedMatch ? "offline_fallback" : "unavailable";
               }
             } catch (e) {
-              if (metadataVerificationStatus !== "tampered") {
+              if (e?.tampered === true || /Cryptographic tamper detected/i.test(String(e?.message || ""))) {
+                metadataVerificationStatus = "tampered";
+                evictLocalIpfsContent(raw.metadataCid);
+              } else if (metadataVerificationStatus !== "tampered") {
                 if (e instanceof SyntaxError) {
                   metadataVerificationStatus = "malformed";
                 } else {
@@ -428,15 +435,15 @@ export function useGenomicCatalog({ account, getContracts, lang }) {
                 let canRefund = !dep.released && !dep.refunded && !isDisp && (
                   capsuleDelivered
                     ? (
-                        chainNowSec < lockDeadline &&
-                        (d.statusNum === 2 || d.statusNum === 1)
+                        d.statusNum === 2 ||
+                        (d.statusNum === 1 && chainNowSec < lockDeadline)
                       )
                     : (isInactive || chainNowSec >= deliveryDeadline)
                 );
                 if (
                   canRefund &&
                   capsuleDelivered &&
-                  d.statusNum === 1 &&
+                  (d.statusNum === 1 || d.statusNum === 2) &&
                   contracts.registry.claimEscrowRefund?.staticCall
                 ) {
                   try {
@@ -494,7 +501,11 @@ export function useGenomicCatalog({ account, getContracts, lang }) {
           return purchasedList.map((n) => {
             const key = `${n.accountAddr || ""}:${n.dataId}`;
             const p = prevMap.get(key);
-            if (p?.decryptedContent && n.status === "Active" && !n.escrowInfo?.isDisputed) {
+            if (
+              p?.decryptedContent &&
+              (n.status === "Active" || (n.isOwner && n.status === "Paused")) &&
+              !n.escrowInfo?.isDisputed
+            ) {
               return {
                 ...n,
                 decryptedContent: p.decryptedContent,
@@ -522,11 +533,11 @@ export function useGenomicCatalog({ account, getContracts, lang }) {
     }
   }, [getContracts]);
 
-  // MED-02: Immediately purge previous wallet's purchased/decrypted buffers on EVERY wallet change before RPC resolves
+  // MED-02 / F79: Immediately purge previous wallet's purchased/decrypted buffers on wallet or chain change before RPC resolves
   useEffect(() => {
     setRawPurchasedData([]);
     fetchOnChainDatasets(account);
-  }, [fetchOnChainDatasets, account]);
+  }, [fetchOnChainDatasets, account, chainEpoch]);
 
   const confirmCapsuleAndReleaseEscrow = useCallback(
     async (dataId) => {

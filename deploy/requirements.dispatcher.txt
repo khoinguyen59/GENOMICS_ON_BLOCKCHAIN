@@ -1,3 +1,7 @@
+# GenoChain Protocol - Custodial Capsule Dispatcher Runtime Dependencies (Exact Pins)
+# Optional AWS KMS support (boto3==1.35.99) lives in deploy/requirements.dispatcher-kms.txt.
+# For air-gapped hash-verified builds, generate platform lockfiles via:
+#   uv pip compile --generate-hashes deploy/requirements.dispatcher.txt -o deploy/requirements.dispatcher.lock.txt
 web3==7.16.0
 cryptography==46.0.3
 eth-account==0.14.0

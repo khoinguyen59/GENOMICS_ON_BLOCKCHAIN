@@ -427,18 +427,33 @@ async def run_e2e(base_url: str, rpc_url: str, ipfs_api: str, timeout_ms: int):
                 await page.wait_for_selector(".opensea-modal-container", state="detached", timeout=timeout_ms)
             print("  [PASS] Account #2 purchased Seed #1 with Timelock Escrow Protection")
 
-            # Run real capsule_dispatcher.py subprocess with explicit offline signing key
+            # Run real capsule_dispatcher.py subprocess using a 0600 temp keyfile (F85: never expose private key in CLI argv)
+            tmp_pk_fd, tmp_pk_path = tempfile.mkstemp(prefix="genochain_e2e_pk_", suffix=".key")
+            try:
+                os.write(tmp_pk_fd, (HARDHAT_PK_0 + "\n").encode("utf-8"))
+            finally:
+                os.close(tmp_pk_fd)
+            try:
+                os.chmod(tmp_pk_path, 0o600)
+            except OSError:
+                pass
             cmd = [
                 sys.executable,
                 str(REPO_ROOT / "scripts" / "demo" / "capsule_dispatcher.py"),
                 "--rpc-url",
                 rpc_url,
-                "--private-key",
-                HARDHAT_PK_0,
+                "--private-key-file",
+                tmp_pk_path,
                 "--checkpoint",
                 str(tmp_checkpoint),
             ]
-            proc = subprocess.run(cmd, cwd=str(REPO_ROOT), capture_output=True, text=True, timeout=60)
+            try:
+                proc = subprocess.run(cmd, cwd=str(REPO_ROOT), capture_output=True, text=True, timeout=60)
+            finally:
+                try:
+                    os.unlink(tmp_pk_path)
+                except OSError:
+                    pass
             if proc.returncode != 0:
                 raise AssertionError(
                     f"capsule_dispatcher.py exited {proc.returncode}:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"

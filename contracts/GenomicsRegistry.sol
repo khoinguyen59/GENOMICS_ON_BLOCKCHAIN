@@ -59,6 +59,8 @@ contract GenomicsRegistry is GenomicsRegistryStorage {
     error PriceExceedsMax(uint256 currentPrice, uint256 maxPrice);
     /// @notice Thrown when governance attempts to rescue escrowed paymentToken balances.
     error CannotRescuePaymentToken();
+    /// @notice Thrown when governance attempts to permanently renounce ownership to address(0).
+    error OwnershipRenunciationDisabled();
 
     modifier nonReentrant() {
         _nonReentrantBefore();
@@ -83,9 +85,11 @@ contract GenomicsRegistry is GenomicsRegistryStorage {
 
     /**
      * @notice Deploy GenomicsRegistry linked to `$GENO` and `GenomicNFT` and initialize its child modules.
+     * @dev Least-privilege default (F15): `capsuleDispatcher` initializes to `address(0)` so no global custodial
+     *      dispatcher is active unless explicitly configured via `setCapsuleDispatcher`.
      * @param _paymentToken Address of the ERC-20 $GENO payment token.
      * @param _genomicNFT Address of the ERC-721 / EIP-2981 GenomicNFT contract.
-     * @param initialOwner Initial governance owner and default capsule dispatcher.
+     * @param initialOwner Initial governance owner.
      */
     constructor(
         address _paymentToken,
@@ -99,7 +103,13 @@ contract GenomicsRegistry is GenomicsRegistryStorage {
         GENOMIC_NFT = GenomicNFT(_genomicNFT);
         METADATA_STORE = new GenomicsMetadataStore(_genomicNFT);
         ESCROW_ENGINE = new GenomicsEscrowEngine(_genomicNFT);
-        capsuleDispatcher = initialOwner;
+    }
+
+    /**
+     * @notice Permanently disables single-tx ownership renunciation to prevent bricking protocol governance.
+     */
+    function renounceOwnership() public view override onlyOwner {
+        revert OwnershipRenunciationDisabled();
     }
 
     /**
@@ -364,7 +374,8 @@ contract GenomicsRegistry is GenomicsRegistryStorage {
     }
 
     function _isDispatcherOrWorker(uint256 dataId, address caller) internal view returns (bool) {
-        return (caller == capsuleDispatcher && !dispatcherDisabled[dataId]) || METADATA_STORE.isAuthorizedWorker(dataId, caller);
+        return (capsuleDispatcher != address(0) && caller == capsuleDispatcher && !dispatcherDisabled[dataId]) ||
+            METADATA_STORE.isAuthorizedWorker(dataId, caller);
     }
 
     function _checkDataOwnerOrDispatcher(uint256 dataId) internal view {
@@ -396,10 +407,19 @@ contract GenomicsRegistry is GenomicsRegistryStorage {
     }
 
     /**
+     * @notice Enable or disable deprecated unanchored legacy registration entrypoints (F22).
+     * @param disabled True to require atomic 3-hash bundle registration (`registerGenomicDataBundle` / `revealAndRegisterGenomicDataBundle`).
+     */
+    function setLegacyRegistrationDisabled(bool disabled) external onlyOwner {
+        legacyRegistrationDisabled = disabled;
+        emit LegacyRegistrationPolicyUpdated(disabled);
+    }
+
+    /**
      * @notice Submit salted commitment `keccak256(abi.encodePacked(rawDataHash, salt, msg.sender))`.
      * @param commitment Salted hash commitment binding rawDataHash, salt, and msg.sender.
      */
-    function commitGenomicData(bytes32 commitment) external {
+    function commitGenomicData(bytes32 commitment) external nonReentrant {
         uint256 blockNum = METADATA_STORE.commitGenomicData(commitment, msg.sender);
         emit GenomicDataCommitted(commitment, msg.sender, blockNum);
     }
@@ -411,7 +431,7 @@ contract GenomicsRegistry is GenomicsRegistryStorage {
      * @param salt Random 32-byte blinding salt used during commitment.
      * @param cidsAndUri Array `[rawCid, summaryCid, metadataCid, tokenUri]`.
      * @param price License price in $GENO wei.
-     * @param accessDuration License duration in seconds (1..365 days).
+     * @param accessDuration License duration in seconds (1 hour..365 days).
      * @param royaltyBps EIP-2981 royalty basis points (0..5000).
      * @return dataId Newly assigned dataset identifier.
      */
@@ -423,6 +443,7 @@ contract GenomicsRegistry is GenomicsRegistryStorage {
         uint256 accessDuration,
         uint96 royaltyBps
     ) external nonReentrant returns (uint256 dataId) {
+        if (legacyRegistrationDisabled) revert LegacyRegistrationDisabled();
         METADATA_STORE.consumeCommitment(rawDataHash, salt, msg.sender);
         dataId = _registerDirect(
             rawDataHash,
@@ -442,7 +463,7 @@ contract GenomicsRegistry is GenomicsRegistryStorage {
      * @param salt Random 32-byte blinding salt used during commitment.
      * @param cidsAndUri Array `[rawCid, summaryCid, metadataCid, tokenUri]`.
      * @param priceInGeno License price in $GENO wei.
-     * @param accessDurationSeconds License duration in seconds (1..365 days).
+     * @param accessDurationSeconds License duration in seconds (1 hour..365 days).
      * @param royaltyBps EIP-2981 royalty basis points (0..5000).
      * @param blindTags Unique non-zero blinded trait search tags (max 16).
      * @return newDataId Newly assigned dataset identifier.
@@ -467,9 +488,9 @@ contract GenomicsRegistry is GenomicsRegistryStorage {
      * @param rawCid IPFS CID of encrypted raw sequence file.
      * @param summaryCid IPFS CID of encrypted clinical summary PDF.
      * @param metadataCid IPFS CID of public GA4GH Phenopacket v2 JSON.
-     * @param tokenUri NFT tokenURI string (XSS schemes and control chars rejected).
+     * @param tokenUri NFT tokenURI string (allowlisted `ipfs://` or `https://`).
      * @param price License price in $GENO wei.
-     * @param accessDuration License duration in seconds (1..365 days).
+     * @param accessDuration License duration in seconds (1 hour..365 days).
      * @param royaltyBps EIP-2981 royalty basis points (0..5000).
      * @return dataId Newly assigned dataset identifier.
      */
@@ -483,6 +504,7 @@ contract GenomicsRegistry is GenomicsRegistryStorage {
         uint256 accessDuration,
         uint96 royaltyBps
     ) external nonReentrant returns (uint256 dataId) {
+        if (legacyRegistrationDisabled) revert LegacyRegistrationDisabled();
         METADATA_STORE.requireDirectRegistrationAllowed();
         dataId = _registerDirect(rawDataHash, rawCid, summaryCid, metadataCid, tokenUri, price, accessDuration, royaltyBps);
     }
@@ -492,7 +514,7 @@ contract GenomicsRegistry is GenomicsRegistryStorage {
      * @param hashes Array `[rawDataHash, summaryHash, metadataHash]`.
      * @param cidsAndUri Array `[rawCid, summaryCid, metadataCid, tokenUri]`.
      * @param priceInGeno License price in $GENO wei.
-     * @param accessDurationSeconds License duration in seconds (1..365 days).
+     * @param accessDurationSeconds License duration in seconds (1 hour..365 days).
      * @param royaltyBps EIP-2981 royalty basis points (0..5000).
      * @param blindTags Unique non-zero blinded trait search tags (max 16).
      * @return newDataId Newly assigned dataset identifier.
@@ -584,6 +606,8 @@ contract GenomicsRegistry is GenomicsRegistryStorage {
         string calldata tokenUri,
         uint96 royaltyBps
     ) internal {
+        // Emit registration event before external `_safeMint` callback (F09 CEI ordering; reverted atomically on failure).
+        emit GenomicDataRegistered(dataId, expectedTokenId, msg.sender, rawDataHash, price, metadataCid);
         uint256 mintedTokenId = GENOMIC_NFT.mintGenomicNFT(
             msg.sender,
             tokenUri,
@@ -594,7 +618,6 @@ contract GenomicsRegistry is GenomicsRegistryStorage {
             royaltyBps
         );
         if (mintedTokenId != expectedTokenId) revert TokenIdMismatch();
-        emit GenomicDataRegistered(dataId, mintedTokenId, msg.sender, rawDataHash, price, metadataCid);
     }
 
     // =========================================================================
@@ -602,15 +625,7 @@ contract GenomicsRegistry is GenomicsRegistryStorage {
     // =========================================================================
 
     /**
-     * @notice Purchase time-locked access directly with EIP-2981 royalty settlement (no slippage cap).
-     * @param dataId Target dataset ID to purchase access for.
-     */
-    function grantAccess(uint256 dataId) external nonReentrant {
-        _grantAccessInternal(dataId, type(uint256).max);
-    }
-
-    /**
-     * @notice Purchase time-locked access directly with MEV slippage protection.
+     * @notice Purchase time-locked access directly with EIP-2981 royalty settlement & mandatory MEV slippage protection.
      * @param dataId Target dataset ID to purchase access for.
      * @param maxPrice Maximum price in $GENO wei the buyer is willing to pay.
      */
@@ -639,18 +654,9 @@ contract GenomicsRegistry is GenomicsRegistryStorage {
     }
 
     /**
-     * @notice Purchase access with timelocked escrow protection & dispute refund guarantee.
+     * @notice Purchase access with timelocked escrow protection & mandatory MEV slippage protection.
      * @param dataId Target dataset ID.
-     * @param disputeWindow Time window in seconds (1 hour..30 days) for capsule delivery and buyer verification.
-     */
-    function grantAccessWithEscrow(uint256 dataId, uint256 disputeWindow) external nonReentrant {
-        _grantAccessWithEscrowInternal(dataId, disputeWindow, type(uint256).max);
-    }
-
-    /**
-     * @notice Purchase access with timelocked escrow protection & MEV slippage protection.
-     * @param dataId Target dataset ID.
-     * @param disputeWindow Time window in seconds (1 hour..30 days) for capsule delivery and buyer verification.
+     * @param disputeWindow Time window in seconds (`1 hour..min(30 days, accessDuration)`) for delivery and buyer verification.
      * @param maxPrice Maximum price in $GENO wei the buyer is willing to pay.
      */
     function grantAccessWithEscrow(uint256 dataId, uint256 disputeWindow, uint256 maxPrice) external nonReentrant {
@@ -679,24 +685,32 @@ contract GenomicsRegistry is GenomicsRegistryStorage {
 
     /**
      * @notice Buyer toggles manual confirmation release for their escrow (bounded to MAX_MANUAL_ESCROW_EXTENSION).
-     * @dev Strictly requires `DataStatus.Active` for BOTH `manual == true` and `manual == false` (H-01B invariant):
-     *      allowing `manual = false` during `Paused` would retroactively shrink `_baseEscrowLockDeadline` and let
-     *      a buyer snipe a 100% refund on a delivered capsule mid-pause. Buyers with `manual == true` during `Paused`
-     *      may still exit cleanly via `confirmCapsuleAndReleaseEscrow` or `disputeCapsule`.
+     * @dev Enforces S1-NEW-01 Vector A + H-01B symmetry:
+     *      - `manual == true` is permitted while `Active` OR `Paused` (reverts only on `Revoked`) so pausing
+     *        cannot block a buyer from adding the +7-day manual release hold.
+     *      - `manual == false` strictly requires `DataStatus.Active` (H-01B invariant): allowing `manual = false`
+     *        during `Paused` would retroactively shrink `_baseEscrowLockDeadline` and let a buyer snipe a 100%
+     *        refund on a delivered capsule mid-pause.
      * @param dataId Target dataset ID.
      * @param manual True to add +7-day manual confirmation hold, false to remove hold while Active.
      */
-    function setManualEscrowRelease(uint256 dataId, bool manual) external {
+    function setManualEscrowRelease(uint256 dataId, bool manual) external nonReentrant {
         _requireValidDataId(dataId);
-        _requireActiveData(dataId);
+        ItemMeta memory data = _core(dataId);
+        if (manual) {
+            if (data.status == DataStatus.Revoked) revert DataNotActive();
+        } else {
+            if (data.status != DataStatus.Active) revert DataNotActive();
+        }
         ESCROW_ENGINE.setManualRelease(dataId, msg.sender, manual);
+        emit ManualEscrowReleaseUpdated(dataId, msg.sender, manual);
     }
 
     /**
      * @notice Dispute a delivered capsule during the active dispute window (freezes escrow for governance arbitration).
      * @param dataId Target dataset ID.
      */
-    function disputeCapsule(uint256 dataId) external {
+    function disputeCapsule(uint256 dataId) external nonReentrant {
         _requireValidDataId(dataId);
         ESCROW_ENGINE.dispute(dataId, msg.sender);
         emit EscrowDisputed(dataId, msg.sender);
@@ -821,11 +835,11 @@ contract GenomicsRegistry is GenomicsRegistryStorage {
      * @param dataId Dataset ID.
      * @param newStatus Target DataStatus value.
      */
-    function updateDataStatus(uint256 dataId, DataStatus newStatus) external onlyMutableDataOwner(dataId) {
+    function updateDataStatus(uint256 dataId, DataStatus newStatus) external nonReentrant onlyMutableDataOwner(dataId) {
         DataStatus oldStatus = _core(dataId).status;
         if (oldStatus == newStatus) return;
         METADATA_STORE.setItemStatus(dataId, newStatus);
-        ESCROW_ENGINE.onStatusTransition(dataId, uint8(oldStatus), uint8(newStatus));
+        ESCROW_ENGINE.onStatusTransition(dataId, uint8(oldStatus), uint8(newStatus), msg.sender);
         emit DataStatusUpdated(dataId, oldStatus, newStatus);
     }
 
@@ -834,7 +848,7 @@ contract GenomicsRegistry is GenomicsRegistryStorage {
      * @param dataId Dataset ID.
      * @param newPrice New license price in $GENO wei (must be > 0 and <= MAX_PRICE).
      */
-    function updateDataPrice(uint256 dataId, uint256 newPrice) external onlyMutableDataOwner(dataId) {
+    function updateDataPrice(uint256 dataId, uint256 newPrice) external nonReentrant onlyMutableDataOwner(dataId) {
         uint256 oldPrice = METADATA_STORE.setItemPrice(dataId, newPrice);
         emit DataPriceUpdated(dataId, oldPrice, newPrice);
     }
@@ -844,7 +858,7 @@ contract GenomicsRegistry is GenomicsRegistryStorage {
      * @param dataId Dataset ID.
      * @param recipient Researcher wallet receiving access.
      */
-    function grantDirectAccess(uint256 dataId, address recipient) external onlyMutableDataOwner(dataId) {
+    function grantDirectAccess(uint256 dataId, address recipient) external nonReentrant onlyMutableDataOwner(dataId) {
         if (recipient == address(0)) revert InvalidRecipient();
         if (recipient == msg.sender) revert SelfAccessNotAllowed();
         ItemMeta memory data = _requireActiveData(dataId);
@@ -865,7 +879,7 @@ contract GenomicsRegistry is GenomicsRegistryStorage {
      * @notice Register persistent asymmetric public key (RSA-OAEP) for buyer-specific key wrapping.
      * @param publicKey Serialized JWK or SPKI representation of the researcher's public key.
      */
-    function registerResearcherPublicKey(string calldata publicKey) external {
+    function registerResearcherPublicKey(string calldata publicKey) external nonReentrant {
         METADATA_STORE.setResearcherPublicKey(msg.sender, publicKey);
         emit ResearcherKeyRegistered(msg.sender, publicKey);
     }
@@ -899,7 +913,7 @@ contract GenomicsRegistry is GenomicsRegistryStorage {
      * @param dataId Target dataset ID.
      * @param disabled True to disable global capsuleDispatcher access for this dataset.
      */
-    function setDispatcherOptOut(uint256 dataId, bool disabled) external onlyMutableDataOwner(dataId) {
+    function setDispatcherOptOut(uint256 dataId, bool disabled) external nonReentrant onlyMutableDataOwner(dataId) {
         dispatcherDisabled[dataId] = disabled;
         emit DispatcherOptOutUpdated(dataId, disabled);
     }
@@ -913,7 +927,7 @@ contract GenomicsRegistry is GenomicsRegistryStorage {
     }
 
     /**
-     * @notice Set or update the linked GenomicZkVerifier contract (interface-checked, zero active bounty orphaning).
+     * @notice Set or update the linked GenomicZkVerifier contract (interface-checked, zero governance deadlock).
      * @param newVerifier Address of the deployed GenomicZkVerifier contract.
      */
     function setZkVerifier(address newVerifier) external onlyOwner {
@@ -947,7 +961,7 @@ contract GenomicsRegistry is GenomicsRegistryStorage {
         uint256 dataId,
         address worker,
         bool authorized
-    ) external onlyMutableDataOwner(dataId) {
+    ) external nonReentrant onlyMutableDataOwner(dataId) {
         METADATA_STORE.setAuthorizedWorker(dataId, worker, authorized, msg.sender);
         emit CapsuleWorkerAuthorized(dataId, worker, authorized);
     }
@@ -960,28 +974,70 @@ contract GenomicsRegistry is GenomicsRegistryStorage {
         _staticForward(address(METADATA_STORE));
     }
 
-    /**
-     * @notice Reset authorized capsule workers when NFT ownership changes in O(1) (DEF2-1-05).
-     * @param dataId Target dataset ID.
-     */
-    function resetAuthorizedWorkers(uint256 dataId) public {
+    function _resetAuthorizedWorkers(uint256 dataId) internal {
         _requireValidDataId(dataId);
         address nftOwner = _ownerOf(_core(dataId).tokenId);
         if (msg.sender != address(GENOMIC_NFT) && msg.sender != nftOwner && msg.sender != owner()) {
             revert NotDataOwner();
         }
         METADATA_STORE.setItemOwner(dataId, nftOwner);
-        METADATA_STORE.incrementWorkerEpoch(dataId);
+        uint256 newEpoch = METADATA_STORE.incrementWorkerEpoch(dataId);
+        // F19: Fail-closed transfer symmetry — disable global dispatcher until the new NFT owner explicitly opts in.
+        if (!dispatcherDisabled[dataId]) {
+            dispatcherDisabled[dataId] = true;
+            emit DispatcherOptOutUpdated(dataId, true);
+        }
+        emit AuthorizedWorkersReset(dataId, newEpoch, nftOwner);
     }
 
     /**
-     * @notice Callback from GenomicNFT._update on transfer (DEF2-1-05).
+     * @notice Reset authorized capsule workers and opt-out global dispatcher when NFT ownership changes in O(1) (DEF2-1-05 / F19).
+     * @param dataId Target dataset ID.
+     */
+    function resetAuthorizedWorkers(uint256 dataId) external nonReentrant {
+        _resetAuthorizedWorkers(dataId);
+    }
+
+    /**
+     * @notice Callback from GenomicNFT._update on transfer (DEF2-1-05 / F19).
      * @param tokenId NFT token ID being transferred.
      */
-    function resetAuthorizedWorkersForToken(uint256 tokenId) external {
+    function resetAuthorizedWorkersForToken(uint256 tokenId) external nonReentrant {
         if (msg.sender != address(GENOMIC_NFT)) revert NotDataOwner();
         uint256 dataId = tokenToDataId[tokenId];
-        if (dataId != 0 && !(dataId > dataCount)) resetAuthorizedWorkers(dataId);
+        if (dataId != 0 && !(dataId > dataCount)) _resetAuthorizedWorkers(dataId);
+    }
+
+    /**
+     * @notice Store an RSA-OAEP DEK handoff capsule encrypted for an incoming secondary NFT owner (F19).
+     * @param dataId Target dataset ID.
+     * @param nextOwner Incoming NFT owner address (must have a registered RSA public key).
+     * @param capsule Validated RSA-OAEP JSON key capsule.
+     */
+    function storeOwnerHandoffCapsule(
+        uint256 dataId,
+        address nextOwner,
+        string calldata capsule
+    ) external nonReentrant onlyMutableDataOwner(dataId) {
+        if (nextOwner == address(0)) revert InvalidRecipient();
+        if (nextOwner == msg.sender) revert SelfAccessNotAllowed();
+        (bytes32 nextKeyHash, bool hasKey) = METADATA_STORE.getResearcherPubKeyState(nextOwner);
+        bytes32 capsuleHash = ESCROW_ENGINE.storeOwnerHandoffCapsule(
+            dataId,
+            nextOwner,
+            capsule,
+            hasKey && nextKeyHash != bytes32(0)
+        );
+        emit OwnerHandoffCapsuleStored(dataId, msg.sender, nextOwner, capsuleHash);
+    }
+
+    /**
+     * @notice Retrieve the RSA-OAEP DEK handoff capsule stored for the current live NFT owner (F19).
+     * @param dataId Target dataset ID.
+     * @return Serialized RSA-OAEP JSON key capsule or empty string.
+     */
+    function getOwnerHandoffCapsule(uint256 dataId) external view onlyDataOwner(dataId) returns (string memory) {
+        return ESCROW_ENGINE.getOwnerHandoffCapsule(dataId, msg.sender);
     }
 
     /**
@@ -1016,6 +1072,7 @@ contract GenomicsRegistry is GenomicsRegistryStorage {
     function _deliverCapsule(uint256 dataId, address researcher, string calldata capsule, bool allowIdempotent) internal {
         if (researcher == address(0)) revert InvalidAddress();
         ItemMeta memory data = _requireActiveData(dataId);
+        bool isLiveOwner = msg.sender == _ownerOf(data.tokenId);
         (bytes32 pkHash, bool hasKey) = METADATA_STORE.getResearcherPubKeyState(researcher);
         bytes32 newCapsuleHash = ESCROW_ENGINE.deliverCapsule(
             dataId,
@@ -1024,7 +1081,8 @@ contract GenomicsRegistry is GenomicsRegistryStorage {
             data.accessDuration,
             pkHash,
             hasKey,
-            allowIdempotent
+            allowIdempotent,
+            isLiveOwner
         );
         emit CapsuleDelivered(dataId, researcher, newCapsuleHash);
     }
@@ -1101,24 +1159,26 @@ contract GenomicsRegistry is GenomicsRegistryStorage {
     // =========================================================================
 
     /**
-     * @notice Check whether a registered dataset's owner has proven possession of a specific genomic trait via ZK-SNARKs.
-     * @return True if the data owner has proven possession of the specific trait.
+     * @notice Check whether a registered dataset's original creator/owner holds a verified trait + witness commitment
+     *         (dataset-bound when `zkVerifier.requireLabAttestation()` is true).
+     * @return True if verified in the active ZK verifier epoch.
      */
     function verifyDatasetTraitPossession(uint256, bytes32, bytes32) external view returns (bool) {
         _staticForward(address(METADATA_STORE));
     }
 
     /**
-     * @notice Check whether a registered dataset's owner has proven possession of a genomic trait via ZK-SNARKs.
-     * @return True if the data owner has proven possession without revealing the raw genome.
+     * @notice Check whether a registered dataset's original creator/owner holds a verified witness commitment
+     *         (dataset-bound when `zkVerifier.requireLabAttestation()` is true).
+     * @return True if verified in the active ZK verifier epoch.
      */
     function verifyDatasetTraitPossession(uint256, bytes32) external view returns (bool) {
         _staticForward(address(METADATA_STORE));
     }
 
     /**
-     * @notice Check whether a registered dataset's original creator/owner has proven a genomic trait
-     *         cryptographically bound to this exact dataset's encrypted rawDataHash via lab-attested ZK-SNARKs.
+     * @notice Check whether a registered dataset's original creator/owner holds a lab-attested ZK verification
+     *         cryptographically bound to this exact dataset's encrypted rawDataHash.
      * @return True if the donor has a current-epoch dataset-bound ZK verification for rawDataHash.
      */
     function verifyDatasetBoundTrait(uint256, bytes32) external view returns (bool) {
@@ -1220,6 +1280,31 @@ contract GenomicsRegistry is GenomicsRegistryStorage {
     }
 
     /**
+     * @notice Rescue mistakenly sent ERC-20 tokens stuck on the non-custodial MetadataStore or EscrowEngine satellites (F25).
+     * @param satellite Target satellite contract address (`metadataStore()` or `escrowEngine()`).
+     * @param tokenAddress ERC-20 token address to rescue.
+     * @param to Recipient address.
+     * @param amount Token amount in wei.
+     */
+    function rescueSatelliteTokens(
+        address satellite,
+        address tokenAddress,
+        address to,
+        uint256 amount
+    ) external onlyOwner nonReentrant {
+        if (tokenAddress == address(0)) revert InvalidAddress();
+        if (to == address(0)) revert InvalidRecipient();
+        if (satellite == address(METADATA_STORE)) {
+            METADATA_STORE.rescueTokens(tokenAddress, to, amount);
+        } else if (satellite == address(ESCROW_ENGINE)) {
+            ESCROW_ENGINE.rescueTokens(tokenAddress, to, amount);
+        } else {
+            revert InvalidRecipient();
+        }
+        emit TokensRescued(tokenAddress, to, amount);
+    }
+
+    /**
      * @notice Anchor summary report & GA4GH Phenopacket metadata SHA-256 hashes for an existing dataset.
      * @param dataId Dataset identifier.
      * @param summaryHash Non-zero SHA-256 hash of encrypted clinical summary PDF.
@@ -1229,7 +1314,7 @@ contract GenomicsRegistry is GenomicsRegistryStorage {
         uint256 dataId,
         bytes32 summaryHash,
         bytes32 metadataHash
-    ) external onlyMutableDataOwner(dataId) {
+    ) external nonReentrant onlyMutableDataOwner(dataId) {
         METADATA_STORE.anchorArtifactHashes(dataId, summaryHash, metadataHash, true);
         emit ArtifactHashesAnchored(dataId, summaryHash, metadataHash);
     }
@@ -1272,7 +1357,7 @@ contract GenomicsRegistry is GenomicsRegistryStorage {
     function setDatasetBlindTags(
         uint256 dataId,
         bytes32[] calldata blindTags
-    ) external onlyMutableDataOwner(dataId) {
+    ) external nonReentrant onlyMutableDataOwner(dataId) {
         _setBlindTagsInternal(dataId, blindTags);
     }
 
@@ -1301,19 +1386,10 @@ contract GenomicsRegistry is GenomicsRegistryStorage {
     }
 
     /**
-     * @notice Record a follow-on study reuse payment (5% fee with EIP-2981 secondary creator split).
+     * @notice Record a follow-on study reuse payment (5% + EIP-2981 split) with mandatory MEV slippage protection.
      * @dev `studyReuseReceipts[dataId][studyCommitment]` is intentionally unique across all buyers per `dataId`
      *      to prevent duplicate publication/study-ID replay. Off-chain callers should bind the researcher address
      *      into their `studyCommitment` preimage (e.g., `keccak256(abi.encode(researcher, studyId))`).
-     * @param dataId Dataset identifier.
-     * @param studyCommitment Non-zero unique commitment hash for the follow-on study.
-     */
-    function recordStudyReuse(uint256 dataId, bytes32 studyCommitment) external nonReentrant {
-        _recordStudyReuse(dataId, studyCommitment, type(uint256).max);
-    }
-
-    /**
-     * @notice Record a follow-on study reuse payment with MEV slippage protection against seller price spikes.
      * @param dataId Dataset identifier.
      * @param studyCommitment Non-zero unique commitment hash for the follow-on study.
      * @param maxFee Maximum acceptable reuse fee in $GENO wei.
@@ -1379,5 +1455,6 @@ contract GenomicsRegistry is GenomicsRegistryStorage {
                 ++i;
             }
         }
+        emit BlindTagsUpdated(dataId, len);
     }
 }

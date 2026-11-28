@@ -66,17 +66,21 @@ describe("Authoritative Repositories: Solady, Not-So-Smart-Contracts & Cyfrin Au
 
     describe("1. Solady Standards (Vectorized/solady: SafeTransferLib & Boundary Math)", function () {
         it("1.1 [Solady SafeTransferLib] Handles non-standard void-returning ERC20 tokens safely", async function () {
-            // Deploy a secondary registry using non-standard token
+            // Deploy a dedicated NFT and secondary registry using non-standard token (GenomicNFT.setRegistryContract is one-shot immutable per F22)
+            const NFTFactory = await ethers.getContractFactory("GenomicNFT");
+            const usdtNft = await NFTFactory.deploy(deployer.address, ROYALTY_BPS);
+            await usdtNft.waitForDeployment();
+
             const RegistryFactory = await ethers.getContractFactory("GenomicsRegistry");
             const usdtRegistry = await RegistryFactory.deploy(
                 await nonStandardToken.getAddress(),
-                await genomicNFT.getAddress(),
+                await usdtNft.getAddress(),
                 deployer.address
             );
             await usdtRegistry.waitForDeployment();
 
-            // Authorize usdtRegistry on NFT for this test
-            await genomicNFT.setRegistryContract(await usdtRegistry.getAddress());
+            // Authorize usdtRegistry on its dedicated NFT for this test
+            await usdtNft.setRegistryContract(await usdtRegistry.getAddress());
 
             // Alice registers dataset
             await usdtRegistry.connect(creatorAlice).registerGenomicData(
@@ -96,7 +100,7 @@ describe("Authoritative Repositories: Solady, Not-So-Smart-Contracts & Cyfrin Au
 
             const aliceBalBefore = await nonStandardToken.balanceOf(creatorAlice.address);
             // Buy access - SafeERC20 must handle void-return transferFrom and transfer without reverting
-            await expect(usdtRegistry.connect(buyerResearcher).grantAccess(1))
+            await expect(usdtRegistry.connect(buyerResearcher).grantAccess(1, PRICE))
                 .to.emit(usdtRegistry, "AccessGranted");
 
             const aliceBalAfter = await nonStandardToken.balanceOf(creatorAlice.address);
@@ -121,7 +125,7 @@ describe("Authoritative Repositories: Solady, Not-So-Smart-Contracts & Cyfrin Au
             // Allowance is 0
 
             await expect(
-                genomicsRegistry.connect(unapprovedBuyer).grantAccess(1)
+                genomicsRegistry.connect(unapprovedBuyer).grantAccess(1, PRICE)
             ).to.be.revertedWithCustomError(genomicToken, "ERC20InsufficientAllowance");
         });
 
@@ -141,7 +145,7 @@ describe("Authoritative Repositories: Solady, Not-So-Smart-Contracts & Cyfrin Au
             await genomicToken.connect(attacker).approve(await genomicsRegistry.getAddress(), ethers.MaxUint256);
 
             await expect(
-                genomicsRegistry.connect(attacker).grantAccess(1)
+                genomicsRegistry.connect(attacker).grantAccess(1, PRICE)
             ).to.be.revertedWithCustomError(genomicToken, "ERC20InsufficientBalance");
         });
 
@@ -299,7 +303,7 @@ describe("Authoritative Repositories: Solady, Not-So-Smart-Contracts & Cyfrin Au
 
             // Cyfrin check: contract must NOT use address(this).balance / token.balanceOf(address(this))
             // for calculating transfer amounts! It must strictly charge PRICE.
-            await genomicsRegistry.connect(buyerResearcher).grantAccess(1);
+            await genomicsRegistry.connect(buyerResearcher).grantAccess(1, PRICE);
 
             const buyerBalAfter = await genomicToken.balanceOf(buyerResearcher.address);
             const aliceBalAfter = await genomicToken.balanceOf(creatorAlice.address);
@@ -351,7 +355,7 @@ describe("Authoritative Repositories: Solady, Not-So-Smart-Contracts & Cyfrin Au
                 ROYALTY_BPS
             );
 
-            await genomicsRegistry.connect(buyerResearcher).grantAccess(1);
+            await genomicsRegistry.connect(buyerResearcher).grantAccess(1, PRICE);
             expect(await genomicsRegistry.hasActiveAccess(1, buyerResearcher.address)).to.be.true;
 
             // Fast forward 29 days (still valid)
@@ -367,7 +371,7 @@ describe("Authoritative Repositories: Solady, Not-So-Smart-Contracts & Cyfrin Au
             expect(await genomicsRegistry.hasActiveAccess(1, buyerResearcher.address)).to.be.false;
 
             // Renewal works: Buyer can re-purchase access
-            await genomicsRegistry.connect(buyerResearcher).grantAccess(1);
+            await genomicsRegistry.connect(buyerResearcher).grantAccess(1, PRICE);
             expect(await genomicsRegistry.hasActiveAccess(1, buyerResearcher.address)).to.be.true;
         });
 
@@ -383,7 +387,7 @@ describe("Authoritative Repositories: Solady, Not-So-Smart-Contracts & Cyfrin Au
                 ROYALTY_BPS
             );
 
-            await genomicsRegistry.connect(buyerResearcher).grantAccess(1);
+            await genomicsRegistry.connect(buyerResearcher).grantAccess(1, PRICE);
             expect(await genomicsRegistry.hasActiveAccess(1, buyerResearcher.address)).to.be.true;
 
             // Owner temporarily pauses dataset
@@ -400,7 +404,7 @@ describe("Authoritative Repositories: Solady, Not-So-Smart-Contracts & Cyfrin Au
 
             // Cannot purchase revoked dataset
             await expect(
-                genomicsRegistry.connect(buyerResearcher).grantAccess(1)
+                genomicsRegistry.connect(buyerResearcher).grantAccess(1, PRICE)
             ).to.be.revertedWithCustomError(genomicsRegistry, "DataNotActive");
         });
     });

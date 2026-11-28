@@ -127,7 +127,7 @@ describe("Authoritative Repositories: Manifold EIP-2981 & Crytic Formal Invarian
             const bobBalBefore = await genomicToken.balanceOf(sellerBob.address);
             const buyerBalBefore = await genomicToken.balanceOf(buyerResearcher.address);
 
-            await genomicsRegistry.connect(buyerResearcher).grantAccess(1n);
+            await genomicsRegistry.connect(buyerResearcher).grantAccess(1n, PRICE);
 
             const aliceBalAfter = await genomicToken.balanceOf(creatorAlice.address);
             const bobBalAfter = await genomicToken.balanceOf(sellerBob.address);

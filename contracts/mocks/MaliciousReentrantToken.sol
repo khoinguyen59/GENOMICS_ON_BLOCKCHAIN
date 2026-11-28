@@ -50,7 +50,7 @@ contract MaliciousReentrantToken is ERC20 {
     function transferFrom(address from, address to, uint256 amount) public override returns (bool success) {
         if (!attackInitiated && address(registry) != address(0)) {
             attackInitiated = true;
-            try registry.grantAccess(targetDataId) {
+            try registry.grantAccess(targetDataId, amount) {
                 attackSucceeded = true;
             } catch Error(string memory reason) {
                 lastErrorMessage = reason;

@@ -36,6 +36,9 @@ describe("AGENT6 :: GenomicsRegistry boundary, lifecycle symmetry & revocation",
     registry = await RF.deploy(token.target, nft.target, owner.address);
     await registry.waitForDeployment();
     await nft.setRegistryContract(registry.target);
+    await registry.connect(buyer).registerResearcherPublicKey(
+      JSON.stringify({ kty: "RSA", alg: "RSA-OAEP-256", e: "AQAB", n: "A".repeat(342) })
+    );
   });
 
   async function registerOne(seed = "DNA_A", accessDuration = 86400) {
@@ -60,14 +63,17 @@ describe("AGENT6 :: GenomicsRegistry boundary, lifecycle symmetry & revocation",
     // concurrent transactions and passed promises as arguments (crash inside
     // ethers/src.ts/abi/fragments.ts). Thunks keep the probe deterministic.
     const buildCalls = (id) => [
-        ["grantAccess(uint256)", () => registry.connect(buyer)["grantAccess(uint256)"](id)],
         [
           "grantAccess(uint256,uint256)",
-          () => registry.connect(buyer)["grantAccess(uint256,uint256)"](id, PRICE),
+          () => registry.connect(buyer).grantAccess(id, PRICE),
         ],
         [
-          "grantAccessWithEscrow(uint256,uint256)",
-          () => registry.connect(buyer)["grantAccessWithEscrow(uint256,uint256)"](id, 86400),
+          "grantAccessWithEscrow(uint256,uint256,uint256)",
+          () => registry.connect(buyer).grantAccessWithEscrow(id, 86400, PRICE),
+        ],
+        [
+          "recordStudyReuse(uint256,bytes32,uint256)",
+          () => registry.connect(buyer).recordStudyReuse(id, ethers.keccak256(ethers.toUtf8Bytes("s")), PRICE),
         ],
         ["claimEscrowRefund(uint256)", () => registry.connect(buyer).claimEscrowRefund(id)],
         [
@@ -290,23 +296,27 @@ describe("AGENT6 :: GenomicsRegistry boundary, lifecycle symmetry & revocation",
       ).to.be.revertedWithCustomError(registry, "ConsentPermanentlyRevoked");
     });
 
-    it("capsule material must NOT remain retrievable after consent revocation (key custody gap)", async function () {
+    it("storeTransformedCapsule omits ciphertext from CapsuleStored logs and both capsule getters revert DataNotActive after Revoked (while emitTransformedCapsule is event-only)", async function () {
       await registerOne();
       await fundedBuyer();
       await (await registry.connect(buyer)["grantAccess(uint256,uint256)"](1, PRICE)).wait();
       const capsule = '{"version":"GENO-ASYM-RSA-OAEP-v2","keyCipher":"' + "cd".repeat(256) + '"}';
       await (await registry.connect(owner).storeTransformedCapsule(1, buyer.address, capsule)).wait();
 
-      await (await registry.connect(owner).updateDataStatus(1, 2 /* Revoked */)).wait();
-
-      // Exact code path shipped in frontend/src/services/datasetService.js:362-373
+      // Default storage delivery emits CapsuleDelivered (metadata only), NOT CapsuleStored (raw ciphertext)
       const filter = registry.filters.CapsuleStored(1, buyer.address);
-      const events = await registry.queryFilter(filter, 0, "latest");
+      expect((await registry.queryFilter(filter, 0, "latest")).length).to.equal(0);
 
-      expect(
-        events.length,
-        "after Revoked, no capsule material may still be recoverable from immutable public logs"
-      ).to.equal(0);
+      // Explicit event-only path emits CapsuleStored (documented forward-only E2EE immutability trade-off)
+      await (await registry.connect(owner).emitTransformedCapsule(1, buyer.address, capsule)).wait();
+      expect((await registry.queryFilter(filter, 0, "latest")).length).to.equal(1);
+
+      // Revoking permanently locks BOTH on-chain capsule getters symmetrically (INV-16)
+      await (await registry.connect(owner).updateDataStatus(1, 2 /* Revoked */)).wait();
+      await expect(registry.connect(buyer).getTransformedCapsule(1))
+        .to.be.revertedWithCustomError(registry, "DataNotActive");
+      await expect(registry.connect(buyer).buyerCapsules(1, buyer.address))
+        .to.be.revertedWithCustomError(registry, "DataNotActive");
     });
   });
 
@@ -320,7 +330,7 @@ describe("AGENT6 :: GenomicsRegistry boundary, lifecycle symmetry & revocation",
     it("PASSES: buyer is made whole (100% refund, exact balance delta) when the capsule is never delivered", async function () {
       await registerOne();
       await fundedBuyer();
-      await (await registry.connect(buyer)["grantAccessWithEscrow(uint256,uint256)"](1, 3600)).wait();
+      await (await registry.connect(buyer).grantAccessWithEscrow(1, 3600, PRICE)).wait();
 
       const dep = await registry.escrowDeposits(1, buyer.address);
       expect(dep.amount).to.equal(PRICE);
@@ -348,9 +358,9 @@ describe("AGENT6 :: GenomicsRegistry boundary, lifecycle symmetry & revocation",
     });
 
     it("DEFECT PROBE (G10 missing access control): an unrelated EOA must NOT be able to call releaseEscrow", async function () {
-      // 120s access duration so the buyer's FIRST (direct) grant can expire and a
+      // 86400s access duration (>= MIN_ACCESS_DURATION and >= disputeWindow per F01) so the buyer's FIRST (direct) grant can expire and a
       // second, still-undelivered escrow deposit can be opened for the same buyer.
-      await registerOne("DNA_ACL", 120);
+      await registerOne("DNA_ACL", 86400);
       await fundedBuyer();
       const signers = await ethers.getSigners();
       const attacker = signers[3];
@@ -366,7 +376,7 @@ describe("AGENT6 :: GenomicsRegistry boundary, lifecycle symmetry & revocation",
       await ethers.provider.send("evm_setNextBlockTimestamp", [
         Number((await registry.accessGrants(1, buyer.address)).expiresAt + 5n),
       ]);
-      await (await registry.connect(buyer)["grantAccessWithEscrow(uint256,uint256)"](1, 86400)).wait();
+      await (await registry.connect(buyer).grantAccessWithEscrow(1, 86400, PRICE)).wait();
 
       const dep = await registry.escrowDeposits(1, buyer.address);
       expect(dep.amount, "escrow freshly funded").to.equal(PRICE);
@@ -403,7 +413,7 @@ describe("AGENT6 :: GenomicsRegistry boundary, lifecycle symmetry & revocation",
       await registerOne();
       await fundedBuyer();
       await (
-        await registry.connect(buyer)["grantAccessWithEscrow(uint256,uint256)"](1, 86400)
+        await registry.connect(buyer).grantAccessWithEscrow(1, 86400, PRICE)
       ).wait();
 
       const access = await registry.hasActiveAccess(1, buyer.address);
@@ -429,10 +439,10 @@ describe("AGENT6 :: GenomicsRegistry boundary, lifecycle symmetry & revocation",
       await registerOne();
       await fundedBuyer();
       await expect(
-        registry.connect(buyer)["grantAccessWithEscrow(uint256,uint256)"](1, 60)
+        registry.connect(buyer).grantAccessWithEscrow(1, 60, PRICE)
       ).to.be.revertedWithCustomError(registry, "InvalidDisputeWindow");
       await expect(
-        registry.connect(buyer)["grantAccessWithEscrow(uint256,uint256)"](1, 31 * 86400)
+        registry.connect(buyer).grantAccessWithEscrow(1, 31 * 86400, PRICE)
       ).to.be.revertedWithCustomError(registry, "InvalidDisputeWindow");
     });
 
@@ -453,7 +463,7 @@ describe("AGENT6 :: GenomicsRegistry boundary, lifecycle symmetry & revocation",
     });
 
     it("PASSES: expired grant is rejected by every capsule reader (AccessExpired)", async function () {
-      await registerOne("DNA_SHORT", 120);
+      await registerOne("DNA_SHORT", 3600);
       await fundedBuyer();
       await (await registry.connect(buyer)["grantAccess(uint256,uint256)"](1, PRICE)).wait();
       const validCapsule = JSON.stringify({ version: "GENO-ASYM-RSA-OAEP-v2", tag: "kk", keyCipher: "ab".repeat(256) });

@@ -85,7 +85,7 @@ Tích hợp Token để tạo nền kinh tế dữ liệu (Data Economy).
 Phục vụ công tác đánh giá của Hội đồng chấm thi và Giảng viên hướng dẫn **ThS. Hà Lê Hoài Trung**, hệ thống GenoChain đã được đối soát chéo và đồng bộ hóa học thuật chuẩn quốc tế theo 4 trụ cột kỹ thuật cốt lõi:
 
 ### Trụ cột 1: Chuẩn hóa Kiến trúc Phân đoạn Dòng 64KB (Crypt4GH vs Web Crypto API)
-- **Kế thừa nguyên lý Crypt4GH**: Hệ thống áp dụng cấu trúc phân đoạn dòng 64 KB từ chuẩn GA4GH Crypt4GH (khối discrete chunk 64 KB = 65,536 bytes, phụ phí 32 bytes per chunk gồm 4B chunk-length prefix + 12B IV + 16B GMAC authentication tag, container nhị phân `GNC2` với 20-byte header và 25-byte AAD, tương thích ngược giải mã `GNC1`, trần bảo vệ 500 MB trên trình duyệt).
+- **Kế thừa nguyên lý Crypt4GH**: Hệ thống áp dụng cấu trúc phân đoạn dòng 64 KB từ chuẩn GA4GH Crypt4GH (khối discrete chunk 64 KB = 65,536 bytes, phụ phí 32 bytes per chunk gồm 4B chunk-length prefix + 12B IV + 16B GMAC authentication tag, container nhị phân `GNC2` với 20-byte header và 37-byte AAD ràng buộc `streamId`, tương thích ngược giải mã `GNC2` 25-byte opt-in và `GNC1` 16-byte, trần bảo vệ 500 MB trên trình duyệt).
 - **Nâng cấp chuẩn mật mã FIPS 140-3**: Khác với triển khai Crypt4GH tham chiếu dùng ChaCha20-Poly1305 (chưa đạt chuẩn FIPS 140-3 và thiếu hỗ trợ native trên trình duyệt), GenoChain nâng cấp lên **AES-256-GCM** kết hợp **RSA-OAEP 2048-bit** thông qua W3C Web Crypto API native (`window.crypto.subtle`).
 - **Tăng tốc phần cứng native**: Mã hóa/giải mã chạy trực tiếp trên tầng C++ của trình duyệt, kích hoạt tập lệnh vi xử lý Intel `AES-NI` và `ARMv8 Cryptography Extensions`, đạt băng thông >1.2 GB/s và triệt tiêu hoàn toàn nguy cơ tấn công kênh kề (cache-timing attacks) mà không làm nghẽn UI thread.
 
@@ -100,7 +100,7 @@ Phục vụ công tác đánh giá của Hội đồng chấm thi và Giảng vi
 - **Tham số Groth16 ($k=4$)**: Phương trình ghép cặp kiểm tra 4 cặp điểm $(P_i, Q_i)$:
   $$e(-A, B) \cdot e(\alpha, \beta) \cdot e(vk_x, \gamma) \cdot e(C, \delta) = 1$$
   Do $k = 4$, chi phí Precompile 0x08 là: $34,000 \times 4 + 45,000 = 181,000\text{ gas}$ (calldata 768 bytes = 24 words).
-- **Tổng chi phí thực thi**: Kết hợp với Precompile 0x07 `ecMul` (6,000 gas), Precompile 0x06 `ecAdd` (150 gas), memory expansion (~1,500 gas) và logic Smart Contract/SafeERC20 transfer, tổng chi phí hàm `claimZkBounty()` chỉ tiêu tốn **~215,000 - 235,000 gas** (tiết kiệm hơn 150 lần so với việc thực hiện Miller Loop bằng opcode thuần tốn >30,000,000 gas vượt quá block gas limit).
+- **Tổng chi phí thực thi (đo đạc thực nghiệm trên EVM Cancun `solc 0.8.24`, `viaIR: true`, `runs: 200`)**: Kết hợp với Precompile 0x07 `ecMul` (3 phép × 6,000 gas = 18,000 gas), Precompile 0x06 `ecAdd` (3 phép × 150 gas), kiểm tra nhóm con G2, quản trị `vkEpoch`/nullifier, `SafeERC20` transfer và chữ ký phòng lab, tổng chi phí thực tế đo được là **`481,574 gas`** (cold) / **`462,015 gas`** (warm) cho `claimZkBounty()`, **`492,808 gas`** cho `claimAttestedZkBounty()`, và **`641,881 gas`** cho `claimDatasetAttestedZkBounty()` (vẫn tiết kiệm ~50–65 lần so với thực hiện Miller Loop bằng opcode thuần tốn >30,000,000 gas vượt quá block gas limit).
 
 ### Trụ cột 4: Giá trị Kết Nối Hạ Nguồn Web3.py với Bio-AI Foundation Models & DeSci
 - **Tự động hóa nghiên cứu DeSci**: Kịch bản `scripts/demo/web3_demo.py` chứng minh khả năng tự động hóa khép kín: truy vấn on-chain, thanh toán ký quỹ Escrow, tải Capsule, kiểm tra tính toàn vẹn và giải mã dữ liệu trực tiếp về bộ nhớ Python.

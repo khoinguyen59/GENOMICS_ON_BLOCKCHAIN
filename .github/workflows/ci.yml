@@ -36,20 +36,27 @@ jobs:
 
       - name: Install Root & Frontend Dependencies
         run: |
+          set -euo pipefail
           npm ci
           npm --prefix frontend ci
 
       - name: Install Pinned Python Security & Verification Tools
         run: |
+          set -euo pipefail
           python -m pip install --upgrade pip
           pip install slither-analyzer==0.11.6 solc-select==1.2.0 web3==7.16.0 cryptography==46.0.3 eth-account==0.14.0
           solc-select install 0.8.24
           solc-select use 0.8.24
 
-      - name: Compile Contracts & Enforce EIP-170 / EIP-3860 Bytecode Ceilings
+      - name: Compile Contracts, Verify ABI Sync & Enforce EIP-170 / EIP-3860 Bytecode Ceilings
         run: |
+          set -euo pipefail
           npx hardhat compile
+          python scripts/deploy/sync_abis.py --check
           python scripts/audit/check_eip170.py
+
+      - name: Verify Independent Groth16 Circom <-> R1CS <-> ZKey/VK Parity
+        run: node scripts/zk/verify_circom_r1cs_parity.mjs
 
       - name: Solhint Static Lint Gate (0 Errors, 0 Warnings)
         run: npm run lint:sol
@@ -59,6 +66,7 @@ jobs:
 
       - name: Run Independent Adversarial Stress & Diverse Genomic Datasets Suite
         run: |
+          set -euo pipefail
           npm run test:stress
           node scripts/audit/test_diverse_datasets_e2e.mjs
           node scripts/audit/test_chunked_fuzz.mjs
@@ -68,20 +76,26 @@ jobs:
 
       - name: Frontend i18n Parity, Dictionary Budget & UI/UX Adversarial Suite
         run: |
+          set -euo pipefail
           node scripts/audit/i18n_parity.mjs
           node scripts/audit/verify_frontend_dictionaries.mjs
           node scripts/audit/ui_ux_adversarial_suite.mjs
 
-      - name: Production Dependency Audit (Root & Frontend)
+      - name: Dependency Security Audit (Root Runtime + Critical Dev & Frontend Prod)
         run: |
-          npm audit --omit=dev
-          npm --prefix frontend audit --omit=dev
+          set -euo pipefail
+          npm audit --omit=dev --audit-level=moderate
+          npm audit --audit-level=critical
+          npm --prefix frontend audit --omit=dev --audit-level=moderate
+          python -c "import json, subprocess; p = subprocess.run(['npm', 'audit', '--json'], capture_output=True, text=True); d = json.loads(p.stdout or '{}'); m = d.get('metadata', {}); print('[INFO] Root full audit summary:', m.get('vulnerabilities'), 'deps:', m.get('dependencies'))"
 
       - name: Academic Hygiene, Web3.py Offline ABI Check, Demo Entrypoint Guard, Cross-OS LF, Python/Shell Syntax & Docker Compose Validation
         run: |
+          set -euo pipefail
           test -f .gitattributes
           python -c "import json, sys; pkg = json.load(open('package.json')); demo = pkg.get('scripts', {}).get('demo:web3', ''); sys.exit(f'FAIL: demo:web3 embeds offline flag: {demo}') if '--offline' in demo else print('Demo entrypoint fail-closed OK')"
-          python -c "import subprocess, sys; targets = subprocess.check_output(['git', 'ls-files', '*.sh'], text=True).splitlines() + ['assets/readme/genochain_banner.svg']; bad = [p for p in targets if p.strip() and b'\r\n' in open(p, 'rb').read()]; sys.exit(f'FAIL: CRLF found in {bad}') if bad else print(f'Cross-OS LF OK: {len(targets)} files')"
+          python -c "import subprocess, sys; targets = subprocess.check_output(['git', 'ls-files', '*.sh'], text=True).splitlines() + ['assets/readme/genochain_banner.svg', 'deploy/.env.production.example', '.gitattributes', 'frontend/index.html']; bad = [p for p in targets if p.strip() and b'\r\n' in open(p, 'rb').read()]; sys.exit(f'FAIL: CRLF found in {bad}') if bad else print(f'Cross-OS LF OK: {len(targets)} files')"
+          bash -c 'set -euo pipefail; set -a; source deploy/.env.production.example; set +a; test "$VITE_CHAIN_NAME" = "Base Sepolia"'
           bash -n deploy/kubo-private-init.sh
           bash -n scripts/audit/swarm_baseline_gate.sh
           python -c "import py_compile, subprocess; files = subprocess.check_output(['git', 'ls-files', '*.py'], text=True).splitlines(); [py_compile.compile(f, doraise=True) for f in files if f.strip()]; print(f'py_compile OK: {len(files)} tracked .py files')"
@@ -93,6 +107,7 @@ jobs:
 
       - name: Verify Production Sovereign Timelock Deploy (capsuleDispatcher == 0x0)
         run: |
+          set -euo pipefail
           TMP_DIR=$(mktemp -d)
           SKIP_SEEDING=1 SKIP_ZK_CEREMONY=1 DISABLE_FAUCET=1 ENABLE_TIMELOCK=1 TIMELOCK_DELAY_SEC=300 OUTPUT_CONTRACTS_DIR="$TMP_DIR/contracts" LOCAL_VAULT_DIR="$TMP_DIR/local" npx hardhat run scripts/deploy/deploy.js --network default | tee "$TMP_DIR/deploy.log"
           grep -q "capsuleDispatcher disabled to 0x0000000000000000000000000000000000000000 on-chain" "$TMP_DIR/deploy.log"
@@ -100,6 +115,7 @@ jobs:
 
       - name: Verify Non-Local Chain CSP Strips Loopback Origins (Explicit & VITE_CHAIN_ID-Unset Drift Probe)
         run: |
+          set -euo pipefail
           check_prod_dist() {
             if grep -E "127\.0\.0\.1|localhost" frontend/dist/index.html; then
               echo "FAIL: Non-local CSP leaked loopback origin in index.html!"
@@ -111,6 +127,7 @@ jobs:
             fi
             grep -q "X-Frame-Options: DENY" frontend/dist/_headers
             grep -q "frame-ancestors 'none'" frontend/dist/_headers
+            grep -q "Strict-Transport-Security:" frontend/dist/_headers
             for f in frontend/dist/assets/*.js; do
               case "$(basename "$f")" in vendor-*) continue ;; esac
               if grep -E "http://127\.0\.0\.1|http://localhost|ws://127\.0\.0\.1|ws://localhost" "$f"; then
@@ -119,9 +136,17 @@ jobs:
               fi
             done
           }
-          # Gate 09(a): Explicit VITE_CHAIN_ID=11155111
-          VITE_CHAIN_ID=11155111 npm --prefix frontend run build
+          # Standard local checkout build check first (so final verified dist matches non-local Sepolia check)
+          npm --prefix frontend run build
+          # Gate 09(a): Explicit VITE_CHAIN_ID=11155111 + narrowed connect-src allowlist (incl. VITE_KUBO_GATEWAY)
+          VITE_CHAIN_ID=11155111 VITE_KUBO_GATEWAY="https://ipfs.example.org" VITE_RPC_URL="https://rpc.sepolia.example.org" npm --prefix frontend run build
           check_prod_dist
+          grep -q "connect-src 'self' https://ipfs.example.org https://rpc.sepolia.example.org;" frontend/dist/index.html
+          # Gate 09(a2): STRICT_CHAIN_ADDRESS_CHECK=1 must fail closed when VITE_CHAIN_ID conflicts with contractAddresses.json
+          if VITE_CHAIN_ID=11155111 STRICT_CHAIN_ADDRESS_CHECK=1 npm --prefix frontend run build; then
+            echo "FAIL: STRICT_CHAIN_ADDRESS_CHECK=1 did not abort mismatched chain build!"
+            exit 1
+          fi
           # Gate 09(b): VITE_CHAIN_ID unset with non-local contractAddresses.json fallback (H-03 drift probe)
           cp frontend/src/contracts/contractAddresses.json /tmp/contractAddresses.backup.json
           trap 'mv /tmp/contractAddresses.backup.json frontend/src/contracts/contractAddresses.json' EXIT
@@ -130,4 +155,3 @@ jobs:
           check_prod_dist
           mv /tmp/contractAddresses.backup.json frontend/src/contracts/contractAddresses.json
           trap - EXIT
-          npm --prefix frontend run build

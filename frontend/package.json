@@ -10,7 +10,6 @@
     "preview": "vite preview"
   },
   "dependencies": {
-    "blockchain": "file:..",
     "ethers": "^6.13.0",
     "p-queue": "^10.0.0",
     "p-retry": "^8.0.1",

@@ -1,10 +1,16 @@
 pragma circom 2.0.0;
 
 /*
- * GenoChain Zero-Knowledge Genomic Variant Possession Circuit (Groth16 / BN254)
+ * GenoChain Zero-Knowledge Witness Commitment Circuit (Groth16 / BN254)
  *
  * Sound, zero-slack 91-round BN254 MiMC-7 (x^7, gcd(7, R_MOD - 1) == 1)
- * Miyaguchi-Preneel commitment circuit with strict domain separation.
+ * Miyaguchi-Preneel preimage commitment circuit with strict domain separation.
+ *
+ * Scope & Honesty Note (INV-12):
+ *   This R1CS circuit proves knowledge of a non-zero private `witnessSecret` preimage
+ *   matching `variantCommitment` bound to `(donorTraitBind, domainHash)`. It does NOT
+ *   parse raw VCF/DNA basepairs inside the circuit; biological veracity derives strictly
+ *   from off-chain certified sequencing-lab ECDSA attestations verified on-chain.
  *
  * Public inputs (verified on-chain via GenomicZkVerifier.setupVerificationKeyV2):
  *   wire 1 (pub[0]) : variantCommitment (< R_MOD, exact MiMC-7 MP output)

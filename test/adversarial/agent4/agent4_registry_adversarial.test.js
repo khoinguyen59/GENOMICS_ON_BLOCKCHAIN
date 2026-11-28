@@ -125,6 +125,9 @@ describe("AGENT4 / PART1 — adversarial controls that HOLD", function () {
     nft = newNft;
     registry = newReg;
     await fund([buyerA, buyerB, buyerC, stranger], 10_000n * E18);
+    await (await registry.connect(buyerA).registerResearcherPublicKey(
+      JSON.stringify({ kty: "RSA", alg: "RSA-OAEP-256", e: "AQAB", n: "A".repeat(342) })
+    )).wait();
   });
 
   // ==================================================================
@@ -206,9 +209,10 @@ describe("AGENT4 / PART1 — adversarial controls that HOLD", function () {
       const failures = [];
       for (const id of [0n, 10n ** 6n, 1n << 255n]) {
         const calls = {
-          "grantAccess(uint256)": () => registry.connect(buyerA).grantAccess(id),
+          "recordStudyReuse(uint256,bytes32,uint256)": () =>
+            registry.connect(buyerA).recordStudyReuse(id, ethers.keccak256(ethers.toUtf8Bytes("s")), PRICE),
           "grantAccess(uint256,uint256)": () => registry["grantAccess(uint256,uint256)"](id, PRICE),
-          "grantAccessWithEscrow(uint256,uint256)": () => registry.connect(buyerA).grantAccessWithEscrow(id, 86400),
+          "setDatasetBlindTags(uint256,bytes32[])": () => registry.setDatasetBlindTags(id, []),
           "grantAccessWithEscrow(...maxPrice)": () =>
             registry["grantAccessWithEscrow(uint256,uint256,uint256)"](id, 86400, PRICE),
           "claimEscrowRefund": () => registry.connect(buyerA).claimEscrowRefund(id),
@@ -325,7 +329,7 @@ describe("AGENT4 / PART1 — adversarial controls that HOLD", function () {
 
       const seller0 = await malToken.balanceOf(owner.address);
       const buyer0 = await malToken.balanceOf(buyerA.address);
-      await (await reg2.connect(buyerA).grantAccess(1n)).wait();
+      await (await reg2.connect(buyerA).grantAccess(1n, PRICE)).wait();
 
       expect(await malToken.attackInitiated()).to.equal(true, "the transfer hook must have fired");
       expect(await malToken.attackSucceeded()).to.equal(false, "EXPLOIT LANDED — reentrancy guard failed");
@@ -364,7 +368,10 @@ describe("AGENT4 / PART1 — adversarial controls that HOLD", function () {
       ).wait();
 
       const escrow0 = await nst.balanceOf(reg3.target);
-      await (await reg3.connect(buyerA).grantAccessWithEscrow(1n, 2n * 86400n)).wait();
+      await (await reg3.connect(buyerA).registerResearcherPublicKey(
+        JSON.stringify({ kty: "RSA", alg: "RSA-OAEP-256", e: "AQAB", n: "A".repeat(342) })
+      )).wait();
+      await (await reg3.connect(buyerA).grantAccessWithEscrow(1n, 2n * 86400n, PRICE)).wait();
       expect(await nst.balanceOf(reg3.target)).to.equal(escrow0 + PRICE);
       expect(await nst.balanceOf(buyerA.address)).to.equal(3n * PRICE);
       expect((await reg3.accessGrants(1n, buyerA.address)).isGranted).to.equal(false);
@@ -402,7 +409,7 @@ describe("AGENT4 / PART1 — adversarial controls that HOLD", function () {
       const seller0 = await token.balanceOf(owner.address);
       const contract0 = await token.balanceOf(registry.target);
       const totalBuyer0 = await token.balanceOf(buyers[0].address);
-      for (const b of buyers) await (await registry.connect(b).grantAccess(dataId)).wait();
+      for (const b of buyers) await (await registry.connect(b).grantAccess(dataId, PRICE)).wait();
 
       const n = BigInt(buyers.length);
       expect(await token.balanceOf(registry.target)).to.equal(contract0, "registry must not retain payment");
@@ -430,7 +437,7 @@ describe("AGENT4 / PART1 — adversarial controls that HOLD", function () {
 
       const creator0 = await token.balanceOf(owner.address);
       const seller0 = await token.balanceOf(buyerB.address);
-      await (await registry.connect(buyerA).grantAccess(dataId)).wait();
+      await (await registry.connect(buyerA).grantAccess(dataId, PRICE)).wait();
       expect(await token.balanceOf(owner.address)).to.equal(creator0 + PRICE / 10n);
       expect(await token.balanceOf(buyerB.address)).to.equal(seller0 + PRICE - PRICE / 10n);
       expect(await token.balanceOf(registry.target)).to.equal(0n);
@@ -461,7 +468,7 @@ describe("AGENT4 / PART1 — adversarial controls that HOLD", function () {
       await (await nft.transferFrom(owner.address, buyerB.address, 1n)).wait();
       const creator0 = await token.balanceOf(owner.address);
       const seller0 = await token.balanceOf(buyerB.address);
-      await (await registry.connect(buyerA).grantAccess(1n)).wait();
+      await (await registry.connect(buyerA).grantAccess(1n, PRICE)).wait();
       expect(await token.balanceOf(owner.address)).to.equal(creator0 + PRICE / 2n);
       expect(await token.balanceOf(buyerB.address)).to.equal(seller0 + (PRICE - PRICE / 2n), "50% max royalty -> creator & reseller split evenly");
     });
@@ -487,24 +494,24 @@ describe("AGENT4 / PART1 — adversarial controls that HOLD", function () {
     it("disputeWindow outside [1h, 30d] reverts InvalidDisputeWindow and escrows nothing", async function () {
       const { dataId } = await register("window");
       for (const w of [0n, 1n, 3599n, 30n * 86400n + 1n, 10n ** 12n]) {
-        await expect(registry.connect(buyerA).grantAccessWithEscrow(dataId, w)).to.be.revertedWithCustomError(
+        await expect(registry.connect(buyerA).grantAccessWithEscrow(dataId, w, PRICE)).to.be.revertedWithCustomError(
           registry,
           "InvalidDisputeWindow"
         );
       }
       expect(await token.balanceOf(registry.target)).to.equal(0n);
       expect((await registry.escrowDeposits(dataId, buyerA.address)).amount).to.equal(0n);
-      await (await registry.connect(buyerA).grantAccessWithEscrow(dataId, 3600n)).wait();
+      await (await registry.connect(buyerA).grantAccessWithEscrow(dataId, 3600n, PRICE)).wait();
       expect((await registry.escrowDeposits(dataId, buyerA.address)).amount).to.equal(PRICE);
       // boundary values that must be ACCEPTED
-      await (await registry.connect(buyerB).grantAccessWithEscrow(dataId, 30n * 86400n)).wait();
+      await (await registry.connect(buyerB).grantAccessWithEscrow(dataId, 30n * 86400n, PRICE)).wait();
       expect((await registry.escrowDeposits(dataId, buyerB.address)).disputeWindow).to.equal(30n * 86400n);
     });
 
     it("refund before the window reverts DisputeWindowActive; after it refunds 100% and blocks a second claim", async function () {
       const { dataId } = await register("refund");
       const buyer0 = await token.balanceOf(buyerA.address);
-      await (await registry.connect(buyerA).grantAccessWithEscrow(dataId, 2n * 86400n)).wait();
+      await (await registry.connect(buyerA).grantAccessWithEscrow(dataId, 2n * 86400n, PRICE)).wait();
       expect(await token.balanceOf(buyerA.address)).to.equal(buyer0 - PRICE);
 
       await expect(registry.connect(buyerA).claimEscrowRefund(dataId)).to.be.revertedWithCustomError(
@@ -532,7 +539,7 @@ describe("AGENT4 / PART1 — adversarial controls that HOLD", function () {
 
     it("delivery and refund are mutually exclusive (no double-spend of the same escrow)", async function () {
       const { dataId } = await register("mutual-exclusion");
-      await (await registry.connect(buyerA).grantAccessWithEscrow(dataId, 2n * 86400n)).wait();
+      await (await registry.connect(buyerA).grantAccessWithEscrow(dataId, 2n * 86400n, PRICE)).wait();
       await (await registry.storeTransformedCapsule(dataId, buyerA.address, JSON.stringify({ version: "GENO-ASYM-RSA-OAEP-v2", tag: "caps-1", keyCipher: "ab".repeat(256) }))).wait();
       await expect(registry.connect(buyerA).claimEscrowRefund(dataId)).to.be.revertedWithCustomError(
         registry,
@@ -560,14 +567,14 @@ describe("AGENT4 / PART1 — adversarial controls that HOLD", function () {
     it("immediate refund on Paused/Revoked consent, and the seller cannot escape a pending escrow by pausing", async function () {
       const { dataId } = await register("gdpr");
       const buyer0 = await token.balanceOf(buyerA.address);
-      await (await registry.connect(buyerA).grantAccessWithEscrow(dataId, 30n * 86400n)).wait();
+      await (await registry.connect(buyerA).grantAccessWithEscrow(dataId, 30n * 86400n, PRICE)).wait();
       expect(await token.balanceOf(buyerA.address)).to.equal(buyer0 - PRICE);
       // window has NOT elapsed, but consent was paused -> instant refund is allowed
       await (await registry.updateDataStatus(dataId, 1)).wait();
       await (await registry.connect(buyerA).claimEscrowRefund(dataId)).wait();
       expect(await token.balanceOf(buyerA.address)).to.equal(buyer0, "buyer made whole");
       // while paused nobody can buy
-      await expect(registry.connect(buyerB).grantAccess(dataId)).to.be.revertedWithCustomError(
+      await expect(registry.connect(buyerB).grantAccess(dataId, PRICE)).to.be.revertedWithCustomError(
         registry,
         "DataNotActive"
       );
@@ -577,7 +584,7 @@ describe("AGENT4 / PART1 — adversarial controls that HOLD", function () {
         registry,
         "ConsentPermanentlyRevoked"
       );
-      await expect(registry.connect(buyerB).grantAccessWithEscrow(dataId, 3600n)).to.be.revertedWithCustomError(
+      await expect(registry.connect(buyerB).grantAccessWithEscrow(dataId, 3600n, PRICE)).to.be.revertedWithCustomError(
         registry,
         "DataNotActive"
       );
@@ -596,7 +603,7 @@ describe("AGENT4 / PART1 — adversarial controls that HOLD", function () {
         registry,
         "AccessNotGranted"
       );
-      await expect(registry.connect(owner).grantAccess(dataId)).to.be.revertedWithCustomError(
+      await expect(registry.connect(owner).grantAccess(dataId, PRICE)).to.be.revertedWithCustomError(
         registry,
         "OwnerCannotBuyOwnData"
       );
@@ -610,15 +617,15 @@ describe("AGENT4 / PART1 — adversarial controls that HOLD", function () {
       );
       expect(await registry.getCapsuleForBuyer(dataId, buyerA.address)).to.equal("", "empty before any purchase");
 
-      await (await registry.connect(buyerA).grantAccess(dataId)).wait();
+      await (await registry.connect(buyerA).grantAccess(dataId, PRICE)).wait();
       await (await registry.storeTransformedCapsule(dataId, buyerA.address, JSON.stringify({ version: "GENO-ASYM-RSA-OAEP-v2", tag: "caps-b", keyCipher: "ab".repeat(256) }))).wait();
       expect(await registry.hasActiveAccess(dataId, buyerA.address)).to.equal(true);
       // re-purchase while the grant is live
-      await expect(registry.connect(buyerA).grantAccess(dataId)).to.be.revertedWithCustomError(
+      await expect(registry.connect(buyerA).grantAccess(dataId, PRICE)).to.be.revertedWithCustomError(
         registry,
         "AccessAlreadyActive"
       );
-      await (await registry.connect(buyerB).grantAccess(dataId)).wait();
+      await (await registry.connect(buyerB).grantAccess(dataId, PRICE)).wait();
       expect((await registry.getGenomicData(dataId)).accessCount).to.equal(2n);
 
       // expire the grant
@@ -636,7 +643,7 @@ describe("AGENT4 / PART1 — adversarial controls that HOLD", function () {
       // Owner/dispatcher path of buyerCapsules also enforces expiry symmetry (DEF4-07 / NEW-11)
       expect(await registry.buyerCapsules(dataId, buyerA.address)).to.equal("");
       // buying again after expiry works and refreshes the grant
-      await (await registry.connect(buyerA).grantAccess(dataId)).wait();
+      await (await registry.connect(buyerA).grantAccess(dataId, PRICE)).wait();
       expect(await registry.hasActiveAccess(dataId, buyerA.address)).to.equal(true);
 
       // GDPR revocation cuts every reader
@@ -666,7 +673,7 @@ describe("AGENT4 / PART1 — adversarial controls that HOLD", function () {
 
     it("empty capsule / zero researcher address revert EmptyCapsule and InvalidAddress", async function () {
       const { dataId } = await register("empty-capsule");
-      await (await registry.connect(buyerA).grantAccess(dataId)).wait();
+      await (await registry.connect(buyerA).grantAccess(dataId, PRICE)).wait();
       await expect(registry.storeTransformedCapsule(dataId, buyerA.address, "")).to.be.revertedWithCustomError(
         registry,
         "EmptyCapsule"
@@ -688,7 +695,7 @@ describe("AGENT4 / PART1 — adversarial controls that HOLD", function () {
 
     it("escrowed paymentToken cannot be rescued by the owner and onlyOwner guards hold everywhere", async function () {
       const { dataId } = await register("rescue");
-      await (await registry.connect(buyerA).grantAccessWithEscrow(dataId, 3600n)).wait();
+      await (await registry.connect(buyerA).grantAccessWithEscrow(dataId, 3600n, PRICE)).wait();
       await expect(registry.rescueTokens(token.target, owner.address, PRICE)).to.be.revertedWithCustomError(
         registry,
         "CannotRescuePaymentToken"
@@ -710,7 +717,7 @@ describe("AGENT4 / PART1 — adversarial controls that HOLD", function () {
       expect(await registry.authorizedCapsuleWorkers(dataId, stranger.address)).to.equal(true);
       expect(await registry.capsuleWorkerAuthorizer(dataId, stranger.address)).to.equal(owner.address);
       // the authorised worker may deliver a capsule while the authoriser still owns the NFT
-      await (await registry.connect(buyerA).grantAccess(dataId)).wait();
+      await (await registry.connect(buyerA).grantAccess(dataId, PRICE)).wait();
       const workerCapsule = JSON.stringify({ version: "GENO-ASYM-RSA-OAEP-v2", tag: "by-worker", keyCipher: "ab".repeat(256) });
       await (await registry.connect(stranger).storeTransformedCapsule(dataId, buyerA.address, workerCapsule)).wait();
       expect(await registry.connect(buyerA).getTransformedCapsule(dataId)).to.equal(workerCapsule);
@@ -723,7 +730,7 @@ describe("AGENT4 / PART1 — adversarial controls that HOLD", function () {
         registry.connect(stranger).storeTransformedCapsule(dataId, buyerC.address, "stale-worker")
       ).to.be.revertedWithCustomError(registry, "NotDataOwner");
       // new holder's escrow deposit must record the NEW seller, not the creator
-      await (await registry.connect(buyerC).grantAccessWithEscrow(dataId, 3600n)).wait();
+      await (await registry.connect(buyerC).grantAccessWithEscrow(dataId, 3600n, PRICE)).wait();
       const dep = await registry.escrowDeposits(dataId, buyerC.address);
       expect(dep.seller).to.equal(buyerB.address);
       expect(dep.buyer).to.equal(buyerC.address);
@@ -790,6 +797,7 @@ describe("AGENT4 / PART1 — adversarial controls that HOLD", function () {
       const ZkF = await ethers.getContractFactory("GenomicZkVerifier");
       zk = await ZkF.deploy(zkToken.target);
       await zk.waitForDeployment();
+      await (await zk.connect(owner).setRequireLabAttestation(false)).wait();
       await (await zkToken.faucet(buyerA.address)).wait();
       await (await zkToken.connect(buyerA).approve(zk.target, 10n ** 24n)).wait();
     });

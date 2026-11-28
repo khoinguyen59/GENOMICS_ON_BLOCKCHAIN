@@ -7,6 +7,7 @@ import contractAddresses from "../../contracts/contractAddresses.json";
 import GenomicZkVerifierABI from "../../contracts/GenomicZkVerifierABI.json";
 import GenomicTimelockABI from "../../contracts/GenomicTimelockABI.json";
 import { resolveEscrowDispute, queryFilterChunked, getDeploymentStartBlock } from "../../services/datasetService";
+import { encodeTimelockAdminAction } from "./timelockEncoder";
 import { executeSerializedTx, runWithConcurrency, formatConfiguredChainText, selectActiveIpfsEndpoint } from "../../utils/asyncResilience";
 import { isLocalRawKuboGateway } from "../../../../ipfs/pinata_uploader.js";
 import {
@@ -49,6 +50,8 @@ export default function AdminPortal() {
   const [telemetry, setTelemetry] = useState({
     registryOwner: "",
     tokenOwner: "",
+    nftOwner: "",
+    zkVerifierOwner: "",
     dispatcher: "",
     zkVerifier: "",
     dataCount: 0,
@@ -58,17 +61,39 @@ export default function AdminPortal() {
     reuseFeeBps: 500,
     maxBlindTags: 16,
     commitRevealRequired: false,
+    legacyRegistrationDisabled: false,
     faucetEnabled: true,
     faucetVoucherRequired: false,
     faucetSigner: "",
     requireLabAttestation: false,
+    bountyCreationPaused: false,
+    metadataStoreAddress: "",
+    escrowEngineAddress: "",
     chainNowSec: 0,
     isTimelockGoverned: false,
+    isRegistryTimelock: false,
+    isTokenTimelock: false,
+    isNftTimelock: false,
+    isZkTimelock: false,
+    timelockAddress: "",
+    splitOwnershipDetected: false,
     timelockMinDelay: 0
   });
   const [rpcError, setRpcError] = useState(null);
   const [bounties, setBounties] = useState([]);
   const [timelockAction, setTimelockAction] = useState("setCapsuleDispatcher");
+  const [timelockBoolTarget, setTimelockBoolTarget] = useState(true);
+  const [timelockDisputeRefund, setTimelockDisputeRefund] = useState(true);
+  const [timelockLabApproved, setTimelockLabApproved] = useState(true);
+  const [timelockCancelBountyId, setTimelockCancelBountyId] = useState("1");
+  const [timelockRescueTarget, setTimelockRescueTarget] = useState("registry");
+  const [timelockRescueDecimals, setTimelockRescueDecimals] = useState("18");
+  const [timelockRescueDecimalsTouched, setTimelockRescueDecimalsTouched] = useState(false);
+  const [timelockRescueSatellite, setTimelockRescueSatellite] = useState("");
+  const [timelockGenomicsRegistryInput, setTimelockGenomicsRegistryInput] = useState(
+    contractAddresses.GenomicsRegistry || ""
+  );
+  const [timelockVkJson, setTimelockVkJson] = useState("");
   const [encodedTimelockProposal, setEncodedTimelockProposal] = useState(null);
 
   // Governance form states
@@ -124,6 +149,7 @@ export default function AdminPortal() {
       const [
         regOwner,
         tokOwner,
+        nftOwner,
         disp,
         zkAddr,
         dCount,
@@ -132,12 +158,16 @@ export default function AdminPortal() {
         reuseBps,
         maxTags,
         commitRevReq,
+        legacyRegDis,
+        metaStoreAddr,
+        escrowEngAddr,
         fEnabled,
         fVoucherReq,
         fSigner
       ] = await Promise.all([
         activeContracts.registry.owner(),
         activeContracts.token.owner(),
+        activeContracts.nft?.owner?.().catch(() => "") || Promise.resolve(""),
         activeContracts.registry.capsuleDispatcher(),
         activeContracts.registry.zkVerifier(),
         activeContracts.registry.dataCount(),
@@ -146,6 +176,9 @@ export default function AdminPortal() {
         activeContracts.registry.REUSE_FEE_BPS(),
         activeContracts.registry.MAX_BLIND_TAGS_PER_DATASET(),
         activeContracts.registry.commitRevealRequired?.().catch(() => false),
+        activeContracts.registry.legacyRegistrationDisabled?.().catch(() => false),
+        activeContracts.registry.metadataStore?.().catch(() => ""),
+        activeContracts.registry.escrowEngine?.().catch(() => ""),
         activeContracts.token.faucetEnabled?.().catch(() => true),
         activeContracts.token.faucetVoucherRequired?.().catch(() => false),
         activeContracts.token.faucetSigner?.().catch(() => ethers.ZeroAddress)
@@ -154,33 +187,23 @@ export default function AdminPortal() {
       const activeZkAddr =
         zkAddr && zkAddr !== ethers.ZeroAddress ? zkAddr : contractAddresses.GenomicZkVerifier;
 
-      let isTimelockGoverned = false;
-      let timelockMinDelay = 0;
-      if (regOwner && regOwner !== ethers.ZeroAddress && provider?.getCode) {
-        try {
-          const ownerCode = await provider.getCode(regOwner);
-          if (ownerCode && ownerCode !== "0x" && ownerCode !== "0x0") {
-            const tl = new ethers.Contract(regOwner, GenomicTimelockABI, provider);
-            const rawDelay = await tl.getMinDelay().catch(() => null);
-            if (rawDelay !== null && rawDelay !== undefined) {
-              isTimelockGoverned = true;
-              timelockMinDelay = Number(rawDelay);
-            }
-          }
-        } catch {}
-      }
-
+      let zkOwner = "";
       let bCount = 0;
       let reqLabAtt = false;
+      let bountyPaused = false;
       const bountyList = [];
       if (activeZkAddr && activeZkAddr !== ethers.ZeroAddress && provider) {
         const zk = new ethers.Contract(activeZkAddr, GenomicZkVerifierABI, provider);
-        const [rawBCount, rawReqLabAtt] = await Promise.all([
+        const [rawBCount, rawReqLabAtt, rawZkOwner, rawBountyPaused] = await Promise.all([
           zk.bountyCount(),
-          zk.requireLabAttestation?.().catch(() => false)
+          zk.requireLabAttestation?.().catch(() => false),
+          zk.owner?.().catch(() => ""),
+          zk.bountyCreationPaused?.().catch(() => false)
         ]);
+        zkOwner = rawZkOwner || "";
         bCount = Number(rawBCount);
         reqLabAtt = Boolean(rawReqLabAtt);
+        bountyPaused = Boolean(rawBountyPaused);
         const bountyIds = Array.from({ length: bCount }, (_, idx) => idx + 1);
         const fetchedBounties = await runWithConcurrency(
           bountyIds,
@@ -215,11 +238,50 @@ export default function AdminPortal() {
         }
       }
 
+      // F75: Inspect ownership & Timelock governance across ALL 4 contracts (Registry, Token, NFT, ZK Verifier)
+      const timelockDelayByOwner = new Map();
+      const uniqueOwners = Array.from(
+        new Set([regOwner, tokOwner, nftOwner, zkOwner].filter((a) => a && a !== ethers.ZeroAddress))
+      );
+      if (provider?.getCode) {
+        await Promise.all(
+          uniqueOwners.map(async (ownerAddr) => {
+            try {
+              const ownerCode = await provider.getCode(ownerAddr);
+              if (ownerCode && ownerCode !== "0x" && ownerCode !== "0x0") {
+                const tl = new ethers.Contract(ownerAddr, GenomicTimelockABI, provider);
+                const rawDelay = await tl.getMinDelay().catch(() => null);
+                if (rawDelay !== null && rawDelay !== undefined) {
+                  timelockDelayByOwner.set(ownerAddr.toLowerCase(), Number(rawDelay));
+                }
+              }
+            } catch {}
+          })
+        );
+      }
+      const isAddrTimelock = (addr) => Boolean(addr && timelockDelayByOwner.has(addr.toLowerCase()));
+      const isRegistryTimelock = isAddrTimelock(regOwner);
+      const isTokenTimelock = isAddrTimelock(tokOwner);
+      const isNftTimelock = isAddrTimelock(nftOwner);
+      const isZkTimelock = isAddrTimelock(zkOwner);
+      const timelockAddress =
+        (isRegistryTimelock && regOwner) ||
+        (isTokenTimelock && tokOwner) ||
+        (isZkTimelock && zkOwner) ||
+        (isNftTimelock && nftOwner) ||
+        "";
+      const isTimelockGoverned = Boolean(isRegistryTimelock || isTokenTimelock || isNftTimelock || isZkTimelock);
+      const timelockMinDelay = timelockAddress ? (timelockDelayByOwner.get(timelockAddress.toLowerCase()) || 0) : 0;
+      const distinctLowerOwners = new Set(uniqueOwners.map((a) => a.toLowerCase()));
+      const splitOwnershipDetected = distinctLowerOwners.size > 1;
+
       if (telemetrySeqRef.current !== mySeq) return;
 
       setTelemetry({
         registryOwner: regOwner,
         tokenOwner: tokOwner,
+        nftOwner: nftOwner || "",
+        zkVerifierOwner: zkOwner || "",
         dispatcher: disp,
         zkVerifier: zkAddr,
         dataCount: Number(dCount || 0n),
@@ -229,12 +291,22 @@ export default function AdminPortal() {
         reuseFeeBps: Number(reuseBps || 500n),
         maxBlindTags: Number(maxTags || 16n),
         commitRevealRequired: Boolean(commitRevReq),
+        legacyRegistrationDisabled: Boolean(legacyRegDis),
         faucetEnabled: Boolean(fEnabled),
         faucetVoucherRequired: Boolean(fVoucherReq),
         faucetSigner: fSigner && fSigner !== ethers.ZeroAddress ? fSigner : "",
         requireLabAttestation: reqLabAtt,
+        bountyCreationPaused: bountyPaused,
+        metadataStoreAddress: metaStoreAddr && metaStoreAddr !== ethers.ZeroAddress ? metaStoreAddr : "",
+        escrowEngineAddress: escrowEngAddr && escrowEngAddr !== ethers.ZeroAddress ? escrowEngAddr : "",
         chainNowSec,
         isTimelockGoverned,
+        isRegistryTimelock,
+        isTokenTimelock,
+        isNftTimelock,
+        isZkTimelock,
+        timelockAddress,
+        splitOwnershipDetected,
         timelockMinDelay
       });
       setFaucetEnabledInput(Boolean(fEnabled));
@@ -290,7 +362,7 @@ export default function AdminPortal() {
       }
       setBounties(bountyList);
       const nonZeroDisp = disp && disp !== ethers.ZeroAddress ? disp : "";
-      setDispatcherInput((prev) => prev || nonZeroDisp || (!isTimelockGoverned ? regOwner : "") || "");
+      setDispatcherInput((prev) => prev || nonZeroDisp || (!isRegistryTimelock ? regOwner : "") || "");
       setRescueToInput((prev) => prev || account || regOwner || "");
       if (!bountyAttestorTouchedRef.current) {
         setBountyAttestorInput(account || regOwner || defaultLocalDeployer);
@@ -392,13 +464,16 @@ export default function AdminPortal() {
   const handleSetZkVerifier = async () => {
     try {
       setBusyAction("zkverifier");
-      if (!ethers.isAddress(zkVerifierInput)) throw new Error(lang === "vi" ? "Địa chỉ EVM ZK Verifier không hợp lệ." : "Invalid ZK Verifier EVM address.");
+      const trimmedZk = zkVerifierInput.trim();
+      if (!ethers.isAddress(trimmedZk) || trimmedZk === ethers.ZeroAddress) {
+        throw new Error(lang === "vi" ? "Địa chỉ EVM ZK Verifier phải hợp lệ và khác 0x0." : "Invalid or zero ZK Verifier EVM address.");
+      }
       const s = await requireActiveSigner();
       const txAccount = account || (await s.getAddress());
       const reg = contracts.registry.connect(s);
       showToast(lang === "vi" ? "Đang gửi giao dịch liên kết ZK Verifier..." : "Submitting setZkVerifier transaction...", "info");
       await executeSerializedTx(txAccount, async () => {
-        const tx = await reg.setZkVerifier(zkVerifierInput);
+        const tx = await reg.setZkVerifier(trimmedZk);
         await tx.wait();
       });
       showToast(lang === "vi" ? "Đã liên kết hợp đồng ZK Verifier trên chuỗi!" : "ZK Verifier linked on-chain!");
@@ -839,72 +914,162 @@ export default function AdminPortal() {
     }
   };
 
-  const isOwnerMatch =
+  const isOwnerMatch = Boolean(
     account &&
-    telemetry.registryOwner &&
-    account.toLowerCase() === telemetry.registryOwner.toLowerCase();
+      telemetry.registryOwner &&
+      account.toLowerCase() === telemetry.registryOwner.toLowerCase() &&
+      (!telemetry.tokenOwner || account.toLowerCase() === telemetry.tokenOwner.toLowerCase()) &&
+      (!telemetry.nftOwner || account.toLowerCase() === telemetry.nftOwner.toLowerCase()) &&
+      (!telemetry.zkVerifierOwner || account.toLowerCase() === telemetry.zkVerifierOwner.toLowerCase())
+  );
+  // S4-NEW-03 / NEW-S4-01: Per-contract Timelock lock flags (never OR with global isTimelockGoverned on split ownership!)
+  const registryTimelockLocked = Boolean(telemetry.isRegistryTimelock);
+  const tokenTimelockLocked = Boolean(telemetry.isTokenTimelock);
+  const nftTimelockLocked = Boolean(telemetry.isNftTimelock);
+  const zkTimelockLocked = Boolean(telemetry.isZkTimelock);
 
-  const handleEncodeTimelockProposal = () => {
+  useEffect(() => {
+    const trimmed = String(rescueTokenInput || "").trim();
+    if (!ethers.isAddress(trimmed) || trimmed === ethers.ZeroAddress) {
+      if (!timelockRescueDecimalsTouched) {
+        setTimelockRescueDecimals("18");
+      }
+      return undefined;
+    }
+    let alive = true;
+    (async () => {
+      try {
+        const { provider } = await getProviderAndSigner();
+        if (!alive || !provider) return;
+        const erc20 = new ethers.Contract(trimmed, ["function decimals() view returns (uint8)"], provider);
+        const rawDec = Number(await erc20.decimals());
+        if (alive && !timelockRescueDecimalsTouched) {
+          setTimelockRescueDecimals(
+            Number.isInteger(rawDec) && rawDec >= 0 && rawDec <= 36 ? String(rawDec) : "18"
+          );
+        }
+      } catch {
+        if (alive && !timelockRescueDecimalsTouched) {
+          setTimelockRescueDecimals("18");
+        }
+      }
+    })();
+    return () => {
+      alive = false;
+    };
+  }, [rescueTokenInput, getProviderAndSigner, timelockRescueDecimalsTouched]);
+
+  useEffect(() => {
+    if (!timelockRescueSatellite && telemetry.metadataStoreAddress) {
+      setTimelockRescueSatellite(telemetry.metadataStoreAddress);
+    }
+  }, [telemetry.metadataStoreAddress, timelockRescueSatellite]);
+
+  const handleTimelockActionChange = (nextAction) => {
+    setTimelockAction(nextAction);
+    if (nextAction === "setCommitRevealRequired") {
+      setTimelockBoolTarget(!Boolean(telemetry.commitRevealRequired));
+    } else if (nextAction === "setLegacyRegistrationDisabled") {
+      setTimelockBoolTarget(!Boolean(telemetry.legacyRegistrationDisabled));
+    } else if (nextAction === "setRequireLabAttestation") {
+      setTimelockBoolTarget(!Boolean(telemetry.requireLabAttestation));
+    } else if (nextAction === "setBountyCreationPaused") {
+      setTimelockBoolTarget(!Boolean(telemetry.bountyCreationPaused));
+    }
+  };
+
+  const handleEncodeTimelockProposal = async () => {
     try {
-      const timelockAddr = telemetry.registryOwner || contractAddresses.GenomicTimelock;
+      const timelockIface = new ethers.Interface(GenomicTimelockABI);
+      const zkIface = new ethers.Interface(GenomicZkVerifierABI);
+      const activeZkTarget =
+        telemetry.zkVerifier && telemetry.zkVerifier !== ethers.ZeroAddress
+          ? telemetry.zkVerifier
+          : contractAddresses.GenomicZkVerifier;
+
+      let resolvedTokenDecimals = timelockRescueDecimals;
+      if (
+        (timelockAction === "rescueTokens" || timelockAction === "rescueSatelliteTokens") &&
+        !timelockRescueDecimalsTouched &&
+        ethers.isAddress(String(rescueTokenInput || "").trim())
+      ) {
+        try {
+          const { provider } = await getProviderAndSigner();
+          if (provider) {
+            const erc20 = new ethers.Contract(
+              String(rescueTokenInput).trim(),
+              ["function decimals() view returns (uint8)"],
+              provider
+            );
+            const rawDec = Number(await erc20.decimals());
+            resolvedTokenDecimals =
+              Number.isInteger(rawDec) && rawDec >= 0 && rawDec <= 36 ? rawDec : 18;
+            setTimelockRescueDecimals(String(resolvedTokenDecimals));
+          }
+        } catch {
+          resolvedTokenDecimals = 18;
+          setTimelockRescueDecimals("18");
+        }
+      }
+
+      const { target, targetKey, innerCalldata } = encodeTimelockAdminAction({
+        action: timelockAction,
+        addresses: {
+          registry: contracts?.registry?.target || contractAddresses.GenomicsRegistry,
+          token: contracts?.token?.target || contractAddresses.GenomicToken,
+          nft: contracts?.nft?.target || contractAddresses.GenomicNFT,
+          zkVerifier: activeZkTarget,
+        },
+        interfaces: {
+          registry: contracts?.registry?.interface,
+          token: contracts?.token?.interface,
+          nft: contracts?.nft?.interface,
+          zkVerifier: zkIface,
+        },
+        lang,
+        dispatcherInput,
+        zkVerifierInput,
+        genomicsRegistryInput: timelockGenomicsRegistryInput || contracts?.registry?.target || contractAddresses.GenomicsRegistry,
+        commitRevealRequired: telemetry.commitRevealRequired,
+        commitRevealTarget: timelockBoolTarget,
+        legacyRegistrationDisabled: telemetry.legacyRegistrationDisabled,
+        legacyRegistrationDisabledTarget: timelockBoolTarget,
+        faucetEnabledInput,
+        faucetVoucherRequiredInput,
+        faucetSignerInput,
+        requireLabAttestation: telemetry.requireLabAttestation,
+        requireLabAttestationTarget: timelockBoolTarget,
+        bountyCreationPaused: telemetry.bountyCreationPaused,
+        bountyCreationPausedTarget: timelockBoolTarget,
+        disputeDataIdInput,
+        disputeBuyerInput,
+        disputeRefundBuyer: timelockDisputeRefund,
+        labAttestorInput,
+        labAttestorApproved: timelockLabApproved,
+        cancelBountyIdInput: timelockCancelBountyId,
+        vkJsonInput: timelockVkJson,
+        mintToInput,
+        mintAmountInput,
+        rescueTargetContract: timelockRescueTarget,
+        rescueSatelliteInput: timelockRescueSatellite || telemetry.metadataStoreAddress || "",
+        rescueTokenInput,
+        rescueToInput,
+        rescueAmountInput,
+        tokenDecimals: resolvedTokenDecimals,
+      });
+
+      const targetSpecificTimelock =
+        (targetKey === "registry" && telemetry.isRegistryTimelock && telemetry.registryOwner) ||
+        (targetKey === "token" && telemetry.isTokenTimelock && telemetry.tokenOwner) ||
+        (targetKey === "nft" && telemetry.isNftTimelock && telemetry.nftOwner) ||
+        (targetKey === "zkVerifier" && telemetry.isZkTimelock && telemetry.zkVerifierOwner) ||
+        "";
+      const timelockAddr =
+        targetSpecificTimelock || telemetry.timelockAddress || telemetry.registryOwner || contractAddresses.GenomicTimelock;
       if (!ethers.isAddress(timelockAddr)) {
         throw new Error(lang === "vi" ? "Không tìm thấy địa chỉ GenomicTimelock." : "GenomicTimelock address unavailable.");
       }
-      const timelockIface = new ethers.Interface(GenomicTimelockABI);
-      const regIface = contracts?.registry?.interface || new ethers.Interface([
-        "function setCapsuleDispatcher(address newDispatcher)",
-        "function disableCapsuleDispatcher()",
-        "function setCommitRevealRequired(bool required)",
-        "function setZkVerifier(address newVerifier)"
-      ]);
-      const tokIface = contracts?.token?.interface || new ethers.Interface([
-        "function setFaucetConfig(bool enabled, bool voucherRequired, address signerAddr)"
-      ]);
-      const zkIface = new ethers.Interface(GenomicZkVerifierABI);
 
-      let target = contracts?.registry?.target || contractAddresses.GenomicsRegistry;
-      let innerCalldata = "0x";
-      if (timelockAction === "setCapsuleDispatcher") {
-        const trimmedDisp = dispatcherInput.trim();
-        if (!ethers.isAddress(trimmedDisp) || trimmedDisp === ethers.ZeroAddress) {
-          throw new Error(
-            lang === "vi"
-              ? "Địa chỉ EVM Dispatcher phải hợp lệ và khác 0x0 (chọn disableCapsuleDispatcher() để tắt về 0x0)."
-              : "Invalid or zero dispatcher EVM address (select disableCapsuleDispatcher() to clear to 0x0)."
-          );
-        }
-        innerCalldata = regIface.encodeFunctionData("setCapsuleDispatcher", [trimmedDisp]);
-      } else if (timelockAction === "disableCapsuleDispatcher") {
-        innerCalldata = regIface.encodeFunctionData("disableCapsuleDispatcher", []);
-      } else if (timelockAction === "setCommitRevealRequired") {
-        innerCalldata = regIface.encodeFunctionData("setCommitRevealRequired", [!telemetry.commitRevealRequired]);
-      } else if (timelockAction === "setZkVerifier") {
-        const trimmedZk = zkVerifierInput.trim();
-        if (!ethers.isAddress(trimmedZk) || trimmedZk === ethers.ZeroAddress) {
-          throw new Error(lang === "vi" ? "Địa chỉ EVM ZK Verifier phải hợp lệ và khác 0x0." : "Invalid or zero ZK Verifier EVM address.");
-        }
-        innerCalldata = regIface.encodeFunctionData("setZkVerifier", [trimmedZk]);
-      } else if (timelockAction === "setFaucetConfig") {
-        const trimmedSigner = faucetSignerInput.trim();
-        if (trimmedSigner && !ethers.isAddress(trimmedSigner)) {
-          throw new Error(lang === "vi" ? "Địa chỉ EVM signer voucher không hợp lệ." : "Invalid faucet voucher signer EVM address.");
-        }
-        if (faucetVoucherRequiredInput && (!trimmedSigner || trimmedSigner === ethers.ZeroAddress)) {
-          throw new Error(lang === "vi" ? "Cần địa chỉ signer voucher hợp lệ khác 0x0." : "Valid non-zero faucet voucher signer address required.");
-        }
-        target = contracts?.token?.target || contractAddresses.GenomicToken;
-        innerCalldata = tokIface.encodeFunctionData("setFaucetConfig", [
-          Boolean(faucetEnabledInput),
-          Boolean(faucetVoucherRequiredInput),
-          trimmedSigner || ethers.ZeroAddress
-        ]);
-      } else if (timelockAction === "setRequireLabAttestation") {
-        target =
-          telemetry.zkVerifier && telemetry.zkVerifier !== ethers.ZeroAddress
-            ? telemetry.zkVerifier
-            : contractAddresses.GenomicZkVerifier;
-        innerCalldata = zkIface.encodeFunctionData("setRequireLabAttestation", [!telemetry.requireLabAttestation]);
-      }
       const salt = ethers.id(`GENOCHAIN_TIMELOCK_PROPOSAL_${timelockAction}_${Math.floor(Date.now() / 1000)}`);
       const delayBig = BigInt(telemetry.timelockMinDelay || 0);
       const scheduleCalldata = timelockIface.encodeFunctionData("schedule", [
@@ -944,7 +1109,10 @@ export default function AdminPortal() {
   const isLocalDevHost =
     import.meta.env.DEV ||
     (typeof window !== "undefined" &&
-      (window.location.hostname === "localhost" || window.location.hostname === "127.0.0.1"));
+      (window.location.hostname === "localhost" ||
+        window.location.hostname === "127.0.0.1" ||
+        window.location.hostname === "::1" ||
+        window.location.hostname === "[::1]"));
 
   const copyAddr = (val) => {
     if (!val || !navigator.clipboard?.writeText) return;
@@ -1111,7 +1279,7 @@ export default function AdminPortal() {
             </span>
           </div>
           <p style={{ fontSize: "12.5px", color: "var(--text-secondary)", margin: "0 0 12px 0" }}>
-            {t("adminTimelockBannerDesc")} ({shortAddr(telemetry.registryOwner)})
+            {t("adminTimelockBannerDesc")} ({shortAddr(telemetry.timelockAddress || telemetry.registryOwner)})
           </p>
           <div style={{ display: "flex", gap: "10px", flexWrap: "wrap", alignItems: "center" }}>
             <select
@@ -1120,15 +1288,139 @@ export default function AdminPortal() {
               className="field-input"
               style={{ flex: "1 1 220px", maxWidth: "340px" }}
               value={timelockAction}
-              onChange={(e) => setTimelockAction(e.target.value)}
+              onChange={(e) => handleTimelockActionChange(e.target.value)}
             >
               <option value="setCapsuleDispatcher">setCapsuleDispatcher(address)</option>
               <option value="disableCapsuleDispatcher">disableCapsuleDispatcher()</option>
               <option value="setCommitRevealRequired">setCommitRevealRequired(bool)</option>
+              <option value="setLegacyRegistrationDisabled">setLegacyRegistrationDisabled(bool)</option>
               <option value="setZkVerifier">setZkVerifier(address)</option>
+              <option value="setGenomicsRegistry">setGenomicsRegistry(address)</option>
               <option value="setFaucetConfig">setFaucetConfig(bool,bool,address)</option>
               <option value="setRequireLabAttestation">setRequireLabAttestation(bool)</option>
+              <option value="setBountyCreationPaused">setBountyCreationPaused(bool)</option>
+              <option value="resolveEscrowDispute">resolveEscrowDispute(uint256,address,bool)</option>
+              <option value="setApprovedLabAttestor">setApprovedLabAttestor(address,bool)</option>
+              <option value="emergencyCancelBounty">emergencyCancelBounty(uint256)</option>
+              <option value="setupVerificationKeyV2">setupVerificationKeyV2(vk)</option>
+              <option value="mint">mint(address,uint256)</option>
+              <option value="rescueTokens">rescueTokens(address,address,uint256)</option>
+              <option value="rescueSatelliteTokens">rescueSatelliteTokens(address,address,address,uint256)</option>
             </select>
+            {(timelockAction === "setCommitRevealRequired" ||
+              timelockAction === "setLegacyRegistrationDisabled" ||
+              timelockAction === "setRequireLabAttestation" ||
+              timelockAction === "setBountyCreationPaused") && (
+              <select
+                id="admin-timelock-bool-target"
+                aria-label={t("adminTimelockBoolTargetLabel")}
+                className="field-input"
+                style={{ maxWidth: "160px" }}
+                value={timelockBoolTarget ? "true" : "false"}
+                onChange={(e) => setTimelockBoolTarget(e.target.value === "true")}
+              >
+                <option value="true">true ({t("adminTimelockBoolEnable")})</option>
+                <option value="false">false ({t("adminTimelockBoolDisable")})</option>
+              </select>
+            )}
+            {timelockAction === "setGenomicsRegistry" && (
+              <input
+                id="admin-timelock-registry-input"
+                aria-label={t("adminTimelockRegistryAddrLabel")}
+                type="text"
+                className="field-input"
+                style={{ minWidth: "240px", maxWidth: "360px", fontFamily: "var(--font-mono)", fontSize: "11.5px" }}
+                value={timelockGenomicsRegistryInput}
+                onChange={(e) => setTimelockGenomicsRegistryInput(e.target.value)}
+                placeholder="0x... GenomicsRegistry"
+              />
+            )}
+            {timelockAction === "resolveEscrowDispute" && (
+              <select
+                id="admin-timelock-dispute-outcome"
+                aria-label={t("adminTimelockDisputeRefundLabel")}
+                className="field-input"
+                style={{ maxWidth: "240px" }}
+                value={timelockDisputeRefund ? "refund" : "release"}
+                onChange={(e) => setTimelockDisputeRefund(e.target.value === "refund")}
+              >
+                <option value="refund">{t("adminResolveRefundBtn")}</option>
+                <option value="release">{t("adminResolveReleaseBtn")}</option>
+              </select>
+            )}
+            {timelockAction === "setApprovedLabAttestor" && (
+              <select
+                id="admin-timelock-lab-approved"
+                aria-label={t("adminTimelockLabStatusLabel")}
+                className="field-input"
+                style={{ maxWidth: "220px" }}
+                value={timelockLabApproved ? "approve" : "revoke"}
+                onChange={(e) => setTimelockLabApproved(e.target.value === "approve")}
+              >
+                <option value="approve">{t("adminZkApproveLabBtn")}</option>
+                <option value="revoke">{t("adminZkRevokeLabBtn")}</option>
+              </select>
+            )}
+            {timelockAction === "emergencyCancelBounty" && (
+              <input
+                id="admin-timelock-cancel-bounty-id"
+                aria-label={t("adminTimelockCancelBountyIdLabel")}
+                type="number"
+                min="1"
+                className="field-input"
+                style={{ maxWidth: "150px" }}
+                value={timelockCancelBountyId}
+                onChange={(e) => setTimelockCancelBountyId(e.target.value)}
+                placeholder="Bounty ID"
+              />
+            )}
+            {timelockAction === "rescueTokens" && (
+              <select
+                id="admin-timelock-rescue-target"
+                aria-label={t("adminTimelockRescueTargetLabel")}
+                className="field-input"
+                style={{ maxWidth: "200px" }}
+                value={timelockRescueTarget}
+                onChange={(e) => setTimelockRescueTarget(e.target.value)}
+              >
+                <option value="registry">GenomicsRegistry</option>
+                <option value="token">GenomicToken</option>
+                <option value="nft">GenomicNFT</option>
+                <option value="zkVerifier">GenomicZkVerifier</option>
+              </select>
+            )}
+            {timelockAction === "rescueSatelliteTokens" && (
+              <input
+                id="admin-timelock-rescue-satellite"
+                aria-label={t("adminTimelockRescueSatelliteLabel")}
+                type="text"
+                className="field-input"
+                style={{ minWidth: "220px", maxWidth: "340px", fontFamily: "var(--font-mono)", fontSize: "11.5px" }}
+                value={timelockRescueSatellite}
+                onChange={(e) => setTimelockRescueSatellite(e.target.value)}
+                placeholder={
+                  telemetry.metadataStoreAddress || telemetry.escrowEngineAddress || "0x... MetadataStore / EscrowEngine"
+                }
+              />
+            )}
+            {(timelockAction === "rescueTokens" || timelockAction === "rescueSatelliteTokens") && (
+              <input
+                id="admin-timelock-rescue-decimals"
+                aria-label={t("adminTimelockRescueDecimalsLabel")}
+                title={t("adminTimelockRescueDecimalsLabel")}
+                type="number"
+                min="0"
+                max="36"
+                className="field-input"
+                style={{ maxWidth: "120px" }}
+                value={timelockRescueDecimals}
+                onChange={(e) => {
+                  setTimelockRescueDecimalsTouched(true);
+                  setTimelockRescueDecimals(e.target.value);
+                }}
+                placeholder="18"
+              />
+            )}
             <button
               id="admin-timelock-encode-btn"
               type="button"
@@ -1163,6 +1455,23 @@ export default function AdminPortal() {
               </>
             )}
           </div>
+          {timelockAction === "setupVerificationKeyV2" && (
+            <div style={{ marginTop: "10px" }}>
+              <label className="field-label" htmlFor="admin-timelock-vk-json">
+                {t("adminTimelockVkJsonLabel")}
+              </label>
+              <textarea
+                id="admin-timelock-vk-json"
+                aria-label={t("adminTimelockVkJsonLabel")}
+                rows={3}
+                className="field-input"
+                style={{ width: "100%", fontFamily: "var(--font-mono)", fontSize: "11px" }}
+                value={timelockVkJson}
+                onChange={(e) => setTimelockVkJson(e.target.value)}
+                placeholder={t("adminTimelockVkJsonPlaceholder")}
+              />
+            </div>
+          )}
           {encodedTimelockProposal && (
             <div style={{ marginTop: "10px", fontFamily: "var(--font-mono)", fontSize: "11.5px" }}>
               <div style={{ color: "var(--text-secondary)", marginBottom: "4px" }}>
@@ -1193,14 +1502,27 @@ export default function AdminPortal() {
               </span>
               {t("adminTelemetryTitle")}
             </h2>
-            <span className={`admin-owner-pill ${isOwnerMatch || telemetry.isTimelockGoverned ? "is-match" : "is-mismatch"}`}>
-              {isOwnerMatch || telemetry.isTimelockGoverned ? <CheckCircleIcon size={12} /> : <AlertTriangleIcon size={12} />}
+            <span
+              className={`admin-owner-pill ${
+                (isOwnerMatch || (telemetry.isTimelockGoverned && !telemetry.splitOwnershipDetected))
+                  ? "is-match"
+                  : "is-mismatch"
+              }`}
+              data-nft-timelock={nftTimelockLocked ? "true" : "false"}
+            >
+              {isOwnerMatch || (telemetry.isTimelockGoverned && !telemetry.splitOwnershipDetected) ? (
+                <CheckCircleIcon size={12} />
+              ) : (
+                <AlertTriangleIcon size={12} />
+              )}
               <span>
-                {telemetry.isTimelockGoverned
-                  ? t("adminOwnerTimelock")
-                  : isOwnerMatch
-                    ? t("adminOwnerMatch")
-                    : t("adminOwnerMismatch")}
+                {telemetry.splitOwnershipDetected
+                  ? t("adminSplitOwnershipWarn")
+                  : telemetry.isTimelockGoverned
+                    ? t("adminOwnerTimelock")
+                    : isOwnerMatch
+                      ? t("adminOwnerMatch")
+                      : t("adminOwnerMismatch")}
               </span>
             </span>
           </div>
@@ -1295,6 +1617,16 @@ export default function AdminPortal() {
                 })()}
               </span>
             </div>
+            {telemetry.splitOwnershipDetected && (
+              <div className="admin-kv-row" role="alert">
+                <span className="admin-kv-key" style={{ color: "var(--accent-amber-text)" }}>
+                  {t("adminSplitOwnershipWarn")}
+                </span>
+                <span className="admin-kv-val" style={{ fontSize: "11px" }}>
+                  Tok:{shortAddr(telemetry.tokenOwner)} | NFT:{shortAddr(telemetry.nftOwner)} | ZK:{shortAddr(telemetry.zkVerifierOwner)}
+                </span>
+              </div>
+            )}
           </div>
         </section>
 
@@ -1308,6 +1640,11 @@ export default function AdminPortal() {
               {t("adminGovPanelTitle")}
             </h2>
           </div>
+          {registryTimelockLocked && (
+            <div className="admin-timelock-inline-hint" style={{ fontSize: "11.5px", color: "var(--accent-cyan)", marginBottom: "10px" }}>
+              {t("adminTimelockDirectDisabledHint")}
+            </div>
+          )}
 
           <div className="form-field">
             <label className="field-label" htmlFor="admin-dispatcher-input">
@@ -1334,8 +1671,8 @@ export default function AdminPortal() {
               id="admin-set-dispatcher-btn"
               type="button"
               className="btn-terminal btn-terminal-primary admin-full-btn"
-              title={t("adminSetDispatcherBtn")}
-              disabled={busyAction === "dispatcher"}
+              title={registryTimelockLocked ? t("adminTimelockDirectDisabledHint") : t("adminSetDispatcherBtn")}
+              disabled={busyAction === "dispatcher" || registryTimelockLocked}
               onClick={handleSetDispatcher}
             >
               {busyAction === "dispatcher" ? "..." : t("adminSetDispatcherBtn")}
@@ -1367,8 +1704,8 @@ export default function AdminPortal() {
               id="admin-set-zkverifier-btn"
               type="button"
               className="btn-terminal btn-terminal-primary admin-full-btn"
-              title={t("adminSetZkVerifierBtn")}
-              disabled={busyAction === "zkverifier"}
+              title={registryTimelockLocked ? t("adminTimelockDirectDisabledHint") : t("adminSetZkVerifierBtn")}
+              disabled={busyAction === "zkverifier" || registryTimelockLocked}
               onClick={handleSetZkVerifier}
             >
               {busyAction === "zkverifier" ? "..." : t("adminSetZkVerifierBtn")}
@@ -1380,8 +1717,8 @@ export default function AdminPortal() {
               id="admin-toggle-commitreveal-btn"
               type="button"
               className={`btn-terminal ${telemetry.commitRevealRequired ? "btn-terminal-success" : "btn-terminal-ghost"} admin-full-btn`}
-              title={t("adminCommitRevealTooltip")}
-              disabled={busyAction === "commitreveal"}
+              title={registryTimelockLocked ? t("adminTimelockDirectDisabledHint") : t("adminCommitRevealTooltip")}
+              disabled={busyAction === "commitreveal" || registryTimelockLocked}
               onClick={handleToggleCommitReveal}
             >
               <span>
@@ -1405,6 +1742,11 @@ export default function AdminPortal() {
               {t("adminTreasuryTitle")}
             </h2>
           </div>
+          {(tokenTimelockLocked || registryTimelockLocked) && (
+            <div className="admin-timelock-inline-hint" style={{ fontSize: "11.5px", color: "var(--accent-cyan)", marginBottom: "10px" }}>
+              {t("adminTimelockDirectDisabledHint")}
+            </div>
+          )}
 
           <div className="form-group-row">
             <div className="form-field" style={{ marginBottom: 0 }}>
@@ -1437,8 +1779,8 @@ export default function AdminPortal() {
             id="admin-mint-btn"
             type="button"
             className="btn-terminal btn-terminal-primary admin-full-btn"
-            title={t("adminMintBtn")}
-            disabled={busyAction === "mint"}
+            title={tokenTimelockLocked ? t("adminTimelockDirectDisabledHint") : t("adminMintBtn")}
+            disabled={busyAction === "mint" || tokenTimelockLocked}
             onClick={handleMintGeno}
           >
             {busyAction === "mint" ? "..." : t("adminMintBtn")}
@@ -1457,7 +1799,10 @@ export default function AdminPortal() {
               type="text"
               className="field-input"
               value={rescueTokenInput}
-              onChange={(e) => setRescueTokenInput(e.target.value)}
+              onChange={(e) => {
+                setTimelockRescueDecimalsTouched(false);
+                setRescueTokenInput(e.target.value);
+              }}
               placeholder={t("adminRescueTokenPlaceholder")}
             />
           </div>
@@ -1492,8 +1837,8 @@ export default function AdminPortal() {
             id="admin-rescue-btn"
             type="button"
             className="btn-terminal btn-terminal-danger admin-full-btn"
-            title={t("adminRescueBtn")}
-            disabled={busyAction === "rescue"}
+            title={registryTimelockLocked ? t("adminTimelockDirectDisabledHint") : t("adminRescueBtn")}
+            disabled={busyAction === "rescue" || registryTimelockLocked}
             onClick={handleRescueTokens}
           >
             {busyAction === "rescue" ? "..." : t("adminRescueBtn")}
@@ -1557,8 +1902,8 @@ export default function AdminPortal() {
             id="admin-set-faucet-config-btn"
             type="button"
             className="btn-terminal btn-terminal-primary admin-full-btn"
-            title={t("adminFaucetConfigBtn")}
-            disabled={busyAction === "faucet-config"}
+            title={tokenTimelockLocked ? t("adminTimelockDirectDisabledHint") : t("adminFaucetConfigBtn")}
+            disabled={busyAction === "faucet-config" || tokenTimelockLocked}
             onClick={handleSetFaucetConfig}
           >
             {busyAction === "faucet-config" ? "..." : t("adminFaucetConfigBtn")}
@@ -1703,6 +2048,11 @@ export default function AdminPortal() {
           <div className="admin-section-divider">
             <span>{t("adminZkPolicyDivider")}</span>
           </div>
+          {zkTimelockLocked && (
+            <div className="admin-timelock-inline-hint" style={{ fontSize: "11.5px", color: "var(--accent-cyan)", marginBottom: "8px" }}>
+              {t("adminTimelockDirectDisabledHint")}
+            </div>
+          )}
 
           <div style={{ display: "flex", gap: "8px", flexWrap: "wrap", marginBottom: "10px" }}>
             <button
@@ -1712,8 +2062,8 @@ export default function AdminPortal() {
               aria-checked={telemetry.requireLabAttestation}
               className={`btn-terminal ${telemetry.requireLabAttestation ? "btn-terminal-success" : "btn-terminal-ghost"}`}
               style={{ flex: "1 1 200px", justifyContent: "center", fontSize: "11.5px", minHeight: "32px" }}
-              title={t("adminZkRequireAttestationLabel")}
-              disabled={busyAction === "zk-req-attest"}
+              title={zkTimelockLocked ? t("adminTimelockDirectDisabledHint") : t("adminZkRequireAttestationLabel")}
+              disabled={busyAction === "zk-req-attest" || zkTimelockLocked}
               onClick={handleToggleRequireLabAttestation}
             >
               <span>
@@ -1770,8 +2120,8 @@ export default function AdminPortal() {
                 type="button"
                 className="btn-terminal btn-terminal-success"
                 style={{ flex: 1, justifyContent: "center", fontSize: "11.5px", minHeight: "32px" }}
-                title={t("adminZkApproveLabBtn")}
-                disabled={busyAction.startsWith("zk-lab-")}
+                title={zkTimelockLocked ? t("adminTimelockDirectDisabledHint") : t("adminZkApproveLabBtn")}
+                disabled={busyAction.startsWith("zk-lab-") || zkTimelockLocked}
                 onClick={() => handleSetApprovedLabAttestor(true)}
               >
                 <span>{busyAction === "zk-lab-approve" ? "..." : t("adminZkApproveLabBtn")}</span>
@@ -1781,8 +2131,8 @@ export default function AdminPortal() {
                 type="button"
                 className="btn-terminal btn-terminal-danger"
                 style={{ flex: 1, justifyContent: "center", fontSize: "11.5px", minHeight: "32px", background: "#991b1b", color: "#ffffff", borderColor: "#991b1b" }}
-                title={t("adminZkRevokeLabBtn")}
-                disabled={busyAction.startsWith("zk-lab-")}
+                title={zkTimelockLocked ? t("adminTimelockDirectDisabledHint") : t("adminZkRevokeLabBtn")}
+                disabled={busyAction.startsWith("zk-lab-") || zkTimelockLocked}
                 onClick={() => handleSetApprovedLabAttestor(false)}
               >
                 <span>{busyAction === "zk-lab-revoke" ? "..." : t("adminZkRevokeLabBtn")}</span>
@@ -1833,8 +2183,8 @@ export default function AdminPortal() {
                         type="button"
                         className="btn-terminal btn-terminal-danger"
                         style={{ padding: "5px 10px", fontSize: "11.5px", minHeight: "28px", background: "#991b1b", color: "#ffffff", borderColor: "#991b1b" }}
-                        title={t("adminBountyEmergencyCancelBtn")}
-                        disabled={busyAction === `cancel-${b.bountyId}`}
+                        title={zkTimelockLocked ? t("adminTimelockDirectDisabledHint") : t("adminBountyEmergencyCancelBtn")}
+                        disabled={busyAction === `cancel-${b.bountyId}` || zkTimelockLocked}
                         onClick={() => handleEmergencyCancelBounty(b.bountyId)}
                       >
                         {busyAction === `cancel-${b.bountyId}` ? "..." : t("adminBountyEmergencyCancelBtn")}
@@ -1857,6 +2207,11 @@ export default function AdminPortal() {
               {t("adminEscrowPanelTitle")}
             </h2>
           </div>
+          {registryTimelockLocked && (
+            <div className="admin-timelock-inline-hint" style={{ fontSize: "11.5px", color: "var(--accent-cyan)", marginBottom: "10px" }}>
+              {t("adminTimelockDirectDisabledHint")}
+            </div>
+          )}
 
           <div className="form-group-row">
             <div className="form-field" style={{ marginBottom: 0 }}>
@@ -1892,7 +2247,8 @@ export default function AdminPortal() {
               type="button"
               className="btn-terminal btn-terminal-danger"
               style={{ flex: 1, justifyContent: "center", background: "#b91c1c", color: "#ffffff" }}
-              disabled={busyAction.startsWith("dispute-")}
+              title={registryTimelockLocked ? t("adminTimelockDirectDisabledHint") : t("adminResolveRefundBtn")}
+              disabled={busyAction.startsWith("dispute-") || registryTimelockLocked}
               onClick={() => handleResolveDispute(disputeDataIdInput, disputeBuyerInput, true)}
             >
               <span>{busyAction === "dispute-refund" ? "..." : t("adminResolveRefundBtn")}</span>
@@ -1902,7 +2258,8 @@ export default function AdminPortal() {
               type="button"
               className="btn-terminal btn-terminal-success"
               style={{ flex: 1, justifyContent: "center" }}
-              disabled={busyAction.startsWith("dispute-")}
+              title={registryTimelockLocked ? t("adminTimelockDirectDisabledHint") : t("adminResolveReleaseBtn")}
+              disabled={busyAction.startsWith("dispute-") || registryTimelockLocked}
               onClick={() => handleResolveDispute(disputeDataIdInput, disputeBuyerInput, false)}
             >
               <span>{busyAction === "dispute-release" ? "..." : t("adminResolveReleaseBtn")}</span>
@@ -1932,7 +2289,8 @@ export default function AdminPortal() {
                         type="button"
                         className="btn-terminal btn-terminal-danger"
                         style={{ padding: "5px 10px", fontSize: "11px", background: "#b91c1c", color: "#ffffff" }}
-                        disabled={Boolean(busyAction)}
+                        title={registryTimelockLocked ? t("adminTimelockDirectDisabledHint") : t("adminResolveRefundBtn")}
+                        disabled={Boolean(busyAction) || registryTimelockLocked}
                         onClick={() => handleResolveDispute(d.dataId, d.buyer, true)}
                       >
                         {t("adminResolveRefundBtn")}
@@ -1941,7 +2299,8 @@ export default function AdminPortal() {
                         type="button"
                         className="btn-terminal btn-terminal-success"
                         style={{ padding: "5px 10px", fontSize: "11px" }}
-                        disabled={Boolean(busyAction)}
+                        title={registryTimelockLocked ? t("adminTimelockDirectDisabledHint") : t("adminResolveReleaseBtn")}
+                        disabled={Boolean(busyAction) || registryTimelockLocked}
                         onClick={() => handleResolveDispute(d.dataId, d.buyer, false)}
                       >
                         {t("adminResolveReleaseBtn")}

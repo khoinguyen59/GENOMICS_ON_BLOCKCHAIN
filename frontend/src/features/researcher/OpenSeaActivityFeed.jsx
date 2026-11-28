@@ -19,6 +19,7 @@ import {
 import GenomicVisualCover from "../../components/common/GenomicVisualCover";
 import contractAddresses from "../../contracts/contractAddresses.json";
 import { queryFilterChunked, getDeploymentStartBlock } from "../../services/datasetService";
+import { runWithConcurrency } from "../../utils/asyncResilience";
 
 export default function OpenSeaActivityFeed() {
   const { datasets, setSelectedAssetModal, getLocalizedTitle } = useDatasets();
@@ -96,11 +97,7 @@ export default function OpenSeaActivityFeed() {
       const filterMint = registry.filters.GenomicDataRegistered ? registry.filters.GenomicDataRegistered() : "GenomicDataRegistered";
       const filterAccess = registry.filters.AccessGranted ? registry.filters.AccessGranted() : "AccessGranted";
       const filterDirectAccess = registry.filters.DirectAccessGranted ? registry.filters.DirectAccessGranted() : null;
-      const filterEscrow = registry.filters.EscrowDeposited
-        ? registry.filters.EscrowDeposited()
-        : registry.filters.AccessEscrowCreated
-        ? registry.filters.AccessEscrowCreated()
-        : "EscrowDeposited";
+      const filterEscrow = registry.filters.EscrowDeposited ? registry.filters.EscrowDeposited() : "EscrowDeposited";
       const filterEscrowReleased = registry.filters.EscrowReleased ? registry.filters.EscrowReleased() : null;
       const filterEscrowConfirmed = registry.filters.EscrowConfirmed ? registry.filters.EscrowConfirmed() : null;
       const filterRoyalty = registry.filters.RoyaltyPaid ? registry.filters.RoyaltyPaid() : "RoyaltyPaid";
@@ -110,23 +107,36 @@ export default function OpenSeaActivityFeed() {
       const filterStudyReuse = registry.filters.StudyReuseRecorded ? registry.filters.StudyReuseRecorded() : null;
       const filterCapsule = registry.filters.CapsuleDelivered ? registry.filters.CapsuleDelivered() : null;
 
-      // Query raw events via chunked block windows with Promise.allSettled so one rate-limited
-      // query degrades gracefully while full RPC outage still surfaces verbatim (Invariant 07)
+      // F81: Bound eth_getLogs query concurrency (4 at a time via runWithConcurrency) instead of
+      // firing 12 simultaneous queryFilterChunked storms against rate-limited public RPC nodes.
       const startBlock = getDeploymentStartBlock();
-      const settledLogs = await Promise.allSettled([
-        queryFilterChunked(registry, filterMint, startBlock, "latest"),
-        queryFilterChunked(registry, filterAccess, startBlock, "latest"),
-        filterDirectAccess ? queryFilterChunked(registry, filterDirectAccess, startBlock, "latest") : Promise.resolve([]),
-        queryFilterChunked(registry, filterEscrow, startBlock, "latest"),
-        filterEscrowReleased ? queryFilterChunked(registry, filterEscrowReleased, startBlock, "latest") : Promise.resolve([]),
-        filterEscrowConfirmed ? queryFilterChunked(registry, filterEscrowConfirmed, startBlock, "latest") : Promise.resolve([]),
-        queryFilterChunked(registry, filterRoyalty, startBlock, "latest"),
-        filterDisputed ? queryFilterChunked(registry, filterDisputed, startBlock, "latest") : Promise.resolve([]),
-        filterResolved ? queryFilterChunked(registry, filterResolved, startBlock, "latest") : Promise.resolve([]),
-        filterRefunded ? queryFilterChunked(registry, filterRefunded, startBlock, "latest") : Promise.resolve([]),
-        filterStudyReuse ? queryFilterChunked(registry, filterStudyReuse, startBlock, "latest") : Promise.resolve([]),
-        filterCapsule ? queryFilterChunked(registry, filterCapsule, startBlock, "latest") : Promise.resolve([])
-      ]);
+      const eventQuerySpecs = [
+        filterMint,
+        filterAccess,
+        filterDirectAccess,
+        filterEscrow,
+        filterEscrowReleased,
+        filterEscrowConfirmed,
+        filterRoyalty,
+        filterDisputed,
+        filterResolved,
+        filterRefunded,
+        filterStudyReuse,
+        filterCapsule
+      ];
+      const settledLogs = await runWithConcurrency(
+        eventQuerySpecs,
+        async (evFilter) => {
+          if (!evFilter) return { status: "fulfilled", value: [] };
+          try {
+            const value = await queryFilterChunked(registry, evFilter, startBlock, "latest");
+            return { status: "fulfilled", value };
+          } catch (reason) {
+            return { status: "rejected", reason };
+          }
+        },
+        4
+      );
       if (isStale()) return;
 
       const rejectedLogs = settledLogs.filter((r) => r.status === "rejected");
@@ -259,7 +269,7 @@ export default function OpenSeaActivityFeed() {
         });
       }
 
-      // 3. Escrow (EscrowDeposited / AccessEscrowCreated)
+      // 3. Escrow (EscrowDeposited)
       for (const log of escrowLogs) {
         const dId = Number(log.args?.dataId ?? log.args?.[0] ?? 0);
         const buyer = log.args?.buyer || log.args?.[1] || "";

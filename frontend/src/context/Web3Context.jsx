@@ -26,7 +26,7 @@ import {
   isLocalRawKuboRpc,
   clearLocalIpfsCache
 } from "../../../ipfs/pinata_uploader.js";
-import { clearKuboLocalRefsCache } from "../../../ipfs/kubo_client.js";
+import { clearKuboLocalRefsCache, isLoopbackHostname } from "../../../ipfs/kubo_client.js";
 import {
   executeSerializedTx,
   formatConfiguredChainText,
@@ -52,13 +52,13 @@ function clearBlindTagSessionStorage() {
   } catch {}
 }
 
-function isLoopbackEndpointUrl(url) {
+export function isLoopbackEndpointUrl(url) {
   if (!url || typeof url !== "string") return false;
   const trimmed = url.trim();
   if (trimmed === "/ipfs-rpc" || trimmed === "/ipfs-gw") return true;
   try {
-    const host = new URL(trimmed).hostname.trim().toLowerCase();
-    return host === "127.0.0.1" || host === "localhost" || host === "[::1]" || host === "::1";
+    const parsed = new URL(trimmed);
+    return isLoopbackHostname(parsed.hostname);
   } catch {
     return false;
   }
@@ -85,6 +85,19 @@ const CHAIN_CONFIG_RESOLVED = (() => {
 })();
 export const HAS_VALID_CHAIN_CONFIG = CHAIN_CONFIG_RESOLVED.valid;
 export const CONFIGURED_CHAIN_ID = CHAIN_CONFIG_RESOLVED.chainId;
+export const BAKED_CONTRACT_CHAIN_ID = (() => {
+  const str =
+    contractAddresses?.chainId !== undefined && contractAddresses?.chainId !== null
+      ? String(contractAddresses.chainId).trim()
+      : "";
+  if (!/^[1-9]\d*$/.test(str)) return 0;
+  const num = Number(str);
+  return Number.isSafeInteger(num) && num > 0 ? num : 0;
+})();
+export const IS_CHAIN_ADDRESS_MISMATCH = Boolean(
+  (typeof __GENOCHAIN_CHAIN_ADDRESS_MISMATCH__ !== "undefined" && __GENOCHAIN_CHAIN_ADDRESS_MISMATCH__) ||
+    (HAS_VALID_CHAIN_CONFIG && BAKED_CONTRACT_CHAIN_ID > 0 && CONFIGURED_CHAIN_ID !== BAKED_CONTRACT_CHAIN_ID)
+);
 const COMPILE_TIME_NON_LOCAL =
   typeof __GENOCHAIN_NON_LOCAL_CHAIN__ !== "undefined" && __GENOCHAIN_NON_LOCAL_CHAIN__;
 export const CONFIGURED_RPC_URL = (() => {
@@ -150,6 +163,7 @@ export function Web3Provider({ children }) {
   });
   const rpcOnline = evmHealthStatus === "online";
   const [wrongChain, setWrongChain] = useState(false);
+  const [chainEpoch, setChainEpoch] = useState(0);
   const [genoBalance, setGenoBalance] = useState(0);
   const [contracts, setContracts] = useState(null);
   const [signer, setSigner] = useState(null);
@@ -244,28 +258,31 @@ export function Web3Provider({ children }) {
 
   const buildContractBundle = useCallback((s, p) => {
     const resolvedProvider = p || LOCAL_RPC_PROVIDER;
-    const runner = s || resolvedProvider;
+    // F70: Fail closed on writes whenever target VITE_CHAIN_ID mismatches baked contractAddresses.json chainId
+    const effectiveSigner = IS_CHAIN_ADDRESS_MISMATCH ? null : (s || null);
+    const runner = effectiveSigner || resolvedProvider;
     if (!runner) return null;
     const token = new ethers.Contract(contractAddresses.GenomicToken, GenomicTokenABI, runner);
     const nft = new ethers.Contract(contractAddresses.GenomicNFT, GenomicNFTABI, runner);
     const registry = new ethers.Contract(contractAddresses.GenomicsRegistry, GenomicsRegistryABI, runner);
-    return { token, nft, registry, signer: s || null, provider: resolvedProvider };
+    return { token, nft, registry, signer: effectiveSigner, provider: resolvedProvider };
   }, []);
 
   // Provider & Signer Resolver (Stable ref-backed callback — zero EIP-1193 render loops)
   const getProviderAndSigner = useCallback(async () => {
     const startEpoch = connectionEpochRef.current;
+    const guardSigner = (candidate) => (IS_CHAIN_ADDRESS_MISMATCH ? null : (candidate || null));
     if (localAccountIndexRef.current !== null && signerRef.current) {
       return {
         provider: providerRef.current || LOCAL_RPC_PROVIDER,
-        signer: signerRef.current,
+        signer: guardSigner(signerRef.current),
         epoch: startEpoch
       };
     }
     if (accountRef.current && signerRef.current) {
       return {
         provider: providerRef.current || LOCAL_RPC_PROVIDER,
-        signer: signerRef.current,
+        signer: guardSigner(signerRef.current),
         epoch: startEpoch
       };
     }
@@ -278,22 +295,25 @@ export function Web3Provider({ children }) {
         if (connectionEpochRef.current !== startEpoch || localAccountIndexRef.current !== null) {
           return {
             provider: providerRef.current || LOCAL_RPC_PROVIDER,
-            signer: signerRef.current,
+            signer: guardSigner(signerRef.current),
             epoch: connectionEpochRef.current
           };
         }
         const isLocalChain = isSupportedTargetChain(chainIdHex);
         if (isLocalChain && accounts && accounts.length > 0) {
           const p = new ethers.BrowserProvider(window.ethereum);
+          if (IS_CHAIN_ADDRESS_MISMATCH) {
+            return { provider: p, signer: null, epoch: startEpoch };
+          }
           const s = await p.getSigner();
           if (connectionEpochRef.current !== startEpoch || localAccountIndexRef.current !== null) {
             return {
               provider: providerRef.current || LOCAL_RPC_PROVIDER,
-              signer: signerRef.current,
+              signer: guardSigner(signerRef.current),
               epoch: connectionEpochRef.current
             };
           }
-          return { provider: p, signer: s, epoch: startEpoch };
+          return { provider: p, signer: guardSigner(s), epoch: startEpoch };
         }
       } catch (rpcErr) {
         console.warn(
@@ -309,7 +329,7 @@ export function Web3Provider({ children }) {
     if (signerRef.current) {
       return {
         provider: providerRef.current || LOCAL_RPC_PROVIDER,
-        signer: signerRef.current,
+        signer: guardSigner(signerRef.current),
         epoch: connectionEpochRef.current
       };
     }
@@ -319,26 +339,29 @@ export function Web3Provider({ children }) {
   // Contract Instances Resolver with monotonic connection-epoch guard (never overwrites newer signer)
   const getContracts = useCallback(async (explicitSigner = null, explicitProvider = null, expectedEpoch = null) => {
     const targetEpoch = expectedEpoch ?? connectionEpochRef.current;
+    const guardSigner = (candidate) => (IS_CHAIN_ADDRESS_MISMATCH ? null : (candidate || null));
 
     if (explicitSigner) {
       const p = explicitProvider || LOCAL_RPC_PROVIDER;
-      const c = buildContractBundle(explicitSigner, p);
+      const effectiveSigner = guardSigner(explicitSigner);
+      const c = buildContractBundle(effectiveSigner, p);
       if (connectionEpochRef.current !== targetEpoch) {
-        return contractsRef.current || buildContractBundle(signerRef.current, providerRef.current || LOCAL_RPC_PROVIDER);
+        return contractsRef.current || buildContractBundle(guardSigner(signerRef.current), providerRef.current || LOCAL_RPC_PROVIDER);
       }
       contractsRef.current = c;
-      signerRef.current = explicitSigner;
+      signerRef.current = effectiveSigner;
       providerRef.current = p;
       setContracts(c);
-      setSigner(explicitSigner);
+      setSigner(effectiveSigner);
       setProvider(p);
       return c;
     }
 
     const activeProvider = providerRef.current || LOCAL_RPC_PROVIDER;
+    const expectedCachedSigner = guardSigner(signerRef.current);
     if (
       contractsRef.current &&
-      contractsRef.current.signer === signerRef.current &&
+      contractsRef.current.signer === expectedCachedSigner &&
       contractsRef.current.provider === activeProvider
     ) {
       return contractsRef.current;
@@ -346,17 +369,18 @@ export function Web3Provider({ children }) {
 
     const resolved = await getProviderAndSigner();
     if (connectionEpochRef.current !== targetEpoch) {
-      return contractsRef.current || buildContractBundle(signerRef.current, providerRef.current || LOCAL_RPC_PROVIDER);
+      return contractsRef.current || buildContractBundle(guardSigner(signerRef.current), providerRef.current || LOCAL_RPC_PROVIDER);
     }
 
-    const c = buildContractBundle(resolved.signer, resolved.provider);
+    const effectiveSigner = guardSigner(resolved.signer);
+    const c = buildContractBundle(effectiveSigner, resolved.provider);
     if (!c) return null;
 
     contractsRef.current = c;
     setContracts(c);
-    if (resolved.signer && resolved.signer !== signerRef.current) {
-      signerRef.current = resolved.signer;
-      setSigner(resolved.signer);
+    if (effectiveSigner !== signerRef.current) {
+      signerRef.current = effectiveSigner;
+      setSigner(effectiveSigner);
     }
     if (resolved.provider && resolved.provider !== providerRef.current) {
       providerRef.current = resolved.provider;
@@ -376,6 +400,9 @@ export function Web3Provider({ children }) {
       }
       if (!kp) {
         kp = await generateAsymmetricKeyPair(false);
+        if (connectionEpochRef.current !== myEpoch || accountRef.current.toLowerCase() !== acc.toLowerCase()) {
+          return null;
+        }
         await savePersistentKeyPair(acc, kp);
       }
       if (connectionEpochRef.current !== myEpoch || accountRef.current.toLowerCase() !== acc.toLowerCase()) {
@@ -396,7 +423,12 @@ export function Web3Provider({ children }) {
             const onChainParsed = JSON.parse(onChainKey);
             const localParsed = JSON.parse(localPubJwk);
             matchesDeviceKey = Boolean(
-              onChainParsed?.n && localParsed?.n && onChainParsed.n === localParsed.n
+              onChainParsed?.n &&
+                localParsed?.n &&
+                onChainParsed.n === localParsed.n &&
+                onChainParsed?.e &&
+                localParsed?.e &&
+                onChainParsed.e === localParsed.e
             );
           } catch {
             matchesDeviceKey = onChainKey.trim() === localPubJwk.trim();
@@ -457,18 +489,19 @@ export function Web3Provider({ children }) {
         setResearcherKeyPair(null);
         setIsPubKeyRegisteredOnChain(false);
       }
+      const effectiveSigner = IS_CHAIN_ADDRESS_MISMATCH ? null : s;
       accountRef.current = addr;
-      signerRef.current = s;
+      signerRef.current = effectiveSigner;
       providerRef.current = jsonRpc;
 
       setLocalAccountIndex(targetIdx);
       setWrongChain(false);
       setEvmHealthStatus("online");
       setAccount(addr);
-      setSigner(s);
+      setSigner(effectiveSigner);
       setProvider(jsonRpc);
 
-      const c = await getContracts(s, jsonRpc, myEpoch);
+      const c = await getContracts(effectiveSigner, jsonRpc, myEpoch);
       if (connectionEpochRef.current !== myEpoch) return null;
 
       if (c) {
@@ -568,17 +601,18 @@ export function Web3Provider({ children }) {
           }
           const s = await p.getSigner();
           if (connectionEpochRef.current !== myEpoch) return null;
+          const effectiveSigner = IS_CHAIN_ADDRESS_MISMATCH ? null : s;
           localAccountIndexRef.current = null;
           accountRef.current = userAddr;
-          signerRef.current = s;
+          signerRef.current = effectiveSigner;
           providerRef.current = p;
           setLocalAccountIndex(null);
           setWrongChain(false);
           setEvmHealthStatus("online");
           setAccount(userAddr);
-          setSigner(s);
+          setSigner(effectiveSigner);
           setProvider(p);
-          const c = await getContracts(s, p, myEpoch);
+          const c = await getContracts(effectiveSigner, p, myEpoch);
           if (connectionEpochRef.current !== myEpoch) return null;
           if (c) {
             const balWei = await c.token.balanceOf(userAddr);
@@ -665,8 +699,9 @@ export function Web3Provider({ children }) {
     showToast(tRef.current("walletDisconnectedMsg"), "info");
   }, [showToast]);
 
-  // Refresh On-Chain Faucet Policy (open vs voucher-gated mode)
-  const refreshFaucetPolicy = useCallback(async (explicitToken = null) => {
+  // Refresh On-Chain Faucet Policy (open vs voucher-gated mode; epoch-guarded against stale transitions)
+  const refreshFaucetPolicy = useCallback(async (explicitToken = null, expectedEpoch = null) => {
+    const myEpoch = expectedEpoch ?? connectionEpochRef.current;
     try {
       const readProv = providerRef.current || LOCAL_RPC_PROVIDER;
       const tok =
@@ -680,6 +715,9 @@ export function Web3Provider({ children }) {
         tok.faucetEnabled?.().catch(() => true),
         tok.faucetVoucherRequired?.().catch(() => false)
       ]);
+      if (connectionEpochRef.current !== myEpoch) {
+        return { enabled: Boolean(enabled), voucherRequired: Boolean(voucherReq), stale: true };
+      }
       const isEnabled = Boolean(enabled);
       const isVoucherReq = Boolean(voucherReq);
       setFaucetEnabled(isEnabled);
@@ -695,6 +733,10 @@ export function Web3Provider({ children }) {
 
   // Faucet Claim Action (supports both open 1-click faucet & Admin voucher-gated claimFaucetWithVoucher)
   const claimFaucet = useCallback(async (voucherParams = null) => {
+    if (IS_CHAIN_ADDRESS_MISMATCH) {
+      showToast(tRef.current("chainAddressMismatchDesc"), "error");
+      return { ok: false, chainAddressMismatch: true };
+    }
     const rawVoucher =
       voucherParams && typeof voucherParams === "object" && "voucher" in voucherParams
         ? voucherParams.voucher
@@ -712,12 +754,19 @@ export function Web3Provider({ children }) {
       targetAccount = await connectWallet();
       if (!targetAccount) return { ok: false };
     }
+    const myEpoch = connectionEpochRef.current;
+    const isClaimStale = () =>
+      connectionEpochRef.current !== myEpoch ||
+      manualDisconnectRef.current ||
+      (accountRef.current && accountRef.current.toLowerCase() !== targetAccount.toLowerCase());
     try {
       const { signer: s } = await getProviderAndSigner();
+      if (isClaimStale()) return { ok: false, stale: true };
       let activeSigner = s;
       if (!activeSigner) {
         if (localAccountIndexRef.current !== null && targetAccount && LOCAL_RPC_PROVIDER) {
           activeSigner = await LOCAL_RPC_PROVIDER.getSigner(targetAccount);
+          if (isClaimStale()) return { ok: false, stale: true };
         } else {
           showToast(
             langRef.current === "vi"
@@ -729,12 +778,10 @@ export function Web3Provider({ children }) {
         }
       }
       const tokenWithSigner = new ethers.Contract(contractAddresses.GenomicToken, GenomicTokenABI, activeSigner);
-      const [isFaucetEnabled, isVoucherRequired] = await Promise.all([
-        tokenWithSigner.faucetEnabled?.().catch(() => true),
-        tokenWithSigner.faucetVoucherRequired?.().catch(() => false)
-      ]);
-      setFaucetEnabled(Boolean(isFaucetEnabled));
-      setFaucetVoucherRequired(Boolean(isVoucherRequired));
+      const policy = await refreshFaucetPolicy(tokenWithSigner, myEpoch);
+      if (policy?.stale || isClaimStale()) return { ok: false, stale: true };
+      const isFaucetEnabled = Boolean(policy.enabled);
+      const isVoucherRequired = Boolean(policy.voucherRequired);
 
       if (!isFaucetEnabled) {
         setShowFaucetVoucherModal(false);
@@ -777,14 +824,17 @@ export function Web3Provider({ children }) {
           await tx.wait();
         });
       }
-      const balWei = await tokenWithSigner.balanceOf(targetAccount);
-      if (accountRef.current && accountRef.current.toLowerCase() === targetAccount.toLowerCase()) {
-        setGenoBalance(Number(ethers.formatUnits(balWei, 18)));
+      if (!isClaimStale()) {
+        const balWei = await tokenWithSigner.balanceOf(targetAccount);
+        if (!isClaimStale()) {
+          setGenoBalance(Number(ethers.formatUnits(balWei, 18)));
+          setShowFaucetVoucherModal(false);
+          showToast(tRef.current("faucetSuccessMsg"));
+        }
       }
-      setShowFaucetVoucherModal(false);
-      showToast(tRef.current("faucetSuccessMsg"));
       return { ok: true };
     } catch (err) {
+      if (isClaimStale()) return { ok: false, stale: true, error: err };
       let parsedErrorName = null;
       try {
         const tokenIface = new ethers.Interface(GenomicTokenABI);
@@ -828,10 +878,14 @@ export function Web3Provider({ children }) {
       }
       return { ok: false, error: err };
     }
-  }, [account, connectWallet, getProviderAndSigner, showToast]);
+  }, [account, connectWallet, getProviderAndSigner, refreshFaucetPolicy, showToast]);
 
   // Deflationary Token Burn Action
   const burnTokens = useCallback(async (amountGeno) => {
+    if (IS_CHAIN_ADDRESS_MISMATCH) {
+      showToast(tRef.current("chainAddressMismatchDesc"), "error");
+      return;
+    }
     if (!account) {
       showToast(langRef.current === "vi" ? "Vui lòng kết nối ví trước." : "Connect your wallet first.", "error");
       return;
@@ -888,6 +942,10 @@ export function Web3Provider({ children }) {
 
   // Register Researcher Public Key on EVM (GenomicsRegistry)
   const registerPublicKeyOnChain = useCallback(async () => {
+    if (IS_CHAIN_ADDRESS_MISMATCH) {
+      showToast(tRef.current("chainAddressMismatchDesc"), "error");
+      return false;
+    }
     if (!account || !researcherKeyPair) {
       showToast(
         langRef.current === "vi"
@@ -1056,14 +1114,15 @@ export function Web3Provider({ children }) {
           if (!resolvedAddr || resolvedAddr.toLowerCase() !== newAddr.toLowerCase()) {
             throw new Error("Signer address mismatch during account transition");
           }
+          const effectiveSigner = IS_CHAIN_ADDRESS_MISMATCH ? null : s;
           accountRef.current = newAddr;
           providerRef.current = p;
-          signerRef.current = s;
+          signerRef.current = effectiveSigner;
           setEvmHealthStatus("online");
           setAccount(newAddr);
           setProvider(p);
-          setSigner(s);
-          c = await getContracts(s, p, myEpoch);
+          setSigner(effectiveSigner);
+          c = await getContracts(effectiveSigner, p, myEpoch);
         } catch (signerErr) {
           // C-07: Atomic disconnect cleanup on signer failure (never leave zombie account with signer=null + green toast)
           if (isStale()) return;
@@ -1114,13 +1173,86 @@ export function Web3Provider({ children }) {
       }
     };
 
-    const handleChainChanged = () => {
-      ++connectionEpochRef.current;
-      window.location.reload();
+    const handleChainChanged = async (newChainIdHex) => {
+      // F79 / NEW-S4-03: Avoid disruptive hard page reloads on chainChanged; reset signer/cache/catalog state cleanly
+      // with strict post-await epoch + manualDisconnectRef guards and a single setChainEpoch bump.
+      if (!alive || localAccountIndexRef.current !== null) {
+        return;
+      }
+      const myEpoch = ++connectionEpochRef.current;
+      const onTarget = isSupportedTargetChain(newChainIdHex);
+      setWrongChain(!onTarget);
+      clearVaultMemoryCache();
+      clearLocalIpfsCache();
+      clearBlindTagSessionStorage();
+      signerRef.current = null;
+      providerRef.current = null;
+      contractsRef.current = null;
+      setSigner(null);
+      setProvider(null);
+      setContracts(null);
+      setResearcherKeyPair(null);
+      setIsPubKeyRegisteredOnChain(false);
+      setGenoBalance(0);
+      if (!onTarget) {
+        accountRef.current = "";
+        setAccount("");
+        setShowFaucetVoucherModal(false);
+        setChainEpoch((prev) => prev + 1);
+        showToast(
+          formatConfiguredChainText(tRef.current("wrongChainDesc") || "Unsupported network", CONFIGURED_CHAIN_ID, CONFIGURED_CHAIN_NAME),
+          "error"
+        );
+        return;
+      }
+      try {
+        const accs = await window.ethereum.request({ method: "eth_accounts" });
+        if (!alive || connectionEpochRef.current !== myEpoch || localAccountIndexRef.current !== null) return;
+        if (Array.isArray(accs) && accs.length > 0 && !manualDisconnectRef.current) {
+          await handleAccountsChanged(accs);
+          const expectedPostAcctEpoch = myEpoch + 1;
+          if (
+            !alive ||
+            manualDisconnectRef.current ||
+            localAccountIndexRef.current !== null ||
+            connectionEpochRef.current !== expectedPostAcctEpoch
+          ) {
+            return;
+          }
+          await refreshFaucetPolicy(null, expectedPostAcctEpoch);
+          if (
+            !alive ||
+            manualDisconnectRef.current ||
+            localAccountIndexRef.current !== null ||
+            connectionEpochRef.current !== expectedPostAcctEpoch
+          ) {
+            return;
+          }
+        } else {
+          accountRef.current = "";
+          setAccount("");
+          setShowFaucetVoucherModal(false);
+          await getContracts(null, null, myEpoch);
+          if (!alive || connectionEpochRef.current !== myEpoch || localAccountIndexRef.current !== null) return;
+          await refreshFaucetPolicy(null, myEpoch);
+          if (!alive || connectionEpochRef.current !== myEpoch || localAccountIndexRef.current !== null) return;
+        }
+        setChainEpoch((prev) => prev + 1);
+      } catch {
+        if (!alive || connectionEpochRef.current !== myEpoch) return;
+        accountRef.current = "";
+        setAccount("");
+        setShowFaucetVoucherModal(false);
+        setChainEpoch((prev) => prev + 1);
+      }
     };
 
-    window.ethereum.on("accountsChanged", handleAccountsChanged);
-    window.ethereum.on("chainChanged", handleChainChanged);
+    // F69: Guard EIP-1193 event subscription for minimal providers lacking .on() / .removeListener()
+    const hasEthOn = typeof window.ethereum.on === "function";
+    if (hasEthOn) {
+      window.ethereum.on("accountsChanged", handleAccountsChanged);
+      window.ethereum.on("chainChanged", handleChainChanged);
+    }
 
     // Auto-detect existing connected accounts once on mount (only if already on Local Hardhat Chain 31337)
     const mountEpoch = connectionEpochRef.current;
@@ -1143,7 +1275,7 @@ export function Web3Provider({ children }) {
     return () => {
       alive = false;
       clearInterval(healthTimer);
-      if (window.ethereum?.removeListener) {
+      if (hasEthOn && typeof window.ethereum?.removeListener === "function") {
         window.ethereum.removeListener("accountsChanged", handleAccountsChanged);
         window.ethereum.removeListener("chainChanged", handleChainChanged);
       }
@@ -1151,7 +1283,7 @@ export function Web3Provider({ children }) {
         clearTimeout(toastTimeoutRef.current);
       }
     };
-  }, [buildContractBundle, getContracts, initPersistentKey, showToast]);
+  }, [buildContractBundle, getContracts, initPersistentKey, refreshFaucetPolicy, showToast]);
 
   // U-03 / R1-L3: Non-overlapping live IPFS / Private Gateway health probe (same-origin /ipfs-rpc parity,
   // zero duplicate /api/v0 prefix, AbortController on unmount, never dials loopback on non-local builds)
@@ -1218,9 +1350,10 @@ export function Web3Provider({ children }) {
             }
           }
         } else if (canProbeLocalRpc) {
+          const host = window?.location?.hostname || "";
           const isBrowserLocalOrigin =
             typeof window !== "undefined" &&
-            (window.location?.hostname === "127.0.0.1" || window.location?.hostname === "localhost");
+            (host === "127.0.0.1" || host === "localhost" || host === "::1" || host === "[::1]");
           const candidates = resolveIpfsRpcProbeUrls(kuboRpc, {
             isBrowserLocalOrigin,
             isLocalRawKuboRpcFn: isLocalRawKuboRpc,
@@ -1237,9 +1370,10 @@ export function Web3Provider({ children }) {
             } catch {}
           }
         } else if (canProbeLocalGw) {
+          const host = window?.location?.hostname || "";
           const isBrowserLocalOrigin =
             typeof window !== "undefined" &&
-            (window.location?.hostname === "127.0.0.1" || window.location?.hostname === "localhost");
+            (host === "127.0.0.1" || host === "localhost" || host === "::1" || host === "[::1]");
           const gwCandidates = resolveIpfsGatewayProbeUrls(kuboGateway, {
             isBrowserLocalOrigin,
             isLocalRawKuboGatewayFn: isLocalRawKuboGateway,
@@ -1290,7 +1424,7 @@ export function Web3Provider({ children }) {
       setGenoBalance,
       refreshBalance,
       contracts,
-      signer,
+      signer: IS_CHAIN_ADDRESS_MISMATCH ? null : signer,
       provider,
       getContracts,
       getProviderAndSigner,
@@ -1319,7 +1453,10 @@ export function Web3Provider({ children }) {
       ipfsOnline,
       ipfsHealthStatus,
       wrongChain,
+      chainEpoch,
       hasValidChainConfig: HAS_VALID_CHAIN_CONFIG,
+      isChainAddressMismatch: IS_CHAIN_ADDRESS_MISMATCH,
+      bakedContractChainId: BAKED_CONTRACT_CHAIN_ID,
       configuredChainId: CONFIGURED_CHAIN_ID,
       configuredChainName: CONFIGURED_CHAIN_NAME,
       localAccountIndex,
@@ -1370,6 +1507,7 @@ export function Web3Provider({ children }) {
       ipfsOnline,
       ipfsHealthStatus,
       wrongChain,
+      chainEpoch,
       localAccountIndex,
       connectLocalAccount,
       connectWallet,

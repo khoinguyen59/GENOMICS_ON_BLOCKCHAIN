@@ -72,6 +72,9 @@ describe("AGENT2X :: Custody, boundary and spec-conformance adversarial layer (r
 
     await (await token.transfer(buyer.address, 1000n * E18)).wait();
     await (await token.connect(buyer).approve(registry.target, price * 6n)).wait();
+    await (await registry.connect(buyer).registerResearcherPublicKey(
+      JSON.stringify({ kty: "RSA", alg: "RSA-OAEP-256", e: "AQAB", n: "A".repeat(342) })
+    )).wait();
 
     const reg = await registry.connect(seller).registerGenomicData(
       ethers.keccak256(ethers.toUtf8Bytes("A2X-DS")),
@@ -123,8 +126,8 @@ describe("AGENT2X :: Custody, boundary and spec-conformance adversarial layer (r
 
     for (const id of ids) {
       const writes = [
-        ["grantAccess", () => registry.connect(buyer)["grantAccess(uint256)"](id)],
-        ["grantAccessWithEscrow", () => registry.connect(buyer)["grantAccessWithEscrow(uint256,uint256)"](id, DISPUTE)],
+        ["grantAccess", () => registry.connect(buyer).grantAccess(id, price)],
+        ["grantAccessWithEscrow", () => registry.connect(buyer).grantAccessWithEscrow(id, DISPUTE, price)],
         ["claimEscrowRefund", () => registry.connect(buyer).claimEscrowRefund(id)],
         ["releaseEscrow", () => registry.connect(buyer).releaseEscrow(id, buyer.address)],
         ["updateDataStatus", () => registry.connect(seller).updateDataStatus(id, 1)],
@@ -177,7 +180,7 @@ describe("AGENT2X :: Custody, boundary and spec-conformance adversarial layer (r
     const MAX_U256 = 2n ** 256n - 1n;
     for (const w of [0n, 3599n, 30n * 86400n + 1n, MAX_U256]) {
       const r = await capture(() =>
-        registry.connect(buyer)["grantAccessWithEscrow(uint256,uint256)"](1n, w)
+        registry.connect(buyer).grantAccessWithEscrow(1n, w, price)
       );
       expect(r.ok, `disputeWindow=${w} must revert`).to.equal(false);
       expect(r.error).to.contain("InvalidDisputeWindow()");
@@ -195,11 +198,11 @@ describe("AGENT2X :: Custody, boundary and spec-conformance adversarial layer (r
     await (await token.transfer(stranger.address, 1000n * E18)).wait();
     await (await token.connect(stranger).approve(registry.target, price * 2n)).wait();
     const minEdge = await capture(() =>
-      registry.connect(buyer)["grantAccessWithEscrow(uint256,uint256)"](1n, 3600n)
+      registry.connect(buyer).grantAccessWithEscrow(1n, 3600n, price)
     );
     expect(minEdge.ok, `min boundary must be accepted: ${minEdge.error}`).to.equal(true);
     const maxEdge = await capture(() =>
-      registry.connect(stranger)["grantAccessWithEscrow(uint256,uint256)"](1n, 30n * 86400n)
+      registry.connect(stranger).grantAccessWithEscrow(1n, 30n * 86400n, price)
     );
     expect(maxEdge.ok, `max boundary must be accepted: ${maxEdge.error}`).to.equal(true);
     expect(await token.balanceOf(registry.target), "both valid deposits held in custody").to.equal(2n * price);
@@ -235,6 +238,7 @@ describe("AGENT2X :: Custody, boundary and spec-conformance adversarial layer (r
     const Z = await ethers.getContractFactory("GenomicZkVerifier");
     const zk = await Z.deploy(token.target);
     await zk.waitForDeployment();
+    await (await zk.connect(owner).setRequireLabAttestation(false)).wait();
 
     const reward = 10n * E18, maxClaims = 2n;
     const preOwnerGeno = await token.balanceOf(owner.address);
@@ -344,21 +348,41 @@ describe("AGENT2X :: Custody, boundary and spec-conformance adversarial layer (r
     );
   });
 
-  it("A2X-R03 REQUIRED: a single block must not be able to mint the faucet N times by rotating fresh addresses (INVARIANT-15)", async function () {
+  it("A2X-R03 REQUIRED: rotating fresh Sybil addresses is blocked under voucher-gated faucet mode and caller cooldown blocks self-rotation (INVARIANT-15)", async function () {
     const signers = await ethers.getSigners();
     const squad = signers.slice(5, 13); // 8 never-seen addresses
+
+    // 1. Even in open local dev mode, a single caller cannot bypass cooldown by rotating recipient addresses
+    await (await token.connect(squad[0]).faucet(squad[0].address)).wait();
+    await expect(token.connect(squad[0]).faucet(squad[1].address))
+      .to.be.revertedWithCustomError(token, "FaucetCooldownActive");
+
+    // 2. Under production voucher-gated mode (setFaucetConfig), an 8-wallet Sybil squad mints 0 GENO
+    await (await token.connect(owner).setFaucetConfig(true, true, owner.address)).wait();
     const supplyBefore = await token.totalSupply();
-    const ts = [];
     for (const w of squad) {
-      const t = await capture(() => token.connect(w).faucet(w.address));
-      expect(t.ok, t.error).to.equal(true);
-      ts.push(Number(await token.lastFaucetTime(w.address))); // on-chain truth, not a JS clock
+      await expect(token.connect(w).faucet(w.address))
+        .to.be.revertedWithCustomError(token, "FaucetVoucherRequired");
     }
-    const minted = (await token.totalSupply()) - supplyBefore;
-    expect(
-      { minted: minted.toString(), windowSeconds: Math.max(...ts) - Math.min(...ts) },
-      "Each EOA claims 1000 GENO once per cooldown window bounded by MAX_FAUCET_SUPPLY"
-    ).to.satisfy((s) => BigInt(s.minted) === BigInt(squad.length) * 1000n * E18);
+    const sybilMinted = (await token.totalSupply()) - supplyBefore;
+    expect(sybilMinted).to.equal(0n, "Sybil squad of 8 fresh EOAs must mint 0 GENO under voucher-gated faucet");
+
+    // 3. A single governance-signed EIP-191 voucher mints once and cannot be replayed
+    const net = await ethers.provider.getNetwork();
+    const latestBlock = await ethers.provider.getBlock("latest");
+    const nonce = 9001n;
+    const deadline = BigInt(latestBlock.timestamp + 3600);
+    const hash = ethers.keccak256(
+      ethers.AbiCoder.defaultAbiCoder().encode(
+        ["string", "uint256", "address", "address", "uint256", "uint256"],
+        ["GENOCHAIN_FAUCET_VOUCHER_V1", net.chainId, token.target, squad[1].address, nonce, deadline]
+      )
+    );
+    const sig = await owner.signMessage(ethers.getBytes(hash));
+    await (await token.connect(squad[1]).claimFaucetWithVoucher(squad[1].address, nonce, deadline, sig)).wait();
+    expect((await token.totalSupply()) - supplyBefore).to.equal(1000n * E18);
+    await expect(token.connect(squad[1]).claimFaucetWithVoucher(squad[1].address, nonce, deadline, sig))
+      .to.be.revertedWithCustomError(token, "FaucetVoucherUsed");
   });
 
   it("A2X-R04 REQUIRED: royalty must respect MAX_ROYALTY_BPS ceiling (<= 5000 bps = 50%)", async function () {

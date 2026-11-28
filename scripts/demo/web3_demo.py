@@ -19,9 +19,11 @@ Thực hiện 100% giao dịch thật trên EVM qua Web3.py kết hợp Mật m�
 
 import json
 import os
+import re
 import sys
 import hashlib
 import time
+import urllib.parse
 import urllib.request
 import urllib.error
 from typing import Optional
@@ -36,8 +38,12 @@ try:
     from web3.exceptions import ContractLogicError
     from web3.logs import DISCARD
 except ImportError:
-    print("\n[!] Cần cài đặt thư viện web3: cmd /c python -m pip install web3\n")
-    sys.exit(1)
+    if "--offline-demo" not in sys.argv:
+        print("\n[!] Cần cài đặt thư viện web3: cmd /c python -m pip install web3\n")
+        sys.exit(1)
+    Web3 = None
+    ContractLogicError = Exception
+    DISCARD = None
 
 try:
     from cryptography.hazmat.primitives.ciphers.aead import AESGCM
@@ -161,32 +167,40 @@ def verify_kubo_cid(label: str, kubo_cid: Optional[str], data: bytes) -> None:
         print(f"[!] CID {label} KHÔNG khớp: Kubo={kubo_cid} / cục bộ={local_cid}")
 
 def fetch_from_kubo(cid: str, kubo_rpc: str = "http://127.0.0.1:5001") -> Optional[bytes]:
-    """Tải dữ liệu trực tiếp từ IPFS Kubo RPC API (/api/v0/cat) với graceful fallback"""
+    """Tải dữ liệu trực tiếp từ IPFS Kubo RPC API (/api/v0/cat) với URL-encoding chuẩn (F65)"""
     try:
-        url = f"{kubo_rpc}/api/v0/cat?arg={cid}"
+        query = urllib.parse.urlencode({"arg": str(cid or "").strip()})
+        url = f"{kubo_rpc.rstrip('/')}/api/v0/cat?{query}"
         req = urllib.request.Request(url, method="POST")
-        with urllib.request.urlopen(req, timeout=3) as resp:
+        with urllib.request.urlopen(req, timeout=15) as resp:
             return resp.read()
     except Exception:
         return None
 
+
+def _sanitize_kubo_filename(filename: str) -> str:
+    cleaned = re.sub(r"[^A-Za-z0-9._-]", "_", os.path.basename(str(filename or "payload.enc")))
+    return cleaned[:128] or "payload.enc"
+
+
 def upload_to_kubo(data_bytes: bytes, filename: str = "payload.enc", kubo_rpc: str = "http://127.0.0.1:5001") -> Optional[str]:
-    """Tải dữ liệu lên IPFS Kubo RPC API (/api/v0/add) nếu daemon đang chạy"""
+    """Tải dữ liệu lên IPFS Kubo RPC API (/api/v0/add) nếu daemon đang chạy (safe filename escaping, F65)"""
     try:
+        safe_filename = _sanitize_kubo_filename(filename)
         boundary = "----GenoChainBoundary" + os.urandom(8).hex()
         body = (
             f"--{boundary}\r\n"
-            f'Content-Disposition: form-data; name="file"; filename="{filename}"\r\n'
+            f'Content-Disposition: form-data; name="file"; filename="{safe_filename}"\r\n'
             f"Content-Type: application/octet-stream\r\n\r\n"
         ).encode("utf-8") + data_bytes + f"\r\n--{boundary}--\r\n".encode("utf-8")
         
         req = urllib.request.Request(
-            f"{kubo_rpc}/api/v0/add",
+            f"{kubo_rpc.rstrip('/')}/api/v0/add",
             data=body,
             headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
             method="POST"
         )
-        with urllib.request.urlopen(req, timeout=3) as resp:
+        with urllib.request.urlopen(req, timeout=15) as resp:
             res_json = json.loads(resp.read().decode("utf-8"))
             return res_json.get("Hash")
     except Exception:
@@ -273,7 +287,7 @@ def main():
         print("=" * 80)
         print("[WARNING: --offline-demo MODE — NO LIVE EVM TRANSACTIONS OR LIVE IPFS PINS EXECUTED]")
         print("=" * 80)
-    w3 = Web3(Web3.HTTPProvider(rpc_url))
+    w3 = Web3(Web3.HTTPProvider(rpc_url, request_kwargs={"timeout": 15}))
 
     # Base path to contract artifacts
     base_dir = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -294,9 +308,9 @@ def main():
     nft_abi = load_json(nft_abi_path)
     registry_abi = load_json(registry_abi_path)
 
-    token_addr = addresses.get("GenomicToken")
-    nft_addr = addresses.get("GenomicNFT")
-    registry_addr = addresses.get("GenomicsRegistry")
+    token_addr = Web3.to_checksum_address(addresses["GenomicToken"])
+    nft_addr = Web3.to_checksum_address(addresses["GenomicNFT"])
+    registry_addr = Web3.to_checksum_address(addresses["GenomicsRegistry"])
 
     print(f"\n[+] Địa chỉ GenomicToken     : {token_addr}")
     print(f"[+] Địa chỉ GenomicNFT       : {nft_addr}")
@@ -308,7 +322,7 @@ def main():
 
     # Verify ABI function signatures on Web3.py
     print("\n[+] Kiểm tra tính hợp lệ của ABI và các hàm nghiệp vụ trên Web3.py:")
-    assert hasattr(registry_contract.functions, "registerGenomicData"), "Missing registerGenomicData"
+    assert hasattr(registry_contract.functions, "registerGenomicDataBundle"), "Missing registerGenomicDataBundle"
     assert hasattr(registry_contract.functions, "grantAccess"), "Missing grantAccess"
     assert hasattr(registry_contract.functions, "updateDataStatus"), "Missing updateDataStatus"
     assert hasattr(registry_contract.functions, "getAllDataItems"), "Missing getAllDataItems"
@@ -328,9 +342,9 @@ def main():
     assert hasattr(registry_contract.functions, "setZkVerifier"), "Missing setZkVerifier"
     assert hasattr(registry_contract.functions, "verifyDatasetTraitPossession"), "Missing verifyDatasetTraitPossession"
     assert hasattr(registry_contract.functions, "hasDonorClaimedZkBounty"), "Missing hasDonorClaimedZkBounty"
-    print("    [OK] registerGenomicData(bytes32,string,string,string,string,uint256,uint256,uint96)")
-    print("    [OK] grantAccess(uint256)")
-    print("    [OK] grantAccessWithEscrow(uint256,uint256) [Timelocked Escrow & Dispute Window]")
+    print("    [OK] registerGenomicDataBundle(bytes32[3],string[4],uint256,uint256,uint96,bytes32[]) [Atomic 3-Artifact Anchor]")
+    print("    [OK] grantAccess(uint256,uint256) [Slippage-Protected Direct Purchase]")
+    print("    [OK] grantAccessWithEscrow(uint256,uint256,uint256) [Timelocked Escrow & MEV Slippage Cap]")
     print("    [OK] claimEscrowRefund(uint256) [100% Refund Guarantee]")
     print("    [OK] escrowDeposits(uint256,address)")
     print("    [OK] storeTransformedCapsule(uint256,address,string) [PRE & Asymmetric Capsule Delivery]")
@@ -582,27 +596,30 @@ def main():
     verify_kubo_cid("metadata JSON", metadata_kubo_cid, sample_meta)
     print(f"[+] Đã mã hóa AES-256-GCM báo cáo PDF phía Client trước khi băm/ghim IPFS: {real_summary_cid}")
 
-    # 3. Register Genomic Data on Blockchain
-    print("\n--- Step 3: Genomic Data Registration & Integrity Anchor on EVM ---")
+    # 3. Register Genomic Data Bundle Atomically on Blockchain (F65: 3-artifact hashes + blind tags atomic bundle)
+    print("\n--- Step 3: Atomic Genomic Data Bundle Registration & 3-Artifact Integrity Anchor on EVM ---")
     actual_raw_cid = kubo_cid or real_raw_cid
     token_uri = f"ipfs://{real_metadata_cid}"
     price_wei = w3.to_wei(100, "ether")
     duration_sec = 30 * 86400
     royalty_bps = 1000 # 10% secondary royalty
+    summary_artifact_hash = hashlib.sha256(encrypted_summary_payload).digest()
+    metadata_artifact_hash = hashlib.sha256(sample_meta).digest()
+    blind_salt = w3.keccak(text="GENOCHAIN_DEMO_BLIND_SALT_V1")
+    blind_tag_pos = registry_contract.functions.computeBlindTag("gene", "ALDH2", blind_salt).call()
+    blind_tag_neg = registry_contract.functions.computeBlindTag("gene", "UNKNOWN_GENE", blind_salt).call()
 
-    print(f"[+] Data Owner ({data_owner}) đăng ký dữ liệu on-chain...")
-    reg_tx = registry_contract.functions.registerGenomicData(
-        raw_data_hash,
-        actual_raw_cid,
-        real_summary_cid,
-        real_metadata_cid,
-        token_uri,
+    print(f"[+] Data Owner ({data_owner}) đăng ký dữ liệu atomic bundle on-chain...")
+    reg_tx = registry_contract.functions.registerGenomicDataBundle(
+        [raw_data_hash, summary_artifact_hash, metadata_artifact_hash],
+        [actual_raw_cid, real_summary_cid, real_metadata_cid, token_uri],
         price_wei,
         duration_sec,
-        royalty_bps
+        royalty_bps,
+        [blind_tag_pos],
     ).transact({"from": data_owner})
     receipt = w3.eth.wait_for_transaction_receipt(reg_tx)
-    print(f"[OK] Đăng ký thành công! TxHash: {w3.to_hex(receipt.transactionHash)}")
+    print(f"[OK] Đăng ký atomic bundle thành công! TxHash: {w3.to_hex(receipt.transactionHash)}")
 
     data_count = registry_contract.functions.dataCount().call()
     target_data_id = data_count
@@ -665,16 +682,17 @@ def main():
             label=None
         )
     )
+    # F65: Clean GENO-PRE-v2 schema without redundant/unused 'iv' / 'summaryIv' fields
+    # (12-byte GCM nonces are prefixed directly onto the IPFS ciphertext packages).
     capsule_payload = json.dumps({
         "version": "GENO-PRE-v2",
         "algorithm": "RSA-OAEP-2048-SHA256",
+        "owner": data_owner,
+        "recipient": researcher,
         "keyCipher": wrapped_aes_key.hex(),
         "summaryKeyCipher": wrapped_summary_key.hex(),
-        "iv": aes_iv.hex(),
-        "summaryIv": summary_iv.hex(),
         "dataId": target_data_id,
-        "recipient": researcher,
-        "createdAt": int(time.time())
+        "timestamp": int(time.time() * 1000)
     })
 
     deliver_tx = registry_contract.functions.storeTransformedCapsule(
@@ -690,9 +708,9 @@ def main():
     onchain_capsule_str = registry_contract.functions.buyerCapsules(target_data_id, researcher).call({"from": researcher})
     assert len(onchain_capsule_str) > 0, "Empty capsule returned from contract"
     parsed_capsule = json.loads(onchain_capsule_str)
+    assert "iv" not in parsed_capsule and "summaryIv" not in parsed_capsule, "GENO-PRE-v2 capsule must not carry unused iv/summaryIv fields!"
 
     retrieved_wrapped_key = bytes.fromhex(parsed_capsule["keyCipher"])
-    retrieved_iv = bytes.fromhex(parsed_capsule["iv"])
 
     # Unwrap independent AES session keys (raw VCF & summary PDF) using Researcher's RSA private key
     unwrapped_session_key = researcher_private_key.decrypt(
@@ -714,7 +732,6 @@ def main():
     )
     assert unwrapped_summary_key == summary_key, "Unwrapped summary key does not match independent random summary key!"
     assert unwrapped_summary_key != unwrapped_session_key, "Summary key must be cryptographically independent from raw AES key!"
-    retrieved_summary_iv = bytes.fromhex(parsed_capsule["summaryIv"])
     kubo_summary_ciphertext = fetch_from_kubo(real_summary_cid, kubo_rpc=kubo_rpc)
     if kubo_summary_ciphertext and len(kubo_summary_ciphertext) > 12:
         actual_summary_payload = kubo_summary_ciphertext
@@ -724,9 +741,9 @@ def main():
         raise RuntimeError(
             f"Không thể tải summary ciphertext CID={real_summary_cid} từ IPFS Kubo Daemon ({kubo_rpc})."
         )
-    assert actual_summary_payload[:12] == retrieved_summary_iv, "Summary IV mismatch between IPFS blob and capsule!"
+    summary_payload_iv = actual_summary_payload[:12]
     decrypted_summary_pdf = AESGCM(unwrapped_summary_key).decrypt(
-        retrieved_summary_iv, actual_summary_payload[12:], None
+        summary_payload_iv, actual_summary_payload[12:], None
     )
     assert decrypted_summary_pdf == sample_summary and decrypted_summary_pdf.startswith(b"%PDF-1.4"), "Decrypted PDF mismatch!"
 
@@ -827,7 +844,7 @@ def main():
     print(f"[OK] Cấp quyền xem trực tiếp on-chain cho {third_party}: hasActiveAccess = {has_direct_access}")
 
     # 9. Zero-Knowledge Verifier On-Chain Linkage & Trait Possession Verification
-    zk_verifier_addr = registry_contract.functions.zkVerifier().call()
+    zk_verifier_addr = Web3.to_checksum_address(registry_contract.functions.zkVerifier().call())
     assert zk_verifier_addr != "0x0000000000000000000000000000000000000000", "GenomicZkVerifier not linked on GenomicsRegistry!"
     zk_abi_path = os.path.join(base_dir, "frontend", "src", "contracts", "GenomicZkVerifierABI.json")
     zk_contract = w3.eth.contract(address=zk_verifier_addr, abi=load_json(zk_abi_path))
@@ -838,29 +855,17 @@ def main():
     trait_verified = registry_contract.functions.verifyDatasetTraitPossession(target_data_id, sample_commitment).call()
     print(f"[ZK] Liên kết GenomicZkVerifier ({zk_verifier_addr}): bountyCount={bounty_count}, verifyDatasetBoundTrait={dataset_bound_verified}, verifyDatasetTraitPossession={trait_verified}")
 
-    # 9b. 3-Artifact Hash Anchoring, Blinded Trait Search & 5% Study Reuse Fee (with Slippage Guard)
+    # 9b. Verify Atomically Anchored 3-Artifact Hashes, Blinded Trait Search & 5% Study Reuse Fee (with Slippage Guard)
     print("\n--- Step 9b: 3-Artifact Anchoring, Blinded Trait Search & 5% Study Reuse Fee ---")
-    summary_artifact_hash = hashlib.sha256(encrypted_summary_payload).digest()
-    metadata_artifact_hash = hashlib.sha256(sample_meta).digest()
-    anchor_tx = registry_contract.functions.anchorArtifactHashes(
-        target_data_id,
-        summary_artifact_hash,
-        metadata_artifact_hash
-    ).transact({"from": data_owner})
-    anchor_rec = w3.eth.wait_for_transaction_receipt(anchor_tx)
     hashes_tuple = registry_contract.functions.getArtifactHashes(target_data_id).call()
+    assert hashes_tuple[0] == raw_data_hash, "rawDataHash mismatch on-chain"
     assert hashes_tuple[1] == summary_artifact_hash, "summaryDataHash mismatch on-chain"
     assert hashes_tuple[2] == metadata_artifact_hash, "metadataHash mismatch on-chain"
-    print(f"[OK] Anchored genuine SHA-256 3-artifact hashes on-chain! TxHash: {w3.to_hex(anchor_rec.transactionHash)}")
+    print("[OK] Verified genuine SHA-256 3-artifact hashes anchored atomically via registerGenomicDataBundle!")
 
-    blind_salt = w3.keccak(text="GENOCHAIN_DEMO_BLIND_SALT_V1")
-    blind_tag_pos = registry_contract.functions.computeBlindTag("gene", "ALDH2", blind_salt).call()
-    blind_tag_neg = registry_contract.functions.computeBlindTag("gene", "UNKNOWN_GENE", blind_salt).call()
-    tags_tx = registry_contract.functions.setDatasetBlindTags(target_data_id, [blind_tag_pos]).transact({"from": data_owner})
-    tags_rec = w3.eth.wait_for_transaction_receipt(tags_tx)
     assert registry_contract.functions.matchesBlindTag(target_data_id, blind_tag_pos).call() is True, "Positive blind tag lookup failed"
     assert registry_contract.functions.matchesBlindTag(target_data_id, blind_tag_neg).call() is False, "Negative blind tag lookup returned True"
-    print(f"[OK] Blinded Trait Search verified (Keccak-256)! TxHash: {w3.to_hex(tags_rec.transactionHash)}")
+    print("[OK] Blinded Trait Search verified (Keccak-256, anchored atomically in bundle)!")
 
     reuse_fee_wei = registry_contract.functions.quoteReuseFee(target_data_id).call()
     assert reuse_fee_wei > 0, "Expected non-zero reuse fee quote"

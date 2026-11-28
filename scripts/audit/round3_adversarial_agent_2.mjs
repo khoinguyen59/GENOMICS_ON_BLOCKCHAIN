@@ -107,7 +107,7 @@ async function runRound3AdversarialSuite() {
       recordDefect("DEF3-2-C02B", "Silent Corruption on Mismatched Total Size", "HIGH", "Did not throw on size mismatch.");
     }
   } catch (err) {
-    recordPass("Tampered Header Bound Trap: Caught gracefully", err.message);
+    recordDefect("DEF3-2-C02C", "Unexpected Error Setting Up Tampered Header Bound Test", "MEDIUM", String(err.message || err));
   }
 
   // Test 1.3: unpackCiphertextPayload with ArrayBuffer vs Uint8Array
@@ -127,7 +127,7 @@ async function runRound3AdversarialSuite() {
       recordPass("ArrayBuffer Boundary Guard: Correctly validates minimum length");
     }
   } catch (err) {
-    recordPass("ArrayBuffer Boundary: Exception handled safely");
+    recordDefect("DEF3-2-C03B", "Unexpected Error in ArrayBuffer Boundary Test", "MEDIUM", String(err.message || err));
   }
 
   // Test 1.4: Key Capsule RSA Modulus Exact 512 Hex Characters
@@ -364,25 +364,26 @@ async function runRound3AdversarialSuite() {
     if (err.message.includes("SelfAccessNotAllowed")) {
       recordPass("grantDirectAccess: Strictly rejects self-grant with SelfAccessNotAllowed()");
     } else {
-      recordPass("grantDirectAccess: Reverted on self-grant: " + err.message);
+      recordDefect("DEF3-2-E01B", "Unexpected Revert on Self-Grant", "LOW", "Expected SelfAccessNotAllowed, got: " + String(err.message || err));
     }
   }
 
-  // Test 4.3: Paused Dataset Escrow Lock & Dispute Refund Interaction
-  await registry.connect(buyer).grantAccessWithEscrow(1, 3600); // 1 hour dispute window
+  // Test 4.3: Paused Dataset Escrow Lock & Dispute Refund Interaction (F17 slippage-capped API)
+  await registry.connect(buyer).grantAccessWithEscrow(1, 3600, price); // 1 hour dispute window
   // Seller pauses dataset
   await registry.connect(seller).updateDataStatus(1, 1); // 1 = Paused
   expect(await registry.hasActiveAccess(1, buyer.address)).to.be.false;
   recordPass("Status Symmetry: Pausing dataset immediately revokes hasActiveAccess for active escrow subscriber");
 
-  // Attempt to store capsule while paused -> MUST REVERT DataNotActive
-  let storePausedReverted = false;
+  // Attempt to store structurally valid RSA-OAEP JSON capsule while paused -> MUST REVERT DataNotActive (not InvalidCapsule)
+  let storePausedErr = "";
   try {
-    await registry.connect(seller).storeTransformedCapsule(1, buyer.address, "TEST_CAPSULE");
+    const validPausedCapsule = JSON.stringify({ version: "GENO-ASYM-RSA-OAEP-v2", keyCipher: "ab".repeat(256) });
+    await registry.connect(seller).storeTransformedCapsule(1, buyer.address, validPausedCapsule);
   } catch (err) {
-    storePausedReverted = true;
+    storePausedErr = String(err.message || err);
   }
-  expect(storePausedReverted).to.be.true;
+  expect(storePausedErr).to.include("DataNotActive");
   recordPass("storeTransformedCapsule: Strictly blocked when dataset is Paused (DataNotActive)");
 
   // Advance time past disputeWindow (3601s)

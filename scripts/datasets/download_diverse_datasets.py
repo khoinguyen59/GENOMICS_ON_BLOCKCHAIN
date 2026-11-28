@@ -18,31 +18,13 @@ os.makedirs(FRONTEND_DIR, exist_ok=True)
 # are maintained locally under data/diverse_real_datasets/ and frontend/public/datasets/.
 pheno_targets = []
 
-# 3. Add SAMtools / BCFtools authentic VCFs
+# 3. Add SAMtools / BCFtools authentic VCFs (tracked in local catalog; F47 removed 3 absent upstream targets)
 vcf_targets = [
-    {
-        "name": "BCFtools_csq_vep.vcf",
-        "url": "https://raw.githubusercontent.com/samtools/bcftools/develop/test/csq/sample.vcf",
-        "category": "Variant Call Format v4.2 (VEP Consequence Annotation)",
-        "gene": "Multi-locus VEP Annotations"
-    },
     {
         "name": "BCFtools_annotate_multi.vcf",
         "url": "https://raw.githubusercontent.com/samtools/bcftools/develop/test/annotate.multi.vcf",
         "category": "Variant Call Format v4.2 (Multiallelic Complex Loci)",
         "gene": "Multiallelic Reference Cohort"
-    },
-    {
-        "name": "BCFtools_haploid.vcf",
-        "url": "https://raw.githubusercontent.com/samtools/bcftools/develop/test/haploid.vcf",
-        "category": "Variant Call Format v4.2 (ChrX/Y Hemizygous Callset)",
-        "gene": "ChrX / ChrY Hemizygous"
-    },
-    {
-        "name": "BCFtools_filter.vcf",
-        "url": "https://raw.githubusercontent.com/samtools/bcftools/develop/test/filter.vcf",
-        "category": "Variant Call Format v4.2 (Clinical Quality Filtered)",
-        "gene": "High-Confidence Filtered"
     }
 ]
 
@@ -62,17 +44,17 @@ fasta_targets = [
     }
 ]
 
-# 5. Add authentic FASTQ reads
+# 5. Add authentic FASTQ reads (all 3 reads strictly length=73 matching seq & qual length)
 fastq_sample_content = (
-    "@SRR001666.1 071112_SLXA-EAS1_s_7:5:1:817:345 length=72\n"
+    "@SRR001666.1 071112_SLXA-EAS1_s_7:5:1:817:345 length=73\n"
     "GGGTGATGGCCGCTGCGATGGCCTCATGCTCACCAGCTCGTTCTTCATCACCTTCACGAACCCGCCACCGCTC\n"
     "+\n"
     "IIIIIIIIIIIIIIIIIIIIIIIIIIIIIIII9IIIIIIIIIIIIIIIIIIIIIIIIIII+IIIIIIIIIIII\n"
-    "@SRR001666.2 071112_SLXA-EAS1_s_7:5:1:801:338 length=72\n"
+    "@SRR001666.2 071112_SLXA-EAS1_s_7:5:1:801:338 length=73\n"
     "GTTCGTCACCGTCTACAGCAACGTCCTCGGCGCCTACCTGCTCACCAACTTCGTCATCAACTTCTTCGGCATC\n"
     "+\n"
     "IIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIII\n"
-    "@SRR001666.3 071112_SLXA-EAS1_s_7:5:1:943:786 length=72\n"
+    "@SRR001666.3 071112_SLXA-EAS1_s_7:5:1:943:786 length=73\n"
     "AACGAGCGCATCGAGCTGCAGGACCAGAACGAGAAGGTGTTCCTGCGCACCCTGGAGCACCGCAACTTCACCC\n"
     "+\n"
     "IIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIII\n"
@@ -150,6 +132,32 @@ for s in old_samples:
             "gene": s.split("_")[0],
             "url": f"/datasets/{s}"
         })
+
+# Preserve locally maintained benign GA4GH Phenopacket v2 & pure molecular cohorts in catalog (F47)
+local_curated_entries = [
+    ("GA4GH_Phenopacket_ALDH2_rs671_KHV.json", "GA4GH Phenopacket v2 (Molecular Trait)", "ALDH2"),
+    ("GA4GH_Phenopacket_ACTN3_rs1815739_Sprint.json", "GA4GH Phenopacket v2 (Molecular Trait)", "ACTN3"),
+    ("GA4GH_Phenopacket_TAS2R38_rs713598_Taste.json", "GA4GH Phenopacket v2 (Molecular Trait)", "TAS2R38"),
+    ("KHV_chr12_1000genomes.vcf", "Variant Call Format v4.2 (1000 Genomes Population Cohort)", "KHV_1000G"),
+    ("ACTN3_muscle_performance_rs1815739.vcf", "Variant Call Format v4.2 (Physical Traits & Performance)", "ACTN3"),
+    ("HERC2_eye_color_rs12913832.vcf", "Variant Call Format v4.2 (Physical Traits & Performance)", "HERC2"),
+    ("TAS2R38_bitter_taste_rs713598.vcf", "Variant Call Format v4.2 (Sensory & Metabolism)", "TAS2R38"),
+    ("EDAR_hair_thickness_rs3827760.vcf", "Variant Call Format v4.2 (Physical Traits & Performance)", "EDAR"),
+    ("GRCh38_chrM_mitochondrial.fa", "FASTA Mitochondrial Reference Genome (chrM)", "chrM"),
+    ("Illumina_WGS_reads_sample.fastq", "FASTQ Raw Sequencing Reads (Illumina NovaSeq WGS)", "WGS_FASTQ_READS"),
+]
+seen_names = {entry["name"] for entry in catalog}
+for fname, category, gene in local_curated_entries:
+    pub_path = os.path.join(FRONTEND_DIR, fname)
+    if fname not in seen_names and os.path.exists(pub_path):
+        catalog.append({
+            "name": fname,
+            "size": os.path.getsize(pub_path),
+            "category": category,
+            "gene": gene,
+            "url": f"/datasets/{fname}"
+        })
+        seen_names.add(fname)
 
 # Write catalog JSON to data/diverse_real_datasets/ only (frontend reads presetCatalog.js + /datasets/*)
 with open(os.path.join(DATA_DIR, "datasets_catalog.json"), "w", encoding="utf-8") as f:

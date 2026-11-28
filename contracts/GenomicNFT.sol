@@ -84,6 +84,10 @@ contract GenomicNFT is ERC721URIStorage, ERC2981, Ownable2Step, ReentrancyGuard 
     error InvalidAddress();
     /// @notice Thrown when any IPFS CID or tokenURI fails strict cryptographic or XSS validation.
     error InvalidDataHashOrCid();
+    /// @notice Thrown when governance attempts to overwrite an already-linked GenomicsRegistry contract.
+    error RegistryAlreadySet();
+    /// @notice Thrown when governance attempts to permanently renounce ownership to address(0).
+    error OwnershipRenunciationDisabled();
 
     modifier onlyRegistry() {
         if (msg.sender != registryContract) {
@@ -108,17 +112,26 @@ contract GenomicNFT is ERC721URIStorage, ERC2981, Ownable2Step, ReentrancyGuard 
     }
 
     /**
-     * @notice Set or update the authorized GenomicsRegistry contract address.
+     * @notice Permanently link the authorized GenomicsRegistry contract address (one-shot immutable binding).
+     * @dev One-shot enforcement prevents V2 registry swaps from orphaning `_update` worker-epoch sync callbacks.
      * @param registryAddress Address of the GenomicsRegistry contract.
      */
     function setRegistryContract(address registryAddress) external onlyOwner {
         if (registryAddress == address(0) || registryAddress.code.length == 0) revert InvalidAddress();
+        if (registryContract != address(0)) revert RegistryAlreadySet();
         (bool ok, bytes memory ret) = registryAddress.staticcall(
             abi.encodeWithSelector(bytes4(keccak256("genomicNFT()")))
         );
         if (!ok || ret.length != 32 || abi.decode(ret, (address)) != address(this)) revert InvalidAddress();
         registryContract = registryAddress;
         emit RegistryContractUpdated(registryAddress);
+    }
+
+    /**
+     * @notice Permanently disables single-tx ownership renunciation to prevent bricking NFT governance.
+     */
+    function renounceOwnership() public view override onlyOwner {
+        revert OwnershipRenunciationDisabled();
     }
 
     /**
@@ -254,10 +267,10 @@ contract GenomicNFT is ERC721URIStorage, ERC2981, Ownable2Step, ReentrancyGuard 
 
     /**
      * @notice Validate that a tokenURI is non-empty, <= MAX_TOKEN_URI_LENGTH (2048) bytes,
-     *         free of ASCII control chars, and does not use executable XSS schemes
-     *         (`javascript:`, `data:`, `vbscript:`).
+     *         strictly uses an allowlisted `ipfs://` or `https://` scheme at byte 0 (with non-empty path),
+     *         contains valid UTF-8, and rejects ASCII/Unicode control, whitespace, BOM, bidi, and HTML chars.
      * @param uri Candidate tokenURI string.
-     * @return valid True if safe, non-empty, and within length ceiling.
+     * @return valid True if safe, allowlisted, and within length ceiling.
      */
     function validateTokenUri(string calldata uri) external pure returns (bool valid) {
         return _validateTokenUri(uri);
@@ -321,29 +334,74 @@ contract GenomicNFT is ERC721URIStorage, ERC2981, Ownable2Step, ReentrancyGuard 
         return true;
     }
 
+    function _hasForbiddenUnicodeUriChars(bytes calldata b, uint256 len) internal pure returns (bool) {
+        uint256 i = 0;
+        while (i < len) {
+            uint8 b0 = uint8(b[i]);
+            if (b0 < 0x80) {
+                unchecked { ++i; }
+            } else if (b0 < 0xe0) {
+                uint8 b1 = uint8(b[i + 1]);
+                // Reject C1 controls (U+0080..U+009F), NBSP (U+00A0), Soft Hyphen (U+00AD), Arabic Letter Mark (U+061C)
+                if ((b0 == 0xc2 && (b1 < 0xa1 || b1 == 0xad)) || (b0 == 0xd8 && b1 == 0x9c)) return true;
+                unchecked { i += 2; }
+            } else if (b0 < 0xf0) {
+                uint8 b1 = uint8(b[i + 1]);
+                uint8 b2 = uint8(b[i + 2]);
+                if (
+                    (b0 == 0xe1 && ((b1 == 0x9a && b2 == 0x80) || (b1 == 0xa0 && b2 == 0x8e))) || // U+1680, U+180E
+                    (b0 == 0xe2 && b1 == 0x80 && (b2 < 0x90 || (b2 > 0xa7 && b2 < 0xb0))) || // U+2000..200F, U+2028..202F
+                    (b0 == 0xe2 && b1 == 0x81 && b2 > 0x9e && b2 < 0xb0) || // U+205F..206F
+                    (b0 == 0xe3 && b1 == 0x80 && b2 == 0x80) || // U+3000 Ideographic Space
+                    (b0 == 0xef && ((b1 == 0xbb && b2 == 0xbf) || (b1 == 0xbf && b2 > 0xb8))) // U+FEFF, U+FFF9..FFFF
+                ) {
+                    return true;
+                }
+                unchecked { i += 3; }
+            } else {
+                // Reject Unicode Tag characters (U+E0000..U+E007F: 0xF3 0xA0 0x80..0x81 0x80..0xBF)
+                if (b0 == 0xf3 && uint8(b[i + 1]) == 0xa0 && (uint8(b[i + 2]) == 0x80 || uint8(b[i + 2]) == 0x81)) {
+                    return true;
+                }
+                unchecked { i += 4; }
+            }
+        }
+        return false;
+    }
+
     function _validateTokenUri(string calldata uri) internal pure returns (bool) {
         bytes calldata b = bytes(uri);
         uint256 len = b.length;
-        if (len == 0 || len > MAX_TOKEN_URI_LENGTH) return false;
-        uint256 firstNonSpace = len;
+        if (len < 8 || len > MAX_TOKEN_URI_LENGTH) return false;
+        bool isIpfs = _matchesSchemeCI(b, 0, "ipfs://");
+        bool isHttps = !isIpfs && len > 8 && _matchesSchemeCI(b, 0, "https://");
+        if (!isIpfs && !isHttps) return false;
+        if ((isIpfs && b[7] == "/") || (isHttps && b[8] == "/")) return false;
+
         bool hasHighBit = false;
         for (uint256 i = 0; i < len; ) {
             bytes1 c = b[i];
-            if (c < 0x20 || c == 0x7f) return false;
+            if (
+                c < 0x21 ||
+                c == 0x7f ||
+                c == 0x22 ||
+                c == 0x27 ||
+                c == 0x3c ||
+                c == 0x3e ||
+                c == 0x5c ||
+                c == 0x60
+            ) {
+                return false;
+            }
             if (c > 0x7f) hasHighBit = true;
-            if (firstNonSpace == len && c != 0x20) firstNonSpace = i;
             unchecked {
                 ++i;
             }
         }
-        if (firstNonSpace == len) return false;
-        if (hasHighBit && !_isValidUtf8Range(b, 0, len)) return false;
-        if (
-            _matchesSchemeCI(b, firstNonSpace, "javascript:") ||
-            _matchesSchemeCI(b, firstNonSpace, "data:") ||
-            _matchesSchemeCI(b, firstNonSpace, "vbscript:")
-        ) {
-            return false;
+        if (hasHighBit) {
+            if (!_isValidUtf8Range(b, 0, len) || _hasForbiddenUnicodeUriChars(b, len)) {
+                return false;
+            }
         }
         return true;
     }

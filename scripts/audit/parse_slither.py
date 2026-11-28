@@ -26,18 +26,25 @@ def parse_report_file(report_path: str) -> None:
     print(f"Total raw detectors triggered: {len(detectors)}")
 
     contract_findings = []
+    mock_findings = []
     blocking_findings = []
+    prod_severity_counts = {"high": 0, "medium": 0, "low": 0, "informational": 0, "optimization": 0}
+    mock_severity_counts = {"high": 0, "medium": 0, "low": 0, "informational": 0, "optimization": 0}
     for d in detectors:
         desc = d.get("description", "")
         elements = d.get("elements", [])
         is_our_contract = False
+        is_mock_contract = False
         for el in elements:
             src = str(el.get("source_mapping", {}).get("filename_relative", "")).replace("\\", "/")
-            if src.startswith("contracts/") and not src.startswith("contracts/mocks/"):
+            if src.startswith("contracts/mocks/"):
+                is_mock_contract = True
+            elif src.startswith("contracts/"):
                 is_our_contract = True
                 break
+        impact = str(d.get("impact", "")).strip()
+        impact_key = impact.lower()
         if is_our_contract:
-            impact = str(d.get("impact", "")).strip()
             finding = {
                 "check": d.get("check"),
                 "impact": impact,
@@ -45,10 +52,27 @@ def parse_report_file(report_path: str) -> None:
                 "description": desc,
             }
             contract_findings.append(finding)
-            if impact.lower() in ("high", "medium"):
+            if impact_key in prod_severity_counts:
+                prod_severity_counts[impact_key] += 1
+            if impact_key in ("high", "medium"):
                 blocking_findings.append(finding)
+        elif is_mock_contract:
+            mock_findings.append({"check": d.get("check"), "impact": impact})
+            if impact_key in mock_severity_counts:
+                mock_severity_counts[impact_key] += 1
 
-    print(f"\n--- Findings in contracts/ ({len(contract_findings)}) ---")
+    print(
+        f"Production contracts/ severity breakdown: "
+        f"High={prod_severity_counts['high']}, Medium={prod_severity_counts['medium']}, "
+        f"Low={prod_severity_counts['low']}, Info={prod_severity_counts['informational']}, "
+        f"Opt={prod_severity_counts['optimization']}"
+    )
+    print(
+        f"Excluded test mocks (contracts/mocks/) breakdown ({len(mock_findings)} total): "
+        f"High={mock_severity_counts['high']}, Medium={mock_severity_counts['medium']}, "
+        f"Low={mock_severity_counts['low']}, Info={mock_severity_counts['informational']}"
+    )
+    print(f"\n--- Findings in production contracts/ ({len(contract_findings)}) ---")
     for i, cf in enumerate(contract_findings, 1):
         print(f"\n[{i}] [{str(cf['impact']).upper()}] Check: {cf['check']} (Confidence: {cf['confidence']})")
         print(cf["description"].strip())

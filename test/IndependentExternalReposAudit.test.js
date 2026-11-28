@@ -101,17 +101,19 @@ describe("Independent External Repositories & Formal Security Audit", function (
             const malToken = await MaliciousTokenFactory.deploy(deployer.address);
             await malToken.waitForDeployment();
 
-            // Deploy a secondary registry using the malicious payment token
+            // Deploy dedicated GenomicNFT + secondary registry using the malicious payment token (F22 one-shot setRegistryContract)
+            const GenomicNFTFactory = await ethers.getContractFactory("GenomicNFT");
+            const malNft = await GenomicNFTFactory.deploy(deployer.address, ROYALTY_BPS);
+            await malNft.waitForDeployment();
+
             const GenomicsRegistryFactory = await ethers.getContractFactory("GenomicsRegistry");
             const testRegistry = await GenomicsRegistryFactory.deploy(
                 await malToken.getAddress(),
-                await genomicNFT.getAddress(),
+                await malNft.getAddress(),
                 deployer.address
             );
             await testRegistry.waitForDeployment();
-
-            // Temporarily set registry on GenomicNFT
-            await genomicNFT.setRegistryContract(await testRegistry.getAddress());
+            await malNft.setRegistryContract(await testRegistry.getAddress());
 
             // Alice registers data on testRegistry
             await testRegistry.connect(aliceCreator).registerGenomicData(
@@ -133,16 +135,13 @@ describe("Independent External Repositories & Formal Security Audit", function (
             await malToken.setRegistryAndTarget(await testRegistry.getAddress(), 1n);
 
             // Researcher1 buys access - during transferFrom, it tries to call grantAccess again
-            await testRegistry.connect(researcher1).grantAccess(1n);
+            await testRegistry.connect(researcher1).grantAccess(1n, PRICE);
 
             const attackSucceeded = await malToken.attackSucceeded();
             const lastError = await malToken.lastErrorMessage();
 
             expect(attackSucceeded).to.be.false;
             expect(lastError).to.equal("ReentrancyGuardReentrantCall()");
-
-            // Restore primary registry
-            await genomicNFT.setRegistryContract(await genomicsRegistry.getAddress());
         });
 
         it("1.3 [Non-Standard Tokens] Non-standard ERC20 (USDT void return) compatibility via SafeERC20", async function () {
@@ -150,16 +149,19 @@ describe("Independent External Repositories & Formal Security Audit", function (
             const nonStdToken = await NonStandardERC20Factory.deploy(ethers.parseEther("1000000"));
             await nonStdToken.waitForDeployment();
 
-            // Deploy a dedicated registry with the non-standard token
+            // Deploy dedicated GenomicNFT + registry with the non-standard token (F22 one-shot setRegistryContract)
+            const GenomicNFTFactory = await ethers.getContractFactory("GenomicNFT");
+            const nstNft = await GenomicNFTFactory.deploy(deployer.address, ROYALTY_BPS);
+            await nstNft.waitForDeployment();
+
             const GenomicsRegistryFactory = await ethers.getContractFactory("GenomicsRegistry");
             const nstRegistry = await GenomicsRegistryFactory.deploy(
                 await nonStdToken.getAddress(),
-                await genomicNFT.getAddress(),
+                await nstNft.getAddress(),
                 deployer.address
             );
             await nstRegistry.waitForDeployment();
-
-            await genomicNFT.setRegistryContract(await nstRegistry.getAddress());
+            await nstNft.setRegistryContract(await nstRegistry.getAddress());
 
             // Alice registers dataset
             await nstRegistry.connect(aliceCreator).registerGenomicData(
@@ -178,15 +180,12 @@ describe("Independent External Repositories & Formal Security Audit", function (
             await nonStdToken.connect(researcher1).approve(await nstRegistry.getAddress(), ethers.MaxUint256);
 
             // Researcher1 grants access using non-standard token
-            await expect(nstRegistry.connect(researcher1).grantAccess(1n))
+            await expect(nstRegistry.connect(researcher1).grantAccess(1n, PRICE))
                 .to.emit(nstRegistry, "AccessGranted");
 
             // Check that SafeERC20 correctly handled transfers
             const aliceBalance = await nonStdToken.balanceOf(aliceCreator.address);
             expect(aliceBalance).to.equal(PRICE); // 100% since Alice is both creator and current owner
-
-            // Restore primary registry
-            await genomicNFT.setRegistryContract(await genomicsRegistry.getAddress());
         });
 
         it("1.4 [Zero-Address Checks] Reverts when setting address(0) on dispatcher or constructor", async function () {
@@ -234,7 +233,7 @@ describe("Independent External Repositories & Formal Security Audit", function (
             const charlieBalBefore = await genomicToken.balanceOf(charlieSeller.address);
 
             // Researcher1 purchases access
-            await expect(genomicsRegistry.connect(researcher1).grantAccess(1n))
+            await expect(genomicsRegistry.connect(researcher1).grantAccess(1n, PRICE))
                 .to.emit(genomicsRegistry, "RoyaltyPaid")
                 .withArgs(1n, aliceCreator.address, ethers.parseEther("10")); // 10% of 100 = 10 GENO
 
@@ -265,7 +264,7 @@ describe("Independent External Repositories & Formal Security Audit", function (
 
             const buyers = [researcher1, researcher2, researcher3, researcher4, researcher5];
             for (const b of buyers) {
-                await genomicsRegistry.connect(b).grantAccess(1n);
+                await genomicsRegistry.connect(b).grantAccess(1n, PRICE);
             }
 
             // Verify all 5 have active access
@@ -294,12 +293,12 @@ describe("Independent External Repositories & Formal Security Audit", function (
                 ROYALTY_BPS
             );
 
-            await genomicsRegistry.connect(researcher1).grantAccess(1n);
+            await genomicsRegistry.connect(researcher1).grantAccess(1n, PRICE);
             expect(await genomicsRegistry.hasActiveAccess(1n, researcher1.address)).to.be.true;
 
             // Attempting to buy again while active should revert
             await expect(
-                genomicsRegistry.connect(researcher1).grantAccess(1n)
+                genomicsRegistry.connect(researcher1).grantAccess(1n, PRICE)
             ).to.be.revertedWithCustomError(genomicsRegistry, "AccessAlreadyActive");
 
             // Fast-forward time past 30 days
@@ -310,7 +309,7 @@ describe("Independent External Repositories & Formal Security Audit", function (
             expect(await genomicsRegistry.hasActiveAccess(1n, researcher1.address)).to.be.false;
 
             // Researcher1 re-purchases access (Renewal)
-            await expect(genomicsRegistry.connect(researcher1).grantAccess(1n))
+            await expect(genomicsRegistry.connect(researcher1).grantAccess(1n, PRICE))
                 .to.emit(genomicsRegistry, "AccessGranted");
 
             expect(await genomicsRegistry.hasActiveAccess(1n, researcher1.address)).to.be.true;
@@ -330,7 +329,7 @@ describe("Independent External Repositories & Formal Security Audit", function (
                 ROYALTY_BPS
             );
 
-            await genomicsRegistry.connect(researcher1).grantAccess(1n);
+            await genomicsRegistry.connect(researcher1).grantAccess(1n, PRICE);
             expect(await genomicsRegistry.hasActiveAccess(1n, researcher1.address)).to.be.true;
 
             // Alice discovers patient consent withdrawal -> updates status to Revoked (2)
@@ -341,7 +340,7 @@ describe("Independent External Repositories & Formal Security Audit", function (
 
             // New buyers cannot purchase
             await expect(
-                genomicsRegistry.connect(researcher2).grantAccess(1n)
+                genomicsRegistry.connect(researcher2).grantAccess(1n, PRICE)
             ).to.be.revertedWithCustomError(genomicsRegistry, "DataNotActive");
         });
 
@@ -357,7 +356,7 @@ describe("Independent External Repositories & Formal Security Audit", function (
                 ROYALTY_BPS
             );
 
-            await genomicsRegistry.connect(researcher1).grantAccess(1n);
+            await genomicsRegistry.connect(researcher1).grantAccess(1n, PRICE);
             expect(await genomicsRegistry.hasActiveAccess(1n, researcher1.address)).to.be.true;
 
             // Pause dataset (Status 1)

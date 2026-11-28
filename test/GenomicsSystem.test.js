@@ -66,6 +66,8 @@ describe("Genomics on Blockchain System (Production Hardened & Adversarial)", fu
 
     // 4. Authorize GenomicsRegistry in GenomicNFT
     await genomicNFT.connect(deployer).setRegistryContract(genomicsRegistry.target);
+    // Register researcher RSA public key before legitimate capsule deliveries (F08)
+    await genomicsRegistry.connect(researcher).registerResearcherPublicKey('{"kty":"RSA","n":"researcher_sys_key","e":"AQAB"}');
   });
 
   describe("1. Deployment & Tokenomics Verification", function () {
@@ -264,7 +266,7 @@ describe("Genomics on Blockchain System (Production Hardened & Adversarial)", fu
       await genomicToken.connect(researcher).approve(genomicsRegistry.target, INITIAL_PRICE);
 
       // Researcher calls grantAccess
-      const tx = await genomicsRegistry.connect(researcher).grantAccess(1);
+      const tx = await genomicsRegistry.connect(researcher).grantAccess(1, INITIAL_PRICE);
       await tx.wait();
 
       const ownerBalAfter = await genomicToken.balanceOf(dataOwner.address);
@@ -296,7 +298,7 @@ describe("Genomics on Blockchain System (Production Hardened & Adversarial)", fu
 
       // Researcher approves and purchases access
       await genomicToken.connect(researcher).approve(genomicsRegistry.target, INITIAL_PRICE);
-      await genomicsRegistry.connect(researcher).grantAccess(1);
+      await genomicsRegistry.connect(researcher).grantAccess(1, INITIAL_PRICE);
 
       const creatorBalAfter = await genomicToken.balanceOf(dataOwner.address);
       const sellerBalAfter = await genomicToken.balanceOf(secondarySeller.address);
@@ -313,7 +315,7 @@ describe("Genomics on Blockchain System (Production Hardened & Adversarial)", fu
       await genomicToken.connect(dataOwner).approve(genomicsRegistry.target, INITIAL_PRICE);
 
       await expect(
-        genomicsRegistry.connect(dataOwner).grantAccess(1)
+        genomicsRegistry.connect(dataOwner).grantAccess(1, INITIAL_PRICE)
       ).to.be.revertedWithCustomError(genomicsRegistry, "OwnerCannotBuyOwnData");
     });
   });
@@ -350,7 +352,7 @@ describe("Genomics on Blockchain System (Production Hardened & Adversarial)", fu
       await genomicsRegistry.connect(dataOwner).updateDataStatus(1, 1); // Paused
 
       await expect(
-        genomicsRegistry.connect(researcher).grantAccess(1)
+        genomicsRegistry.connect(researcher).grantAccess(1, INITIAL_PRICE)
       ).to.be.revertedWithCustomError(genomicsRegistry, "DataNotActive");
     });
 
@@ -432,7 +434,7 @@ describe("Genomics on Blockchain System (Production Hardened & Adversarial)", fu
       );
       await genomicToken.connect(researcher).faucet(researcher.address);
       await genomicToken.connect(researcher).approve(genomicsRegistry.target, INITIAL_PRICE);
-      await genomicsRegistry.connect(researcher).grantAccess(1);
+      await genomicsRegistry.connect(researcher).grantAccess(1, INITIAL_PRICE);
 
       // Generate non-extractable asymmetric keypair for researcher
       researcherKeyPair = await generateAsymmetricKeyPair(false);
@@ -585,7 +587,7 @@ describe("Genomics on Blockchain System (Production Hardened & Adversarial)", fu
       // Researcher buys access
       await genomicToken.connect(deployer).transfer(researcher.address, 1000n * 10n ** 18n);
       await genomicToken.connect(researcher).approve(genomicsRegistry.target, INITIAL_PRICE);
-      await genomicsRegistry.connect(researcher).grantAccess(1);
+      await genomicsRegistry.connect(researcher).grantAccess(1, INITIAL_PRICE);
     });
 
     it("Should allow authorized capsule dispatcher or worker to store transformed capsule for researcher", async function () {

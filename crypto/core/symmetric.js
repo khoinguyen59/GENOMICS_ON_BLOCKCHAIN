@@ -55,7 +55,8 @@ export async function importKeyFromHex(hexKey, options = {}) {
   if (!hexKey || typeof hexKey !== "string") {
     throw new Error("Invalid hex key: input must be a non-empty string.");
   }
-  const cleanHex = hexKey.startsWith("0x") ? hexKey.slice(2) : hexKey;
+  const trimmedHex = hexKey.trim();
+  const cleanHex = trimmedHex.replace(/^0x/i, "");
   if (cleanHex.length !== 64 || !/^[0-9a-fA-F]{64}$/.test(cleanHex)) {
     throw new Error("Invalid AES-256 key hex string: must be exactly 64 hex characters (32 bytes)");
   }
@@ -89,7 +90,60 @@ export async function importKeyFromHex(hexKey, options = {}) {
   }
 }
 
+const SINGLE_SHOT_AAD_PREFIX = new TextEncoder().encode("GENOCHAIN-AES256GCM-SINGLE-V1");
+
+/**
+ * Normalize binary input safely without silent truncation or zero-filling of plain objects.
+ * Accepts Uint8Array, ArrayBuffer, or any ArrayBufferView (Uint16Array, DataView, etc.)
+ * via byte-exact view `(buffer, byteOffset, byteLength)`, and optionally UTF-8 strings.
+ * Explicitly throws TypeError on null, undefined, plain objects ({ length: 5 }), arrays, or primitives.
+ * @param {Uint8Array|ArrayBuffer|ArrayBufferView|string} data
+ * @param {{ allowString?: boolean, label?: string }} [options]
+ * @returns {{ bytes: Uint8Array, owned: boolean }}
+ */
+export function normalizeBinaryInput(data, { allowString = false, label = "data" } = {}) {
+  if (data === null || data === undefined) {
+    throw new TypeError(`Invalid ${label}: input is null or undefined.`);
+  }
+  if (allowString && typeof data === "string") {
+    return { bytes: new TextEncoder().encode(data), owned: true };
+  }
+  if (data instanceof Uint8Array) {
+    return { bytes: data, owned: false };
+  }
+  if (data instanceof ArrayBuffer) {
+    return { bytes: new Uint8Array(data), owned: false };
+  }
+  if (ArrayBuffer.isView(data)) {
+    return {
+      bytes: new Uint8Array(data.buffer, data.byteOffset, data.byteLength),
+      owned: false,
+    };
+  }
+  throw new TypeError(
+    `Invalid ${label}: expected Uint8Array, ArrayBuffer, ArrayBufferView${allowString ? ", or string" : ""}.`
+  );
+}
+
+function buildSingleShotAad(extraAad = null) {
+  if (extraAad === null || extraAad === undefined) {
+    return SINGLE_SHOT_AAD_PREFIX;
+  }
+  const { bytes: extraBytes } = normalizeBinaryInput(extraAad, {
+    allowString: true,
+    label: "additionalData",
+  });
+  const out = new Uint8Array(SINGLE_SHOT_AAD_PREFIX.length + 1 + extraBytes.length);
+  out.set(SINGLE_SHOT_AAD_PREFIX, 0);
+  out[SINGLE_SHOT_AAD_PREFIX.length] = 0x3a; // ':'
+  out.set(extraBytes, SINGLE_SHOT_AAD_PREFIX.length + 1);
+  return out;
+}
+
 function parseIvHex(iv) {
+  if (typeof iv !== "string") {
+    throw new Error("Invalid AES-GCM IV hex: expected 24 hexadecimal characters (12 bytes).");
+  }
   const cleanIv = iv.trim().replace(/^0x/i, "");
   if (!/^[0-9a-fA-F]{24}$/.test(cleanIv)) {
     throw new Error("Invalid AES-GCM IV hex: expected 24 hexadecimal characters (12 bytes).");
@@ -100,23 +154,25 @@ function parseIvHex(iv) {
 /**
  * Pack IV (12 bytes) and ciphertext into a single binary payload
  * @param {Uint8Array|string} iv 
- * @param {Uint8Array} ciphertext 
+ * @param {Uint8Array|ArrayBuffer|ArrayBufferView} ciphertext 
  * @returns {Uint8Array}
  */
 export function packCiphertextPayload(iv, ciphertext) {
-  const ivBytes = typeof iv === "string" ? parseIvHex(iv) : iv;
-  if (!(ivBytes instanceof Uint8Array) || ivBytes.length !== 12) {
+  let ivBytes;
+  if (typeof iv === "string") {
+    ivBytes = parseIvHex(iv);
+  } else if (iv instanceof Uint8Array || iv instanceof ArrayBuffer || ArrayBuffer.isView(iv)) {
+    ivBytes = normalizeBinaryInput(iv, { allowString: false, label: "AES-GCM IV" }).bytes;
+  } else {
     throw new Error("Invalid AES-GCM IV: expected a 12-byte Uint8Array or 24-character hex string.");
   }
-  if (!(ciphertext instanceof Uint8Array || ciphertext instanceof ArrayBuffer || ArrayBuffer.isView(ciphertext))) {
-    throw new Error("Invalid ciphertext: expected a Uint8Array, ArrayBuffer, or TypedArray.");
+  if (ivBytes.length !== 12) {
+    throw new Error("Invalid AES-GCM IV: expected a 12-byte Uint8Array or 24-character hex string.");
   }
-  const ctBytes =
-    ciphertext instanceof Uint8Array
-      ? ciphertext
-      : ciphertext instanceof ArrayBuffer
-      ? new Uint8Array(ciphertext)
-      : new Uint8Array(ciphertext.buffer, ciphertext.byteOffset, ciphertext.byteLength);
+  const { bytes: ctBytes } = normalizeBinaryInput(ciphertext, {
+    allowString: false,
+    label: "ciphertext",
+  });
   const payload = new Uint8Array(ivBytes.length + ctBytes.length);
   payload.set(ivBytes, 0);
   payload.set(ctBytes, ivBytes.length);
@@ -125,16 +181,14 @@ export function packCiphertextPayload(iv, ciphertext) {
 
 /**
  * Unpack a binary payload into IV (first 12 bytes) and ciphertext
- * @param {Uint8Array} payloadBytes 
+ * @param {Uint8Array|ArrayBuffer|ArrayBufferView} payloadBytes 
  * @returns {{ iv: Uint8Array, ivHex: string, ciphertext: Uint8Array }}
  */
 export function unpackCiphertextPayload(payloadBytes) {
-  if (!payloadBytes) {
-    throw new Error("Invalid ciphertext payload: input is null or undefined");
-  }
-  const bytes = payloadBytes instanceof Uint8Array
-    ? payloadBytes
-    : new Uint8Array(payloadBytes);
+  const { bytes } = normalizeBinaryInput(payloadBytes, {
+    allowString: false,
+    label: "ciphertext payload",
+  });
   if (bytes.length < 28) {
     throw new Error("Invalid ciphertext payload: minimum length is 28 bytes (12 IV + 16 GMAC tag)");
   }
@@ -146,12 +200,14 @@ export function unpackCiphertextPayload(payloadBytes) {
 
 /**
  * Compute the SHA-256 digest of data as an Ethereum-compatible bytes32 hex string (0x...)
- * @param {Uint8Array|string} data 
+ * @param {Uint8Array|ArrayBuffer|ArrayBufferView|string} data 
  * @returns {Promise<string>} 0x-prefixed 64-hex character string
  */
 export async function computeDataHash(data) {
-  const owned = typeof data === "string";
-  const bytes = owned ? new TextEncoder().encode(data) : data;
+  const { bytes, owned } = normalizeBinaryInput(data, {
+    allowString: true,
+    label: "hash input",
+  });
   try {
     const digestBuffer = await cryptoObj.subtle.digest("SHA-256", bytes);
     const hashHex = Array.from(new Uint8Array(digestBuffer))
@@ -167,16 +223,20 @@ export async function computeDataHash(data) {
 
 /**
  * Verify data integrity against an expected SHA-256 hash (bytes32 hex)
- * @param {Uint8Array|string} data 
+ * @param {Uint8Array|ArrayBuffer|ArrayBufferView|string} data 
  * @param {string} expectedHash 
  * @returns {Promise<boolean>}
  */
 export async function verifyDataIntegrity(data, expectedHash) {
+  if (typeof expectedHash !== "string") {
+    return false;
+  }
+  const cleanExpected = expectedHash.trim().toLowerCase().replace(/^0x/, "");
+  if (!/^[0-9a-f]{64}$/.test(cleanExpected)) {
+    return false;
+  }
   const actualHash = await computeDataHash(data);
-  const normExpected = expectedHash.toLowerCase().startsWith("0x")
-    ? expectedHash.toLowerCase()
-    : `0x${expectedHash.toLowerCase()}`;
-  return actualHash.toLowerCase() === normExpected;
+  return actualHash.toLowerCase() === `0x${cleanExpected}`;
 }
 
 const MAX_RANDOM_IV_INVOCATIONS_PER_KEY = 0x100000000; // 2^32 per NIST SP 800-38D §8.2.2
@@ -197,6 +257,9 @@ const KEY_FINGERPRINT_PREFIX = new TextEncoder().encode("NIST_800_38D_KEY:");
  * @returns {Promise<{ invocationSequence: number, nonceBudgetRemaining: number, keyHex: string }>}
  */
 export async function consumeKeyInvocationBudget(activeKey, invocations = 1, options = {}) {
+  if (!activeKey || typeof activeKey !== "object") {
+    throw new TypeError("Valid AES-GCM CryptoKey is required for invocation budget tracking.");
+  }
   const includeKeyHex = options?.includeKeyHex !== false;
   let keyHex = "";
   let keyId = "";
@@ -226,7 +289,12 @@ export async function consumeKeyInvocationBudget(activeKey, invocations = 1, opt
     cryptoKeyInvocationMap.get(activeKey) || 0,
     keyId ? (keyFingerprintInvocationMap.get(keyId) || 0) : 0
   );
-  if (!Number.isInteger(invocations) || invocations < 1 || prevCount + invocations > MAX_RANDOM_IV_INVOCATIONS_PER_KEY) {
+  if (
+    typeof invocations !== "number" ||
+    !Number.isInteger(invocations) ||
+    invocations < 1 ||
+    prevCount + invocations > MAX_RANDOM_IV_INVOCATIONS_PER_KEY
+  ) {
     throw new Error("NIST SP 800-38D §8.2.2 random-IV invocation budget (2^32) exhausted for this AES-256-GCM key");
   }
   const invocationSequence = prevCount + invocations;
@@ -246,102 +314,143 @@ export async function consumeKeyInvocationBudget(activeKey, invocations = 1, opt
 }
 
 /**
- * Encrypt a buffer or plaintext string using AES-256-GCM (NIST SP 800-38D) with a fresh 96-bit CSPRNG IV.
+ * Encrypt a buffer or plaintext string using AES-256-GCM (NIST SP 800-38D) with a fresh 96-bit CSPRNG IV
+ * and domain-separated Additional Authenticated Data (AAD).
  * Enforces the NIST SP 800-38D §8.2.2 random-IV invocation budget (2^32 per key).
  * Computes rawDataHash on the actual CIPHERTEXT PACKAGE (IV || Ciphertext)
  * so downloaded IPFS blobs can be verified BEFORE decryption!
- * @param {Uint8Array|string} data Plaintext genomic data (VCF/FASTQ/PDF bytes)
+ * @param {Uint8Array|ArrayBuffer|ArrayBufferView|string} data Plaintext genomic data (VCF/FASTQ/PDF bytes)
  * @param {CryptoKey|string|null} [key] Optional existing key, otherwise a new one is generated
- * @param {Object} [options] Optional controls (e.g., `{ includeKeyHex: false }`)
+ * @param {Object} [options] Optional controls (e.g., `{ includeKeyHex: false, aad }`)
  * @returns {Promise<{ payload: Uint8Array, ciphertext: Uint8Array, iv: Uint8Array, ivHex: string, keyHex: string, rawDataHash: string, activeKey: CryptoKey, invocationSequence: number, nonceBudgetRemaining: number }>}
  */
 export async function encryptGenomicData(data, key = null, options = {}) {
-  let activeKey = key;
-  if (typeof key === "string") {
-    activeKey = await importKeyFromHex(key);
-  } else if (!activeKey) {
-    activeKey = await generateSymmetricKey();
-  }
-
-  const {
-    invocationSequence,
-    nonceBudgetRemaining,
-    keyHex,
-  } = await consumeKeyInvocationBudget(activeKey, 1, {
-    includeKeyHex: options?.includeKeyHex !== false,
+  const safeOptions = options && typeof options === "object" ? options : {};
+  const { bytes: encodedData, owned: ownedEncoded } = normalizeBinaryInput(data, {
+    allowString: true,
+    label: "plaintext data",
   });
 
-  const iv = cryptoObj.getRandomValues(new Uint8Array(12)); // 96-bit CSPRNG IV for AES-GCM
-
-  const ownedEncoded = typeof data === "string";
-  const encodedData = ownedEncoded ? new TextEncoder().encode(data) : data;
-
-  let encryptedBuffer;
+  let activeKey = key;
   try {
-    encryptedBuffer = await cryptoObj.subtle.encrypt(
+    if (typeof key === "string") {
+      activeKey = await importKeyFromHex(key);
+    } else if (!activeKey) {
+      activeKey = await generateSymmetricKey();
+    }
+
+    const {
+      invocationSequence,
+      nonceBudgetRemaining,
+      keyHex,
+    } = await consumeKeyInvocationBudget(activeKey, 1, {
+      includeKeyHex: safeOptions.includeKeyHex !== false,
+    });
+
+    // Generate 96-bit CSPRNG IV avoiding "GNC" magic prefix (0x47 0x4E 0x43) to eliminate
+    // 2^-31 magic collision ambiguity with GNC1/GNC2 chunked headers in decryptGenomicDataChunked.
+    const iv = new Uint8Array(12);
+    do {
+      cryptoObj.getRandomValues(iv);
+    } while (iv[0] === 0x47 && iv[1] === 0x4E && iv[2] === 0x43);
+
+    const additionalData = buildSingleShotAad(safeOptions.aad ?? null);
+
+    const encryptedBuffer = await cryptoObj.subtle.encrypt(
       {
         name: "AES-GCM",
         iv: iv,
+        additionalData,
       },
       activeKey,
       encodedData
     );
+
+    const ciphertext = new Uint8Array(encryptedBuffer);
+    // Assemble authenticated ciphertext payload: IV (12) || Ciphertext
+    const payload = packCiphertextPayload(iv, ciphertext);
+
+    // Compute on-chain integrity hash on the actual ciphertext package (IV || Ciphertext)
+    const rawDataHash = await computeDataHash(payload);
+
+    return {
+      payload: payload,
+      ciphertext: ciphertext,
+      iv: iv,
+      ivHex: Array.from(iv).map((b) => b.toString(16).padStart(2, "0")).join(""),
+      keyHex: keyHex,
+      rawDataHash: rawDataHash,
+      activeKey: activeKey,
+      invocationSequence: invocationSequence,
+      nonceBudgetRemaining: nonceBudgetRemaining,
+    };
   } finally {
     if (ownedEncoded && encodedData instanceof Uint8Array) {
       encodedData.fill(0);
     }
   }
-
-  const ciphertext = new Uint8Array(encryptedBuffer);
-  // Assemble authenticated ciphertext payload: IV (12) || Ciphertext
-  const payload = packCiphertextPayload(iv, ciphertext);
-
-  // Compute on-chain integrity hash on the actual ciphertext package (IV || Ciphertext)
-  const rawDataHash = await computeDataHash(payload);
-
-  return {
-    payload: payload,
-    ciphertext: ciphertext,
-    iv: iv,
-    ivHex: Array.from(iv).map((b) => b.toString(16).padStart(2, "0")).join(""),
-    keyHex: keyHex,
-    rawDataHash: rawDataHash,
-    activeKey: activeKey,
-    invocationSequence: invocationSequence,
-    nonceBudgetRemaining: nonceBudgetRemaining,
-  };
 }
 
 /**
- * Decrypt ciphertext using AES-256-GCM
- * @param {Uint8Array} ciphertext 
+ * Decrypt ciphertext using AES-256-GCM with domain-separated AAD verification.
+ * @param {Uint8Array|ArrayBuffer|ArrayBufferView} ciphertext 
  * @param {Uint8Array|string} iv 
  * @param {CryptoKey|string} key 
  * @param {boolean} [asString=true] Whether to return string or Uint8Array
+ * @param {Object} [options] Optional controls (`{ aad, allowLegacyUnauthenticatedAad }`)
  * @returns {Promise<string|Uint8Array>}
  */
-export async function decryptGenomicData(ciphertext, iv, key, asString = true) {
+export async function decryptGenomicData(ciphertext, iv, key, asString = true, options = {}) {
+  const safeOptions = options && typeof options === "object" ? options : {};
+  const { bytes: ctBytes } = normalizeBinaryInput(ciphertext, {
+    allowString: false,
+    label: "ciphertext",
+  });
+
   let activeKey = key;
   if (typeof key === "string") {
     activeKey = await importKeyFromHex(key, { extractable: false, usages: ["decrypt"] });
+  }
+  if (!activeKey || typeof activeKey !== "object") {
+    throw new Error("Invalid AES-256 decryption key.");
   }
 
   let activeIv = iv;
   if (typeof iv === "string") {
     activeIv = parseIvHex(iv);
+  } else if (iv instanceof Uint8Array || iv instanceof ArrayBuffer || ArrayBuffer.isView(iv)) {
+    activeIv = normalizeBinaryInput(iv, { allowString: false, label: "AES-GCM IV" }).bytes;
   }
   if (!(activeIv instanceof Uint8Array) || activeIv.length !== 12) {
     throw new Error("Invalid AES-GCM IV: expected a 12-byte Uint8Array or 24-character hex string.");
   }
 
-  const decryptedBuffer = await cryptoObj.subtle.decrypt(
-    {
-      name: "AES-GCM",
-      iv: activeIv,
-    },
-    activeKey,
-    ciphertext
-  );
+  const additionalData = buildSingleShotAad(safeOptions.aad ?? null);
+  let decryptedBuffer;
+  try {
+    decryptedBuffer = await cryptoObj.subtle.decrypt(
+      {
+        name: "AES-GCM",
+        iv: activeIv,
+        additionalData,
+      },
+      activeKey,
+      ctBytes
+    );
+  } catch (authErr) {
+    if (safeOptions.allowLegacyUnauthenticatedAad === true && safeOptions.aad === undefined) {
+      decryptedBuffer = await cryptoObj.subtle.decrypt(
+        {
+          name: "AES-GCM",
+          iv: activeIv,
+        },
+        activeKey,
+        ctBytes
+      );
+    } else {
+      throw authErr;
+    }
+  }
 
   const decryptedBytes = new Uint8Array(decryptedBuffer);
   if (asString) {
@@ -356,12 +465,13 @@ export async function decryptGenomicData(ciphertext, iv, key, asString = true) {
 
 /**
  * Decrypt a full ciphertext package (IV || Ciphertext) using AES-256-GCM
- * @param {Uint8Array} payloadBytes 
+ * @param {Uint8Array|ArrayBuffer|ArrayBufferView} payloadBytes 
  * @param {CryptoKey|string} key 
  * @param {boolean} [asString=true] 
+ * @param {Object} [options] Optional controls (`{ aad, allowLegacyUnauthenticatedAad }`)
  * @returns {Promise<string|Uint8Array>}
  */
-export async function decryptGenomicPayload(payloadBytes, key, asString = true) {
+export async function decryptGenomicPayload(payloadBytes, key, asString = true, options = {}) {
   const { iv, ciphertext } = unpackCiphertextPayload(payloadBytes);
-  return await decryptGenomicData(ciphertext, iv, key, asString);
+  return await decryptGenomicData(ciphertext, iv, key, asString, options);
 }

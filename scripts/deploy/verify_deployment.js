@@ -58,13 +58,12 @@ async function main() {
   console.log(`RPC Chain ID   : ${actualChainId.toString()}`);
   console.log(`Addresses File : ${addrPath}`);
 
-  if (addresses.chainId !== undefined && addresses.chainId !== null) {
-    check(
-      "Chain ID matches contractAddresses.json",
-      BigInt(addresses.chainId) === actualChainId,
-      `expected=${addresses.chainId}, actual=${actualChainId.toString()}`
-    );
-  }
+  const hasChainIdField = addresses.chainId !== undefined && addresses.chainId !== null;
+  check(
+    "Chain ID present and matches contractAddresses.json",
+    hasChainIdField && BigInt(addresses.chainId) === actualChainId,
+    `expected=${hasChainIdField ? addresses.chainId : "missing"}, actual=${actualChainId.toString()}`
+  );
 
   const requiredNames = ["GenomicToken", "GenomicNFT", "GenomicsRegistry", "GenomicZkVerifier"];
   for (const name of requiredNames) {
@@ -77,14 +76,17 @@ async function main() {
     check(`${name} has on-chain bytecode`, code && code !== "0x", addr);
   }
 
-  if (addresses.GenomicTimelock && ethers.isAddress(addresses.GenomicTimelock)) {
+  if (addresses.GenomicTimelock && ethers.isAddress(addresses.GenomicTimelock) && addresses.GenomicTimelock !== ethers.ZeroAddress) {
     const timelockCode = await ethers.provider.getCode(addresses.GenomicTimelock);
     check("GenomicTimelock has on-chain bytecode", timelockCode && timelockCode !== "0x", addresses.GenomicTimelock);
+  } else if (actualChainId !== 31337n) {
+    check(
+      "Non-local deployment has GenomicTimelock configured",
+      false,
+      `chainId=${actualChainId.toString()}; sovereign Timelock governance is required on non-local chains`
+    );
   } else {
     console.log("[INFO] GenomicTimelock not configured in contractAddresses.json (optional on local dev).");
-    if (actualChainId !== 31337n) {
-      warn("Non-local deployment has no GenomicTimelock configured", `chainId=${actualChainId.toString()}`);
-    }
   }
 
   if (failures > 0) {
@@ -113,6 +115,15 @@ async function main() {
 
   const zkToken = await zkVerifier.paymentToken();
   check("GenomicZkVerifier.paymentToken() == GenomicToken", sameAddress(zkToken, addresses.GenomicToken), zkToken);
+
+  if (typeof zkVerifier.genomicsRegistry === "function") {
+    const zkReg = await zkVerifier.genomicsRegistry();
+    check(
+      "GenomicZkVerifier.genomicsRegistry() == GenomicsRegistry",
+      sameAddress(zkReg, addresses.GenomicsRegistry),
+      zkReg
+    );
+  }
 
   const [metaStoreAddr, escrowEngineAddr] = await Promise.all([
     registry.metadataStore(),
@@ -146,10 +157,11 @@ async function main() {
     `${ethers.formatEther(totalSupply)} / ${ethers.formatEther(maxSupply)} GENO`
   );
   console.log(`[INFO] Faucet status: faucetEnabled=${faucetEnabled}, faucetVoucherRequired=${faucetVoucherRequired}`);
-  if (actualChainId !== 31337n && faucetEnabled && !faucetVoucherRequired) {
-    warn(
-      "Public network has open faucet without voucher requirement",
-      `chainId=${actualChainId.toString()}; consider DISABLE_FAUCET=1 or FAUCET_VOUCHER_SIGNER`
+  if (actualChainId !== 31337n) {
+    check(
+      "Non-local network faucet is disabled or voucher-gated",
+      !(faucetEnabled && !faucetVoucherRequired),
+      `chainId=${actualChainId.toString()}, faucetEnabled=${faucetEnabled}, faucetVoucherRequired=${faucetVoucherRequired}`
     );
   }
 
@@ -167,19 +179,44 @@ async function main() {
     console.log(
       `[INFO] ${name} owner=${ownerAddr}${timelockOwned ? " (GenomicTimelock)" : ""}, pendingOwner=${pendingOwnerAddr}`
     );
-    if (actualChainId !== 31337n && !timelockOwned) {
-      warn(
-        `${name} is not yet owned by GenomicTimelock on non-local chain`,
-        `owner=${ownerAddr}, pendingOwner=${pendingOwnerAddr}`
+    if (actualChainId !== 31337n) {
+      check(
+        `${name} is owned by GenomicTimelock on non-local chain`,
+        timelockOwned,
+        `owner=${ownerAddr}, timelock=${addresses.GenomicTimelock || "missing"}`
       );
+      check(
+        `${name}.pendingOwner() == address(0) on non-local chain (no unfinished Ownable2Step handoff)`,
+        pendingOwnerAddr === ethers.ZeroAddress,
+        `pendingOwner=${pendingOwnerAddr}`
+      );
+    } else if (pendingOwnerAddr !== ethers.ZeroAddress) {
+      warn(`${name} has pending Ownable2Step transfer on localhost`, `pendingOwner=${pendingOwnerAddr}`);
     }
   }
 
-  const [dispatcher, commitReveal] = await Promise.all([
+  const [dispatcher, commitReveal, legacyRegDisabled] = await Promise.all([
     registry.capsuleDispatcher(),
     registry.commitRevealRequired(),
+    typeof registry.legacyRegistrationDisabled === "function"
+      ? registry.legacyRegistrationDisabled()
+      : Promise.resolve(false),
   ]);
-  console.log(`[INFO] GenomicsRegistry.capsuleDispatcher=${dispatcher}, commitRevealRequired=${commitReveal}`);
+  console.log(
+    `[INFO] GenomicsRegistry.capsuleDispatcher=${dispatcher}, commitRevealRequired=${commitReveal}, legacyRegistrationDisabled=${legacyRegDisabled}`
+  );
+  if (actualChainId !== 31337n) {
+    check(
+      "GenomicsRegistry.commitRevealRequired() == true on non-local chain",
+      Boolean(commitReveal),
+      `commitRevealRequired=${commitReveal}`
+    );
+    check(
+      "GenomicsRegistry.legacyRegistrationDisabled() == true on non-local chain",
+      Boolean(legacyRegDisabled),
+      `legacyRegistrationDisabled=${legacyRegDisabled}`
+    );
+  }
 
   console.log("\n--- 4. Dataset & ZK Verification Key (Groth16 V2) Sanity ---");
   const [dataCount, vkEpoch, ic2, ic3, requireLabAttestation] = await Promise.all([
@@ -192,8 +229,14 @@ async function main() {
   console.log(
     `[INFO] GenomicsRegistry.dataCount=${dataCount.toString()}, GenomicZkVerifier.vkEpoch=${vkEpoch.toString()}, requireLabAttestation=${requireLabAttestation}`
   );
-  if (actualChainId !== 31337n && !requireLabAttestation) {
-    warn("GenomicZkVerifier.requireLabAttestation is disabled on non-local chain", `chainId=${actualChainId.toString()}`);
+  if (actualChainId !== 31337n) {
+    check(
+      "GenomicZkVerifier.requireLabAttestation() == true on non-local chain",
+      Boolean(requireLabAttestation),
+      `chainId=${actualChainId.toString()}, requireLabAttestation=${requireLabAttestation}`
+    );
+  } else if (!requireLabAttestation) {
+    warn("GenomicZkVerifier.requireLabAttestation() is false on localhost");
   }
   if (!allowUnconfiguredVk) {
     check(

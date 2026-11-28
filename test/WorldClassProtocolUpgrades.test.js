@@ -68,6 +68,10 @@ describe("Production Protocol Architecture & Security Verification", function ()
 
     // Approve registry to spend researcher tokens
     await token.connect(researcher).approve(registry.target, 10000n * 10n ** 18n);
+    // Register researcher's RSA public key before capsule delivery (F08)
+    await registry.connect(researcher).registerResearcherPublicKey(
+      JSON.stringify({ kty: "RSA", alg: "RSA-OAEP-256", e: "AQAB", n: "A".repeat(342) })
+    );
   });
 
   describe("Escrow Protection & Timelock Dispute Window", function () {
@@ -75,7 +79,7 @@ describe("Production Protocol Architecture & Security Verification", function ()
       const balanceBefore = await token.balanceOf(researcher.address);
       const registryBalanceBefore = await token.balanceOf(registry.target);
 
-      const tx = await registry.connect(researcher).grantAccessWithEscrow(1, DISPUTE_WINDOW);
+      const tx = await registry.connect(researcher).grantAccessWithEscrow(1, DISPUTE_WINDOW, PRICE);
       await expect(tx)
         .to.emit(registry, "EscrowDeposited")
         .withArgs(1, researcher.address, PRICE, DISPUTE_WINDOW);
@@ -98,16 +102,16 @@ describe("Production Protocol Architecture & Security Verification", function ()
 
     it("should reject dispute window less than 1 hour or greater than 30 days", async function () {
       await expect(
-        registry.connect(researcher).grantAccessWithEscrow(1, 1800) // 30 mins
+        registry.connect(researcher).grantAccessWithEscrow(1, 1800, PRICE) // 30 mins
       ).to.be.revertedWithCustomError(registry, "InvalidDisputeWindow");
 
       await expect(
-        registry.connect(researcher).grantAccessWithEscrow(1, 3600 * 24 * 31) // 31 days
+        registry.connect(researcher).grantAccessWithEscrow(1, 3600 * 24 * 31, PRICE) // 31 days
       ).to.be.revertedWithCustomError(registry, "InvalidDisputeWindow");
     });
 
     it("should prevent early refund while dispute window is active", async function () {
-      await registry.connect(researcher).grantAccessWithEscrow(1, DISPUTE_WINDOW);
+      await registry.connect(researcher).grantAccessWithEscrow(1, DISPUTE_WINDOW, PRICE);
 
       await expect(
         registry.connect(researcher).claimEscrowRefund(1)
@@ -115,7 +119,7 @@ describe("Production Protocol Architecture & Security Verification", function ()
     });
 
     it("should hold escrow on storeTransformedCapsule and release seller proceeds + royalty upon buyer confirmation", async function () {
-      await registry.connect(researcher).grantAccessWithEscrow(1, DISPUTE_WINDOW);
+      await registry.connect(researcher).grantAccessWithEscrow(1, DISPUTE_WINDOW, PRICE);
 
       const sellerBalanceBefore = await token.balanceOf(seller.address);
 
@@ -153,7 +157,7 @@ describe("Production Protocol Architecture & Security Verification", function ()
     });
 
     it("should allow 100% refund and revoke access after dispute window expires if capsule not delivered", async function () {
-      await registry.connect(researcher).grantAccessWithEscrow(1, DISPUTE_WINDOW);
+      await registry.connect(researcher).grantAccessWithEscrow(1, DISPUTE_WINDOW, PRICE);
 
       const balanceBefore = await token.balanceOf(researcher.address);
 
@@ -178,11 +182,11 @@ describe("Production Protocol Architecture & Security Verification", function ()
 
     it("should prevent duplicate pending escrows and reject grantAccessWithEscrow / grantAccess (EscrowAlreadyActive)", async function () {
       // First deposit locks in escrow
-      await registry.connect(researcher).grantAccessWithEscrow(1, DISPUTE_WINDOW);
+      await registry.connect(researcher).grantAccessWithEscrow(1, DISPUTE_WINDOW, PRICE);
 
       // Attempting to open another escrow while first is still pending should revert
       await expect(
-        registry.connect(researcher).grantAccessWithEscrow(1, DISPUTE_WINDOW)
+        registry.connect(researcher).grantAccessWithEscrow(1, DISPUTE_WINDOW, PRICE)
       ).to.be.revertedWithCustomError(registry, "EscrowAlreadyActive");
 
       // Even if access expires, an unreleased/unrefunded escrow must block duplicate purchase
@@ -192,11 +196,11 @@ describe("Production Protocol Architecture & Security Verification", function ()
 
       // Access is expired, but escrow is still unreleased & unrefunded
       await expect(
-        registry.connect(researcher).grantAccessWithEscrow(1, DISPUTE_WINDOW)
+        registry.connect(researcher).grantAccessWithEscrow(1, DISPUTE_WINDOW, PRICE)
       ).to.be.revertedWithCustomError(registry, "EscrowAlreadyActive");
 
       await expect(
-        registry.connect(researcher).grantAccess(1)
+        registry.connect(researcher).grantAccess(1, PRICE)
       ).to.be.revertedWithCustomError(registry, "EscrowAlreadyActive");
 
       // Once the buyer claims their refund, they can re-purchase cleanly
@@ -204,15 +208,23 @@ describe("Production Protocol Architecture & Security Verification", function ()
 
       // Now re-purchasing is allowed
       await expect(
-        registry.connect(researcher).grantAccessWithEscrow(1, DISPUTE_WINDOW)
+        registry.connect(researcher).grantAccessWithEscrow(1, DISPUTE_WINDOW, PRICE)
       ).to.emit(registry, "EscrowDeposited");
     });
   });
 
-  describe("Gas-Optimized Capsule Storage & Event Retrieval (emitTransformedCapsule)", function () {
-    it("should emit CapsuleStored event without SSTORE and save ~550,000 gas", async function () {
-      // Grant viewing access for researcher first
-      await registry.connect(seller).grantDirectAccess(1, researcher.address);
+  describe("Persistent Capsule Storage & Event Broadcast (emitTransformedCapsule)", function () {
+    it("should persist capsule on-chain and broadcast CapsuleStored event with truthful cold-vs-cold gas accounting", async function () {
+      const signers = await ethers.getSigners();
+      const researcherColdA = researcher;
+      const researcherColdB = signers[4];
+
+      // Grant viewing access on two independent cold buyer slots for honest cold-vs-cold comparison
+      await registry.connect(researcherColdB).registerResearcherPublicKey(
+        JSON.stringify({ kty: "RSA", alg: "RSA-OAEP-256", e: "AQAB", n: "B".repeat(342) })
+      );
+      await registry.connect(seller).grantDirectAccess(1, researcherColdA.address);
+      await registry.connect(seller).grantDirectAccess(1, researcherColdB.address);
 
       const capsule = JSON.stringify({
         version: "GENO-ASYM-RSA-OAEP-v2",
@@ -220,26 +232,35 @@ describe("Production Protocol Architecture & Security Verification", function ()
         keyCipher: "ab".repeat(256),
       });
 
-      // Regular storeTransformedCapsule (costs > 100k-500k gas due to storage write)
-      const txStore = await registry.connect(seller).storeTransformedCapsule(1, researcher.address, capsule);
+      // Cold storeTransformedCapsule: persists capsule in storage and emits CapsuleDelivered (metadata only)
+      const txStore = await registry.connect(seller).storeTransformedCapsule(1, researcherColdA.address, capsule);
       const receiptStore = await txStore.wait();
 
-      // Gas-optimized emitTransformedCapsule
-      const txEmit = await registry.connect(seller).emitTransformedCapsule(1, researcher.address, capsule);
+      // Cold emitTransformedCapsule: persists capsule in storage AND emits CapsuleStored event log
+      const txEmit = await registry.connect(seller).emitTransformedCapsule(1, researcherColdB.address, capsule);
       const receiptEmit = await txEmit.wait();
 
-      expect(receiptEmit.gasUsed).to.be.lessThan(receiptStore.gasUsed);
+      // Honest cold-vs-cold gas truth: emitTransformedCapsule ALSO persists storage so buyers never lose
+      // on-chain capsule readability, plus emits CapsuleStored log bytes (slightly higher than storeTransformedCapsule)
+      expect(receiptEmit.gasUsed).to.be.greaterThan(receiptStore.gasUsed);
+      expect(await registry.connect(researcherColdA).getTransformedCapsule(1)).to.equal(capsule);
+      expect(await registry.connect(researcherColdB).getTransformedCapsule(1)).to.equal(capsule);
 
       // Verify event was emitted
       await expect(txEmit)
         .to.emit(registry, "CapsuleStored")
-        .withArgs(1, researcher.address, capsule);
+        .withArgs(1, researcherColdB.address, capsule);
 
       // Verify event is retrievable via queryFilter
-      const filter = registry.filters.CapsuleStored(1, researcher.address);
+      const filter = registry.filters.CapsuleStored(1, researcherColdB.address);
       const logs = await registry.queryFilter(filter, receiptEmit.blockNumber, receiptEmit.blockNumber);
       expect(logs.length).to.be.at.least(1);
       expect(logs[logs.length - 1].args.capsule).to.equal(capsule);
+
+      // Idempotent warm re-broadcast on the same delivered slot succeeds at lower warm-SSTORE gas
+      const txReEmit = await registry.connect(seller).emitTransformedCapsule(1, researcherColdB.address, capsule);
+      const receiptReEmit = await txReEmit.wait();
+      expect(receiptReEmit.gasUsed).to.be.lessThan(receiptEmit.gasUsed);
     });
 
     it("should prevent unauthorized callers from emitting capsules", async function () {
@@ -320,7 +341,9 @@ describe("Production Protocol Architecture & Security Verification", function ()
       });
 
       expect(res.restoredCount).to.be.at.least(1);
-      const restoredCapsule = await loadOwnerCapsulePersistent(testCid);
+      // S5-RES-05 stricter invariant: untrusted JSON `owner` never hijacks module-global activeVaultAccount,
+      // so scoped reads explicitly pass seller.address.
+      const restoredCapsule = await loadOwnerCapsulePersistent(testCid, seller.address);
       expect(restoredCapsule).to.equal(testCapsule);
     });
 

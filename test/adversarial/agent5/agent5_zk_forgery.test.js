@@ -85,6 +85,7 @@ describe("AGENT5 :: GenomicZkVerifier soundness forgery (DEF5-01)", function () 
     const Z = await ethers.getContractFactory("GenomicZkVerifier");
     zk = await Z.deploy(token.target);
     await zk.waitForDeployment();
+    await zk.connect(deployer).setRequireLabAttestation(false);
 
     TRAIT = ethers.keccak256(ethers.toUtf8Bytes("ALDH2_rs671_A_heterozygous"));
     await (await token.connect(deployer).mint(sponsor.address, 1000n * E18)).wait();

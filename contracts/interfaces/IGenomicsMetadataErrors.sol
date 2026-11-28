@@ -26,7 +26,7 @@ interface IGenomicsMetadataErrors {
     error InvalidCapsuleFormat();
     /// @notice Thrown when a zero commit-reveal commitment is submitted.
     error InvalidCommitment();
-    /// @notice Thrown when accessDuration is zero or exceeds MAX_ACCESS_DURATION.
+    /// @notice Thrown when accessDuration is shorter than MIN_ACCESS_DURATION (1 hour) or exceeds MAX_ACCESS_DURATION.
     error InvalidDuration();
     /// @notice Thrown when dataset price is zero or exceeds MAX_PRICE.
     error InvalidPrice();
@@ -60,6 +60,10 @@ interface IGenomicsMetadataErrors {
     error EscrowNotActive();
     /// @notice Thrown when dispute resolution or timeout claim is invoked on an undisputed escrow.
     error EscrowNotDisputed();
-    /// @notice Thrown when an escrow dispute window is shorter than 1 hour or longer than 30 days.
+    /// @notice Thrown when an escrow dispute window is outside `[1 hour, min(30 days, accessDuration)]`.
     error InvalidDisputeWindow();
+    /// @notice Thrown when capsule delivery or handoff is attempted before the recipient registers an RSA public key.
+    error ResearcherPublicKeyNotSet();
+    /// @notice Thrown when legacy unanchored registration is disabled by governance policy.
+    error LegacyRegistrationDisabled();
 }

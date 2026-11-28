@@ -42,15 +42,17 @@ const files = [];
     const p = path.join(d, f);
     const st = fs.statSync(p);
     if (st.isDirectory()) walk(p);
-    else if (/\.(jsx|js)$/.test(f) && !p.includes("i18n")) files.push(p);
+    else if (/\.(jsx|js)$/.test(f) && !path.relative(root, p).split(path.sep).includes("i18n")) files.push(p);
   }
 })(root);
 
 const used = new Set();
 for (const f of files) {
   const src = fs.readFileSync(f, "utf8");
-  for (const m of src.matchAll(/\bt\(\s*["'`]([A-Za-z0-9_.]+)["'`]/g)) used.add(m[1]);
-  for (const m of src.matchAll(/\bt\(\s*["'`]([A-Za-z0-9_.]+)["'`]\s*,\s*\{/g)) used.add(m[1]);
+  // F80: Scan t(...), tRef.current(...), and common translation helper aliases so runtime-only keys are never missed
+  for (const m of src.matchAll(/\b(?:t|tRef\.current|translate|tFn)\(\s*["'`]([A-Za-z0-9_.]+)["'`]/g)) {
+    used.add(m[1]);
+  }
 }
 const dynamicOnly = [...used].filter((k) => k.includes("${"));
 const missingEn = [...used].filter((k) => !enK.has(k) && !k.includes("$"));

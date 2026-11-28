@@ -153,7 +153,9 @@ export function resolveHgncValueId(geneSymbol, explicitValueId = "") {
   const sym = String(geneSymbol || "").trim();
   const mapped = GENE_HGNC_MAP[sym.toUpperCase()];
   if (mapped) return mapped;
-  return `HGNC:${sym || "UNKNOWN"}`;
+  // F28: Never emit invalid non-numeric CURIEs (e.g. "HGNC:UNKNOWN_GENE" / "HGNC:SAMTOOLS").
+  // Return null so GA4GH v2 GeneDescriptor omits valueId cleanly when no numeric HGNC ID exists.
+  return null;
 }
 
 function resolveCleanGeneSymbol(rawGene) {
@@ -220,10 +222,36 @@ const NON_PATHOLOGICAL_ACMG_CLASSIFICATIONS = new Set([
   "UNCERTAIN_SIGNIFICANCE",
 ]);
 
+const VALID_GA4GH_SEX_ENUMS = new Set(["UNKNOWN_SEX", "FEMALE", "MALE", "OTHER_SEX"]);
+
+const PROHIBITED_CLINICAL_CURIE_RE =
+  /(?:^|[^A-Za-z0-9])(?:NCIT[:_]C(?:16355|168829|3262|9305)|MONDO[:_](?:0004992|0007254)|HP[:_]0002664)(?![0-9])/i;
+
+function hasProhibitedClinicalTerm(rawValue) {
+  const s = String(rawValue || "").trim();
+  if (!s) return false;
+  if (PROHIBITED_CLINICAL_CURIE_RE.test(s)) return true;
+  // Split underscore/punctuation-joined tokens (e.g. PATHOGENIC_LOW_PENETRANCE) while honoring NON-PATHOGENIC(ITY) negations
+  const spaced = s.replace(/[_/.,;:()-]+/g, " ").replace(/\s+/g, " ").trim();
+  const withoutNegated = spaced.replace(/\bNON\s+(?:LIKELY\s+)?(?:PATHOGENIC(?:ITY)?|CAUSATIVE)\b/gi, "");
+  return /\b(?:LIKELY\s+PATHOGENIC|PATHOGENIC(?:ITY)?|CAUSATIVE)\b/i.test(withoutNegated);
+}
+
 function normalizeAcmgClassification(rawValue) {
-  const raw = String(rawValue || "").trim().toUpperCase().replace(/[\s-]+/g, "_");
+  const rawStr = String(rawValue || "").trim();
+  const raw = rawStr.toUpperCase().replace(/[\s-]+/g, "_");
+  // F29 / INV-11: Fail CLOSED on prohibited pathological clinical inputs instead of silently falsifying to BENIGN!
+  if (
+    raw === "PATHOGENIC" ||
+    raw === "LIKELY_PATHOGENIC" ||
+    raw === "CAUSATIVE" ||
+    hasProhibitedClinicalTerm(rawStr)
+  ) {
+    throw new Error(
+      `INV-11 fail-closed policy violation: prohibited pathological clinical classification '${rawStr}' cannot be published in a non-pathological GenoChain Phenopacket.`
+    );
+  }
   if (NON_PATHOLOGICAL_ACMG_CLASSIFICATIONS.has(raw)) return raw;
-  // INV-11: Non-pathological benign molecular polymorphism policy — never emit PATHOGENIC / LIKELY_PATHOGENIC
   if (raw.includes("UNCERTAIN") || raw === "VUS") return "UNCERTAIN_SIGNIFICANCE";
   if (raw.includes("LIKELY_BENIGN") && !raw.includes("BENIGN_OR")) return "LIKELY_BENIGN";
   if (raw.includes("BENIGN")) return "BENIGN";
@@ -263,9 +291,38 @@ export function buildPhenopacket({
 }) {
   const rawClinicalSig =
     typeof clinicalSignificance === "string" ? clinicalSignificance.trim() : "";
-  const cleanClinicalSignificance = /pathogenic|causative/i.test(rawClinicalSig)
-    ? "Functional Variation"
-    : rawClinicalSig;
+  // F29 / INV-11 / SW-V7-S5-L01: Fail CLOSED on prohibited pathological terms & oncology/pathogenic CURIEs
+  if (rawClinicalSig && hasProhibitedClinicalTerm(rawClinicalSig)) {
+    throw new Error(
+      `INV-11 fail-closed policy violation: prohibited clinicalSignificance '${rawClinicalSig}' is rejected (non-pathological payloads only).`
+    );
+  }
+  if (hasProhibitedClinicalTerm(diseaseCurie)) {
+    throw new Error(
+      `INV-11 fail-closed policy violation: prohibited diseaseCurie '${diseaseCurie}' is rejected (non-pathological payloads only).`
+    );
+  }
+  if (hasProhibitedClinicalTerm(disease)) {
+    throw new Error(
+      `INV-11 fail-closed policy violation: prohibited disease label '${disease}' is rejected (non-pathological payloads only).`
+    );
+  }
+  if (Array.isArray(phenotypes)) {
+    for (const p of phenotypes) {
+      if (hasProhibitedClinicalTerm(p?.id) || hasProhibitedClinicalTerm(p?.label)) {
+        throw new Error(
+          `INV-11 fail-closed policy violation: prohibited phenotype '${p?.id || p?.label}' is rejected (non-pathological payloads only).`
+        );
+      }
+    }
+  }
+  const cleanClinicalSignificance = rawClinicalSig;
+  const normalizedSex = String(sex || "UNKNOWN_SEX").trim().toUpperCase();
+  if (!VALID_GA4GH_SEX_ENUMS.has(normalizedSex)) {
+    throw new Error(
+      `Invalid GA4GH Phenopacket subject.sex '${sex}': expected one of UNKNOWN_SEX, FEMALE, MALE, OTHER_SEX.`
+    );
+  }
   const cleanDefaultZygosity =
     typeof zygosity === "string" ? zygosity.trim() : "";
   const cleanBloodGroup =
@@ -345,8 +402,8 @@ export function buildPhenopacket({
     // Strict GA4GH v2 Individual schema (zero non-standard fields; bloodGroup modeled in measurements LOINC:882-1)
     subject: {
       id: safeSubjectId,
-      sex: sex,
-      karyotypicSex: sex === "FEMALE" ? "XX" : sex === "MALE" ? "XY" : "UNKNOWN_KARYOTYPE",
+      sex: normalizedSex,
+      karyotypicSex: normalizedSex === "FEMALE" ? "XX" : normalizedSex === "MALE" ? "XY" : "UNKNOWN_KARYOTYPE",
       taxonomy: {
         id: "NCBITaxon:9606",
         label: "Homo sapiens",
@@ -402,21 +459,43 @@ export function buildPhenopacket({
             const resolvedAssembly = v.genomeAssembly || genomeAssembly || "GRCh38";
             const resolvedZygosity = String(v.zygosity || cleanDefaultZygosity || "").trim();
             const normalizedZygosity = resolvedZygosity.toLowerCase();
-            const allelicStateId = normalizedZygosity.includes("hetero") || normalizedZygosity.includes("0/1") || normalizedZygosity.includes("1/0")
-              ? "GENO:0000135"
-              : normalizedZygosity.includes("homo") || normalizedZygosity.includes("1/1") || normalizedZygosity.includes("0/0")
-                ? "GENO:0000136"
-                : normalizedZygosity.includes("hemi")
-                  ? "GENO:0000134"
-                  : "GENO:0000137";
-            const acmgClassification = normalizeAcmgClassification(v.pathogenicity || cleanClinicalSignificance);
+            const gtMatch = normalizedZygosity.match(/(?:^|[^0-9])(\d+)[\/|](\d+)(?:[^0-9]|$)/);
+            let allelicStateId;
+            if (gtMatch) {
+              const [, a1, a2] = gtMatch;
+              if (a1 !== a2) {
+                allelicStateId = "GENO:0000135"; // heterozygous (0/1, 1/0, 0|1, 1|0, 0|2, 1|2, ...)
+              } else if (a1 === "0") {
+                allelicStateId = "GENO:0000036"; // reference / homozygous ref (0/0, 0|0)
+              } else {
+                allelicStateId = "GENO:0000136"; // homozygous alt (1/1, 1|1, 2/2, 2|2, ...)
+              }
+            } else if (normalizedZygosity.includes("hetero")) {
+              allelicStateId = "GENO:0000135";
+            } else if (normalizedZygosity.includes("homo") && normalizedZygosity.includes("ref")) {
+              allelicStateId = "GENO:0000036";
+            } else if (normalizedZygosity.includes("homo")) {
+              allelicStateId = "GENO:0000136";
+            } else if (normalizedZygosity.includes("hemi")) {
+              allelicStateId = "GENO:0000134";
+            } else {
+              allelicStateId = "GENO:0000137";
+            }
+            const acmgClassification = normalizeAcmgClassification(
+              v.pathogenicity || v.clinicalSignificance || cleanClinicalSignificance
+            );
             const rawInterpStatus = String(v.interpretationStatus || "").trim().toUpperCase();
+            if (rawInterpStatus === "CAUSATIVE" || hasProhibitedClinicalTerm(rawInterpStatus)) {
+              throw new Error(
+                `INV-11 fail-closed policy violation: prohibited interpretationStatus '${v.interpretationStatus}' is rejected (non-pathological payloads only).`
+              );
+            }
             const safeInterpretationStatus =
               rawInterpStatus &&
-              rawInterpStatus !== "CAUSATIVE" &&
               ["UNKNOWN_STATUS", "REJECTED", "CANDIDATE", "CONTRIBUTORY"].includes(rawInterpStatus)
                 ? rawInterpStatus
                 : "CONTRIBUTORY";
+            const resolvedHgncId = resolveHgncValueId(cleanGene, v.hgncId || v.valueId);
             return {
               subjectOrBiosampleId: safeSubjectId,
               interpretationStatus: safeInterpretationStatus,
@@ -425,7 +504,7 @@ export function buildPhenopacket({
                 variationDescriptor: {
                   id: cleanRsId,
                   geneContext: {
-                    valueId: resolveHgncValueId(cleanGene, v.hgncId || v.valueId),
+                    ...(resolvedHgncId ? { valueId: resolvedHgncId } : {}),
                     symbol: cleanGene,
                   },
                   vcfRecord: {
@@ -570,6 +649,13 @@ export function validatePhenopacketSchema(phenopacket) {
   if (!phenopacket.subject || !phenopacket.subject.id) {
     errors.push("Missing required subject or subject.id");
   }
+  if (phenopacket.subject && phenopacket.subject.sex !== undefined) {
+    if (typeof phenopacket.subject.sex !== "string" || !VALID_GA4GH_SEX_ENUMS.has(phenopacket.subject.sex)) {
+      errors.push(
+        `Invalid GA4GH subject.sex enum '${String(phenopacket.subject.sex)}' (expected UNKNOWN_SEX, FEMALE, MALE, or OTHER_SEX)`
+      );
+    }
+  }
   if (phenopacket.subject && "ancestry" in phenopacket.subject) {
     errors.push("Individual subject must not contain non-standard 'ancestry' property");
   }
@@ -583,7 +669,15 @@ export function validatePhenopacketSchema(phenopacket) {
     errors.push("metaData with resources array is required");
   }
   if (Array.isArray(phenopacket.files)) {
-    for (const f of phenopacket.files) {
+    for (let fIdx = 0; fIdx < phenopacket.files.length; fIdx++) {
+      const f = phenopacket.files[fIdx];
+      if (!f || typeof f !== "object") {
+        errors.push(`files[${fIdx}] must be an object`);
+        continue;
+      }
+      if (typeof f.uri !== "string" || !/^(?:(?:ipfs|https?):\/\/\S+|urn:[A-Za-z0-9][A-Za-z0-9-]{0,31}:\S+)$/i.test(f.uri.trim())) {
+        errors.push(`files[${fIdx}].uri is missing or uses an invalid URI scheme ('${String(f.uri ?? "")}')`);
+      }
       if (f?.fileAttributes && typeof f.fileAttributes === "object") {
         for (const [k, v] of Object.entries(f.fileAttributes)) {
           if (typeof v !== "string") {
@@ -603,16 +697,51 @@ export function validatePhenopacketSchema(phenopacket) {
         if ("status" in (gi || {})) {
           errors.push("genomicInterpretations[] uses non-standard 'status' (use GA4GH v2 'interpretationStatus')");
         }
-        const validInterpStatuses = new Set(["UNKNOWN_STATUS", "REJECTED", "CANDIDATE", "CONTRIBUTORY", "CAUSATIVE"]);
-        if (!gi?.interpretationStatus || !validInterpStatuses.has(gi.interpretationStatus)) {
+        const validInterpStatuses = new Set(["UNKNOWN_STATUS", "REJECTED", "CANDIDATE", "CONTRIBUTORY"]);
+        if (gi?.interpretationStatus === "CAUSATIVE" || hasProhibitedClinicalTerm(gi?.interpretationStatus)) {
+          errors.push(`INV-11 prohibited pathological interpretationStatus: ${gi?.interpretationStatus}`);
+        } else if (!gi?.interpretationStatus || !validInterpStatuses.has(gi.interpretationStatus)) {
           errors.push(`Invalid or missing GA4GH interpretationStatus: ${gi?.interpretationStatus}`);
         }
         const acmg = gi?.variantInterpretation?.acmgPathogenicityClassification;
-        if (acmg && !VALID_ACMG_CLASSIFICATIONS.has(acmg)) {
+        if (acmg && (acmg === "PATHOGENIC" || acmg === "LIKELY_PATHOGENIC" || hasProhibitedClinicalTerm(acmg))) {
+          errors.push(`INV-11 prohibited pathological ACMG classification: ${acmg}`);
+        } else if (acmg && !VALID_ACMG_CLASSIFICATIONS.has(acmg)) {
           errors.push(`Invalid GA4GH ACMG classification enum: ${acmg}`);
         }
       }
     }
+  }
+
+  // SW-V7-S5-L01 / INV-11: Enforce prohibited pathological clinical terms & CURIEs across diseases, phenotypes, and references
+  const checkProhibitedTerm = (val, fieldPath) => {
+    if (typeof val === "string" && hasProhibitedClinicalTerm(val)) {
+      errors.push(`INV-11 prohibited pathological term/CURIE '${val.trim()}' in ${fieldPath}`);
+    }
+  };
+  if (Array.isArray(phenopacket.diseases)) {
+    phenopacket.diseases.forEach((d, idx) => {
+      checkProhibitedTerm(d?.term?.id, `diseases[${idx}].term.id`);
+      checkProhibitedTerm(d?.term?.label, `diseases[${idx}].term.label`);
+    });
+  }
+  if (Array.isArray(phenopacket.phenotypicFeatures)) {
+    phenopacket.phenotypicFeatures.forEach((pf, idx) => {
+      checkProhibitedTerm(pf?.type?.id, `phenotypicFeatures[${idx}].type.id`);
+      checkProhibitedTerm(pf?.type?.label, `phenotypicFeatures[${idx}].type.label`);
+    });
+  }
+  if (Array.isArray(phenopacket.interpretations)) {
+    phenopacket.interpretations.forEach((interp, iIdx) => {
+      checkProhibitedTerm(interp?.diagnosis?.disease?.id, `interpretations[${iIdx}].diagnosis.disease.id`);
+      checkProhibitedTerm(interp?.diagnosis?.disease?.label, `interpretations[${iIdx}].diagnosis.disease.label`);
+    });
+  }
+  if (Array.isArray(phenopacket.metaData?.externalReferences)) {
+    phenopacket.metaData.externalReferences.forEach((ref, rIdx) => {
+      checkProhibitedTerm(ref?.id, `metaData.externalReferences[${rIdx}].id`);
+      checkProhibitedTerm(ref?.description, `metaData.externalReferences[${rIdx}].description`);
+    });
   }
 
   // Validate that every emitted ontology CURIE prefix is declared in metaData.resources
@@ -627,15 +756,33 @@ export function validatePhenopacketSchema(phenopacket) {
       }
     }
     const NON_ONTOLOGY_SCHEMES = new Set(["http", "https", "ipfs", "urn", "file", "ftp", "data"]);
+    const STRICT_CURIE_PATTERNS = {
+      hgnc: /^HGNC:\d+$/,
+      hp: /^HP:\d{7}$/,
+      so: /^SO:\d{7}$/,
+      geno: /^GENO:\d{7}$/,
+      hancestro: /^HANCESTRO:\d{4}$/,
+      ncbitaxon: /^NCBITaxon:\d+$/,
+    };
     const checkCurie = (curieVal, fieldPath) => {
       if (typeof curieVal !== "string") return;
       const trimmed = curieVal.trim();
       const m = trimmed.match(/^([A-Za-z][A-Za-z0-9_-]*):(.+)$/);
-      if (!m) return;
+      if (!m) {
+        if (trimmed.length > 0) {
+          errors.push(`Malformed ontology CURIE '${trimmed}' in ${fieldPath}`);
+        }
+        return;
+      }
       const prefix = m[1];
-      if (NON_ONTOLOGY_SCHEMES.has(prefix.toLowerCase())) return;
-      if (!declaredPrefixes.has(prefix.toLowerCase())) {
+      const prefixLower = prefix.toLowerCase();
+      if (NON_ONTOLOGY_SCHEMES.has(prefixLower)) return;
+      if (!declaredPrefixes.has(prefixLower)) {
         errors.push(`Undeclared ontology CURIE prefix '${prefix}' in ${fieldPath} ('${trimmed}') is missing from metaData.resources`);
+      }
+      const strictRe = STRICT_CURIE_PATTERNS[prefixLower];
+      if (strictRe && !strictRe.test(trimmed)) {
+        errors.push(`Invalid ${prefix} CURIE format in ${fieldPath} ('${trimmed}')`);
       }
     };
     checkCurie(phenopacket.subject?.taxonomy?.id, "subject.taxonomy.id");

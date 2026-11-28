@@ -91,7 +91,7 @@ async function runAdversarialAudit() {
   );
 
   const grantAccessImpl = registryContractSource.slice(
-    registryContractSource.indexOf("function grantAccess(uint256 dataId)"),
+    registryContractSource.indexOf("function grantAccess(uint256 dataId, uint256 maxPrice)"),
     registryContractSource.indexOf("function grantAccessWithEscrow")
   );
 
@@ -119,8 +119,8 @@ async function runAdversarialAudit() {
   const initialData = await registry.getGenomicData(1);
   const countBefore = initialData.accessCount;
 
-  // Deposit in escrow
-  await registry.connect(buyer).grantAccessWithEscrow(1, 3600); // 1 hour dispute window
+  // Deposit in escrow with mandatory Wave-1 slippage cap (F17)
+  await registry.connect(buyer).grantAccessWithEscrow(1, 3600, price); // 1 hour dispute window
   const dataAfterDeposit = await registry.getGenomicData(1);
   const countAfterDeposit = dataAfterDeposit.accessCount;
 
@@ -159,7 +159,12 @@ async function runAdversarialAudit() {
 
   try {
     await createWalletKeyBackup(mockSigner, buyer.address, nonExtractableKp);
-    recordPass("Wallet Signature Key Backup", "Key backup created.");
+    recordDefect(
+      "DEF2-3-03",
+      "createWalletKeyBackup Accepted Non-Extractable Key Without Matching Signer",
+      "High",
+      "Expected INVARIANT-09 non-extractable guard rejection when mockSigner lacks getAddress()."
+    );
   } catch (err) {
     if (
       err.message.includes("Cannot export non-extractable private key") ||

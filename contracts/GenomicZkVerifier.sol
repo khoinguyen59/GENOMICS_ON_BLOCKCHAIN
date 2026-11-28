@@ -13,13 +13,16 @@ import { GenomicZkBountyStorage } from "./zk/GenomicZkBountyStorage.sol";
 /**
  * @title GenomicZkVerifier
  * @author Nguyễn Trọng Khôi (MSSV: 23520783)
- * @notice Zero-Knowledge Genomic Variant Verification & Bounty Protocol (zk-Genomics).
- *         Enables biomedical researchers to fund targeted genotype bounties and allows donors
- *         to prove possession of specific genetic variants (e.g., ALDH2 rs671, BRCA1, EDAR, ACTN3)
- *         WITHOUT revealing their full 3-billion-basepair raw sequence, preserving complete privacy
- *         under GDPR Article 5 (Data Minimization) & Article 9 (Special Category Genetic Data).
- * @dev Eliminates the "Download-and-Decrypt" privacy gap via BN254 Groth16 pairing verification
- *      (EVM precompiles 0x06, 0x07, 0x08) with optional sequencing-lab ECDSA attestations.
+ * @notice Zero-Knowledge Witness Commitment Verification & Bounty Protocol (zk-Genomics).
+ *         Enables biomedical researchers to fund targeted trait bounties and allows donors to
+ *         prove knowledge of a non-zero private `witnessSecret` preimage matching a domain-separated
+ *         BN254 MiMC-7 `variantCommitment` bound to `(donor, targetTraitId, bountyId, verifier, chainId, vkEpoch)`
+ *         WITHOUT publishing raw genomic sequence files on-chain, supporting GDPR Article 5 & Article 9.
+ * @dev The Groth16 R1CS circuit verifies MiMC-7 preimage knowledge and domain binding via BN254 pairing
+ *      precompiles (0x06, 0x07, 0x08); it does NOT parse raw VCF/DNA basepairs inside the circuit.
+ *      Biological veracity (e.g., benign population polymorphisms such as ALDH2 rs671, EDAR, ACTN3)
+ *      derives strictly from off-chain certified sequencing-lab ECDSA attestations (`requireLabAttestation = true`
+ *      by default) binding `(donor, targetTraitId, variantCommitment, rawDataHash)`.
  */
 contract GenomicZkVerifier is GenomicZkBountyStorage, ReentrancyGuard, Ownable2Step {
     using SafeERC20 for IERC20;
@@ -50,6 +53,13 @@ contract GenomicZkVerifier is GenomicZkBountyStorage, ReentrancyGuard, Ownable2S
     G1Point public ic3;
     /// @notice Monotonic verification key ceremony epoch counter.
     uint256 public vkEpoch;
+    /// @notice When true, governance has paused new ZK bounty creation (existing claims/closes/refunds stay open).
+    bool public bountyCreationPaused;
+    /// @notice Optional linked GenomicsRegistry contract used to validate registered dataset rawDataHashes.
+    address public genomicsRegistry;
+    /// @notice Bounty ID to the verification key epoch active when the bounty was created.
+    mapping(uint256 => uint256) public bountyVkEpoch;
+    mapping(uint256 => mapping(bytes32 => mapping(address => uint256))) private _slotRingCursor;
 
     /// @notice Thrown when the constructor payment token address is zero.
     error InvalidPaymentToken();
@@ -73,7 +83,7 @@ contract GenomicZkVerifier is GenomicZkBountyStorage, ReentrancyGuard, Ownable2S
     error CannotRescuePaymentToken();
     /// @notice Thrown when a zero address is passed to an administrative setter.
     error InvalidAddress();
-    /// @notice Thrown when active bounties block VK rotation or global capacity is full.
+    /// @notice Thrown when the global active bounty capacity (`MAX_ACTIVE_BOUNTIES`) is full.
     error ActiveBountiesExist();
     /// @notice Thrown when a sponsor already holds MAX_ACTIVE_BOUNTIES_PER_SPONSOR active bounties.
     error SponsorActiveBountyLimitReached();
@@ -85,11 +95,14 @@ contract GenomicZkVerifier is GenomicZkBountyStorage, ReentrancyGuard, Ownable2S
     error AttestationExpired();
     /// @notice Thrown when attempting to downgrade a V2 3-input VK back to legacy 1-input mode.
     error DowngradeNotAllowed();
-    /// @notice Thrown when all 8 distinct approved-lab attestor slots for a donor/trait are already occupied.
-    error AttestorSlotFull();
+    /// @notice Thrown when new ZK bounty creation is paused by governance.
+    error BountyCreationPaused();
+    /// @notice Thrown when governance attempts to permanently renounce ownership to address(0).
+    error OwnershipRenunciationDisabled();
 
     /**
-     * @notice Deploy GenomicZkVerifier with provably trapdoor-free NUMS BN254 default VK points.
+     * @notice Deploy GenomicZkVerifier with fail-closed unprovable NUMS BN254 placeholder VK points
+     *         until governance installs a ceremony VK via `setupVerificationKeyV2`.
      * @param _paymentToken Address of the $GENO ERC-20 token contract.
      */
     constructor(address _paymentToken) Ownable(msg.sender) {
@@ -156,6 +169,37 @@ contract GenomicZkVerifier is GenomicZkBountyStorage, ReentrancyGuard, Ownable2S
         emit ApprovedLabAttestorUpdated(lab, approved);
     }
 
+    /**
+     * @notice Pause or resume new ZK bounty creation without blocking claims, refunds, or emergency cancels.
+     * @param paused True to pause new bounty creation, false to resume.
+     */
+    function setBountyCreationPaused(bool paused) external onlyOwner {
+        bountyCreationPaused = paused;
+        emit BountyCreationPausedUpdated(paused);
+    }
+
+    /**
+     * @notice Link this verifier to its GenomicsRegistry so dataset-bound attestations verify registered rawDataHashes.
+     * @param registryAddr Address of the deployed GenomicsRegistry contract (must reference this verifier).
+     */
+    function setGenomicsRegistry(address registryAddr) external onlyOwner {
+        if (registryAddr == address(0) || registryAddr.code.length == 0) revert InvalidAddress();
+        (bool ok, bytes memory ret) = registryAddr.staticcall(
+            abi.encodeWithSelector(bytes4(keccak256("zkVerifier()")))
+        );
+        if (!ok || ret.length != 32 || abi.decode(ret, (address)) != address(this)) revert InvalidAddress();
+        address oldRegistry = genomicsRegistry;
+        genomicsRegistry = registryAddr;
+        emit GenomicsRegistryUpdated(oldRegistry, registryAddr);
+    }
+
+    /**
+     * @notice Permanently disables single-tx ownership renunciation to prevent bricking ZK governance.
+     */
+    function renounceOwnership() public view override onlyOwner {
+        revert OwnershipRenunciationDisabled();
+    }
+
     function _removeActiveBounty(uint256 bountyId) internal {
         uint256 idx1 = _activeBountyIndex[bountyId];
         if (idx1 < 1) return;
@@ -193,13 +237,18 @@ contract GenomicZkVerifier is GenomicZkBountyStorage, ReentrancyGuard, Ownable2S
         }
     }
 
+    function _isBountySupersededOrExpired(uint256 bountyId, uint256 expiresAt, uint256 curEpoch) internal view returns (bool) {
+        return !(block.timestamp < expiresAt) || bountyVkEpoch[bountyId] != curEpoch;
+    }
+
     function _pruneSponsorInactiveBounties(address sponsor) internal {
         uint256[] storage sList = _sponsorActiveBountyIds[sponsor];
+        uint256 curEpoch = vkEpoch;
         uint256 i = 0;
         while (i < sList.length) {
             uint256 id = sList[i];
             ZkBounty storage b = bounties[id];
-            if (!b.isActive || b.remainingFunding == 0 || !(block.timestamp < b.expiresAt)) {
+            if (!b.isActive || b.remainingFunding == 0 || _isBountySupersededOrExpired(id, b.expiresAt, curEpoch)) {
                 _removeActiveBounty(id);
             } else {
                 unchecked {
@@ -215,12 +264,13 @@ contract GenomicZkVerifier is GenomicZkBountyStorage, ReentrancyGuard, Ownable2S
         uint256 steps = maxSteps < len ? maxSteps : len;
         uint256 cursor = _pruneCursor;
         if (!(cursor < len)) cursor = 0;
-        uint256 nowTs = block.timestamp;
+        uint256 curEpoch = vkEpoch;
         for (uint256 checked = 0; checked < steps && len > 0; ) {
             if (!(cursor < len)) cursor = 0;
             uint256 entry = _activeBountyEntries[cursor];
-            if (!(nowTs < (entry >> 192))) {
-                _removeActiveBounty(entry & BOUNTY_ID_MASK);
+            uint256 bId = entry & BOUNTY_ID_MASK;
+            if (_isBountySupersededOrExpired(bId, entry >> 192, curEpoch)) {
+                _removeActiveBounty(bId);
                 len = _activeBountyEntries.length;
                 unchecked {
                     ++pruned;
@@ -241,22 +291,22 @@ contract GenomicZkVerifier is GenomicZkBountyStorage, ReentrancyGuard, Ownable2S
     }
 
     /**
-     * @notice Permissionless O(1) slot cleanup for an expired or inactive bounty without modifying sponsor refund balance.
-     * @param bountyId Target expired or completed bounty identifier.
+     * @notice Permissionless O(1) slot cleanup for an expired, superseded-epoch, or inactive bounty without modifying sponsor refund balance.
+     * @param bountyId Target expired, superseded, or completed bounty identifier.
      */
     function pruneExpiredBounty(uint256 bountyId) external {
         if (bountyId == 0 || bountyId > bountyCount) revert BountyExpiredOrInactive();
         ZkBounty storage b = bounties[bountyId];
-        if (b.isActive && b.remainingFunding > 0 && block.timestamp < b.expiresAt) {
+        if (b.isActive && b.remainingFunding > 0 && !_isBountySupersededOrExpired(bountyId, b.expiresAt, vkEpoch)) {
             revert BountyNotExpired();
         }
         _removeActiveBounty(bountyId);
     }
 
     /**
-     * @notice Permissionless bounded batch cleanup for expired bounty slots (capped at MAX_BATCH_PRUNE_STEPS = 256).
+     * @notice Permissionless bounded batch cleanup for expired or superseded-epoch bounty slots (capped at MAX_BATCH_PRUNE_STEPS = 256).
      * @param maxIterations Maximum number of active slots to inspect in this transaction.
-     * @return pruned Number of expired slots reclaimed.
+     * @return pruned Number of expired or superseded slots reclaimed.
      */
     function pruneExpiredBounties(uint256 maxIterations) external returns (uint256 pruned) {
         uint256 steps = maxIterations > MAX_BATCH_PRUNE_STEPS ? MAX_BATCH_PRUNE_STEPS : maxIterations;
@@ -264,14 +314,16 @@ contract GenomicZkVerifier is GenomicZkBountyStorage, ReentrancyGuard, Ownable2S
     }
 
     /**
-     * @notice Return current count of live, non-expired funded bounties (1-SLOAD per packed active slot).
-     * @return count Number of currently active non-expired bounties.
+     * @notice Return current count of live, non-expired, current-epoch funded bounties.
+     * @return count Number of currently active claimable bounties in the active `vkEpoch`.
      */
     function activeBountyCount() external view returns (uint256 count) {
         uint256 len = _activeBountyEntries.length;
         uint256 nowTs = block.timestamp;
+        uint256 curEpoch = vkEpoch;
         for (uint256 i = 0; i < len; ) {
-            if (nowTs < (_activeBountyEntries[i] >> 192)) {
+            uint256 entry = _activeBountyEntries[i];
+            if (nowTs < (entry >> 192) && bountyVkEpoch[entry & BOUNTY_ID_MASK] == curEpoch) {
                 unchecked {
                     ++count;
                 }
@@ -298,9 +350,6 @@ contract GenomicZkVerifier is GenomicZkBountyStorage, ReentrancyGuard, Ownable2S
         uint256[2] calldata ic0Pt,
         uint256[2] calldata ic1Pt
     ) internal {
-        _pruneExpiredBounded(128, false);
-        if (vkEpoch > 0 && _activeBountyCount > 0) revert ActiveBountiesExist();
-
         if (!_isOnCurveG1(alphaPt[0], alphaPt[1]) || (alphaPt[0] == 0 && alphaPt[1] == 0)) revert InvalidCurvePoint();
         if (!_isOnCurveG1(ic0Pt[0], ic0Pt[1]) || (ic0Pt[0] == 0 && ic0Pt[1] == 0)) revert InvalidCurvePoint();
         if (!_isOnCurveG1(ic1Pt[0], ic1Pt[1]) || (ic1Pt[0] == 0 && ic1Pt[1] == 0)) revert InvalidCurvePoint();
@@ -352,6 +401,8 @@ contract GenomicZkVerifier is GenomicZkBountyStorage, ReentrancyGuard, Ownable2S
         unchecked {
             ++vkEpoch;
         }
+        // Opportunistically reclaim expired & newly-superseded prior-epoch slots after vkEpoch bump (F02/F11).
+        _pruneExpiredBounded(64, false);
         emit VerificationKeyUpdated(msg.sender);
     }
 
@@ -395,6 +446,8 @@ contract GenomicZkVerifier is GenomicZkBountyStorage, ReentrancyGuard, Ownable2S
         unchecked {
             ++vkEpoch;
         }
+        // Opportunistically reclaim expired & newly-superseded prior-epoch slots after vkEpoch bump (F02/F11).
+        _pruneExpiredBounded(64, false);
         emit VerificationKeyUpdated(msg.sender);
     }
 
@@ -480,7 +533,7 @@ contract GenomicZkVerifier is GenomicZkBountyStorage, ReentrancyGuard, Ownable2S
         if (!hasNonWs) revert InvalidBountyParameters();
         _pruneSponsorInactiveBounties(msg.sender);
         if (!(_activeBountyCount < MAX_ACTIVE_BOUNTIES)) {
-            _pruneExpiredBounded(32, true);
+            _pruneExpiredBounded(MAX_ACTIVE_BOUNTIES, true);
         }
         if (!(_activeBountyCount < MAX_ACTIVE_BOUNTIES)) revert ActiveBountiesExist();
         if (!(sponsorActiveBounties[msg.sender] < MAX_ACTIVE_BOUNTIES_PER_SPONSOR)) {
@@ -496,6 +549,7 @@ contract GenomicZkVerifier is GenomicZkBountyStorage, ReentrancyGuard, Ownable2S
         uint256 durationSeconds,
         address requiredAttestor
     ) internal returns (uint256 newBountyId) {
+        if (bountyCreationPaused) revert BountyCreationPaused();
         _validateBountyQuota(targetTraitId, traitDescription, rewardPerClaim, maxClaims, durationSeconds);
 
         uint256 totalRequiredFunding = rewardPerClaim * maxClaims;
@@ -515,6 +569,7 @@ contract GenomicZkVerifier is GenomicZkBountyStorage, ReentrancyGuard, Ownable2S
             remainingFunding: totalRequiredFunding,
             expiresAt: expiresAt
         });
+        bountyVkEpoch[newBountyId] = vkEpoch;
         if (requiredAttestor != address(0)) bountyRequiredAttestor[newBountyId] = requiredAttestor;
         _activeBountyEntries.push((expiresAt << 192) | newBountyId);
         _activeBountyIndex[newBountyId] = _activeBountyEntries.length;
@@ -601,10 +656,10 @@ contract GenomicZkVerifier is GenomicZkBountyStorage, ReentrancyGuard, Ownable2S
     }
 
     /**
-     * @notice Submit a Zero-Knowledge Proof of Genetic Variant possession and claim reward (unattested bounties).
+     * @notice Submit a Groth16 MiMC-7 preimage proof to claim an unattested ZK bounty (dev/test mode only).
      * @param bountyId Target bounty identifier.
      * @param proof Groth16 cryptographic proof (points A, B, C).
-     * @param variantCommitment Cryptographic commitment to the donor's private genomic witness (MiMC-7 output).
+     * @param variantCommitment Donor's MiMC-7 witness commitment output.
      */
     function claimZkBounty(
         uint256 bountyId,
@@ -618,12 +673,12 @@ contract GenomicZkVerifier is GenomicZkBountyStorage, ReentrancyGuard, Ownable2S
     }
 
     /**
-     * @notice Submit a sequencing-lab ECDSA attestation alongside a Groth16 proof to claim an attested ZK bounty.
+     * @notice Submit a sequencing-lab ECDSA attestation alongside a Groth16 preimage proof to claim an attested ZK bounty.
      * @param bountyId Target attested bounty identifier.
      * @param a Groth16 G1 point A.
      * @param b Groth16 G2 point B.
      * @param c Groth16 G1 point C.
-     * @param variantCommitment Donor's MiMC-7 variant commitment attested by requiredAttestor.
+     * @param variantCommitment Donor's MiMC-7 witness commitment attested by requiredAttestor.
      * @param attestationDeadline Unix timestamp after which the lab attestation expires.
      * @param labSignature 65-byte ECDSA signature from bountyRequiredAttestor[bountyId].
      */
@@ -655,14 +710,28 @@ contract GenomicZkVerifier is GenomicZkBountyStorage, ReentrancyGuard, Ownable2S
         _claimZkBountyInternal(bountyId, a, b, c, variantCommitment, bytes32(0));
     }
 
+    function _requireRegisteredRawDataHash(bytes32 rawDataHash) internal view {
+        address reg = genomicsRegistry;
+        if (reg == address(0)) {
+            if (requireLabAttestation) revert InvalidLabAttestation();
+            return;
+        }
+        (bool ok, bytes memory ret) = reg.staticcall(
+            abi.encodeWithSelector(bytes4(keccak256("registeredRawDataHashes(bytes32)")), rawDataHash)
+        );
+        if (!ok || ret.length != 32 || !abi.decode(ret, (bool))) {
+            revert InvalidLabAttestation();
+        }
+    }
+
     /**
-     * @notice Submit a dataset-bound sequencing-lab ECDSA attestation alongside a Groth16 proof,
-     *         cryptographically binding the proven genomic trait to a specific encrypted dataset rawDataHash.
+     * @notice Submit a dataset-bound sequencing-lab ECDSA attestation alongside a Groth16 preimage proof,
+     *         binding the lab-attested trait commitment to a specific registered encrypted dataset rawDataHash.
      * @param bountyId Target attested bounty identifier.
      * @param a Groth16 G1 point A.
      * @param b Groth16 G2 point B.
      * @param c Groth16 G1 point C.
-     * @param variantCommitment Donor's MiMC-7 variant commitment attested by requiredAttestor.
+     * @param variantCommitment Donor's MiMC-7 witness commitment attested by requiredAttestor.
      * @param rawDataHash Non-zero SHA-256 hash of the encrypted dataset package bound by the sequencing lab.
      * @param attestationDeadline Unix timestamp after which the lab attestation expires.
      * @param labSignature 65-byte ECDSA signature from bountyRequiredAttestor[bountyId].
@@ -678,6 +747,7 @@ contract GenomicZkVerifier is GenomicZkBountyStorage, ReentrancyGuard, Ownable2S
         bytes calldata labSignature
     ) external nonReentrant {
         if (rawDataHash == bytes32(0)) revert InvalidLabAttestation();
+        _requireRegisteredRawDataHash(rawDataHash);
         address requiredAttestor = _requireValidAttestorContext(bountyId, attestationDeadline);
         bytes32 digest = MessageHashUtils.toEthSignedMessageHash(
             keccak256(
@@ -696,6 +766,54 @@ contract GenomicZkVerifier is GenomicZkBountyStorage, ReentrancyGuard, Ownable2S
         );
         _verifyAndConsumeAttestation(digest, labSignature, requiredAttestor);
         _claimZkBountyInternal(bountyId, a, b, c, variantCommitment, rawDataHash);
+    }
+
+    /**
+     * @notice Bounty-free dataset-bound Groth16 preimage + sequencing-lab ECDSA verification for the active `vkEpoch`.
+     *         Allows donors to re-anchor dataset verification badges after a VK rotation without funding a paid bounty.
+     *         Uses `bountyId = 0` in the Groth16 domainHash and domain tag `GENOCHAIN_LAB_DATASET_STANDALONE_V1`.
+     * @param targetTraitId Canonical identifier of the lab-attested genetic trait.
+     * @param proof Groth16 proof tuple (A, B, C) computed with `bountyId = 0` and current `vkEpoch`.
+     * @param variantCommitment Donor's MiMC-7 witness commitment attested by `labAttestor`.
+     * @param rawDataHash Non-zero SHA-256 hash of the registered encrypted dataset package.
+     * @param labAttestor Approved sequencing-lab ECDSA signer address.
+     * @param attestationDeadline Unix timestamp after which the lab attestation expires.
+     * @param labSignature 65-byte ECDSA signature from `labAttestor`.
+     */
+    function verifyDatasetTraitStandalone(
+        bytes32 targetTraitId,
+        ZkProof calldata proof,
+        bytes32 variantCommitment,
+        bytes32 rawDataHash,
+        address labAttestor,
+        uint256 attestationDeadline,
+        bytes calldata labSignature
+    ) external nonReentrant {
+        if (targetTraitId == bytes32(0) || variantCommitment == bytes32(0)) revert InvalidZkProof();
+        if (rawDataHash == bytes32(0) || labAttestor == address(0)) revert InvalidLabAttestation();
+        if (!approvedLabAttestors[labAttestor]) revert InvalidLabAttestation();
+        if (block.timestamp > attestationDeadline) revert AttestationExpired();
+        _requireRegisteredRawDataHash(rawDataHash);
+
+        bytes32 digest = MessageHashUtils.toEthSignedMessageHash(
+            keccak256(
+                abi.encode(
+                    string.concat("GENOCHAIN_LAB_DATASET_", "STANDALONE_V1"),
+                    block.chainid,
+                    address(this),
+                    vkEpoch,
+                    targetTraitId,
+                    msg.sender,
+                    variantCommitment,
+                    rawDataHash,
+                    attestationDeadline
+                )
+            )
+        );
+        _verifyAndConsumeAttestation(digest, labSignature, labAttestor);
+        _verifyClaimProof(0, targetTraitId, proof.a, proof.b, proof.c, variantCommitment);
+        _recordVerifiedSlots(targetTraitId, variantCommitment, rawDataHash, msg.sender, labAttestor);
+        emit DatasetTraitAttested(0, msg.sender, targetTraitId, rawDataHash, variantCommitment);
     }
 
     function _requireValidAttestorContext(
@@ -759,6 +877,22 @@ contract GenomicZkVerifier is GenomicZkBountyStorage, ReentrancyGuard, Ownable2S
         }
     }
 
+    function _recordVerifiedSlots(
+        bytes32 targetTraitId,
+        bytes32 variantCommitment,
+        bytes32 rawDataHash,
+        address donor,
+        address attestorSlot
+    ) internal {
+        _addSlotAttestor(_variantSlotKey(variantCommitment), donor, attestorSlot);
+        _addSlotAttestor(_traitVariantSlotKey(targetTraitId, variantCommitment), donor, attestorSlot);
+        if (rawDataHash != bytes32(0)) {
+            _addSlotAttestor(_datasetTraitSlotKey(rawDataHash, targetTraitId), donor, attestorSlot);
+            _addSlotAttestor(_datasetTraitCommitSlotKey(rawDataHash, targetTraitId, variantCommitment), donor, attestorSlot);
+            _addSlotAttestor(_datasetCommitSlotKey(rawDataHash, variantCommitment), donor, attestorSlot);
+        }
+    }
+
     function _claimZkBountyInternal(
         uint256 bountyId,
         uint256[2] calldata a,
@@ -768,7 +902,9 @@ contract GenomicZkVerifier is GenomicZkBountyStorage, ReentrancyGuard, Ownable2S
         bytes32 rawDataHash
     ) internal {
         ZkBounty storage bounty = bounties[bountyId];
-        if (!bounty.isActive || !(block.timestamp < bounty.expiresAt)) revert BountyExpiredOrInactive();
+        if (!bounty.isActive || _isBountySupersededOrExpired(bountyId, bounty.expiresAt, vkEpoch)) {
+            revert BountyExpiredOrInactive();
+        }
         if (!(bounty.currentClaims < bounty.maxClaims)) revert BountyFullyClaimed();
         if (hasClaimedBounty[bountyId][msg.sender]) revert DonorAlreadyClaimed();
         if (variantCommitment == bytes32(0)) revert InvalidZkProof();
@@ -778,11 +914,7 @@ contract GenomicZkVerifier is GenomicZkBountyStorage, ReentrancyGuard, Ownable2S
         hasClaimedBounty[bountyId][msg.sender] = true;
         address reqAttestor = bountyRequiredAttestor[bountyId];
         address attestorSlot = reqAttestor != address(0) ? reqAttestor : UNATTESTED_ATTESTOR;
-        _addSlotAttestor(_variantSlotKey(variantCommitment), msg.sender, attestorSlot);
-        _addSlotAttestor(_traitVariantSlotKey(bounty.targetTraitId, variantCommitment), msg.sender, attestorSlot);
-        if (rawDataHash != bytes32(0)) {
-            _addSlotAttestor(_datasetTraitSlotKey(rawDataHash, bounty.targetTraitId), msg.sender, attestorSlot);
-        }
+        _recordVerifiedSlots(bounty.targetTraitId, variantCommitment, rawDataHash, msg.sender, attestorSlot);
         ++bounty.currentClaims;
         bounty.remainingFunding -= bounty.rewardPerClaim;
 
@@ -799,7 +931,7 @@ contract GenomicZkVerifier is GenomicZkBountyStorage, ReentrancyGuard, Ownable2S
     }
 
     /**
-     * @notice Close an expired or completed bounty and refund unused tokens to the sponsor.
+     * @notice Close an expired, superseded-epoch, revoked-attestor, or completed bounty and refund unused tokens to sponsor.
      * @param bountyId Target bounty identifier.
      */
     function closeExpiredBounty(uint256 bountyId) external nonReentrant {
@@ -809,7 +941,13 @@ contract GenomicZkVerifier is GenomicZkBountyStorage, ReentrancyGuard, Ownable2S
         if (msg.sender != bounty.sponsor && msg.sender != owner()) revert OnlyBountySponsor();
         address reqAttestor = bountyRequiredAttestor[bountyId];
         bool attestorRevoked = requireLabAttestation && (reqAttestor == address(0) || !approvedLabAttestors[reqAttestor]);
-        if (!attestorRevoked && block.timestamp < bounty.expiresAt && bounty.currentClaims < bounty.maxClaims) {
+        bool epochSuperseded = bountyVkEpoch[bountyId] != vkEpoch;
+        if (
+            !attestorRevoked &&
+            !epochSuperseded &&
+            block.timestamp < bounty.expiresAt &&
+            bounty.currentClaims < bounty.maxClaims
+        ) {
             revert BountyNotExpired();
         }
         if (!bounty.isActive && bounty.remainingFunding == 0) {
@@ -861,6 +999,18 @@ contract GenomicZkVerifier is GenomicZkBountyStorage, ReentrancyGuard, Ownable2S
         return keccak256(abi.encode(uint8(3), rawDataHash, traitId));
     }
 
+    function _datasetTraitCommitSlotKey(
+        bytes32 rawDataHash,
+        bytes32 traitId,
+        bytes32 variantCommitment
+    ) internal pure returns (bytes32) {
+        return keccak256(abi.encode(uint8(4), rawDataHash, traitId, variantCommitment));
+    }
+
+    function _datasetCommitSlotKey(bytes32 rawDataHash, bytes32 variantCommitment) internal pure returns (bytes32) {
+        return keccak256(abi.encode(uint8(5), rawDataHash, variantCommitment));
+    }
+
     function _hasValidSlotAttestor(bytes32 slotKey, address donor) internal view returns (bool) {
         address[] storage list = _slotAttestors[vkEpoch][slotKey][donor];
         uint256 len = list.length;
@@ -898,13 +1048,18 @@ contract GenomicZkVerifier is GenomicZkBountyStorage, ReentrancyGuard, Ownable2S
         } else if (replaceIdx != type(uint256).max && incoming != UNATTESTED_ATTESTOR) {
             _slotAttestors[epoch][slotKey][donor][replaceIdx] = incoming;
         } else if (incoming != UNATTESTED_ATTESTOR) {
-            revert AttestorSlotFull();
+            // Bounded ring-buffer rotation when all 8 slots hold distinct active approved labs (prevents F12 9th-lab DoS).
+            uint256 cursor = _slotRingCursor[epoch][slotKey][donor];
+            _slotAttestors[epoch][slotKey][donor][cursor % MAX_ATTESTORS_PER_SLOT] = incoming;
+            unchecked {
+                _slotRingCursor[epoch][slotKey][donor] = cursor + 1;
+            }
         }
     }
 
     /**
      * @notice Backward-compatible getter strictly scoped to current verification key epoch & active attestor policy.
-     * @param variantCommitment MiMC-7 variant commitment.
+     * @param variantCommitment MiMC-7 witness commitment.
      * @param donor Donor wallet address.
      * @return verified True if verified in the current VK epoch.
      */
@@ -913,8 +1068,8 @@ contract GenomicZkVerifier is GenomicZkBountyStorage, ReentrancyGuard, Ownable2S
     }
 
     /**
-     * @notice Check whether an address has proven possession of a genomic trait under a given commitment in current epoch.
-     * @param variantCommitment MiMC-7 variant commitment.
+     * @notice Check whether an address has verified a MiMC-7 witness commitment in the current VK epoch.
+     * @param variantCommitment MiMC-7 witness commitment.
      * @param donor Donor wallet address.
      * @return verified True if verified in the current VK epoch.
      */
@@ -923,9 +1078,9 @@ contract GenomicZkVerifier is GenomicZkBountyStorage, ReentrancyGuard, Ownable2S
     }
 
     /**
-     * @notice Check whether an address has proven possession of a specific trait under a given commitment in current epoch.
+     * @notice Check whether an address has verified a trait-scoped MiMC-7 witness commitment in the current VK epoch.
      * @param targetTraitId Canonical identifier of the targeted genetic trait.
-     * @param variantCommitment MiMC-7 variant commitment.
+     * @param variantCommitment MiMC-7 witness commitment.
      * @param donor Donor wallet address.
      * @return verified True if verified in the current VK epoch.
      */
@@ -938,7 +1093,7 @@ contract GenomicZkVerifier is GenomicZkBountyStorage, ReentrancyGuard, Ownable2S
     }
 
     /**
-     * @notice Check whether a donor has proven possession of a trait cryptographically bound to a specific encrypted dataset hash.
+     * @notice Check whether a donor holds a lab-attested ZK verification cryptographically bound to a specific encrypted dataset hash and trait.
      * @param rawDataHash SHA-256 hash of encrypted dataset package.
      * @param traitId Canonical identifier of the targeted genetic trait.
      * @param donor Donor wallet address.
@@ -951,6 +1106,40 @@ contract GenomicZkVerifier is GenomicZkBountyStorage, ReentrancyGuard, Ownable2S
     ) external view returns (bool verified) {
         if (rawDataHash == bytes32(0)) return false;
         return _hasValidSlotAttestor(_datasetTraitSlotKey(rawDataHash, traitId), donor);
+    }
+
+    /**
+     * @notice Check whether a donor holds a dataset-bound lab-attested verification for `(rawDataHash, traitId, variantCommitment)`.
+     * @param rawDataHash SHA-256 hash of encrypted dataset package.
+     * @param traitId Canonical identifier of the targeted genetic trait.
+     * @param variantCommitment MiMC-7 witness commitment.
+     * @param donor Donor wallet address.
+     * @return verified True if verified in the current VK epoch.
+     */
+    function hasVerifiedDatasetTraitVariant(
+        bytes32 rawDataHash,
+        bytes32 traitId,
+        bytes32 variantCommitment,
+        address donor
+    ) external view returns (bool verified) {
+        if (rawDataHash == bytes32(0)) return false;
+        return _hasValidSlotAttestor(_datasetTraitCommitSlotKey(rawDataHash, traitId, variantCommitment), donor);
+    }
+
+    /**
+     * @notice Check whether a donor holds a dataset-bound lab-attested verification for `(rawDataHash, variantCommitment)`.
+     * @param rawDataHash SHA-256 hash of encrypted dataset package.
+     * @param variantCommitment MiMC-7 witness commitment.
+     * @param donor Donor wallet address.
+     * @return verified True if verified in the current VK epoch.
+     */
+    function hasVerifiedDatasetCommitment(
+        bytes32 rawDataHash,
+        bytes32 variantCommitment,
+        address donor
+    ) external view returns (bool verified) {
+        if (rawDataHash == bytes32(0)) return false;
+        return _hasValidSlotAttestor(_datasetCommitSlotKey(rawDataHash, variantCommitment), donor);
     }
 
     /**

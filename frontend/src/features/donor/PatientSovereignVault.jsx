@@ -33,8 +33,21 @@ import {
 import { useModalFocusTrap } from "../../hooks/useModalFocusTrap";
 import { runWithConcurrency } from "../../utils/asyncResilience";
 
+const DEFAULT_PUBLIC_COHORT_SALT = "GENOCHAIN_COHORT_SALT_V1";
+
 const getBlindTagsSessionKey = (addr) =>
   addr ? `genochain_blind_tags_session_v1_${String(addr).toLowerCase()}` : "";
+
+function generatePrivateBlindSalt() {
+  const bytes = new Uint8Array(16);
+  if (typeof window !== "undefined" && window.crypto?.getRandomValues) {
+    window.crypto.getRandomValues(bytes);
+  } else if (globalThis.crypto?.getRandomValues) {
+    globalThis.crypto.getRandomValues(bytes);
+  }
+  const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+  return `PRIVATE_COHORT_${hex}`;
+}
 
 function loadBlindTagsFromSession(addr) {
   const storageKey = getBlindTagsSessionKey(addr);
@@ -52,7 +65,15 @@ function loadBlindTagsFromSession(addr) {
           .map((it) => ({ key: it.key.trim(), value: it.value.trim() }))
           .filter((it) => it.key && it.value)
           .slice(0, 16);
-        sanitized[k] = { entries: cleanEntries };
+        const cleanSalt = typeof v.salt === "string" ? v.salt.trim() : "";
+        const customSaltUsed = Boolean(
+          v.customSaltUsed || (cleanSalt && cleanSalt !== DEFAULT_PUBLIC_COHORT_SALT)
+        );
+        sanitized[k] = {
+          entries: cleanEntries,
+          ...(cleanSalt ? { salt: cleanSalt } : {}),
+          customSaltUsed,
+        };
       }
     }
     return sanitized;
@@ -68,12 +89,20 @@ function saveBlindTagsToSession(addr, mapObj) {
     const toPersist = {};
     for (const [k, v] of Object.entries(mapObj || {})) {
       if (v && Array.isArray(v.entries)) {
-        // Persist ONLY non-secret tag entries in sessionStorage (never write raw plaintext salt)
+        const cleanSalt = typeof v.salt === "string" ? v.salt.trim() : "";
+        const customSaltUsed = Boolean(
+          v.customSaltUsed || (cleanSalt && cleanSalt !== DEFAULT_PUBLIC_COHORT_SALT)
+        );
+        // F27: Preserve custom salt in tab-scoped sessionStorage (purged immediately by
+        // clearBlindTagSessionStorage() on wallet disconnect/account switch) so reopening
+        // Edit Tags or reloading NEVER silently reverts private-salted tags to the public salt.
         toPersist[k] = {
           entries: v.entries
             .filter((it) => it && it.key && it.value)
             .map((it) => ({ key: String(it.key), value: String(it.value) }))
-            .slice(0, 16)
+            .slice(0, 16),
+          ...(cleanSalt ? { salt: cleanSalt } : {}),
+          customSaltUsed,
         };
       }
     }
@@ -86,6 +115,7 @@ export default function PatientSovereignVault({
   onUpdatePrice,
   onGrantDirectAccess,
   onDispatchCapsule,
+  onStoreOwnerHandoff,
   onAuthorizeWorker,
   onUpdateBlindTags,
   onReleaseEscrow
@@ -102,6 +132,7 @@ export default function PatientSovereignVault({
     setTagsModalData(null);
     setGrantModalData(null);
     setDispatchModalData(null);
+    setHandoffModalData(null);
     setWorkerModalData(null);
     setEscrowModalData(null);
     // L-06: Immediately clear sensitive donor secrets/inputs on wallet switch or disconnect
@@ -112,6 +143,7 @@ export default function PatientSovereignVault({
     setZkAttestationDeadline("");
     setZkDatasetRawHash("");
     setVaultPassphrase("");
+    setTagSaltInput(DEFAULT_PUBLIC_COHORT_SALT);
     setShowPassphraseInput(false);
     setVaultFeedback(null);
   }, [account]);
@@ -127,12 +159,15 @@ export default function PatientSovereignVault({
   const [grantRecipient, setGrantRecipient] = useState("");
   const [dispatchModalData, setDispatchModalData] = useState(null);
   const [dispatchRecipient, setDispatchRecipient] = useState("");
+  const [handoffModalData, setHandoffModalData] = useState(null);
+  const [handoffNextOwnerInput, setHandoffNextOwnerInput] = useState("");
+  const [busyHandoff, setBusyHandoff] = useState(false);
   const [workerModalData, setWorkerModalData] = useState(null);
   const [workerAddressInput, setWorkerAddressInput] = useState("");
   const [tagsModalData, setTagsModalData] = useState(null);
   const [tagKeyInput, setTagKeyInput] = useState("gene");
   const [tagValInput, setTagValInput] = useState("ALDH2");
-  const [tagSaltInput, setTagSaltInput] = useState("GENOCHAIN_COHORT_SALT_V1");
+  const [tagSaltInput, setTagSaltInput] = useState(DEFAULT_PUBLIC_COHORT_SALT);
   const [tagEntries, setTagEntries] = useState([]);
   const [escrowModalData, setEscrowModalData] = useState(null);
   const [escrowModalNowSec, setEscrowModalNowSec] = useState(() => Math.floor(Date.now() / 1000));
@@ -291,6 +326,7 @@ export default function PatientSovereignVault({
 
   const grantModalRef = useModalFocusTrap(Boolean(grantModalData), () => setGrantModalData(null));
   const dispatchModalRef = useModalFocusTrap(Boolean(dispatchModalData), () => setDispatchModalData(null));
+  const handoffModalRef = useModalFocusTrap(Boolean(handoffModalData), () => setHandoffModalData(null));
   const workerModalRef = useModalFocusTrap(Boolean(workerModalData), () => setWorkerModalData(null));
   const tagsModalRef = useModalFocusTrap(Boolean(tagsModalData), () => setTagsModalData(null));
   const escrowModalRef = useModalFocusTrap(Boolean(escrowModalData), () => setEscrowModalData(null));
@@ -411,7 +447,7 @@ export default function PatientSovereignVault({
       return;
     }
     const cleanPass = vaultPassphrase.trim() || null;
-    if (cleanPass && cleanPass.length < 8) {
+    if (cleanPass && cleanPass.length < 12) {
       const errMsg = t("vaultPassphraseTooShort");
       setVaultFeedback({ type: "error", msg: errMsg });
       showToast(errMsg, "error");
@@ -775,7 +811,12 @@ export default function PatientSovereignVault({
                 {zkBounties
                   .filter((b) => b.isAttested)
                   .map((b) => {
-                    const commHex = computeDonorWitnessCommitment(account, b.targetTraitId, zkWitnessSecret.trim());
+                    let commHex = null;
+                    try {
+                      commHex = computeDonorWitnessCommitment(account, b.targetTraitId, zkWitnessSecret.trim());
+                    } catch {
+                      return null;
+                    }
                     return (
                       <div
                         key={`comm-${b.bountyId}`}
@@ -1044,10 +1085,15 @@ export default function PatientSovereignVault({
                           style={{ fontSize: "12px", height: "30px" }}
                           onClick={() => {
                             setTagsModalData(d);
-                            const persisted = savedTagsByDataId[d.dataId] || null;
+                            const freshSessionMap = loadBlindTagsFromSession(account);
+                            setSavedTagsByDataId(freshSessionMap);
+                            const persisted = freshSessionMap[d.dataId] || savedTagsByDataId[d.dataId] || null;
                             if (persisted && Array.isArray(persisted.entries)) {
                               setTagEntries(persisted.entries);
-                              setTagSaltInput(persisted.salt || "GENOCHAIN_COHORT_SALT_V1");
+                              // F27: Never silently revert a custom-salted dataset back to the public default salt
+                              setTagSaltInput(
+                                persisted.salt || (persisted.customSaltUsed ? "" : DEFAULT_PUBLIC_COHORT_SALT)
+                              );
                             } else {
                               const baseEntries = [
                                 { key: "gene", value: String(d.geneSymbol || d.gene || "ALDH2").split(/[\s(/,:]/)[0] },
@@ -1059,7 +1105,7 @@ export default function PatientSovereignVault({
                                 { key: "rsid", value: String(d.rsId && d.rsId !== "N/A" ? d.rsId : "") }
                               ].filter((it) => it.value && it.value.trim().length > 0);
                               setTagEntries(baseEntries);
-                              setTagSaltInput("GENOCHAIN_COHORT_SALT_V1");
+                              setTagSaltInput(DEFAULT_PUBLIC_COHORT_SALT);
                             }
                             setTagKeyInput("gene");
                             setTagValInput("");
@@ -1098,18 +1144,33 @@ export default function PatientSovereignVault({
                       </>
                     )}
                     {d.status !== "Revoked" && (
-                      <button
-                        id={`btn-vault-dispatcher-${d.dataId}`}
-                        type="button"
-                        className={`btn-terminal ${dispatcherDisabledMap[d.dataId] ? "btn-terminal-danger" : "btn-terminal-ghost"}`}
-                        disabled={busyDispatcherId === d.dataId}
-                        title={t("vaultDispatcherToggleTitle")}
-                        style={{ fontSize: "12px", height: "30px" }}
-                        data-dispatcher-disabled={dispatcherDisabledMap[d.dataId] ? "true" : "false"}
-                        onClick={() => handleToggleDispatcherOptOut(d.dataId)}
-                      >
-                        <span>{dispatcherDisabledMap[d.dataId] ? t("vaultDispatcherOff") : t("vaultDispatcherOn")}</span>
-                      </button>
+                      <>
+                        <button
+                          id={`btn-vault-handoff-${d.dataId}`}
+                          type="button"
+                          className="btn-terminal btn-terminal-ghost"
+                          title={t("vaultBtnOwnerHandoffTitle")}
+                          style={{ fontSize: "12px", height: "30px" }}
+                          onClick={() => {
+                            setHandoffNextOwnerInput("");
+                            setHandoffModalData(d);
+                          }}
+                        >
+                          <span>{t("vaultBtnOwnerHandoff")}</span>
+                        </button>
+                        <button
+                          id={`btn-vault-dispatcher-${d.dataId}`}
+                          type="button"
+                          className={`btn-terminal ${dispatcherDisabledMap[d.dataId] ? "btn-terminal-danger" : "btn-terminal-ghost"}`}
+                          disabled={busyDispatcherId === d.dataId}
+                          title={t("vaultDispatcherToggleTitle")}
+                          style={{ fontSize: "12px", height: "30px" }}
+                          data-dispatcher-disabled={dispatcherDisabledMap[d.dataId] ? "true" : "false"}
+                          onClick={() => handleToggleDispatcherOptOut(d.dataId)}
+                        >
+                          <span>{dispatcherDisabledMap[d.dataId] ? t("vaultDispatcherOff") : t("vaultDispatcherOn")}</span>
+                        </button>
+                      </>
                     )}
                     <button
                       id={`btn-vault-escrow-${d.dataId}`}
@@ -1547,18 +1608,42 @@ export default function PatientSovereignVault({
                 </button>
               </div>
               <div>
-                <label htmlFor="input-vault-tag-salt" className="field-label">
-                  {t("blindSaltLabel")}
-                </label>
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: "8px", marginBottom: "4px" }}>
+                  <label htmlFor="input-vault-tag-salt" className="field-label" style={{ marginBottom: 0 }}>
+                    {t("blindSaltLabel")}
+                  </label>
+                  <button
+                    id="btn-generate-private-blind-salt"
+                    type="button"
+                    className="btn-terminal btn-terminal-ghost"
+                    style={{ height: "26px", fontSize: "11px", padding: "0 8px" }}
+                    onClick={() => setTagSaltInput(generatePrivateBlindSalt())}
+                  >
+                    <span>{t("blindSaltGenerateBtn")}</span>
+                  </button>
+                </div>
                 <input
                   id="input-vault-tag-salt"
                   type="text"
                   className="field-input"
-                  placeholder="GENOCHAIN_COHORT_SALT_V1"
+                  placeholder={DEFAULT_PUBLIC_COHORT_SALT}
                   aria-label={t("blindSaltLabel")}
                   value={tagSaltInput}
                   onChange={(e) => setTagSaltInput(e.target.value)}
                 />
+                {(!tagSaltInput.trim() || tagSaltInput.trim() === DEFAULT_PUBLIC_COHORT_SALT) && (
+                  <p
+                    id="blind-salt-public-warning"
+                    style={{
+                      marginTop: "6px",
+                      fontSize: "11px",
+                      lineHeight: "1.45",
+                      color: "var(--accent-amber-text, #92400e)",
+                    }}
+                  >
+                    {t("blindSaltPublicWarning")}
+                  </p>
+                )}
               </div>
             </div>
             <div className="modal-footer-bar">
@@ -1594,24 +1679,32 @@ export default function PatientSovereignVault({
                   }
                   const submitAccount = account;
                   const targetDataId = tagsModalData.dataId;
-                  const submitSalt = tagSaltInput;
+                  const existingPersisted =
+                    loadBlindTagsFromSession(submitAccount)[targetDataId] || savedTagsByDataId[targetDataId] || null;
+                  const cleanSalt = tagSaltInput.trim();
+                  if (!cleanSalt && existingPersisted?.customSaltUsed) {
+                    showToast?.(t("blindSaltCustomRequiredErr"), "error");
+                    return;
+                  }
+                  const submitSalt = cleanSalt || DEFAULT_PUBLIC_COHORT_SALT;
+                  const customSaltUsed = submitSalt !== DEFAULT_PUBLIC_COHORT_SALT;
                   const uniqueHex = Array.from(
                     new Set(dedupedEntries.map((it) => computeBlindTagHex(it.key, it.value, submitSalt)))
                   );
                   const ok = await onUpdateBlindTags?.(targetDataId, uniqueHex);
                   if (ok) {
-                    const sessionSnapshot = loadBlindTagsFromSession(submitAccount);
-                    const nextSessionMap = {
-                      ...sessionSnapshot,
-                      [targetDataId]: { entries: dedupedEntries }
-                    };
-                    saveBlindTagsToSession(submitAccount, nextSessionMap);
                     if (
                       activeAccountRef.current &&
                       submitAccount &&
                       activeAccountRef.current.toLowerCase() === submitAccount.toLowerCase()
                     ) {
-                      const savedRecord = { entries: dedupedEntries, salt: submitSalt };
+                      const savedRecord = { entries: dedupedEntries, salt: submitSalt, customSaltUsed };
+                      const sessionSnapshot = loadBlindTagsFromSession(submitAccount);
+                      const nextSessionMap = {
+                        ...sessionSnapshot,
+                        [targetDataId]: savedRecord
+                      };
+                      saveBlindTagsToSession(submitAccount, nextSessionMap);
                       setSavedTagsByDataId((prev) => ({ ...prev, [targetDataId]: savedRecord }));
                       setTagsModalData(null);
                     }
@@ -1749,6 +1842,94 @@ export default function PatientSovereignVault({
                 }}
               >
                 <span>{busyEscrowRelease ? "..." : t("btnExecuteReleaseEscrow")}</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+      {/* Modal: Secondary NFT Owner DEK Handoff Capsule (F19 / NEW-CRITIC-01) */}
+      {handoffModalData && (
+        <div className="terminal-modal-backdrop" onClick={() => setHandoffModalData(null)}>
+          <div
+            id="modal-owner-handoff"
+            ref={handoffModalRef}
+            tabIndex={-1}
+            className="terminal-modal-window"
+            role="dialog"
+            aria-modal="true"
+            aria-label={`${t("modalOwnerHandoffTitle")}${handoffModalData.dataId}`}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="modal-header-bar">
+              <div className="modal-title-left">
+                <WalletKeyIcon size={16} color="var(--accent-cyan)" />
+                <span>{t("modalOwnerHandoffTitle")}{handoffModalData.dataId}</span>
+              </div>
+              <button
+                type="button"
+                className="modal-close-btn"
+                title={t("close")}
+                aria-label={t("close")}
+                onClick={() => setHandoffModalData(null)}
+              >
+                <CloseCrossIcon size={16} color="var(--text-secondary)" />
+              </button>
+            </div>
+            <div className="modal-body" style={{ display: "flex", flexDirection: "column", gap: "12px" }}>
+              <p style={{ fontSize: "12px", color: "var(--text-secondary)", lineHeight: "1.5", margin: 0 }}>
+                {t("modalOwnerHandoffDesc")}
+              </p>
+              <div>
+                <label htmlFor="input-owner-handoff-address" className="field-label">
+                  {t("modalOwnerHandoffAddrLabel")}
+                </label>
+                <input
+                  id="input-owner-handoff-address"
+                  type="text"
+                  className="field-input"
+                  placeholder="0x0000000000000000000000000000000000000000"
+                  aria-label={t("modalOwnerHandoffAddrLabel")}
+                  value={handoffNextOwnerInput}
+                  onChange={(e) => setHandoffNextOwnerInput(e.target.value)}
+                />
+              </div>
+            </div>
+            <div className="modal-footer-bar">
+              <button
+                type="button"
+                className="btn-terminal btn-terminal-ghost"
+                onClick={() => setHandoffModalData(null)}
+              >
+                {t("cancel")}
+              </button>
+              <button
+                id={`btn-confirm-handoff-${handoffModalData.dataId}`}
+                type="button"
+                className="btn-terminal btn-terminal-primary"
+                disabled={busyHandoff}
+                onClick={async () => {
+                  const targetNext = handoffNextOwnerInput.trim();
+                  if (!ethers.isAddress(targetNext) || targetNext === ethers.ZeroAddress) {
+                    showToast(t("vaultErrInvalidAddress"), "error");
+                    return;
+                  }
+                  setBusyHandoff(true);
+                  try {
+                    const ok = await onStoreOwnerHandoff?.({
+                      dataId: handoffModalData.dataId,
+                      nextOwnerAddress: targetNext,
+                      rawCid: handoffModalData.rawCid,
+                    });
+                    if (ok) {
+                      setHandoffModalData(null);
+                      setHandoffNextOwnerInput("");
+                    }
+                  } finally {
+                    setBusyHandoff(false);
+                  }
+                }}
+              >
+                <span>{busyHandoff ? "..." : t("btnConfirmOwnerHandoff")}</span>
               </button>
             </div>
           </div>

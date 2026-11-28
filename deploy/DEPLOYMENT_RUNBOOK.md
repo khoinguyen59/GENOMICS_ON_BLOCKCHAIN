@@ -4,7 +4,7 @@ This runbook covers production-grade deployment of GenoChain Protocol across:
 1. **EVM Testnet / L2**: Base Sepolia (`chainId=84532`, recommended for low gas + fast blocks) or Ethereum Sepolia (`chainId=11155111`).
 2. **Oracle Cloud Always-Free VPS Topology**:
    - **VPS #1 (4 OCPU / 24 GB RAM / ARM64 or x86_64)**: Strictly isolated Private Kubo `v0.32.1` (`LIBP2P_FORCE_PNET=1`, `genochain_private` with `internal: true`, `kubo-private-init.sh`) + immutable non-root `deploy/Dockerfile.gateway` (`ipfs_access_gateway.py` with SQLite persistence, public Active `metadataCid` reads, SIWE-gated private downloads & `/api/v0/upload`, ref-counted GDPR Art. 17 erasure) + Caddy HTTPS TLS reverse proxy (`80/443`) + optional `--profile custodial-dispatcher` (`deploy/Dockerfile.dispatcher`) + Prometheus/Grafana scraping loopback `/metrics` (`127.0.0.1:8090` & `127.0.0.1:8091`).
-   - **VPS #2 (2 OCPU / 12 GB RAM, optional HA & observability node)**: Private Kubo IPFS replica sharing the same `swarm.key` over a WireGuard tunnel + Uptime Kuma monitoring `/healthz` + `k6` synthetic load testing (or isolated `capsule-dispatcher` signing worker if separating storage and signing blast radii).
+   - **VPS #2 (2 OCPU / 12 GB RAM, optional observability, encrypted backup & isolated signing node)**: Uptime Kuma monitoring `/healthz` + `k6` synthetic load testing + encrypted cold-standby snapshot backups (Kubo blockstore + SQLite WAL snapshots pulled over SSH/WireGuard without breaking VPS #1's strict `internal: true` / `Routing.Type=none` isolation), or isolated `--profile custodial-dispatcher` signing worker separating storage and signing blast radii. *(Note: live P2P Kubo replication is intentionally disabled in the default `docker-compose.vps.yml` + `kubo-private-init.sh` air-gapped profile where `Peers: 0` is enforced; see Section 3.5 if provisioning a separate dedicated HA peering overlay.)*
 3. **Frontend Static Hosting**: Cloudflare Pages (or Vercel / Nginx) serving the Vite SPA built with target `VITE_CHAIN_ID`, `VITE_RPC_URL`, and `VITE_KUBO_GATEWAY`, paired with `frontend/public/_headers` clickjacking/MIME HTTP headers.
 4. **Optional 7-Day AWS Experiment**: AWS KMS envelope encryption for custodial dispatcher vault keys + S3 encrypted ciphertext replication + Nitro Enclave evaluation, with strict cost guardrails and full teardown steps.
 
@@ -28,10 +28,10 @@ Before running live deployment commands, collect:
 ```bash
 cp deploy/.env.production.example deploy/.env.production
 # Edit deploy/.env.production and set:
-#   BASE_SEPOLIA_RPC_URL, DEPLOYER_PRIVATE_KEY,
-#   SKIP_SEEDING=1, DISABLE_FAUCET=1, ENABLE_TIMELOCK=1,
-#   TIMELOCK_DELAY_SEC=300 (staging) or 172800 (mainnet),
-#   TIMELOCK_PROPOSERS=0xYourSafe, TIMELOCK_EXECUTORS=0xYourSafe
+#   BASE_SEPOLIA_RPC_URL, BASE_SEPOLIA_DEPLOYER_PRIVATE_KEY (or SEPOLIA_DEPLOYER_PRIVATE_KEY / BASE_MAINNET_DEPLOYER_PRIVATE_KEY),
+#   SKIP_SEEDING=1, DISABLE_FAUCET=1, SKIP_ZK_CEREMONY=1, ENABLE_COMMIT_REVEAL=1, ENABLE_TIMELOCK=1,
+#   TIMELOCK_DELAY_SEC=300 (staging testnet min) or 172800 (mainnet 48h min enforced),
+#   TIMELOCK_PROPOSERS=0xYourSafe, TIMELOCK_EXECUTORS=0xYourSafe (REQUIRED on non-local chains; zero hot-EOA fallback)
 # Optional least-privilege roles (leave blank for pure sovereign mode):
 #   CAPSULE_DISPATCHER_ADDRESS=0xYourDedicatedWorker
 #   INITIAL_LAB_ATTESTOR=0xYourCertifiedLabSigner
@@ -83,7 +83,7 @@ sudo chmod 0400 deploy/secrets/swarm.key
 `deploy/kubo-private-init.sh` is mounted read-only at `/container-init.d/001-private-network.sh` and strips all public bootstrap peers, disables DHT routing (`Routing.Type=none`), mDNS, Circuit Relay, and AutoNAT before Kubo starts. Combined with `genochain_private` (`internal: true`), Kubo is physically incapable of dialing the public IPFS network.
 
 ### 3.3 Launch Core Sovereign Stack (Private Kubo + Gateway + Caddy)
-Under `SKIP_SEEDING=1`, donors mint directly from the browser via SIWE-authenticated `POST /api/v0/upload` (spooled safely onto disk under `/var/lib/genochain/spool` rather than RAM-backed `/tmp` `tmpfs`) and deliver RSA-OAEP capsules directly from their Sovereign Vault (`PatientSovereignVault`), so no custodial dispatcher container is required by default:
+Under `SKIP_SEEDING=1`, donors mint directly from the browser via SIWE-authenticated `POST /api/v0/upload` (spooled safely onto disk under `/var/lib/genochain/spool` rather than RAM-backed `/tmp` `tmpfs`) and deliver RSA-OAEP capsules directly from their Sovereign Vault (`PatientSovereignVault`), so no custodial dispatcher container is required by default. `docker-compose.vps.yml` forwards `SIWE_DOMAIN=${SIWE_DOMAIN:-${GATEWAY_DOMAIN:-}}` into `ipfs-access-gateway` so EIP-4361 domain binding is enforced strictly against your production gateway hostname (override `SIWE_DOMAIN` in `deploy/.env.production` only if signing clients target a distinct frontend origin):
 ```bash
 cp deploy/Caddyfile.example deploy/Caddyfile
 docker compose -f deploy/docker-compose.vps.yml --env-file deploy/.env.production config --quiet
@@ -109,9 +109,11 @@ Enable `capsule-dispatcher` ONLY when operating an institutional biobank vault w
    docker compose -f deploy/docker-compose.vps.yml --env-file deploy/.env.production --profile custodial-dispatcher up -d --build
    ```
 
-### 3.5 Recommended Two-VPS Production Split (VPS #1 Primary + VPS #2 Replica & Monitoring)
-- On **VPS #1 (4 OCPU)**: run `docker compose -f deploy/docker-compose.vps.yml --env-file deploy/.env.production up -d --build` plus local Prometheus/Grafana scraping `127.0.0.1:8090/metrics` (and `127.0.0.1:8091/metrics` if custodial profile is enabled).
-- On **VPS #2 (2 OCPU)**: run a secondary Kubo IPFS replica sharing `swarm.key` over private WireGuard, Uptime Kuma monitoring `https://ipfs.<your-domain>/healthz`, and `k6` load tests against staging; alternatively, run `--profile custodial-dispatcher` exclusively on VPS #2 so `DISPATCHER_PRIVATE_KEY` never co-resides with IPFS storage.
+### 3.5 Recommended Two-VPS Production Split (VPS #1 Primary + VPS #2 Backup, Monitoring & Signing)
+- On **VPS #1 (4 OCPU)**: mount the deployed target-network `contractAddresses.json` (or set `EXPECTED_CHAIN_ID`, `REGISTRY_ADDRESS`, and `DEPLOYED_BLOCK` in `deploy/.env.production` — both gateway and dispatcher fail closed at startup on any `chainId` mismatch or empty `eth_getCode`), then run `docker compose -f deploy/docker-compose.vps.yml --env-file deploy/.env.production up -d --build` plus local Prometheus/Grafana scraping `127.0.0.1:8090/metrics` (and `127.0.0.1:8091/metrics` if custodial profile is enabled).
+- On **VPS #2 (2 OCPU)**:
+  - **Default air-gapped profile (strict `Peers: 0`):** run Uptime Kuma monitoring `https://ipfs.<your-domain>/healthz`, `k6` staging load tests, periodic encrypted blockstore + SQLite WAL snapshot backups pulled over SSH/WireGuard, and optionally `--profile custodial-dispatcher` exclusively on VPS #2 so `DISPATCHER_PRIVATE_KEY` never co-resides with IPFS storage.
+  - **Important note on live multi-node Kubo P2P replication:** `deploy/docker-compose.vps.yml` intentionally enforces `IPFS_PROFILE=server`, `genochain_private` with `internal: true` (no port `4001`), and `deploy/kubo-private-init.sh` sets `Routing.Type=none` + strips all bootstrap peers (`Peers: 0`). A live two-node P2P Kubo cluster over WireGuard is therefore incompatible with the default air-gapped Compose file and requires a separate dedicated HA override (binding port `4001` strictly to the WireGuard interface IP, adding an explicit static peer entry in `Peering.Peers` rather than public DHT, and adjusting `Swarm.AddrFilters` for the WireGuard CIDR while keeping `LIBP2P_FORCE_PNET=1` and `swarm.key` mandatory).
 
 ---
 
@@ -228,8 +230,8 @@ Attach this minimal inline policy to the dispatcher IAM user/role (replace `<ACC
 ```
 
 ### 6.2 Enable KMS Provider
-1. Set `AWS_REGION`, `AWS_KMS_KEY_ID`, `AWS_ACCESS_KEY_ID`, and `INSTALL_BOTO3_FLAG=boto3==1.35.99` in `deploy/.env.production`, and store the secret access key strictly as a Docker secret file at `deploy/secrets/aws_secret_access_key.txt` (`chmod 0400` and `chown 10001:10001`, mounted read-only at `/run/secrets/aws_secret_access_key` — never placed in `.env.production`).
-2. Wrap custodial dataset keys via `kms_encrypt_seed_key()` in `scripts/demo/capsule_dispatcher.py` into `kmsKeyEnvelope` entries in `deploy/secrets/vault/dispatcher_seed_vault.json`.
+1. Set `AWS_REGION`, `AWS_KMS_KEY_ID`, `AWS_ACCESS_KEY_ID`, and `INSTALL_BOTO3_FLAG=true` (allowlisted boolean that installs pinned `boto3==1.35.99` from `deploy/requirements.dispatcher-kms.txt`) in `deploy/.env.production`, and store the secret access key strictly as a Docker secret file at `deploy/secrets/aws_secret_access_key.txt` (`chmod 0400` and `chown 10001:10001`, mounted read-only at `/run/secrets/aws_secret_access_key` — never placed in `.env.production`).
+2. Wrap custodial dataset keys via `kms_encrypt_seed_key(..., data_id=..., key_role=...)` in `scripts/demo/capsule_dispatcher.py` into `aws-kms-envelope-v2` `kmsKeyEnvelope` entries (binding both KMS `EncryptionContext` and AES-256-GCM AAD to `dataId`) in `deploy/secrets/vault/dispatcher_seed_vault.json`.
 3. Rebuild and start `--profile custodial-dispatcher`; `boto3` is baked at image build time and unwraps data keys strictly in memory using `kms:Decrypt` with the `EncryptionContext`.
 4. **Release Supply-Chain Pinning Note:** All base images in `deploy/docker-compose.vps.yml` and `deploy/Dockerfile.{gateway,dispatcher,caddy}` are already pinned to immutable multi-arch OCI `@sha256:` image index digests (`linux/amd64` + `linux/arm64`). Before upgrading images on a live internet-facing VPS, production operators with an online Docker Engine must verify and refresh those pinned `@sha256:` digests (e.g., via `docker buildx imagetools inspect` / `docker pull --digest`) so upstream tag mutations cannot affect production containers.
 

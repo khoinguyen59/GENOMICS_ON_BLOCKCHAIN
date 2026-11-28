@@ -43,6 +43,13 @@ import {
   isNonLocalConfiguredChain,
   isLocalRawKuboGateway,
   isLocalRawKuboRpc,
+  MAX_IPFS_CATALOG_BYTES,
+  MAX_IPFS_PAYLOAD_BYTES,
+  readResponseBytesBounded,
+  readResponseTextBounded,
+  readResponseJsonBounded,
+  isValidCanonicalIpfsCid,
+  sanitizeNonPiiUploadFilename,
 } from "./kubo_client.js";
 
 export {
@@ -68,7 +75,9 @@ export {
   getKuboRpcEndpoint, setKuboRpcEndpoint, getKuboGatewayEndpoint, setKuboGatewayEndpoint,
   buildSiweGatewayHeaders, uploadToPrivateGateway,
   pinFileToKubo, pinJsonToKubo, fetchFromKuboGateway, isPrivateIpfsGatewayConfigured, isNonLocalConfiguredChain,
-  isLocalRawKuboGateway, isLocalRawKuboRpc
+  isLocalRawKuboGateway, isLocalRawKuboRpc,
+  MAX_IPFS_CATALOG_BYTES, MAX_IPFS_PAYLOAD_BYTES,
+  readResponseBytesBounded, readResponseTextBounded, readResponseJsonBounded, isValidCanonicalIpfsCid, sanitizeNonPiiUploadFilename
 };
 
 // Strictly bounded in-memory LRU storage cache (max 50 entries)
@@ -152,37 +161,38 @@ async function pinBytesToIpfsNetwork(fileBytes, fileName, mimeType, customJwt = 
     throw privateErr;
   }
 
-  const pinataRes = await pinFileToPinata(fileBytes, fileName, mimeType, customJwt);
-  if (pinataRes) return pinataRes;
-
+  // F46: Strictly prioritize Private Gateway -> Local Kubo -> Pinata Cloud last
+  // so encrypted genomic blobs stay inside sovereign/local Kubo infrastructure ahead of third-party Pinata!
   const gatewayRes = await uploadToPrivateGateway(fileBytes, fileName, mimeType, uploadOptions || {});
   if (gatewayRes) return gatewayRes;
 
   const kuboRes = await pinFileToKubo(fileBytes, fileName, mimeType);
   if (kuboRes) return kuboRes;
 
+  const pinataRes = await pinFileToPinata(fileBytes, fileName, mimeType, customJwt);
+  if (pinataRes) return pinataRes;
+
   const kuboRpc = getKuboRpcEndpoint() || getKuboGatewayEndpoint();
   throw new Error(
-    `IPFS connection error (Lỗi kết nối IPFS): Unable to upload encrypted payload to decentralized storage. Pinata Cloud API, Private IPFS Gateway, and Local Kubo Daemon (${kuboRpc}) are unavailable. Configure a Private IPFS Gateway, Pinata JWT, or start a local Kubo daemon before submitting a transaction.`
+    `IPFS connection error (Lỗi kết nối IPFS): Unable to upload encrypted payload to decentralized storage. Private IPFS Gateway, Local Kubo Daemon (${kuboRpc}), and Pinata Cloud API are unavailable. Configure a Private IPFS Gateway, start a local Kubo daemon, or provide a session Pinata JWT before submitting a transaction.`
   );
 }
 
 export async function uploadEncryptedRawData(encryptedBytes, originalFileName, pinataJwt = null, uploadOptions = null) {
-  const baseName = String(originalFileName || "payload").trim() || "payload";
-  const safeName = baseName.endsWith(".enc") ? baseName : `${baseName}.enc`;
+  const safeName = sanitizeNonPiiUploadFilename(originalFileName, "payload", ".enc");
   const { cid, pinnedOn } = await pinBytesToIpfsNetwork(encryptedBytes, safeName, "application/octet-stream", pinataJwt, uploadOptions);
   return { cid, size: encryptedBytes.length, pinnedOn, timestamp: new Date().toISOString() };
 }
 
 export async function uploadEncryptedSummaryReport(encryptedPdfBytes, originalFileName, pinataJwt = null, uploadOptions = null) {
-  const baseName = String(originalFileName || "report").trim() || "report";
-  const safeName = baseName.endsWith(".enc") ? baseName : `${baseName}.enc`;
+  const safeName = sanitizeNonPiiUploadFilename(originalFileName, "report", ".enc");
   const { cid, pinnedOn } = await pinBytesToIpfsNetwork(encryptedPdfBytes, safeName, "application/pdf", pinataJwt, uploadOptions);
   return { cid, size: encryptedPdfBytes.length, pinnedOn };
 }
 
 export async function uploadPhenopacketMetadata(phenopacketJson, pinataJwt = null, uploadOptions = null) {
-  const name = `phenopacket_${phenopacketJson.id || "meta"}.json`;
+  const rawMetaName = `phenopacket_${phenopacketJson?.id || "meta"}.json`;
+  const name = sanitizeNonPiiUploadFilename(rawMetaName, "phenopacket_meta", ".json");
   const jsonString = typeof phenopacketJson === "string" ? phenopacketJson : JSON.stringify(phenopacketJson, null, 2);
 
   // Strictly fail-closed routing precedence: when a Private IPFS Gateway is configured,
@@ -200,12 +210,11 @@ export async function uploadPhenopacketMetadata(phenopacketJson, pinataJwt = nul
     throw privateErr;
   }
 
-  let res = await pinJsonToPinata(phenopacketJson, name, pinataJwt);
-  if (!res) {
-    const jsonBytes = new TextEncoder().encode(jsonString);
-    res = await uploadToPrivateGateway(jsonBytes, name, "application/json", uploadOptions || {});
-  }
+  // F46: Strictly prioritize Private Gateway -> Local Kubo -> Pinata Cloud last
+  const jsonBytes = new TextEncoder().encode(jsonString);
+  let res = await uploadToPrivateGateway(jsonBytes, name, "application/json", uploadOptions || {});
   if (!res) res = await pinJsonToKubo(phenopacketJson, name);
+  if (!res) res = await pinJsonToPinata(phenopacketJson, name, pinataJwt);
 
   if (res) {
     return { cid: res.cid, json: phenopacketJson, pinnedOn: res.pinnedOn };
@@ -213,7 +222,7 @@ export async function uploadPhenopacketMetadata(phenopacketJson, pinataJwt = nul
 
   const kuboRpc = getKuboRpcEndpoint() || getKuboGatewayEndpoint();
   throw new Error(
-    `IPFS connection error (Lỗi kết nối IPFS): Unable to upload Phenopacket metadata to decentralized storage. Pinata Cloud API, Private IPFS Gateway, and Local Kubo Daemon (${kuboRpc}) are unavailable. Configure a Private IPFS Gateway, Pinata JWT, or start a local Kubo daemon before submitting a transaction.`
+    `IPFS connection error (Lỗi kết nối IPFS): Unable to upload Phenopacket metadata to decentralized storage. Private IPFS Gateway, Local Kubo Daemon (${kuboRpc}), and Pinata Cloud API are unavailable. Configure a Private IPFS Gateway, start a local Kubo daemon, or provide a session Pinata JWT before submitting a transaction.`
   );
 }
 
@@ -236,17 +245,50 @@ export async function retrieveFromIpfs(cid, gatewayUrl = "https://gateway.pinata
   const fastTimeoutMs = Number(options?.timeoutMs) > 0 ? Number(options.timeoutMs) : 3500;
   const payloadTimeoutMs = Number(options?.timeoutMs) > 0 ? Number(options.timeoutMs) : 60_000;
 
+  const maxReadBytes =
+    Number.isInteger(options?.maxBytes) && options.maxBytes > 0
+      ? options.maxBytes
+      : (fastCatalog ? MAX_IPFS_CATALOG_BYTES : MAX_IPFS_PAYLOAD_BYTES);
+
+  const verifyFetchedBeforeCache = async (bytes) => {
+    if (typeof options?.expectedSha256 === "string" && options.expectedSha256.trim()) {
+      const expected = options.expectedSha256.trim().toLowerCase().replace(/^0x/, "");
+      const actual = await computeDigestHex(bytes, "SHA-256");
+      if (actual.toLowerCase() !== expected) {
+        const hashErr = new Error(`Cryptographic tamper detected: IPFS payload SHA-256 mismatch for CID ${cid}`);
+        hashErr.tampered = true;
+        throw hashErr;
+      }
+    } else if (options?.verifyCid === true) {
+      try {
+        await verifySummaryCidIntegrity(cid, bytes);
+      } catch (cidErr) {
+        if (cidErr && typeof cidErr === "object") cidErr.tampered = true;
+        throw cidErr;
+      }
+    }
+  };
+
   // Only allow short-circuiting to bounded RAM LRU cache for fast catalog metadata renders
   // after content was already verified from a live IPFS backend; decryption & verification
   // paths always hit Kubo / IPFS gateways so missing/unpinned CIDs are never masked.
+  // Always re-verify expectedSha256 / verifyCid on cache hit and evict if poisoned!
   if (fastCatalog && !bypassCache) {
     const localBytes = getLocalIpfsContent(cid);
-    if (localBytes) return localBytes;
+    if (localBytes) {
+      try {
+        await verifyFetchedBeforeCache(localBytes);
+        return localBytes;
+      } catch {
+        evictLocalIpfsContent(cid);
+      }
+    }
   }
 
   const kuboBytes = await fetchFromKuboGateway(cid, options?.customGateway || null, {
     fastOffline: fastCatalog,
     timeoutMs: fastCatalog ? fastTimeoutMs : payloadTimeoutMs,
+    maxBytes: maxReadBytes,
     signer: options?.signer,
     account: options?.account,
     address: options?.address,
@@ -256,6 +298,7 @@ export async function retrieveFromIpfs(cid, gatewayUrl = "https://gateway.pinata
     headers: options?.headers,
   });
   if (kuboBytes) {
+    await verifyFetchedBeforeCache(kuboBytes);
     if (fastCatalog) cacheLocalIpfsContent(cid, kuboBytes);
     return kuboBytes;
   }
@@ -295,32 +338,32 @@ export async function retrieveFromIpfs(cid, gatewayUrl = "https://gateway.pinata
   }
 
   const encodedCid = encodeURIComponent(cid);
+  const safePublicGw = normalizeKuboEndpoint(gatewayUrl, null);
+  if (!safePublicGw) {
+    throw new Error(`Invalid or blocked public IPFS gateway URL for CID ${cid}.`);
+  }
 
   if (typeof fetch !== "undefined") {
     try {
-      const res = await fetch(`${gatewayUrl}/${encodedCid}`, { signal: AbortSignal.timeout(fastTimeoutMs) });
+      const res = await fetch(`${safePublicGw}/${encodedCid}`, { signal: AbortSignal.timeout(fastTimeoutMs) });
       if (res.ok && !isHtmlGatewayResponse(res)) {
-        const bytes = new Uint8Array(await res.arrayBuffer());
+        const bytes = await readResponseBytesBounded(res, maxReadBytes);
         if (!isHtmlGatewayResponse(res, bytes)) {
+          await verifyFetchedBeforeCache(bytes);
           cacheLocalIpfsContent(cid, bytes);
           return bytes;
         }
       }
-    } catch (_) {}
+    } catch (err) {
+      if (err?.tampered) throw err;
+    }
   }
 
   throw new Error(`Metadata CID ${cid} not available on opted-in public gateway.`);
 }
 
 async function computeDigestHex(data, algorithm = "SHA-256") {
-  const bytes =
-    data instanceof Uint8Array
-      ? data
-      : data instanceof ArrayBuffer
-        ? new Uint8Array(data)
-        : typeof data === "string"
-          ? new TextEncoder().encode(data)
-          : new Uint8Array(data);
+  const bytes = toBlobBytes(data);
   const digestBuf = await globalThis.crypto.subtle.digest(algorithm, bytes);
   return Array.from(new Uint8Array(digestBuf))
     .map((b) => b.toString(16).padStart(2, "0"))
@@ -338,8 +381,12 @@ function isSupportedCidV1Multihash(mhCode, mhLen) {
 function toBlobBytes(data) {
   if (data instanceof Uint8Array) return data;
   if (data instanceof ArrayBuffer) return new Uint8Array(data);
+  if (ArrayBuffer.isView(data)) {
+    return new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+  }
   if (typeof data === "string") return new TextEncoder().encode(data);
-  return new Uint8Array(data || 0);
+  if (data === null || data === undefined) return new Uint8Array(0);
+  throw new TypeError("Expected Uint8Array, ArrayBuffer, ArrayBufferView, or string.");
 }
 
 /**

@@ -72,10 +72,9 @@ describe("AGENT2 :: dataId Boundary & Cross-Function State Symmetry (INV-16)", f
   it("A2-B01 every state-changing entry point reverts DataNotFound() at dataId=0 and dataId=dataCount+1", async function () {
     const bad = [0n, 3n, ethers.MaxUint256];
     const builders = (id) => [
-      ["grantAccess(uint256)", () => registry.connect(bob)["grantAccess(uint256)"](id)],
       ["grantAccess(uint256,uint256)", () => registry.connect(bob)["grantAccess(uint256,uint256)"](id, price)],
-      ["grantAccessWithEscrow(uint256,uint256)", () => registry.connect(bob)["grantAccessWithEscrow(uint256,uint256)"](id, 86400)],
       ["grantAccessWithEscrow(uint256,uint256,uint256)", () => registry.connect(bob)["grantAccessWithEscrow(uint256,uint256,uint256)"](id, 86400, price)],
+      ["recordStudyReuse(uint256,bytes32,uint256)", () => registry.connect(bob).recordStudyReuse(id, ethers.keccak256(ethers.toUtf8Bytes("s")), price)],
       ["claimEscrowRefund(id)", () => registry.connect(bob).claimEscrowRefund(id)],
       ["releaseEscrow(id,buyer)", () => registry.connect(bob).releaseEscrow(id, bob.address)],
       ["updateDataStatus(id,status)", () => registry.connect(alice).updateDataStatus(id, 1)],
@@ -119,7 +118,7 @@ describe("AGENT2 :: dataId Boundary & Cross-Function State Symmetry (INV-16)", f
 
   it("A2-B03 positive control: dataId == dataCount is fully functional (boundary is inclusive)", async function () {
     await token.connect(bob).approve(registry.target, price);
-    const tx = await registry.connect(bob)["grantAccess(uint256)"](2n);
+    const tx = await registry.connect(bob).grantAccess(2n, price);
     expect((await tx.wait()).status).to.equal(1);
 
     const item = await registry.getGenomicData(2n);

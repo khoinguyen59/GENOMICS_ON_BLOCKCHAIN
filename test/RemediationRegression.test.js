@@ -150,6 +150,7 @@ describe("Remediation Regression Suite (Rounds 1..18, R18-01..R18-06 & FIX-70c..
     zkVerifier = await ZkF.deploy(token.target);
     await zkVerifier.waitForDeployment();
     await (await registry.connect(owner).setZkVerifier(zkVerifier.target)).wait();
+    await (await zkVerifier.connect(owner).setGenomicsRegistry(registry.target)).wait();
 
     await (await token.connect(owner).transfer(buyer.address, ethers.parseEther("5000"))).wait();
     await (await token.connect(owner).transfer(buyer2.address, ethers.parseEther("5000"))).wait();
@@ -163,8 +164,11 @@ describe("Remediation Regression Suite (Rounds 1..18, R18-01..R18-06 & FIX-70c..
   it("R18-01a: disableCapsuleDispatcher() zeroes global dispatcher on-chain & blocks global delivery while preserving owner/worker", async function () {
     const hash = ethers.keccak256(ethers.toUtf8Bytes("r18-01a-raw"));
     await (await registry.connect(seller).registerGenomicData(hash, CID_A, CID_B, CID_C, URI_A, PRICE, DURATION, 1000)).wait();
-    await (await registry.connect(buyer).grantAccessWithEscrow(1n, DISPUTE_WINDOW)).wait();
+    await (await registry.connect(buyer).grantAccessWithEscrow(1n, DISPUTE_WINDOW, PRICE)).wait();
 
+    // F15: Fresh GenomicsRegistry defaults capsuleDispatcher to address(0) (fail-closed least-privilege)
+    expect(await registry.capsuleDispatcher()).to.equal(ethers.ZeroAddress);
+    await (await registry.connect(owner).setCapsuleDispatcher(owner.address)).wait();
     expect(await registry.capsuleDispatcher()).to.equal(owner.address);
     await expect(registry.connect(owner).setCapsuleDispatcher(ethers.ZeroAddress)).to.be.revertedWithCustomError(
       registry,
@@ -180,7 +184,8 @@ describe("Remediation Regression Suite (Rounds 1..18, R18-01..R18-06 & FIX-70c..
       .withArgs(owner.address, ethers.ZeroAddress);
     expect(await registry.capsuleDispatcher()).to.equal(ethers.ZeroAddress);
 
-    const { capsule } = await makeRealCapsule(buyer, seller.address);
+    const { pubJwk, capsule } = await makeRealCapsule(buyer, seller.address);
+    await (await registry.connect(buyer).registerResearcherPublicKey(JSON.stringify(pubJwk))).wait();
     // Former global dispatcher (owner) can no longer deliver capsules
     await expect(
       registry.connect(owner).storeTransformedCapsule(1n, buyer.address, capsule)
@@ -254,7 +259,9 @@ describe("Remediation Regression Suite (Rounds 1..18, R18-01..R18-06 & FIX-70c..
   it("R18-02a: setManualEscrowRelease works pre-delivery, extends getEscrowLockDeadline by +7d, and PauseState extends deadline + 15m grace", async function () {
     const hash = ethers.keccak256(ethers.toUtf8Bytes("r18-02a-escrow"));
     await (await registry.connect(seller).registerGenomicData(hash, CID_A, CID_B, CID_C, URI_A, PRICE, DURATION, 1000)).wait();
-    await (await registry.connect(buyer).grantAccessWithEscrow(1n, DISPUTE_WINDOW)).wait();
+    const { pubJwk, capsule } = await makeRealCapsule(buyer, seller.address);
+    await (await registry.connect(buyer).registerResearcherPublicKey(JSON.stringify(pubJwk))).wait();
+    await (await registry.connect(buyer).grantAccessWithEscrow(1n, DISPUTE_WINDOW, PRICE)).wait();
 
     const dlBase = await registry.getEscrowLockDeadline(1n, buyer.address);
     // Toggle manual release BEFORE capsule delivery: pre-delivery refund deadline stays at base (buyer not trapped if seller ghosts!)
@@ -262,11 +269,11 @@ describe("Remediation Regression Suite (Rounds 1..18, R18-01..R18-06 & FIX-70c..
     expect(await registry.manualEscrowRelease(1n, buyer.address)).to.equal(true);
     expect(await registry.getEscrowLockDeadline(1n, buyer.address)).to.equal(dlBase);
 
-    // Deliver valid capsule -> post-delivery lock deadline automatically reflects +7d manual hold!
-    const { capsule } = await makeRealCapsule(buyer, seller.address);
+    // Deliver valid capsule -> post-delivery lock deadline reflects F06 24h post-delivery floor + 7d manual hold!
     await (await registry.connect(seller).storeTransformedCapsule(1n, buyer.address, capsule)).wait();
     const dlManual = await registry.getEscrowLockDeadline(1n, buyer.address);
-    expect(dlManual - dlBase).to.equal(7n * 24n * 3600n);
+    expect(dlManual - dlBase).to.be.gte(7n * 24n * 3600n);
+    expect(dlManual - dlBase).to.be.lte(7n * 24n * 3600n + 30n);
 
     // Pause for 2 hours -> unpause -> deadline shifts forward by >= 2 hours
     await (await registry.connect(seller).updateDataStatus(1n, 1)).wait(); // Paused
@@ -297,9 +304,10 @@ describe("Remediation Regression Suite (Rounds 1..18, R18-01..R18-06 & FIX-70c..
   it("R18-02b: claimDisputeTimeoutRefund blocks premature claim (< 30d) and settles 100% buyer refund after 30d arbitration timeout", async function () {
     const hash = ethers.keccak256(ethers.toUtf8Bytes("r18-02b-timeout"));
     await (await registry.connect(seller).registerGenomicData(hash, CID_A, CID_B, CID_C, URI_A, PRICE, DURATION, 1000)).wait();
-    await (await registry.connect(buyer).grantAccessWithEscrow(1n, DISPUTE_WINDOW)).wait();
+    await (await registry.connect(buyer).grantAccessWithEscrow(1n, DISPUTE_WINDOW, PRICE)).wait();
 
-    const { capsule } = await makeRealCapsule(buyer, seller.address);
+    const { pubJwk, capsule } = await makeRealCapsule(buyer, seller.address);
+    await (await registry.connect(buyer).registerResearcherPublicKey(JSON.stringify(pubJwk))).wait();
     await (await registry.connect(seller).storeTransformedCapsule(1n, buyer.address, capsule)).wait();
     await (await registry.connect(buyer).disputeCapsule(1n)).wait();
 
@@ -467,14 +475,16 @@ describe("Remediation Regression Suite (Rounds 1..18, R18-01..R18-06 & FIX-70c..
     expect(await nft.validateTokenUri(URI_A)).to.equal(true);
 
     // 3. Dispatcher opt-out + ERC-721 transfer atomically resets delegated worker in O(1)
+    await (await registry.connect(owner).setCapsuleDispatcher(owner.address)).wait();
     const hash = ethers.keccak256(ethers.toUtf8Bytes("r18-04-optout-transfer"));
     await (await registry.connect(seller).registerGenomicData(hash, CID_A, CID_B, CID_C, URI_A, PRICE, DURATION, 1000)).wait();
     await (await registry.connect(seller).setDispatcherOptOut(1n, true)).wait();
     await (await registry.connect(seller).setAuthorizedCapsuleWorker(1n, worker.address, true)).wait();
     expect(await registry.authorizedCapsuleWorkers(1n, worker.address)).to.equal(true);
 
-    await (await registry.connect(buyer)["grantAccess(uint256)"](1n)).wait();
-    const { capsule } = await makeRealCapsule(buyer, seller.address);
+    await (await registry.connect(buyer).grantAccess(1n, PRICE)).wait();
+    const { pubJwk, capsule } = await makeRealCapsule(buyer, seller.address);
+    await (await registry.connect(buyer).registerResearcherPublicKey(JSON.stringify(pubJwk))).wait();
     // Global dispatcher (owner) blocked due to opt-out
     await expect(
       registry.connect(owner).storeTransformedCapsule(1n, buyer.address, capsule)
@@ -1287,7 +1297,8 @@ print("FIX70F_REVIEW_PY_OK")
     const ownerFor = (d) => (d === 2 ? lab1 : seller);
     const capCache = new Map();
     for (const b of buyers) {
-      const { capsule } = await makeRealCapsule(b, seller.address);
+      const { pubJwk, capsule } = await makeRealCapsule(b, seller.address);
+      await (await registry.connect(b).registerResearcherPublicKey(JSON.stringify(pubJwk))).wait();
       capCache.set(b.address, capsule);
     }
 
@@ -1319,7 +1330,7 @@ print("FIX70F_REVIEW_PY_OK")
 
       try {
         if (op === 0) {
-          await (await registry.connect(b).grantAccessWithEscrow(BigInt(dId), DISPUTE_WINDOW)).wait();
+          await (await registry.connect(b).grantAccessWithEscrow(BigInt(dId), DISPUTE_WINDOW, PRICE)).wait();
           activePairs.add(key);
         } else if (op === 1) {
           await (await registry.connect(dsOwner).storeTransformedCapsule(BigInt(dId), b.address, capCache.get(b.address))).wait();
@@ -1380,9 +1391,10 @@ print("FIX70F_REVIEW_PY_OK")
   it("R18-06b: enforces 15m anti-pause-pulsing cutoff, permits fair settlement while Paused/Revoked, and preserves expiresAt on post-release RSA capsule rotation", async function () {
     const hash = ethers.keccak256(ethers.toUtf8Bytes("r18-06b-pause-rotation"));
     await (await registry.connect(seller).registerGenomicData(hash, CID_A, CID_B, CID_C, URI_A, PRICE, DURATION, 1000)).wait();
-    await (await registry.connect(buyer).grantAccessWithEscrow(1n, DISPUTE_WINDOW)).wait();
+    await (await registry.connect(buyer).grantAccessWithEscrow(1n, DISPUTE_WINDOW, PRICE)).wait();
 
-    const { capsule: cap1 } = await makeRealCapsule(buyer, seller.address, "11".repeat(32));
+    const { pubJwk: pubJwk1, capsule: cap1 } = await makeRealCapsule(buyer, seller.address, "11".repeat(32));
+    await (await registry.connect(buyer).registerResearcherPublicKey(JSON.stringify(pubJwk1))).wait();
     await (await registry.connect(seller).storeTransformedCapsule(1n, buyer.address, cap1)).wait();
 
     // Pause for 5 minutes (< 15m grace) and unpause 3 times rapidly; verify buyer still cannot abuse refund mid-window
@@ -1530,7 +1542,8 @@ print("FIX70F_REVIEW_PY_OK")
       })
     ).to.be.rejectedWith(/Missing Groth16 verification key/);
 
-    // Epoch-2 proof verifies cleanly on-chain while epoch-1 proof is rejected
+    // Epoch-2 proof verifies cleanly on-chain while epoch-1 proof is rejected (legacy unattested mode for epoch isolation check)
+    await (await zkVerifier.connect(owner).setRequireLabAttestation(false)).wait();
     await (await token.connect(buyer).approve(zkVerifier.target, ethers.parseEther("200"))).wait();
     await (await zkVerifier.connect(buyer).createZkBounty(traitId, "Epoch2 Cohort", ethers.parseEther("50"), 2, 86400)).wait();
 
@@ -1668,11 +1681,11 @@ print("GDPR_REFCOUNT_OK")
         expect(formatted, `${lang}.${k} leaked 'Hardhat' on Sepolia: ${formatted}`).to.not.match(/\bHardhat\b/i);
         expect(formatted, `${lang}.${k} leaked '31337' on Sepolia: ${formatted}`).to.not.match(/\b31337\b/);
       }
-      // Verify EIP-191 faucet voucher copy (matches GenomicToken.sol:222) and >= 8 char passphrase copy (matches PatientSovereignVault.jsx:414)
+      // Verify EIP-191 faucet voucher copy (matches GenomicToken.sol:222) and >= 12 char passphrase copy (F32 strengthened MIN_VAULT_PASSPHRASE_LENGTH=12 in key_vault.js + PatientSovereignVault.jsx)
       expect(dict.faucetVoucherModalDesc).to.include("EIP-191");
       expect(dict.faucetVoucherModalDesc).to.not.include("EIP-712");
       expect(dict.adminFaucetVoucherLabel).to.include("EIP-191");
-      expect(dict.vaultPassphraseTooShort).to.include("8");
+      expect(dict.vaultPassphraseTooShort).to.include("12");
     }
 
     // Verify LIFO stacked-modal guard & inert/hidden ancestor exclusion in useModalFocusTrap.js
@@ -1921,13 +1934,23 @@ print("FRONTRUN_PROVENANCE_DEFENSE_OK")
     const chunkRaw = await decryptGenomicDataChunked(chunkEnc.payload, chunkEnc.keyHex, { asString: false });
     expect(Array.from(chunkRaw)).to.deep.equal(Array.from(invalidUtf8));
 
-    // 3. INV-11: buildPhenopacket NEVER emits PATHOGENIC, LIKELY_PATHOGENIC, CAUSATIVE, or undeclared NCIT:C16355
+    // 3. INV-11 (F29 stricter fail-closed invariant): buildPhenopacket REJECTS PATHOGENIC, LIKELY_PATHOGENIC,
+    //    and CAUSATIVE inputs instead of silently rewriting clinical semantics, while benign inputs validate cleanly without NCIT:C16355
+    expect(() =>
+      buildPhenopacket({
+        subjectId: "ANON_INV11_CLAMP_01",
+        disease: "Functional Polymorphism Cohort",
+        clinicalSignificance: "PATHOGENIC",
+        bloodGroup: "O+",
+        variants: [{ gene: "ALDH2", rsId: "rs671", pathogenicity: "PATHOGENIC", interpretationStatus: "CAUSATIVE" }],
+      })
+    ).to.throw(/INV-11|prohibited/i);
     const pp = buildPhenopacket({
       subjectId: "ANON_INV11_CLAMP_01",
       disease: "Functional Polymorphism Cohort",
-      clinicalSignificance: "PATHOGENIC",
+      clinicalSignificance: "Functional Variation",
       bloodGroup: "O+",
-      variants: [{ gene: "ALDH2", rsId: "rs671", pathogenicity: "PATHOGENIC", interpretationStatus: "CAUSATIVE" }],
+      variants: [{ gene: "ALDH2", rsId: "rs671", pathogenicity: "BENIGN", interpretationStatus: "CONTRIBUTORY", zygosity: "0|1" }],
     });
     const ppJson = JSON.stringify(pp);
     expect(ppJson).to.not.match(/"(PATHOGENIC|LIKELY_PATHOGENIC|CAUSATIVE)"/);
@@ -2163,7 +2186,9 @@ with tempfile.TemporaryDirectory() as td:
         except urllib.error.HTTPError as e:
             st_1a = e.code
         assert st_1a == 403, f"REV-01A expected 403, got {st_1a}"
-        assert srv.gateway_upload_limiter.get_upload_provenance(mh_meta) == VICTIM.address.lower()
+        # Wave 8 SW-V7-S2-L02 stricter invariant: on-chain backfill persists (VICTIM, False) while get_upload_provenance() ignores sha_verified=0
+        assert srv.gateway_upload_limiter.get_upload_provenance_with_verified(mh_meta) == (VICTIM.address.lower(), False)
+        assert srv.gateway_upload_limiter.get_upload_provenance(mh_meta) is None
 
         # Victim's public metadata STILL serves 200; Attacker revoking dummy #2 MUST NOT unpin Victim's metadata!
         with urllib.request.urlopen(f"http://127.0.0.1:{port}/ipfs/{CID_META_V0}", timeout=5) as r_pub:
@@ -2193,7 +2218,9 @@ with tempfile.TemporaryDirectory() as td:
         except urllib.error.HTTPError as e:
             st_1b = e.code
         assert st_1b == 403, f"REV-01B expected 403, got {st_1b}"
-        assert srv.gateway_upload_limiter.get_upload_provenance(mh_raw) == VICTIM.address.lower()
+        # Wave 8 SW-V7-S2-L02 stricter invariant: on-chain backfill persists (VICTIM, False) while get_upload_provenance() ignores sha_verified=0
+        assert srv.gateway_upload_limiter.get_upload_provenance_with_verified(mh_raw) == (VICTIM.address.lower(), False)
+        assert srv.gateway_upload_limiter.get_upload_provenance(mh_raw) is None
 
         # Owner still downloads dataId=1 (200)
         req_own = urllib.request.Request(
@@ -3017,14 +3044,15 @@ try:
     # ds7: revoked dataset with pre-seeded stale dispatchedKeys/quarantined checkpoint entries
     # ds8: prior fulfilled direct grant that expires, followed by a NEW unfulfilled escrow (capsuleDelivered=False) -> MUST NOT be dropped!
     w3.eth.wait_for_transaction_receipt(reg.functions.setDispatcherOptOut(2, True).transact({"from": provider}))
-    w3.eth.wait_for_transaction_receipt(reg.functions.grantAccessWithEscrow(1, 7200).transact({"from": buyer}))
-    w3.eth.wait_for_transaction_receipt(reg.functions.grantAccessWithEscrow(2, 7200).transact({"from": buyer}))
-    w3.eth.wait_for_transaction_receipt(reg.functions.grantAccessWithEscrow(3, 3600).transact({"from": buyer}))
-    w3.eth.wait_for_transaction_receipt(reg.functions.grantAccess(4).transact({"from": buyer}))
-    w3.eth.wait_for_transaction_receipt(reg.functions.grantAccessWithEscrow(5, 7200).transact({"from": buyer}))
-    w3.eth.wait_for_transaction_receipt(reg.functions.grantAccess(6).transact({"from": buyer}))
-    w3.eth.wait_for_transaction_receipt(reg.functions.grantAccess(7).transact({"from": buyer}))
-    w3.eth.wait_for_transaction_receipt(reg.functions.grantAccess(8).transact({"from": buyer}))
+    price_wei = 100 * 10**18
+    w3.eth.wait_for_transaction_receipt(reg.functions.grantAccessWithEscrow(1, 7200, price_wei).transact({"from": buyer}))
+    w3.eth.wait_for_transaction_receipt(reg.functions.grantAccessWithEscrow(2, 7200, price_wei).transact({"from": buyer}))
+    w3.eth.wait_for_transaction_receipt(reg.functions.grantAccessWithEscrow(3, 3600, price_wei).transact({"from": buyer}))
+    w3.eth.wait_for_transaction_receipt(reg.functions.grantAccess(4, price_wei).transact({"from": buyer}))
+    w3.eth.wait_for_transaction_receipt(reg.functions.grantAccessWithEscrow(5, 7200, price_wei).transact({"from": buyer}))
+    w3.eth.wait_for_transaction_receipt(reg.functions.grantAccess(6, price_wei).transact({"from": buyer}))
+    w3.eth.wait_for_transaction_receipt(reg.functions.grantAccess(7, price_wei).transact({"from": buyer}))
+    w3.eth.wait_for_transaction_receipt(reg.functions.grantAccess(8, price_wei).transact({"from": buyer}))
 
     # Provider (sovereign donor) directly delivers valid RSA-OAEP JSON capsules for ds5, ds6 & initial ds8 grant
     sov_ct = priv.public_key().encrypt(
@@ -3040,8 +3068,8 @@ try:
     w3.provider.make_request("evm_increaseTime", [4000])
     w3.provider.make_request("evm_mine", [])
     w3.eth.wait_for_transaction_receipt(reg.functions.claimEscrowRefund(3).transact({"from": buyer}))
-    # Buyer's initial ds8 grant has now expired (dur=3600 < 4000); buyer opens a brand-new escrow on ds8 (capsuleDelivered=False)!
-    w3.eth.wait_for_transaction_receipt(reg.functions.grantAccessWithEscrow(8, 7200).transact({"from": buyer}))
+    # Buyer's initial ds8 grant has now expired (dur=3600 < 4000); buyer opens a brand-new escrow on ds8 (disputeWindow<=accessDuration per F01)!
+    w3.eth.wait_for_transaction_receipt(reg.functions.grantAccessWithEscrow(8, 3600, price_wei).transact({"from": buyer}))
 
     with tempfile.TemporaryDirectory() as td:
         vault_file = os.path.join(td, "vault.json")
@@ -4597,16 +4625,17 @@ try:
     c2 = "QmZ4tDuvesekSs4qM5ZBKpXiZGun7S2CYtEZRB3DYXkjGx"
     c3 = "QmPZ9qBzzyAtRaQQQUZr6xHS6wVfETRR249s63UME18znJ"
     # ds1: will be PAUSED after renewed escrow opens; ds2: will be OPTED-OUT when renewed escrow opens
+    price_wei = 100 * 10**18
     for idx in (1, 2):
         w3.eth.wait_for_transaction_receipt(
-            reg.functions.registerGenomicData(Web3.keccak(text=f"disp-l304-{idx}"), c1, c2, c3, "ipfs://" + c3, 100 * 10**18, 3600, 1000).transact({"from": provider})
+            reg.functions.registerGenomicData(Web3.keccak(text=f"disp-l304-{idx}"), c1, c2, c3, "ipfs://" + c3, price_wei, 3600, 1000).transact({"from": provider})
         )
-        w3.eth.wait_for_transaction_receipt(reg.functions.grantAccess(idx).transact({"from": buyer}))
-    # Advance past 3600s grant expiry -> Buyer opens NEW renewed escrows (capsuleDelivered=False) with SAME pubkey!
+        w3.eth.wait_for_transaction_receipt(reg.functions.grantAccess(idx, price_wei).transact({"from": buyer}))
+    # Advance past 3600s grant expiry -> Buyer opens NEW renewed escrows (capsuleDelivered=False) with SAME pubkey (disputeWindow<=accessDuration per F01)!
     w3.provider.make_request("evm_increaseTime", [4000])
     w3.provider.make_request("evm_mine", [])
-    w3.eth.wait_for_transaction_receipt(reg.functions.grantAccessWithEscrow(1, 7200).transact({"from": buyer}))
-    w3.eth.wait_for_transaction_receipt(reg.functions.grantAccessWithEscrow(2, 7200).transact({"from": buyer}))
+    w3.eth.wait_for_transaction_receipt(reg.functions.grantAccessWithEscrow(1, 3600, price_wei).transact({"from": buyer}))
+    w3.eth.wait_for_transaction_receipt(reg.functions.grantAccessWithEscrow(2, 3600, price_wei).transact({"from": buyer}))
     # Pause ds1 and opt-out ds2 BEFORE dispatcher runs
     w3.eth.wait_for_transaction_receipt(reg.functions.updateDataStatus(1, 1).transact({"from": provider}))
     w3.eth.wait_for_transaction_receipt(reg.functions.setDispatcherOptOut(2, True).transact({"from": provider}))
@@ -9610,6 +9639,7 @@ print("R2_04_OK")
     expect(await registry.researcherPublicKeys(buyer.address)).to.equal(validPem);
 
     // (2) GenomicZkVerifier: enforce 1..512 byte length + strict RFC-3629 UTF-8 on traitDescription
+    await (await zkVerifier.connect(owner).setRequireLabAttestation(false)).wait();
     const reward = ethers.parseUnits("10", 18);
     await (await token.connect(owner).mint(buyer.address, ethers.parseUnits("1000", 18))).wait();
     await (await token.connect(buyer).approve(zkVerifier.target, ethers.parseUnits("1000", 18))).wait();
@@ -11171,6 +11201,7 @@ print("R4_02_OK")
     const ZkF = await ethers.getContractFactory("GenomicZkVerifier");
     const zk = await ZkF.deploy(token.target);
     await zk.waitForDeployment();
+    await zk.connect(deployer).setRequireLabAttestation(false);
 
     const reward = ethers.parseUnits("10", 18);
     await token.transfer(sponsor.address, ethers.parseUnits("500", 18));

@@ -142,8 +142,8 @@ describe("AGENT1 :: Independent Adversarial Matrix", function () {
         await expect(reg.hasActiveAccess(bad, buyer1.address)).to.be.revertedWithCustomError(reg, "DataNotFound");
         await expect(reg.getTransformedCapsule(bad)).to.be.revertedWithCustomError(reg, "DataNotFound");
         await expect(reg.buyerCapsules(bad, buyer1.address)).to.be.revertedWithCustomError(reg, "DataNotFound");
-        await expect(reg.connect(buyer1).grantAccess(bad)).to.be.revertedWithCustomError(reg, "DataNotFound");
-        await expect(reg.connect(buyer1).grantAccessWithEscrow(bad, 3600)).to.be.revertedWithCustomError(reg, "DataNotFound");
+        await expect(reg.connect(buyer1).grantAccess(bad, PRICE)).to.be.revertedWithCustomError(reg, "DataNotFound");
+        await expect(reg.connect(buyer1).grantAccessWithEscrow(bad, 3600, PRICE)).to.be.revertedWithCustomError(reg, "DataNotFound");
       }
       // valid boundary dataId==dataCount is NOT rejected by the range guard
       expect((await reg.getGenomicData(1n)).dataId).to.equal(1n);
@@ -170,7 +170,7 @@ describe("AGENT1 :: Independent Adversarial Matrix", function () {
     });
 
     it("rejects data owner buying their own dataset", async function () {
-      await expect(reg.connect(creator).grantAccess(1n))
+      await expect(reg.connect(creator).grantAccess(1n, PRICE))
         .to.be.revertedWithCustomError(reg, "OwnerCannotBuyOwnData");
     });
 
@@ -191,7 +191,10 @@ describe("AGENT1 :: Independent Adversarial Matrix", function () {
       await registerDataset(reg, nft, creator, "ESC1");
       await token.connect(deployer).mint(buyer1.address, PRICE);
       await token.connect(buyer1).approve(reg.target, PRICE);
-      await (await reg.connect(buyer1).grantAccessWithEscrow(1n, 3600)).wait();
+      await reg.connect(buyer1).registerResearcherPublicKey(
+        JSON.stringify({ kty: "RSA", alg: "RSA-OAEP-256", e: "AQAB", n: "A".repeat(342) })
+      );
+      await (await reg.connect(buyer1).grantAccessWithEscrow(1n, 3600, PRICE)).wait();
     });
 
     it("holds escrowed funds in-contract and marks buyer as pending", async function () {
@@ -280,7 +283,7 @@ describe("AGENT1 :: Independent Adversarial Matrix", function () {
       await mal.connect(buyer1).approve(reg2.target, PRICE);
 
       const creatorBefore = await mal.balanceOf(creator.address);
-      await (await reg2.connect(buyer1).grantAccess(1n)).wait();
+      await (await reg2.connect(buyer1).grantAccess(1n, PRICE)).wait();
       expect(await mal.attackSucceeded()).to.equal(false);
       // exactly one payment of PRICE reached creator (no double-disbursement)
       expect((await mal.balanceOf(creator.address)) - creatorBefore).to.equal(PRICE);
@@ -311,16 +314,16 @@ describe("AGENT1 :: Independent Adversarial Matrix", function () {
     });
 
     it("escrow deposit succeeds with a void-return token (no false-negative revert)", async function () {
-      await (await nstReg.connect(buyer1).grantAccessWithEscrow(1n, 3600)).wait();
+      await (await nstReg.connect(buyer1).grantAccessWithEscrow(1n, 3600, PRICE)).wait();
       const dep = await nstReg.escrowDeposits(1n, buyer1.address);
       expect(dep.amount).to.equal(PRICE);
       expect(await nst.balanceOf(nstReg.target)).to.equal(PRICE); // funds really moved
     });
 
     it("grantAccess direct settlement succeeds + refunds correctly with void-return token", async function () {
-      await (await nstReg.connect(buyer1).grantAccess(1n)).wait();
+      await (await nstReg.connect(buyer1).grantAccess(1n, PRICE)).wait();
       expect(await nst.balanceOf(creator.address)).to.equal(PRICE); // primary sale: full to creator
-      await expect(nstReg.connect(buyer1).grantAccess(1n))
+      await expect(nstReg.connect(buyer1).grantAccess(1n, PRICE))
         .to.be.revertedWithCustomError(nstReg, "AccessAlreadyActive");
     });
   });
@@ -390,6 +393,7 @@ describe("AGENT1 :: Independent Adversarial Matrix", function () {
       const Zk = await ethers.getContractFactory("GenomicZkVerifier");
       zk = await Zk.deploy(token.target);
       await zk.waitForDeployment();
+      await zk.connect(deployer).setRequireLabAttestation(false);
       await token.connect(deployer).mint(buyer1.address, 10n ** 24n); // sponsor
       await token.connect(buyer1).approve(zk.target, PRICE * 5n);
       const trait = ethers.keccak256(ethers.toUtf8Bytes("ALDH2_rs671_A_heterozygous"));

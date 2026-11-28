@@ -136,7 +136,7 @@ describe("OWASP Smart Contract Top 10 (2026 Edition) & DeFiHackLabs Defense Suit
 
       // Charlie grants access
       await genomicToken.connect(charlieBuyer).approve(genomicsRegistry.target, PRICE);
-      await genomicsRegistry.connect(charlieBuyer)["grantAccess(uint256)"](1);
+      await genomicsRegistry.connect(charlieBuyer).grantAccess(1, PRICE);
 
       // Attacker attempts to store transformed capsule without permission
       const fakeCapsule = "{\"keyCipher\":\"deadbeef\"}";
@@ -184,20 +184,20 @@ describe("OWASP Smart Contract Top 10 (2026 Edition) & DeFiHackLabs Defense Suit
       // Window < 1 hour reverts
       const tooShortWindow = 1800; // 30 minutes
       await expect(
-        genomicsRegistry.connect(charlieBuyer).grantAccessWithEscrow(1, tooShortWindow)
+        genomicsRegistry.connect(charlieBuyer).grantAccessWithEscrow(1, tooShortWindow, PRICE)
       ).to.be.revertedWithCustomError(genomicsRegistry, "InvalidDisputeWindow");
 
       // Window > 30 days reverts
       const tooLongWindow = 31 * 24 * 60 * 60; // 31 days
       await expect(
-        genomicsRegistry.connect(charlieBuyer).grantAccessWithEscrow(1, tooLongWindow)
+        genomicsRegistry.connect(charlieBuyer).grantAccessWithEscrow(1, tooLongWindow, PRICE)
       ).to.be.revertedWithCustomError(genomicsRegistry, "InvalidDisputeWindow");
     });
 
     it("SC02.2 - Escrow prevents early refund while dispute window is active", async function () {
       const disputeWindow = 3600; // 1 hour
       await genomicToken.connect(charlieBuyer).approve(genomicsRegistry.target, PRICE);
-      await genomicsRegistry.connect(charlieBuyer).grantAccessWithEscrow(1, disputeWindow);
+      await genomicsRegistry.connect(charlieBuyer).grantAccessWithEscrow(1, disputeWindow, PRICE);
 
       // Early refund attempt fails
       await expect(
@@ -208,7 +208,7 @@ describe("OWASP Smart Contract Top 10 (2026 Edition) & DeFiHackLabs Defense Suit
     it("SC02.3 - 100% refund guaranteed after dispute window expires if capsule was not delivered", async function () {
       const disputeWindow = 3600;
       await genomicToken.connect(charlieBuyer).approve(genomicsRegistry.target, PRICE);
-      await genomicsRegistry.connect(charlieBuyer).grantAccessWithEscrow(1, disputeWindow);
+      await genomicsRegistry.connect(charlieBuyer).grantAccessWithEscrow(1, disputeWindow, PRICE);
 
       // Fast-forward time past dispute window
       await ethers.provider.send("evm_increaseTime", [3601]);
@@ -230,7 +230,7 @@ describe("OWASP Smart Contract Top 10 (2026 Edition) & DeFiHackLabs Defense Suit
 
       // Charlie purchases from secondary seller Bob
       await genomicToken.connect(charlieBuyer).approve(genomicsRegistry.target, PRICE);
-      await genomicsRegistry.connect(charlieBuyer)["grantAccess(uint256)"](1);
+      await genomicsRegistry.connect(charlieBuyer).grantAccess(1, PRICE);
 
       const aliceFinal = await genomicToken.balanceOf(aliceCreator.address);
       const bobFinal = await genomicToken.balanceOf(bobSeller.address);
@@ -260,7 +260,23 @@ describe("OWASP Smart Contract Top 10 (2026 Edition) & DeFiHackLabs Defense Suit
       );
     });
 
-    it("SC03.1 - Fixed dataset pricing model is completely immune to external spot-oracle manipulation", async function () {
+    it("SC03.1 - Fixed dataset pricing model resists unauthorized manipulation and settles exact on-chain price", async function () {
+      // Non-owner cannot alter dataset pricing
+      await expect(
+        genomicsRegistry.connect(attacker).updateDataPrice(1, 1n)
+      ).to.be.revertedWithCustomError(genomicsRegistry, "NotDataOwner");
+
+      // Owner cannot set zero price
+      await expect(
+        genomicsRegistry.connect(aliceCreator).updateDataPrice(1, 0n)
+      ).to.be.revertedWithCustomError(genomicsRegistry, "InvalidPrice");
+
+      // External token balance movements do not alter fixed dataset pricing
+      await genomicToken.transfer(attacker.address, ethers.parseEther("50000"));
+      const aliceBefore = await genomicToken.balanceOf(aliceCreator.address);
+      await genomicToken.connect(charlieBuyer).approve(genomicsRegistry.target, PRICE);
+      await genomicsRegistry.connect(charlieBuyer)["grantAccess(uint256,uint256)"](1, PRICE);
+      expect((await genomicToken.balanceOf(aliceCreator.address)) - aliceBefore).to.equal(PRICE);
       const dataItem = await genomicsRegistry.getGenomicData(1);
       expect(dataItem.price).to.equal(PRICE);
     });
@@ -282,20 +298,48 @@ describe("OWASP Smart Contract Top 10 (2026 Edition) & DeFiHackLabs Defense Suit
   // SC04: Flash Loan–Facilitated Attacks ($27.8M in 2025/2026 incidents)
   // =========================================================================
   describe("SC04: DeFiHackLabs Flash Loan Drain Simulation (\u0394Balance = 0)", function () {
-    it("SC04.1 - Flash loan funded attacker cannot manipulate registry or extract treasury funds", async function () {
+    it("SC04.1 - Flash loan funded attacker cannot drain escrow or extract treasury funds within a single liquidity cycle", async function () {
+      await genomicsRegistry.connect(aliceCreator).registerGenomicData(
+        SAMPLE_DATA_HASH,
+        SAMPLE_RAW_CID,
+        SAMPLE_SUMMARY_CID,
+        SAMPLE_METADATA_CID,
+        SAMPLE_TOKEN_URI,
+        PRICE,
+        DURATION,
+        ROYALTY_BPS
+      );
+      // Legitimate buyer locks escrow custody inside registry
+      await genomicToken.connect(charlieBuyer).approve(genomicsRegistry.target, PRICE);
+      await genomicsRegistry.connect(charlieBuyer).grantAccessWithEscrow(1, 86400, PRICE);
+      const escrowCustodyBefore = await genomicToken.balanceOf(genomicsRegistry.target);
+      expect(escrowCustodyBefore).to.equal(PRICE);
+
       await assertZeroAttackerGain(attacker, genomicToken, async () => {
-        // Attacker simulates receiving a 1,000,000 GENO flash loan
+        // Attacker borrows large flash liquidity
         const flashLoanAmount = ethers.parseEther("1000000");
         await genomicToken.transfer(attacker.address, flashLoanAmount);
 
-        // Attacker attempts an unauthorized token rescue or registry manipulation
+        // Unauthorized rescueTokens, premature release, and premature refund all revert cleanly
         await expect(
-          genomicsRegistry.connect(attacker).rescueTokens(genomicToken.target, attacker.address, flashLoanAmount)
+          genomicsRegistry.connect(attacker).rescueTokens(genomicToken.target, attacker.address, escrowCustodyBefore)
         ).to.be.revertedWithCustomError(genomicsRegistry, "OwnableUnauthorizedAccount");
+        await expect(
+          genomicsRegistry.connect(attacker).releaseEscrow(1, charlieBuyer.address)
+        ).to.be.rejected;
+        await expect(
+          genomicsRegistry.connect(attacker).claimEscrowRefund(1)
+        ).to.be.rejected;
 
-        // Return flash loan
+        // Even owner cannot rug-pull escrowed payment tokens via rescueTokens
+        await expect(
+          genomicsRegistry.connect(deployer).rescueTokens(genomicToken.target, deployer.address, escrowCustodyBefore)
+        ).to.be.revertedWithCustomError(genomicsRegistry, "CannotRescuePaymentToken");
+
+        // Return flash loan principal
         await genomicToken.connect(attacker).transfer(deployer.address, flashLoanAmount);
       });
+      expect(await genomicToken.balanceOf(genomicsRegistry.target)).to.equal(escrowCustodyBefore);
     });
   });
 
@@ -382,7 +426,7 @@ describe("OWASP Smart Contract Top 10 (2026 Edition) & DeFiHackLabs Defense Suit
 
       // Charlie attempts to buy without approve; must revert cleanly without unhandled call failure
       await expect(
-        genomicsRegistry.connect(charlieBuyer)["grantAccess(uint256)"](1)
+        genomicsRegistry.connect(charlieBuyer).grantAccess(1, PRICE)
       ).to.be.rejected;
     });
 
@@ -401,7 +445,20 @@ describe("OWASP Smart Contract Top 10 (2026 Edition) & DeFiHackLabs Defense Suit
   // SC07: Arithmetic Errors & Precision Loss ($138.1M in 2025/2026 incidents)
   // =========================================================================
   describe("SC07: Arithmetic Bounds, Zero Dust Loss & Boundary Precision", function () {
-    it("SC07.1 - Rejects royalty basis points > 10000 (100%)", async function () {
+    it("SC07.1 - Enforces exact MAX_ROYALTY_BPS = 5000 (50%) ceiling: rejects 5001 and 10001, accepts 5000", async function () {
+      await expect(
+        genomicsRegistry.connect(aliceCreator).registerGenomicData(
+          SAMPLE_DATA_HASH,
+          SAMPLE_RAW_CID,
+          SAMPLE_SUMMARY_CID,
+          SAMPLE_METADATA_CID,
+          SAMPLE_TOKEN_URI,
+          PRICE,
+          DURATION,
+          5001 // MAX_ROYALTY_BPS + 1
+        )
+      ).to.be.revertedWithCustomError(genomicNFT, "ERC2981InvalidTokenRoyalty");
+
       await expect(
         genomicsRegistry.connect(aliceCreator).registerGenomicData(
           SAMPLE_DATA_HASH,
@@ -413,7 +470,20 @@ describe("OWASP Smart Contract Top 10 (2026 Edition) & DeFiHackLabs Defense Suit
           DURATION,
           10001 // > 100%
         )
-      ).to.be.rejected;
+      ).to.be.revertedWithCustomError(genomicNFT, "ERC2981InvalidTokenRoyalty");
+
+      await expect(
+        genomicsRegistry.connect(aliceCreator).registerGenomicData(
+          SAMPLE_DATA_HASH,
+          SAMPLE_RAW_CID,
+          SAMPLE_SUMMARY_CID,
+          SAMPLE_METADATA_CID,
+          SAMPLE_TOKEN_URI,
+          PRICE,
+          DURATION,
+          5000 // exact MAX_ROYALTY_BPS ceiling
+        )
+      ).to.emit(genomicsRegistry, "GenomicDataRegistered");
     });
 
     it("SC07.2 - Exact conservation of funds: seller proceeds + creator royalty == total price (0 dust loss)", async function () {
@@ -436,7 +506,7 @@ describe("OWASP Smart Contract Top 10 (2026 Edition) & DeFiHackLabs Defense Suit
       const bobBefore = await genomicToken.balanceOf(bobSeller.address);
 
       await genomicToken.connect(charlieBuyer).approve(genomicsRegistry.target, testPrice);
-      await genomicsRegistry.connect(charlieBuyer)["grantAccess(uint256)"](1);
+      await genomicsRegistry.connect(charlieBuyer).grantAccess(1, testPrice);
 
       const aliceDelta = (await genomicToken.balanceOf(aliceCreator.address)) - aliceBefore;
       const bobDelta = (await genomicToken.balanceOf(bobSeller.address)) - bobBefore;
@@ -467,8 +537,22 @@ describe("OWASP Smart Contract Top 10 (2026 Edition) & DeFiHackLabs Defense Suit
   // SC08: Reentrancy Defense & Checks-Effects-Interactions (CEI)
   // =========================================================================
   describe("SC08: Reentrancy Defense & Checks-Effects-Interactions (CEI)", function () {
-    it("SC08.1 - ReentrancyGuard protects grantAccess against malicious callback hijack", async function () {
-      await genomicsRegistry.connect(aliceCreator).registerGenomicData(
+    it("SC08.1 - ReentrancyGuard blocks live malicious ERC20 transferFrom & ERC721 onERC721Received callbacks", async function () {
+      // 1. Live ERC20 transferFrom reentrancy attack on grantAccess via MaliciousReentrantToken
+      const MalTokFactory = await ethers.getContractFactory("MaliciousReentrantToken");
+      const malToken = await MalTokFactory.deploy(deployer.address);
+      await malToken.waitForDeployment();
+
+      const NFTFactory = await ethers.getContractFactory("GenomicNFT");
+      const malNft = await NFTFactory.deploy(deployer.address, ROYALTY_BPS);
+      await malNft.waitForDeployment();
+
+      const RegFactory = await ethers.getContractFactory("GenomicsRegistry");
+      const malRegistry = await RegFactory.deploy(malToken.target, malNft.target, deployer.address);
+      await malRegistry.waitForDeployment();
+      await (await malNft.setRegistryContract(malRegistry.target)).wait();
+
+      await (await malRegistry.connect(aliceCreator).registerGenomicData(
         SAMPLE_DATA_HASH,
         SAMPLE_RAW_CID,
         SAMPLE_SUMMARY_CID,
@@ -477,33 +561,64 @@ describe("OWASP Smart Contract Top 10 (2026 Edition) & DeFiHackLabs Defense Suit
         PRICE,
         DURATION,
         ROYALTY_BPS
-      );
+      )).wait();
 
-      // Standard grantAccess conforms to nonReentrant modifier and grants active status
-      await genomicToken.connect(charlieBuyer).approve(genomicsRegistry.target, PRICE);
-      await genomicsRegistry.connect(charlieBuyer)["grantAccess(uint256)"](1);
+      await (await malToken.transfer(charlieBuyer.address, PRICE * 3n)).wait();
+      await (await malToken.connect(charlieBuyer).approve(malRegistry.target, PRICE * 3n)).wait();
+      await (await malToken.setRegistryAndTarget(malRegistry.target, 1)).wait();
 
-      const grant = await genomicsRegistry.accessGrants(1, charlieBuyer.address);
-      expect(grant.isGranted).to.be.true;
+      await (await malRegistry.connect(charlieBuyer)["grantAccess(uint256,uint256)"](1, PRICE)).wait();
+      expect(await malToken.attackInitiated()).to.equal(true);
+      expect(await malToken.attackSucceeded()).to.equal(false);
+      expect(await malToken.lastErrorMessage()).to.include("ReentrancyGuardReentrantCall");
+
+      // 2. Live ERC721 onERC721Received reentrancy attack on registerGenomicData via MaliciousReentrantReceiver
+      const RecvFactory = await ethers.getContractFactory("MaliciousReentrantReceiver");
+      const malRecv = await RecvFactory.deploy(genomicsRegistry.target);
+      await malRecv.waitForDeployment();
+      await (await malRecv.setAttackMode(0)).wait();
+      await (await malRecv.registerWithRegistry(
+        SAMPLE_DATA_HASH,
+        SAMPLE_RAW_CID,
+        SAMPLE_SUMMARY_CID,
+        SAMPLE_METADATA_CID,
+        SAMPLE_TOKEN_URI,
+        PRICE,
+        DURATION,
+        ROYALTY_BPS
+      )).wait();
+      expect(await malRecv.attackInitiated()).to.equal(true);
+      expect(await malRecv.attackSucceeded()).to.equal(false);
+      expect(await genomicsRegistry.dataCount()).to.equal(1n);
     });
 
-    it("SC08.2 - ReentrancyGuard protects claimZkBounty against repeated bounty drainage and validates curves", async function () {
-      // Create a ZK bounty
+    it("SC08.2 - ReentrancyGuard & BN254 curve validation protect GenomicZkVerifier against bounty drainage and off-curve points", async function () {
+      // Verify live nonReentrant guard on GenomicZkVerifier (createZkBounty uses transferFrom) + invalid curve rejection
+      const MalTokFactory = await ethers.getContractFactory("MaliciousReentrantToken");
+      const malToken = await MalTokFactory.deploy(deployer.address);
+      await malToken.waitForDeployment();
+      const ZkFactory = await ethers.getContractFactory("GenomicZkVerifier");
+      const isolatedZk = await ZkFactory.deploy(malToken.target);
+      await isolatedZk.waitForDeployment();
+      await isolatedZk.connect(deployer).setRequireLabAttestation(false);
+
       const targetTrait = ethers.keccak256(ethers.toUtf8Bytes("ALDH2_rs671"));
       const reward = ethers.parseEther("50");
       const maxClaims = 2;
       const duration = 7 * 24 * 3600;
 
-      await genomicToken.connect(deployer).approve(zkVerifier.target, reward * BigInt(maxClaims));
-      await zkVerifier.connect(deployer).createZkBounty(
+      await malToken.connect(deployer).approve(isolatedZk.target, reward * BigInt(maxClaims));
+      await isolatedZk.connect(deployer).createZkBounty(
         targetTrait,
         "ALDH2 Variant Study",
         reward,
         maxClaims,
         duration
       );
+      expect(await isolatedZk.bountyCount()).to.equal(1n);
+      expect(await malToken.balanceOf(isolatedZk.target)).to.equal(reward * BigInt(maxClaims));
 
-      // Attempting claim with invalid / off-curve proof points reverts with InvalidCurvePoint
+      // Attempting claim with invalid / off-curve proof points reverts with InvalidCurvePoint and leaks 0 tokens
       const badProof = {
         a: [1n, 2n],
         b: [[1n, 2n], [3n, 4n]],
@@ -512,8 +627,9 @@ describe("OWASP Smart Contract Top 10 (2026 Edition) & DeFiHackLabs Defense Suit
       const badCommitment = ethers.keccak256(ethers.toUtf8Bytes("FORGED"));
 
       await expect(
-        zkVerifier.connect(attacker).claimZkBounty(1, badProof, badCommitment)
-      ).to.be.revertedWithCustomError(zkVerifier, "InvalidCurvePoint");
+        isolatedZk.connect(attacker).claimZkBounty(1, badProof, badCommitment)
+      ).to.be.revertedWithCustomError(isolatedZk, "InvalidCurvePoint");
+      expect(await malToken.balanceOf(isolatedZk.target)).to.equal(reward * BigInt(maxClaims));
     });
   });
 
@@ -560,10 +676,19 @@ describe("OWASP Smart Contract Top 10 (2026 Edition) & DeFiHackLabs Defense Suit
   // SC10: Upgradeability, Proxy & Storage Layout Flaws ($2.9M in 2025/2026)
   // =========================================================================
   describe("SC10: Immutability Invariants & Storage Collision Immunity", function () {
-    it("SC10.1 - Core contracts employ immutable architecture; storage layout is static and collision-free", async function () {
+    it("SC10.1 - Core contracts employ non-upgradeable immutable architecture (proxy upgrade selectors revert)", async function () {
       // GenoChain registry references token and NFT via immutable state variables
       expect(await genomicsRegistry.paymentToken()).to.equal(genomicToken.target);
       expect(await genomicsRegistry.genomicNFT()).to.equal(genomicNFT.target);
+
+      // Confirm UUPS/Transparent proxy upgrade selectors do NOT exist on core contracts
+      const upgradeIface = new ethers.Interface(["function upgradeTo(address)", "function upgradeToAndCall(address,bytes)"]);
+      const upgradeData = upgradeIface.encodeFunctionData("upgradeTo", [attacker.address]);
+      for (const targetAddr of [genomicsRegistry.target, genomicToken.target, genomicNFT.target, zkVerifier.target]) {
+        await expect(
+          attacker.sendTransaction({ to: targetAddr, data: upgradeData })
+        ).to.be.rejected;
+      }
     });
 
     it("SC10.2 - NFT contract registry address cannot be updated by non-owner", async function () {

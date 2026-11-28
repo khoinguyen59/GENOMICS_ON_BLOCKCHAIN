@@ -22,7 +22,7 @@
   },
   {
     "inputs": [],
-    "name": "AttestorSlotFull",
+    "name": "BountyCreationPaused",
     "type": "error"
   },
   {
@@ -119,6 +119,11 @@
   },
   {
     "inputs": [],
+    "name": "OwnershipRenunciationDisabled",
+    "type": "error"
+  },
+  {
+    "inputs": [],
     "name": "ReentrancyGuardReentrantCall",
     "type": "error"
   },
@@ -181,6 +186,19 @@
     "inputs": [
       {
         "indexed": true,
+        "internalType": "bool",
+        "name": "paused",
+        "type": "bool"
+      }
+    ],
+    "name": "BountyCreationPausedUpdated",
+    "type": "event"
+  },
+  {
+    "anonymous": false,
+    "inputs": [
+      {
+        "indexed": true,
         "internalType": "uint256",
         "name": "bountyId",
         "type": "uint256"
@@ -211,6 +229,25 @@
       }
     ],
     "name": "DatasetTraitAttested",
+    "type": "event"
+  },
+  {
+    "anonymous": false,
+    "inputs": [
+      {
+        "indexed": true,
+        "internalType": "address",
+        "name": "oldRegistry",
+        "type": "address"
+      },
+      {
+        "indexed": true,
+        "internalType": "address",
+        "name": "newRegistry",
+        "type": "address"
+      }
+    ],
+    "name": "GenomicsRegistryUpdated",
     "type": "event"
   },
   {
@@ -665,6 +702,19 @@
     "type": "function"
   },
   {
+    "inputs": [],
+    "name": "bountyCreationPaused",
+    "outputs": [
+      {
+        "internalType": "bool",
+        "name": "",
+        "type": "bool"
+      }
+    ],
+    "stateMutability": "view",
+    "type": "function"
+  },
+  {
     "inputs": [
       {
         "internalType": "uint256",
@@ -678,6 +728,25 @@
         "internalType": "address",
         "name": "",
         "type": "address"
+      }
+    ],
+    "stateMutability": "view",
+    "type": "function"
+  },
+  {
+    "inputs": [
+      {
+        "internalType": "uint256",
+        "name": "",
+        "type": "uint256"
+      }
+    ],
+    "name": "bountyVkEpoch",
+    "outputs": [
+      {
+        "internalType": "uint256",
+        "name": "",
+        "type": "uint256"
       }
     ],
     "stateMutability": "view",
@@ -980,6 +1049,19 @@
     "type": "function"
   },
   {
+    "inputs": [],
+    "name": "genomicsRegistry",
+    "outputs": [
+      {
+        "internalType": "address",
+        "name": "",
+        "type": "address"
+      }
+    ],
+    "stateMutability": "view",
+    "type": "function"
+  },
+  {
     "inputs": [
       {
         "internalType": "uint256",
@@ -1012,6 +1094,35 @@
       },
       {
         "internalType": "bytes32",
+        "name": "variantCommitment",
+        "type": "bytes32"
+      },
+      {
+        "internalType": "address",
+        "name": "donor",
+        "type": "address"
+      }
+    ],
+    "name": "hasVerifiedDatasetCommitment",
+    "outputs": [
+      {
+        "internalType": "bool",
+        "name": "verified",
+        "type": "bool"
+      }
+    ],
+    "stateMutability": "view",
+    "type": "function"
+  },
+  {
+    "inputs": [
+      {
+        "internalType": "bytes32",
+        "name": "rawDataHash",
+        "type": "bytes32"
+      },
+      {
+        "internalType": "bytes32",
         "name": "traitId",
         "type": "bytes32"
       },
@@ -1022,6 +1133,40 @@
       }
     ],
     "name": "hasVerifiedDatasetTrait",
+    "outputs": [
+      {
+        "internalType": "bool",
+        "name": "verified",
+        "type": "bool"
+      }
+    ],
+    "stateMutability": "view",
+    "type": "function"
+  },
+  {
+    "inputs": [
+      {
+        "internalType": "bytes32",
+        "name": "rawDataHash",
+        "type": "bytes32"
+      },
+      {
+        "internalType": "bytes32",
+        "name": "traitId",
+        "type": "bytes32"
+      },
+      {
+        "internalType": "bytes32",
+        "name": "variantCommitment",
+        "type": "bytes32"
+      },
+      {
+        "internalType": "address",
+        "name": "donor",
+        "type": "address"
+      }
+    ],
+    "name": "hasVerifiedDatasetTraitVariant",
     "outputs": [
       {
         "internalType": "bool",
@@ -1232,7 +1377,7 @@
     "inputs": [],
     "name": "renounceOwnership",
     "outputs": [],
-    "stateMutability": "nonpayable",
+    "stateMutability": "view",
     "type": "function"
   },
   {
@@ -1285,6 +1430,32 @@
       }
     ],
     "name": "setApprovedLabAttestor",
+    "outputs": [],
+    "stateMutability": "nonpayable",
+    "type": "function"
+  },
+  {
+    "inputs": [
+      {
+        "internalType": "bool",
+        "name": "paused",
+        "type": "bool"
+      }
+    ],
+    "name": "setBountyCreationPaused",
+    "outputs": [],
+    "stateMutability": "nonpayable",
+    "type": "function"
+  },
+  {
+    "inputs": [
+      {
+        "internalType": "address",
+        "name": "registryAddr",
+        "type": "address"
+      }
+    ],
+    "name": "setGenomicsRegistry",
     "outputs": [],
     "stateMutability": "nonpayable",
     "type": "function"
@@ -1461,6 +1632,66 @@
       }
     ],
     "stateMutability": "view",
+    "type": "function"
+  },
+  {
+    "inputs": [
+      {
+        "internalType": "bytes32",
+        "name": "targetTraitId",
+        "type": "bytes32"
+      },
+      {
+        "components": [
+          {
+            "internalType": "uint256[2]",
+            "name": "a",
+            "type": "uint256[2]"
+          },
+          {
+            "internalType": "uint256[2][2]",
+            "name": "b",
+            "type": "uint256[2][2]"
+          },
+          {
+            "internalType": "uint256[2]",
+            "name": "c",
+            "type": "uint256[2]"
+          }
+        ],
+        "internalType": "struct GenomicZkBountyStorage.ZkProof",
+        "name": "proof",
+        "type": "tuple"
+      },
+      {
+        "internalType": "bytes32",
+        "name": "variantCommitment",
+        "type": "bytes32"
+      },
+      {
+        "internalType": "bytes32",
+        "name": "rawDataHash",
+        "type": "bytes32"
+      },
+      {
+        "internalType": "address",
+        "name": "labAttestor",
+        "type": "address"
+      },
+      {
+        "internalType": "uint256",
+        "name": "attestationDeadline",
+        "type": "uint256"
+      },
+      {
+        "internalType": "bytes",
+        "name": "labSignature",
+        "type": "bytes"
+      }
+    ],
+    "name": "verifyDatasetTraitStandalone",
+    "outputs": [],
+    "stateMutability": "nonpayable",
     "type": "function"
   },
   {

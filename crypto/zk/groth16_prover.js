@@ -31,6 +31,8 @@ export const CIRCUIT_WIRES = 370;    // 0:ONE, 1..3:pubIn, 4..5:prvIn, 6..368:91
 export const CIRCUIT_CONSTRAINTS = 366; // 1 non-zero guard + 91*4 MiMC-7 gates + 1 domainBind gate
 // F77: SHA-256 digest of frontend/public/zk/genomic_variant.zkey (209,343 B) verified before browser/Node proving
 export const EXPECTED_ZKEY_SHA256 = "0xefac574fb364bae04410ce5761645482c71f87a767974c723c11a3cb4491879c";
+// ZK-04: Canonical keccak256 digest of 22 EIP-197 BN254 verification key coordinates matching GenomicZkVerifier.verificationKeyHash()
+export const EXPECTED_VK_HASH = "0x58def4da0f0b911935a00233b1062c60411f09a937ad4d2204d0f232a7847ffd";
 
 /**
  * Verifies the SHA-256 integrity of a loaded Groth16 .zkey proving key buffer against
@@ -557,6 +559,39 @@ export function formatVerificationKeyForSolidity(vk) {
     ic2: g1(vk.IC[2], "IC[2]"),
     ic3: g1(vk.IC[3], "IC[3]"),
   };
+}
+
+/**
+ * Compute the canonical 32-byte keccak256 digest of a 3-public-input snarkjs verification_key.json
+ * matching GenomicZkVerifier.verificationKeyHash() on-chain (ZK-04).
+ */
+export function computeVerificationKeyHash(vk) {
+  const f = formatVerificationKeyForSolidity(vk);
+  const words = [
+    f.alpha[0],
+    f.alpha[1],
+    f.beta[0][0],
+    f.beta[0][1],
+    f.beta[1][0],
+    f.beta[1][1],
+    f.gamma[0][0],
+    f.gamma[0][1],
+    f.gamma[1][0],
+    f.gamma[1][1],
+    f.delta[0][0],
+    f.delta[0][1],
+    f.delta[1][0],
+    f.delta[1][1],
+    f.ic0[0],
+    f.ic0[1],
+    f.ic1[0],
+    f.ic1[1],
+    f.ic2[0],
+    f.ic2[1],
+    f.ic3[0],
+    f.ic3[1],
+  ];
+  return ethers.keccak256(ethers.AbiCoder.defaultAbiCoder().encode(Array(22).fill("uint256"), words));
 }
 
 /**

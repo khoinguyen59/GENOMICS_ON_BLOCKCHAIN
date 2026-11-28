@@ -604,7 +604,12 @@ async function main() {
     console.log("[PROD] SKIP_SEEDING=1 & INITIAL_LAB_ATTESTOR unset -> zero initial lab attestors approved (deployer least-privilege).");
   }
   await (await zkVerifier.connect(deployer).setRequireLabAttestation(true)).wait();
-  console.log("[OK] requireLabAttestation=true enforced on GenomicZkVerifier.");
+  const configuredMaxBountyDurSec = Number(process.env.MAX_BOUNTY_DURATION_SEC || 90 * 86400);
+  if (Number.isSafeInteger(configuredMaxBountyDurSec) && configuredMaxBountyDurSec >= 3600 && configuredMaxBountyDurSec <= 365 * 86400) {
+    await (await zkVerifier.connect(deployer).setMaxBountyDuration(configuredMaxBountyDurSec)).wait();
+  }
+  const pinnedVkHash = await zkVerifier.verificationKeyHash();
+  console.log(`[OK] requireLabAttestation=true, maxBountyDuration=${configuredMaxBountyDurSec}s, VK_HASH=${pinnedVkHash} enforced on GenomicZkVerifier.`);
 
   const publicSeeds = [];
   const secretSeeds = [];

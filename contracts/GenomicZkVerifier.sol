@@ -57,6 +57,8 @@ contract GenomicZkVerifier is GenomicZkBountyStorage, ReentrancyGuard, Ownable2S
     bool public bountyCreationPaused;
     /// @notice Optional linked GenomicsRegistry contract used to validate registered dataset rawDataHashes.
     address public genomicsRegistry;
+    /// @notice Governance-configurable maximum active duration for newly created bounties (<= MAX_BOUNTY_DURATION).
+    uint256 public maxBountyDuration = MAX_BOUNTY_DURATION;
     /// @notice Bounty ID to the verification key epoch active when the bounty was created.
     mapping(uint256 => uint256) public bountyVkEpoch;
     mapping(uint256 => mapping(bytes32 => mapping(address => uint256))) private _slotRingCursor;
@@ -304,6 +306,50 @@ contract GenomicZkVerifier is GenomicZkBountyStorage, ReentrancyGuard, Ownable2S
     }
 
     /**
+     * @notice Update the maximum active duration permitted for newly created ZK bounties (SC-02 anti-squatting cap).
+     * @param newMaxDuration Maximum duration in seconds (bounded between MIN_BOUNTY_DURATION and MAX_BOUNTY_DURATION).
+     */
+    function setMaxBountyDuration(uint256 newMaxDuration) external onlyOwner {
+        if (newMaxDuration < MIN_BOUNTY_DURATION || newMaxDuration > MAX_BOUNTY_DURATION) {
+            revert InvalidBountyParameters();
+        }
+        uint256 oldDuration = maxBountyDuration;
+        maxBountyDuration = newMaxDuration;
+        emit MaxBountyDurationUpdated(oldDuration, newMaxDuration);
+    }
+
+    /**
+     * @notice Compute the canonical keccak-256 digest of the currently stored Groth16 verification key (ZK-04).
+     * @return vkHash 32-byte keccak-256 hash over the 22 BN254 coordinates `(alpha, beta, gamma, delta, ic0..ic3)`.
+     */
+    function verificationKeyHash() public view returns (bytes32 vkHash) {
+        uint256[22] memory words;
+        words[0] = alpha.x;
+        words[1] = alpha.y;
+        words[2] = beta.x0;
+        words[3] = beta.x1;
+        words[4] = beta.y0;
+        words[5] = beta.y1;
+        words[6] = gamma.x0;
+        words[7] = gamma.x1;
+        words[8] = gamma.y0;
+        words[9] = gamma.y1;
+        words[10] = delta.x0;
+        words[11] = delta.x1;
+        words[12] = delta.y0;
+        words[13] = delta.y1;
+        words[14] = ic0.x;
+        words[15] = ic0.y;
+        words[16] = ic1.x;
+        words[17] = ic1.y;
+        words[18] = ic2.x;
+        words[19] = ic2.y;
+        words[20] = ic3.x;
+        words[21] = ic3.y;
+        return keccak256(abi.encode(words));
+    }
+
+    /**
      * @notice Permissionless bounded batch cleanup for expired or superseded-epoch bounty slots (capped at MAX_BATCH_PRUNE_STEPS = 256).
      * @param maxIterations Maximum number of active slots to inspect in this transaction.
      * @return pruned Number of expired or superseded slots reclaimed.
@@ -311,6 +357,62 @@ contract GenomicZkVerifier is GenomicZkBountyStorage, ReentrancyGuard, Ownable2S
     function pruneExpiredBounties(uint256 maxIterations) external returns (uint256 pruned) {
         uint256 steps = maxIterations > MAX_BATCH_PRUNE_STEPS ? MAX_BATCH_PRUNE_STEPS : maxIterations;
         return _pruneExpiredBounded(steps, false);
+    }
+
+    /**
+     * @notice Permissionless batch settlement & slot sweep for expired or superseded-epoch bounties (SC-02).
+     *         Marks expired bounties inactive, reclaims global/per-sponsor slots, and returns unused funding to sponsors.
+     * @param maxIterations Maximum number of active entries to inspect (capped at MAX_BATCH_PRUNE_STEPS = 256).
+     * @return swept Number of expired or superseded bounties settled and removed.
+     */
+    function sweepExpiredBounties(uint256 maxIterations) external nonReentrant returns (uint256 swept) {
+        uint256 len = _activeBountyEntries.length;
+        if (len < 1 || maxIterations < 1) return 0;
+        uint256 limit = maxIterations > MAX_BATCH_PRUNE_STEPS ? MAX_BATCH_PRUNE_STEPS : maxIterations;
+        if (limit > len) limit = len;
+        uint256 curEpoch = vkEpoch;
+        uint256 idx = _pruneCursor;
+        if (!(idx < len)) idx = 0;
+
+        address[] memory recipients = new address[](limit);
+        uint256[] memory amounts = new uint256[](limit);
+
+        for (uint256 step = 0; step < limit && _activeBountyEntries.length > 0; ) {
+            if (!(idx < _activeBountyEntries.length)) idx = 0;
+            uint256 entry = _activeBountyEntries[idx];
+            uint256 bId = entry & BOUNTY_ID_MASK;
+            if (_isBountySupersededOrExpired(bId, entry >> 192, curEpoch)) {
+                ZkBounty storage b = bounties[bId];
+                uint256 refundAmount = b.remainingFunding;
+                address sponsorAddr = b.sponsor;
+                b.isActive = false;
+                b.remainingFunding = 0;
+                _removeActiveBounty(bId);
+                recipients[swept] = sponsorAddr;
+                amounts[swept] = refundAmount;
+                emit ZkBountyClosed(bId, sponsorAddr, refundAmount);
+                unchecked {
+                    ++swept;
+                }
+            } else {
+                unchecked {
+                    ++idx;
+                }
+            }
+            unchecked {
+                ++step;
+            }
+        }
+        _pruneCursor = _activeBountyEntries.length > 0 ? idx % _activeBountyEntries.length : 0;
+
+        for (uint256 k = 0; k < swept; ) {
+            if (amounts[k] > 0) {
+                PAYMENT_TOKEN.safeTransfer(recipients[k], amounts[k]);
+            }
+            unchecked {
+                ++k;
+            }
+        }
     }
 
     /**
@@ -404,6 +506,7 @@ contract GenomicZkVerifier is GenomicZkBountyStorage, ReentrancyGuard, Ownable2S
         // Opportunistically reclaim expired & newly-superseded prior-epoch slots after vkEpoch bump (F02/F11).
         _pruneExpiredBounded(64, false);
         emit VerificationKeyUpdated(msg.sender);
+        emit VerificationKeyHashPinned(vkEpoch, verificationKeyHash());
     }
 
     /**
@@ -449,6 +552,7 @@ contract GenomicZkVerifier is GenomicZkBountyStorage, ReentrancyGuard, Ownable2S
         // Opportunistically reclaim expired & newly-superseded prior-epoch slots after vkEpoch bump (F02/F11).
         _pruneExpiredBounded(64, false);
         emit VerificationKeyUpdated(msg.sender);
+        emit VerificationKeyHashPinned(vkEpoch, verificationKeyHash());
     }
 
     function _isValidUtf8(bytes calldata b) internal pure returns (bool) {
@@ -515,6 +619,7 @@ contract GenomicZkVerifier is GenomicZkBountyStorage, ReentrancyGuard, Ownable2S
             rewardPerClaim < MIN_BOUNTY_REWARD ||
             maxClaims == 0 ||
             durationSeconds < MIN_BOUNTY_DURATION ||
+            durationSeconds > maxBountyDuration ||
             durationSeconds > MAX_BOUNTY_DURATION
         ) {
             revert InvalidBountyParameters();
@@ -691,6 +796,7 @@ contract GenomicZkVerifier is GenomicZkBountyStorage, ReentrancyGuard, Ownable2S
         uint256 attestationDeadline,
         bytes calldata labSignature
     ) external nonReentrant {
+        if (requireLabAttestation) revert InvalidLabAttestation();
         address requiredAttestor = _requireValidAttestorContext(bountyId, attestationDeadline);
         bytes32 digest = MessageHashUtils.toEthSignedMessageHash(
             keccak256(

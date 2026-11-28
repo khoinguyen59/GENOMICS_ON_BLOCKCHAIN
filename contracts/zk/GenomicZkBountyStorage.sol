@@ -48,10 +48,12 @@ abstract contract GenomicZkBountyStorage {
 
     /// @notice Minimum active duration for a ZK genotype bounty (1 hour).
     uint256 public constant MIN_BOUNTY_DURATION = 1 hours;
-    /// @notice Maximum active duration for a ZK genotype bounty (365 days).
+    /// @notice Hard upper ceiling on active duration for a ZK genotype bounty (365 days).
     uint256 public constant MAX_BOUNTY_DURATION = 365 days;
-    /// @notice Minimum per-claim donor reward in $GENO wei (1 $GENO).
-    uint256 public constant MIN_BOUNTY_REWARD = 1 ether;
+    /// @notice Default production-recommended active duration ceiling (90 days).
+    uint256 public constant DEFAULT_PROD_MAX_BOUNTY_DURATION = 90 days;
+    /// @notice Minimum per-claim donor reward in $GENO wei (10 $GENO, anti-Sybil slot-squatting floor).
+    uint256 public constant MIN_BOUNTY_REWARD = 10 ether;
     /// @notice Global ceiling on simultaneously active funded bounties (anti-DoS).
     uint256 public constant MAX_ACTIVE_BOUNTIES = 1024;
     /// @notice Maximum simultaneously active bounties allowed per individual sponsor.
@@ -98,6 +100,20 @@ abstract contract GenomicZkBountyStorage {
      * @param updater Governance address that performed the VK ceremony update.
      */
     event VerificationKeyUpdated(address indexed updater);
+
+    /**
+     * @notice Emitted whenever a Groth16 verification key is installed, anchoring its canonical keccak-256 hash.
+     * @param vkEpoch Active monotonic verification key epoch.
+     * @param vkHash Canonical keccak-256 digest over `(alpha, beta, gamma, delta, ic0, ic1, ic2, ic3)`.
+     */
+    event VerificationKeyHashPinned(uint256 indexed vkEpoch, bytes32 indexed vkHash);
+
+    /**
+     * @notice Emitted when governance updates the maximum allowed duration for newly created bounties.
+     * @param oldDuration Previous maximum bounty duration in seconds.
+     * @param newDuration Updated maximum bounty duration in seconds.
+     */
+    event MaxBountyDurationUpdated(uint256 indexed oldDuration, uint256 indexed newDuration);
 
     /**
      * @notice Emitted when governance pauses or unpauses new ZK bounty creation.

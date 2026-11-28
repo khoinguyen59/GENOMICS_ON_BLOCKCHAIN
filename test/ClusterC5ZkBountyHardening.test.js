@@ -1,0 +1,329 @@
+import { expect } from "chai";
+import hre from "hardhat";
+import fs from "node:fs";
+import path from "node:path";
+import * as snarkjs from "snarkjs";
+import {
+  EXPECTED_VK_HASH,
+  computeDonorWitnessCommitment,
+  computeVerificationKeyHash,
+  formatVerificationKeyForSolidity,
+  generateGroth16ProofWithZkey,
+  terminateGroth16Prover,
+} from "../crypto/zk/groth16_prover.js";
+import { claimZkTraitBounty } from "../frontend/src/services/datasetService.js";
+
+const BN254_P_MOD = 21888242871839275222246405745257275088696311157297823662689037894645226208583n;
+const CID_RAW = "QmZ4tDuvesekSs4qM5ZBKpXiZGun7S2CYtEZRB3DYXkjGx";
+const CID_SUM = "QmPZ9qBzzyAtRaQQQUZr6xHS6wVfETRR249s63UME18znJ";
+const CID_META = "QmYwAPJzv5CZsnA625s3Xf2nemtYgPpHdWEz79ojWnPbdG";
+const URI_META = `ipfs://${CID_META}`;
+
+describe("Cluster C5 — ZK Groth16 Verification Key Pinning, Dataset Attestation & Anti-Squatting", function () {
+  this.timeout(180000);
+
+  after(async function () {
+    await terminateGroth16Prover();
+  });
+
+  async function deployFixture() {
+    const conn = await hre.network.create();
+    const { ethers } = conn;
+    const [owner, sponsor, donor, lab, sweeper] = await ethers.getSigners();
+
+    const TokenF = await ethers.getContractFactory("GenomicToken");
+    const token = await TokenF.deploy(owner.address);
+    await token.waitForDeployment();
+
+    const NftF = await ethers.getContractFactory("GenomicNFT");
+    const nft = await NftF.deploy(owner.address, 1000);
+    await nft.waitForDeployment();
+
+    const RegF = await ethers.getContractFactory("GenomicsRegistry");
+    const registry = await RegF.deploy(token.target, nft.target, owner.address);
+    await registry.waitForDeployment();
+    await (await nft.setRegistryContract(registry.target)).wait();
+
+    const ZkF = await ethers.getContractFactory("GenomicZkVerifier");
+    const zkVerifier = await ZkF.deploy(token.target);
+    await zkVerifier.waitForDeployment();
+
+    await (await registry.setZkVerifier(zkVerifier.target)).wait();
+    await (await zkVerifier.setGenomicsRegistry(registry.target)).wait();
+    await (await zkVerifier.setApprovedLabAttestor(lab.address, true)).wait();
+
+    const vkJson = JSON.parse(
+      fs.readFileSync(path.resolve("frontend/public/zk/verification_key.json"), "utf8")
+    );
+    const vkSol = formatVerificationKeyForSolidity(vkJson);
+    const setupTx = await zkVerifier.setupVerificationKeyV2(
+      vkSol.alpha,
+      vkSol.beta,
+      vkSol.gamma,
+      vkSol.delta,
+      vkSol.ic0,
+      vkSol.ic1,
+      vkSol.ic2,
+      vkSol.ic3
+    );
+    const setupReceipt = await setupTx.wait();
+
+    await (await token.transfer(sponsor.address, ethers.parseEther("5000"))).wait();
+    await (await token.connect(sponsor).approve(zkVerifier.target, ethers.MaxUint256)).wait();
+
+    async function advanceTime(sec) {
+      await ethers.provider.send("evm_increaseTime", [Number(sec)]);
+      await ethers.provider.send("evm_mine", []);
+    }
+
+    return {
+      conn,
+      ethers,
+      owner,
+      sponsor,
+      donor,
+      lab,
+      sweeper,
+      token,
+      nft,
+      registry,
+      zkVerifier,
+      vkJson,
+      setupReceipt,
+      advanceTime,
+    };
+  }
+
+  it("SC-02: enforces 10 GENO floor, configurable maxBountyDuration (90d), and permissionless sweepExpiredBounties refunding & freeing squatted slots", async function () {
+    const { ethers, owner, sponsor, sweeper, token, zkVerifier, advanceTime } = await deployFixture();
+    const traitId = ethers.id("ALDH2_rs671_SC02");
+    const lab = (await ethers.getSigners())[3];
+
+    expect(await zkVerifier.MIN_BOUNTY_REWARD()).to.equal(ethers.parseEther("10"));
+    expect(await zkVerifier.DEFAULT_PROD_MAX_BOUNTY_DURATION()).to.equal(90n * 86400n);
+
+    // 1 GENO and 9.99 GENO Sybil dust rewards are rejected
+    await expect(
+      zkVerifier.connect(sponsor).createAttestedZkBounty(traitId, "Dust 1 GENO", ethers.parseEther("1"), 1, 3600, lab.address)
+    ).to.be.revertedWithCustomError(zkVerifier, "InvalidBountyParameters");
+    await expect(
+      zkVerifier.connect(sponsor).createAttestedZkBounty(traitId, "Below 10 GENO", ethers.parseEther("9.99"), 1, 3600, lab.address)
+    ).to.be.revertedWithCustomError(zkVerifier, "InvalidBountyParameters");
+
+    // Non-owner cannot change maxBountyDuration; invalid bounds revert
+    await expect(
+      zkVerifier.connect(sponsor).setMaxBountyDuration(90 * 86400)
+    ).to.be.revertedWithCustomError(zkVerifier, "OwnableUnauthorizedAccount");
+    await expect(
+      zkVerifier.connect(owner).setMaxBountyDuration(1800)
+    ).to.be.revertedWithCustomError(zkVerifier, "InvalidBountyParameters");
+    await expect(
+      zkVerifier.connect(owner).setMaxBountyDuration(366 * 86400)
+    ).to.be.revertedWithCustomError(zkVerifier, "InvalidBountyParameters");
+
+    // Configure production 90-day duration ceiling
+    await expect(zkVerifier.connect(owner).setMaxBountyDuration(90 * 86400))
+      .to.emit(zkVerifier, "MaxBountyDurationUpdated")
+      .withArgs(365n * 86400n, 90n * 86400n);
+
+    // 91-day slot squatting attempt is blocked immediately
+    await expect(
+      zkVerifier.connect(sponsor).createAttestedZkBounty(traitId, "Squat 91d", ethers.parseEther("10"), 1, 91 * 86400, lab.address)
+    ).to.be.revertedWithCustomError(zkVerifier, "InvalidBountyParameters");
+
+    // Sponsor fills all 4 per-sponsor slots; 5th reverts with SponsorActiveBountyCapExceeded
+    const preSponsorBal = await token.balanceOf(sponsor.address);
+    for (let i = 0; i < 4; i++) {
+      await (
+        await zkVerifier
+          .connect(sponsor)
+          .createAttestedZkBounty(traitId, `Cohort Slot ${i}`, ethers.parseEther("10"), 1, 3600, lab.address)
+      ).wait();
+    }
+    expect(await zkVerifier.sponsorActiveBounties(sponsor.address)).to.equal(4n);
+    await expect(
+      zkVerifier.connect(sponsor).createAttestedZkBounty(traitId, "5th Slot", ethers.parseEther("10"), 1, 3600, lab.address)
+    ).to.be.revertedWithCustomError(zkVerifier, "SponsorActiveBountyLimitReached");
+
+    // After expiry, permissionless third party sweeps expired bounties, returning funds & freeing slots
+    await advanceTime(3610);
+    const sweepTx = await zkVerifier.connect(sweeper).sweepExpiredBounties(16);
+    await sweepTx.wait();
+
+    expect(await token.balanceOf(sponsor.address)).to.equal(preSponsorBal);
+    expect(await zkVerifier.sponsorActiveBounties(sponsor.address)).to.equal(0n);
+    expect(await zkVerifier.activeBountyCount()).to.equal(0n);
+    for (let id = 1n; id <= 4n; id++) {
+      const b = await zkVerifier.bounties(id);
+      expect(b.isActive).to.equal(false);
+      expect(b.remainingFunding).to.equal(0n);
+    }
+  });
+
+  it("ZK-02 & ZK-03: blocks un-bound claimAttestedZkBounty when requireLabAttestation=true, rejects missing rawDataHash in client service, and settles dataset-bound claims", async function () {
+    const { ethers, sponsor, donor, lab, registry, zkVerifier } = await deployFixture();
+    const traitId = ethers.id("ALDH2_rs671_ZK03");
+    const rawHash = ethers.keccak256(ethers.toUtf8Bytes("donor-vcf-zk03"));
+
+    expect(await zkVerifier.requireLabAttestation()).to.equal(true);
+
+    // Unattested bounty creation blocked
+    await expect(
+      zkVerifier.connect(sponsor).createZkBounty(traitId, "Unattested", ethers.parseEther("10"), 1, 86400)
+    ).to.be.revertedWithCustomError(zkVerifier, "LabAttestationRequired");
+
+    // Register donor dataset and create lab-attested bounty
+    await (
+      await registry
+        .connect(donor)
+        .registerGenomicData(rawHash, CID_RAW, CID_SUM, CID_META, URI_META, ethers.parseEther("25"), 86400, 500)
+    ).wait();
+    await (
+      await zkVerifier
+        .connect(sponsor)
+        .createAttestedZkBounty(traitId, "Certified ALDH2 Study", ethers.parseEther("15"), 2, 86400, lab.address)
+    ).wait();
+
+    const chainId = Number((await ethers.provider.getNetwork()).chainId);
+    const vkEpoch = Number(await zkVerifier.vkEpoch());
+    const secret = "DONOR_ZK03_PRIVATE_WITNESS";
+    const commitment = computeDonorWitnessCommitment(donor.address, traitId, secret);
+    const zkeySource = new Uint8Array(fs.readFileSync(path.resolve("frontend/public/zk/genomic_variant.zkey")));
+    const proofRes = await generateGroth16ProofWithZkey({
+      snarkjs,
+      zkeySource,
+      donorAddress: donor.address,
+      targetTraitId: traitId,
+      variantCommitment: commitment,
+      witnessSecret: secret,
+      bountyId: 1,
+      verifierAddress: zkVerifier.target,
+      chainId,
+      vkEpoch,
+    });
+
+    const latestTs = Number((await ethers.provider.getBlock("latest")).timestamp);
+    const deadline = latestTs + 3600;
+    const coder = ethers.AbiCoder.defaultAbiCoder();
+
+    // Legacy donor-only attestation (no rawDataHash) MUST revert on-chain when requireLabAttestation == true
+    const legacyDigest = ethers.keccak256(
+      coder.encode(
+        ["string", "uint256", "address", "uint256", "bytes32", "address", "bytes32", "uint256"],
+        ["GENOCHAIN_LAB_ATTESTATION_V1", BigInt(chainId), zkVerifier.target, 1n, traitId, donor.address, commitment, BigInt(deadline)]
+      )
+    );
+    const legacySig = await lab.signMessage(ethers.getBytes(legacyDigest));
+    await expect(
+      zkVerifier
+        .connect(donor)
+        .claimAttestedZkBounty(1n, proofRes.proof.a, proofRes.proof.b, proofRes.proof.c, commitment, deadline, legacySig)
+    ).to.be.revertedWithCustomError(zkVerifier, "InvalidLabAttestation");
+
+    // Client service claimZkTraitBounty MUST reject empty datasetRawDataHash before broadcasting
+    let clientErr = "";
+    try {
+      await claimZkTraitBounty({
+        signer: donor,
+        verifierAddress: zkVerifier.target,
+        registryAddress: registry.target,
+        bountyId: 1,
+        targetTraitId: traitId,
+        witnessSecret: secret,
+        labSignature: legacySig,
+        attestationDeadline: deadline,
+        rawDataHash: "",
+      });
+    } catch (err) {
+      clientErr = String(err?.message || err);
+    }
+    expect(clientErr).to.include("rawDataHash");
+
+    // Authentic dataset-bound lab attestation succeeds and anchors trait to rawDataHash
+    const dsDigest = ethers.keccak256(
+      coder.encode(
+        ["string", "uint256", "address", "uint256", "bytes32", "address", "bytes32", "bytes32", "uint256"],
+        [
+          "GENOCHAIN_LAB_DATASET_ATTESTATION_V1",
+          BigInt(chainId),
+          zkVerifier.target,
+          1n,
+          traitId,
+          donor.address,
+          commitment,
+          rawHash,
+          BigInt(deadline),
+        ]
+      )
+    );
+    const dsSig = await lab.signMessage(ethers.getBytes(dsDigest));
+    await (
+      await zkVerifier
+        .connect(donor)
+        .claimDatasetAttestedZkBounty(
+          1n,
+          proofRes.proof.a,
+          proofRes.proof.b,
+          proofRes.proof.c,
+          commitment,
+          rawHash,
+          deadline,
+          dsSig
+        )
+    ).wait();
+
+    expect(await zkVerifier.hasClaimedBounty(1n, donor.address)).to.equal(true);
+    expect(await zkVerifier.hasVerifiedDatasetTrait(rawHash, traitId, donor.address)).to.equal(true);
+    expect(await registry.verifyDatasetBoundTrait(1n, traitId)).to.equal(true);
+  });
+
+  it("ZK-04: pins exact EXPECTED_VK_HASH on-chain & in JS prover and rejects malformed inputs cleanly", async function () {
+    const { zkVerifier, vkJson, setupReceipt } = await deployFixture();
+
+    const jsVkHash = computeVerificationKeyHash(vkJson);
+    const onChainVkHash = await zkVerifier.verificationKeyHash();
+    expect(jsVkHash.toLowerCase()).to.equal(EXPECTED_VK_HASH.toLowerCase());
+    expect(onChainVkHash.toLowerCase()).to.equal(EXPECTED_VK_HASH.toLowerCase());
+
+    const pinnedEvents = setupReceipt.logs
+      .map((l) => {
+        try {
+          return zkVerifier.interface.parseLog(l);
+        } catch {
+          return null;
+        }
+      })
+      .filter((p) => p && p.name === "VerificationKeyHashPinned");
+    expect(pinnedEvents.length).to.equal(1);
+    expect(pinnedEvents[0].args.vkEpoch).to.equal(1n);
+    expect(String(pinnedEvents[0].args.vkHash).toLowerCase()).to.equal(EXPECTED_VK_HASH.toLowerCase());
+
+    // Gate 22 boundary/malformed input fuzz on computeVerificationKeyHash
+    const badInputs = [
+      null,
+      undefined,
+      "",
+      "   ",
+      "abc",
+      123,
+      1.5,
+      Infinity,
+      true,
+      [1],
+      {},
+      { ...vkJson, vk_alpha_1: [String(BN254_P_MOD), "2"] },
+    ];
+    for (const bad of badInputs) {
+      let threwTypeError = false;
+      let threwControlled = false;
+      try {
+        computeVerificationKeyHash(bad);
+      } catch (err) {
+        if (err instanceof TypeError) threwTypeError = true;
+        else if (err instanceof Error) threwControlled = true;
+      }
+      expect(threwTypeError, `Unexpected TypeError for input ${String(bad)}`).to.equal(false);
+      expect(threwControlled, `Expected controlled Error for input ${String(bad)}`).to.equal(true);
+    }
+  });
+});

@@ -2127,6 +2127,8 @@ export async function claimZkTraitBounty({
   rawDataHash = null,
   attestationDeadline = null,
   labSignature = null,
+  verifierAddress = null,
+  registryAddress = null,
   account,
   signer
 }) {
@@ -2173,8 +2175,15 @@ export async function claimZkTraitBounty({
     }
   }
   return executeSerializedTx(donorAddress, async () => {
-    const registry = new ethers.Contract(contractAddresses.GenomicsRegistry, GenomicsRegistryABI, signer);
-    const zkAddrOnChain = await registry.zkVerifier().catch(() => ethers.ZeroAddress);
+    const activeRegAddr =
+      registryAddress && ethers.isAddress(registryAddress)
+        ? registryAddress
+        : contractAddresses.GenomicsRegistry;
+    const registry = new ethers.Contract(activeRegAddr, GenomicsRegistryABI, signer);
+    const zkAddrOnChain =
+      verifierAddress && ethers.isAddress(verifierAddress)
+        ? verifierAddress
+        : await registry.zkVerifier().catch(() => ethers.ZeroAddress);
     const targetZkAddr =
       zkAddrOnChain && zkAddrOnChain !== ethers.ZeroAddress
         ? zkAddrOnChain
@@ -2183,6 +2192,22 @@ export async function claimZkTraitBounty({
     const vkEpoch = Number(await zk.vkEpoch());
     const requiredAttestor = await zk.bountyRequiredAttestor(bountyId).catch(() => ethers.ZeroAddress);
     const isAttested = Boolean(requiredAttestor && requiredAttestor !== ethers.ZeroAddress);
+
+    const sigStr = String(labSignature || "").trim();
+    const deadlineNum = Number(attestationDeadline);
+    if (isAttested) {
+      if (!hasDatasetBinding) {
+        throw new Error(
+          "Certified Lab-Attested Bounty requires a valid registered dataset rawDataHash (0x...) bound to the lab attestation."
+        );
+      }
+      if (!sigStr || !/^0x[0-9a-fA-F]{130}$/.test(sigStr)) {
+        throw new Error("Certified Lab-Attested Bounty requires a valid 65-byte ECDSA lab attestation signature (0x...).");
+      }
+      if (!Number.isFinite(deadlineNum) || deadlineNum <= 0) {
+        throw new Error("Certified Lab-Attested Bounty requires a valid Unix attestation deadline timestamp.");
+      }
+    }
 
     let variantCommitment = hasExplicitCommitment ? cleanExplicitComm : null;
 
@@ -2234,37 +2259,17 @@ export async function claimZkTraitBounty({
     let tx;
     let datasetBound = false;
     if (isAttested) {
-      const sigStr = String(labSignature || "").trim();
-      const deadlineNum = Number(attestationDeadline);
-      if (!sigStr || !/^0x[0-9a-fA-F]{130}$/.test(sigStr)) {
-        throw new Error("Certified Lab-Attested Bounty requires a valid 65-byte ECDSA lab attestation signature (0x...).");
-      }
-      if (!Number.isFinite(deadlineNum) || deadlineNum <= 0) {
-        throw new Error("Certified Lab-Attested Bounty requires a valid Unix attestation deadline timestamp.");
-      }
-      if (hasDatasetBinding && typeof zk.claimDatasetAttestedZkBounty === "function") {
-        datasetBound = true;
-        tx = await zk.claimDatasetAttestedZkBounty(
-          bountyId,
-          proof.a,
-          proof.b,
-          proof.c,
-          variantCommitment,
-          trimmedRawDataHash,
-          BigInt(Math.floor(deadlineNum)),
-          sigStr
-        );
-      } else {
-        tx = await zk.claimAttestedZkBounty(
-          bountyId,
-          proof.a,
-          proof.b,
-          proof.c,
-          variantCommitment,
-          BigInt(Math.floor(deadlineNum)),
-          sigStr
-        );
-      }
+      datasetBound = true;
+      tx = await zk.claimDatasetAttestedZkBounty(
+        bountyId,
+        proof.a,
+        proof.b,
+        proof.c,
+        variantCommitment,
+        trimmedRawDataHash,
+        BigInt(Math.floor(deadlineNum)),
+        sigStr
+      );
     } else {
       tx = await zk.claimZkBounty(bountyId, proof, variantCommitment);
     }

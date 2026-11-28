@@ -293,9 +293,15 @@ async function main() {
   }
   if (!allowUnconfiguredVk) {
     check(
-      "GenomicZkVerifier.vkEpoch() > 0 (Groth16 VK configured)",
-      vkEpoch > 0n,
+      "GenomicZkVerifier.vkEpoch > 0 (Groth16 VK configured)",
+      BigInt(vkEpoch) > 0n,
       `vkEpoch=${vkEpoch.toString()}`
+    );
+    const pinnedVkHash = await zkVerifier.verificationKeyHash();
+    check(
+      "GenomicZkVerifier.verificationKeyHash() is non-zero (VK_HASH pinned)",
+      pinnedVkHash !== ethers.ZeroHash,
+      `VK_HASH=${pinnedVkHash}`
     );
     check(
       "GenomicZkVerifier V2 3-input Groth16 IC points configured (ic2.x != 0 && ic3.x != 0)",

@@ -16,7 +16,12 @@ import { fileURLToPath } from "node:url";
 import { execFileSync } from "node:child_process";
 import * as snarkjs from "snarkjs";
 import { ethers } from "ethers";
-import { generateGroth16ProofWithZkey, terminateGroth16Prover } from "../../crypto/zk/groth16_prover.js";
+import {
+  EXPECTED_VK_HASH,
+  computeVerificationKeyHash,
+  generateGroth16ProofWithZkey,
+  terminateGroth16Prover,
+} from "../../crypto/zk/groth16_prover.js";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
 const R_MOD = 21888242871839275222246405745257275088548364400416034343698204186575808495617n;
@@ -384,6 +389,11 @@ async function main() {
   );
   assert(exportedVk.protocol === "groth16" && exportedVk.curve === "bn128", "Unexpected VK protocol/curve");
   assert(Number(exportedVk.nPublic) === 3 && Array.isArray(exportedVk.IC) && exportedVk.IC.length === 4, "Expected 3-public-input VK (IC.length === 4)");
+  const computedVkHash = computeVerificationKeyHash(exportedVk);
+  assert(
+    computedVkHash.toLowerCase() === EXPECTED_VK_HASH.toLowerCase(),
+    `VK_HASH mismatch: expected ${EXPECTED_VK_HASH}, got ${computedVkHash}`
+  );
 
   try {
     const proofRes = await generateGroth16ProofWithZkey({
@@ -414,7 +424,7 @@ async function main() {
   console.log(`  - .circom constants & algebraic gates : ${spec.rounds} MiMC-7 rounds, 3 public inputs, 0 slack`);
   console.log(`  - .r1cs binary constraint parity      : ${r1cs.mConstraints} / 366 exact wire+coeff matches (${r1cs.nWires} wires)`);
   console.log(`  - Witness + negative tamper vectors   : ${vectors.length} valid vectors passed; 12/12 tampered wires rejected`);
-  console.log(`  - .zkey <-> verification_key.json     : exact export match (IC=${exportedVk.IC.length}), authentic proof verified, 3/3 tamper rejected`);
+  console.log(`  - .zkey <-> verification_key.json     : exact export match (IC=${exportedVk.IC.length}), VK_HASH=${computedVkHash}, authentic proof verified, 3/3 tamper rejected`);
   console.log(`  - circom CLI binary on PATH           : ${circomBin ? circomBin : "absent (verified via independent mathematical parser + binary R1CS + Groth16 proof)"}`);
 }
 

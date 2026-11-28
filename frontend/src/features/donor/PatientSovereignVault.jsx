@@ -292,6 +292,12 @@ export default function PatientSovereignVault({
           }
         }
       }
+      if (bounty.isAttested) {
+        if (!zkDatasetRawHash || !/^0x[0-9a-fA-F]{64}$/.test(zkDatasetRawHash) || zkDatasetRawHash === ethers.ZeroHash) {
+          showToast(t("zkDatasetRequiredErr"), "error");
+          return;
+        }
+      }
       const activeSigner = signer || provAndSigner?.signer;
       showToast(`${t("zkGeneratingProofToast")}${bounty.bountyId}...`, "info");
       await claimZkTraitBounty({
@@ -299,7 +305,7 @@ export default function PatientSovereignVault({
         targetTraitId: bounty.targetTraitId,
         witnessSecret: trimmedWitness,
         explicitProof: useExternalZkProof ? (trimmedProofJson || null) : null,
-        rawDataHash: bounty.isAttested && zkDatasetRawHash ? zkDatasetRawHash : null,
+        rawDataHash: bounty.isAttested ? zkDatasetRawHash : (zkDatasetRawHash || null),
         attestationDeadline: bounty.isAttested ? Math.floor(parsedDeadline) : null,
         labSignature: bounty.isAttested ? trimmedLabSig : null,
         account: claimAccount,
@@ -393,6 +399,13 @@ export default function PatientSovereignVault({
   useEffect(() => {
     if (zkDatasetRawHash && !myDatasets.some((d) => d.rawDataHash === zkDatasetRawHash)) {
       setZkDatasetRawHash("");
+      return;
+    }
+    if (!zkDatasetRawHash) {
+      const firstValid = myDatasets.find((d) => d.rawDataHash && /^0x[0-9a-fA-F]{64}$/.test(d.rawDataHash));
+      if (firstValid) {
+        setZkDatasetRawHash(firstValid.rawDataHash);
+      }
     }
   }, [zkDatasetRawHash, myDatasets]);
 

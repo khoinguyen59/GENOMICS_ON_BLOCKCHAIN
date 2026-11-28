@@ -242,6 +242,8 @@ async def run_e2e(base_url: str, rpc_url: str, ipfs_api: str, timeout_ms: int):
             new_data_id = data_count_before + 1
             item_info = registry.functions.getGenomicData(new_data_id).call()
             new_token_id = int(item_info[1])
+            minted_raw_hash_bytes = bytes(item_info[3])
+            minted_raw_hash_hex = "0x" + minted_raw_hash_bytes.hex()
             royalty_recv, royalty_amt = nft.functions.royaltyInfo(new_token_id, 10000).call()
             assert royalty_recv.lower() == acct1.lower(), f"Expected royalty receiver {acct1}, got {royalty_recv}"
             assert int(royalty_amt) == 500, f"Expected 500 bps royalty on-chain, got {royalty_amt}"
@@ -334,19 +336,26 @@ async def run_e2e(base_url: str, rpc_url: str, ipfs_api: str, timeout_ms: int):
             await page.click(copy_btn_sel)
             print(f"  [PASS] #donor-zk-commitment-preview rendered exact MiMC-7 commitment {ui_comm_hex[:18]}... & Copy button works")
 
-            # Sequencing Lab (Account #4) signs EIP-191 attestation matching GenomicZkVerifier.claimAttestedZkBounty
+            await page.wait_for_selector(
+                f'#donor-zk-dataset-select option[value="{minted_raw_hash_hex}"]',
+                state="attached",
+                timeout=timeout_ms,
+            )
+            await page.select_option("#donor-zk-dataset-select", minted_raw_hash_hex)
+            # Sequencing Lab (Account #4) signs EIP-191 dataset-bound attestation matching GenomicZkVerifier.claimDatasetAttestedZkBounty
             latest_block_ts = int(w3.eth.get_block("latest")["timestamp"])
             attestation_deadline = latest_block_ts + 7200
             preimage = abi_encode(
-                ["string", "uint256", "address", "uint256", "bytes32", "address", "bytes32", "uint256"],
+                ["string", "uint256", "address", "uint256", "bytes32", "address", "bytes32", "bytes32", "uint256"],
                 [
-                    "GENOCHAIN_LAB_ATTESTATION_V1",
+                    "GENOCHAIN_LAB_DATASET_ATTESTATION_V1",
                     chain_id,
                     zk.address,
                     bounty_id,
                     target_trait_id,
                     acct1,
                     bytes.fromhex(ui_comm_hex[2:]),
+                    minted_raw_hash_bytes,
                     attestation_deadline,
                 ],
             )
@@ -365,6 +374,9 @@ async def run_e2e(base_url: str, rpc_url: str, ipfs_api: str, timeout_ms: int):
                 timeout_sec=60,
                 desc=f"on-chain hasClaimedBounty({bounty_id}, acct1) via browser snarkjs WASM Groth16 proof",
             )
+            assert bool(
+                zk.functions.hasVerifiedDatasetTrait(minted_raw_hash_bytes, target_trait_id, acct1).call()
+            ), "Expected dataset-bound ZK attestation slot hasVerifiedDatasetTrait == True"
             print(f"  [PASS] Browser-native snarkjs WASM Groth16 proof verified & claimed Bounty #{bounty_id} on-chain!")
 
             # Verify L-06: Switching Donor wallet Account #1 -> Account #2 clears witness & lab inputs

@@ -589,8 +589,8 @@ export default function AdminPortal() {
         );
       }
       const rewardWei = ethers.parseUnits(trimmedReward, 18);
-      if (rewardWei < 10n ** 18n) {
-        throw new Error(lang === "vi" ? "Mức thưởng mỗi lượt phải >= 1 $GENO (MIN_BOUNTY_REWARD)." : "Reward per claim must be >= 1 $GENO (MIN_BOUNTY_REWARD).");
+      if (rewardWei < 10n * 10n ** 18n) {
+        throw new Error(lang === "vi" ? "Mức thưởng mỗi lượt phải >= 10 $GENO (MIN_BOUNTY_REWARD)." : "Reward per claim must be >= 10 $GENO (MIN_BOUNTY_REWARD).");
       }
       if (!Number.isSafeInteger(maxClaims) || maxClaims < 1) throw new Error(lang === "vi" ? "Số lượt tối đa phải là số nguyên >= 1." : "Max claims must be an integer >= 1.");
       if (!Number.isSafeInteger(dur) || dur < 3600 || dur > 31536000) {

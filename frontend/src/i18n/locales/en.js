@@ -132,6 +132,7 @@ export const en = {
   inspectProofs: "Inspect Cohort Proofs & On-Chain Metadata", escrowLock24h: "ESCROW LOCK: 24H",
   directPurchaseRiskDesc: "Instant direct settlement (grantAccess): $GENO transfers immediately to seller & creator with no escrow hold or refund guarantee if key delivery is delayed or dataset is paused/revoked.",
   ownerHandoffPendingEscrowNote: "Note (SC-09): Any pre-existing pending escrows settle to the seller recorded at deposit time; store this RSA-OAEP DEK handoff capsule before transferring the NFT so the incoming owner can fulfill capsule delivery.",
+  zkDatasetRequiredErr: "Certified Lab-Attested Bounty requires selecting a registered dataset rawDataHash before claiming.",
   escrowDirect: "DIRECT", shaAnchorVerified: "✓ SHA-256 ANCHOR VERIFIED ON-CHAIN",
   pdfClinicalFormat: "Format: ISO 32000 / PDF-1.4 Clinical Report", pdfDecryptedSize: "Decrypted Binary Size:",
   loadedFilePrefix: "File loaded successfully:",

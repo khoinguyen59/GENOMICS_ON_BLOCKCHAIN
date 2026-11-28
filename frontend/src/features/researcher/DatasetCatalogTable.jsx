@@ -238,7 +238,7 @@ export default function DatasetCatalogTable({ onPurchase }) {
                       <button
                         className="btn-terminal btn-terminal-primary"
                         style={{ height: "30px", padding: "0 10px", fontSize: "12px" }}
-                        onClick={() => onPurchase?.(ds)}
+                        onClick={() => onPurchase?.(ds, { useEscrow: true, disputeWindowDays: 1 })}
                         disabled={
                           ds.status !== "Active" ||
                           Boolean(ds.metadataTampered) ||

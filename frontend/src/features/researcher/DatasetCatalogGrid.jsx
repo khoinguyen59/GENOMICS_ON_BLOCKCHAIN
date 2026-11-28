@@ -214,7 +214,7 @@ export default function DatasetCatalogGrid({ onPurchase }) {
                 ) : (
                   <button
                     className="btn-terminal btn-terminal-primary btn-card-action"
-                    onClick={() => onPurchase?.(ds)}
+                    onClick={() => onPurchase?.(ds, { useEscrow: true, disputeWindowDays: 1 })}
                     disabled={
                       ds.status !== "Active" ||
                       Boolean(ds.metadataTampered) ||

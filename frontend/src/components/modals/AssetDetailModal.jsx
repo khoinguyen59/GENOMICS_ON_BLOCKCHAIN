@@ -50,6 +50,10 @@ export default function AssetDetailModal({ onPurchase }) {
   const modalRef = useModalFocusTrap(Boolean(selectedAssetModal), () => setSelectedAssetModal(null));
 
   useEffect(() => {
+    setUseEscrow(true);
+  }, [selectedAssetModal?.dataId]);
+
+  useEffect(() => {
     let active = true;
     if (!selectedAssetModal?.dataId || !contracts?.registry) {
       setZkStatus({
@@ -492,8 +496,17 @@ export default function AssetDetailModal({ onPurchase }) {
                         <ShieldCheckIcon size={14} color={useEscrow ? "var(--accent-emerald-text)" : "var(--text-secondary)"} />
                         <span>{t("escrowProtectionToggle")}</span>
                       </span>
-                      <span style={{ display: "block", fontSize: "11px", color: "var(--text-secondary)", marginTop: "2px" }}>
-                        {t("escrowGuaranteeDesc") || "Funds held in smart contract until capsule dispatch. 100% refund guarantee."}
+                      <span
+                        style={{
+                          display: "block",
+                          fontSize: "11px",
+                          color: useEscrow ? "var(--text-secondary)" : "var(--accent-amber-text)",
+                          marginTop: "2px"
+                        }}
+                      >
+                        {useEscrow
+                          ? t("escrowGuaranteeDesc") || "Funds held in smart contract until capsule dispatch. 100% refund guarantee."
+                          : t("directPurchaseRiskDesc")}
                       </span>
                     </span>
                   </span>

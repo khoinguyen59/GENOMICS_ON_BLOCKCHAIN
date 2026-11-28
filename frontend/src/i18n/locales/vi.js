@@ -130,6 +130,8 @@ export const vi = {
   royaltyActiveTag: "Bản Quyền EIP-2981 Đang Kích Hoạt",
   noDatasetsFound: "Không tìm thấy mẫu gen nào phù hợp với bộ lọc hiện tại.",
   inspectProofs: "Kiểm tra Bằng chứng Mật mã & Metadata On-Chain", escrowLock24h: "KHÓA ESCROW: 24 GIỜ",
+  directPurchaseRiskDesc: "Thanh toán trực tiếp tức thì (grantAccess): $GENO chuyển ngay cho người bán & tác giả gốc, không qua ký quỹ và không được hoàn tiền nếu chậm giao khóa hoặc dataset bị tạm dừng/thu hồi.",
+  ownerHandoffPendingEscrowNote: "Lưu ý (SC-09): Các đơn ký quỹ mở trước khi chuyển NFT vẫn tất toán về người bán tại thời điểm đặt cọc; hãy lưu gói bàn giao khóa DEK (RSA-OAEP) này trước khi chuyển NFT để chủ mới đủ khóa giao capsule.",
   escrowDirect: "TRỰC TIẾP", shaAnchorVerified: "✓ SHA-256 ĐÃ ĐỐI SOÁT KHỚP TRÊN ON-CHAIN",
   pdfClinicalFormat: "Định dạng: Báo Cáo Lâm Sàng PDF-1.4 / ISO 32000", pdfDecryptedSize: "Kích thước tệp nhị phân đã giải mã:",
   loadedFilePrefix: "Đã nạp file thành công:",

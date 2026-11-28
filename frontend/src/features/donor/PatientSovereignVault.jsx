@@ -1902,6 +1902,19 @@ export default function PatientSovereignVault({
               <p style={{ fontSize: "12px", color: "var(--text-secondary)", lineHeight: "1.5", margin: 0 }}>
                 {t("modalOwnerHandoffDesc")}
               </p>
+              <div
+                style={{
+                  fontSize: "11px",
+                  lineHeight: "1.45",
+                  color: "var(--accent-amber-text)",
+                  padding: "8px 10px",
+                  borderRadius: "6px",
+                  border: "1px solid var(--border-subtle)",
+                  background: "var(--bg-input)"
+                }}
+              >
+                {t("ownerHandoffPendingEscrowNote")}
+              </div>
               <div>
                 <label htmlFor="input-owner-handoff-address" className="field-label">
                   {t("modalOwnerHandoffAddrLabel")}

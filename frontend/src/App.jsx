@@ -294,7 +294,9 @@ function AppContent() {
       return;
     }
     try {
-      const { useEscrow = true, disputeWindowDays = 1 } = options;
+      const safeOptions = options && typeof options === "object" ? options : {};
+      const useEscrow = safeOptions.useEscrow !== false;
+      const disputeWindowDays = safeOptions.disputeWindowDays ?? 1;
       if (useEscrow) {
         showToast(
           lang === "vi"

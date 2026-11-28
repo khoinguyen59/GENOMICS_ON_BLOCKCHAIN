@@ -578,7 +578,7 @@ export default function OpenSeaSpotlightShowcase({ onPurchase }) {
                               ? t("evmMetadataMalformedBadge")
                               : undefined
                         }
-                        onClick={() => onPurchase?.(featured)}
+                        onClick={() => onPurchase?.(featured, { useEscrow: true, disputeWindowDays: 1 })}
                       >
                         <LockClosedIcon size={13} />
                         <span>

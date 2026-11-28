@@ -22,6 +22,11 @@ import {
 } from "../../components/icons/GenoIcons";
 import GenomicVisualCover, { getDatasetCoverUrl } from "../../components/common/GenomicVisualCover";
 import contractAddresses from "../../contracts/contractAddresses.json";
+import {
+  computeCatalogFloorPrice,
+  formatCatalogFloorPrice,
+  resolveDatasetAttribution
+} from "../../utils/catalogMetrics";
 
 /**
  * Renders truthful on-chain dataset telemetry bars (Access Grants, Verified Artifacts, Blind Tags)
@@ -39,20 +44,6 @@ function renderOnChainMetricBars(ds) {
     </svg>
   );
 }
-
-const CONSORTIUM_BY_GENE = {
-  ACTN3: "Sports Genomics & Muscle Performance Lab",
-  HERC2: "Human Pigmentation & Melanin Atlas",
-  NA12878: "NIST Genome in a Bottle (GIAB) Consortium",
-  CYP1A2: "PharmGKB Hepatic Cytochrome P450 Panel",
-  TAS2R38: "Sensory GPCR Receptor Genomics Group",
-  EDAR: "East Asian Craniofacial & Ectoderm Atlas",
-  MCM6: "Regulatory Enhancer & Metabolic Consortium",
-  LCT: "Regulatory Enhancer & Metabolic Consortium",
-  ABCC11: "Transmembrane ABC Transporter Project",
-  ALDH2: "Acetaldehyde Metabolic Kinetics Group",
-  "KHV-WGS": "1000 Genomes Project - Vietnam KHV"
-};
 
 const PREFERRED_HERO_ORDER = [2, 8, 7, 5, 9, 10, 4, 6, 3, 1];
 
@@ -265,9 +256,10 @@ export default function OpenSeaSpotlightShowcase({ onPurchase }) {
   const leaderboardDatasets = [...showcaseDatasets];
 
   const featuredGeneKey = featured
-    ? (featured.geneSymbol?.split(" ")?.[0] || featured.gene?.split(" ")?.[0] || "ACTN3")
+    ? (featured.geneSymbol?.split(" ")?.[0] || featured.gene?.split(" ")?.[0] || "UNSPECIFIED")
     : "";
-  const featuredConsortium = CONSORTIUM_BY_GENE[featuredGeneKey] || "OpenGenomics DeSci Consortium";
+  const featuredConsortium = resolveDatasetAttribution(featured, lang);
+  const catalogFloorPrice = useMemo(() => computeCatalogFloorPrice(datasets), [datasets]);
 
   // 3 Square Thumbnails on the bottom-right of the Hero Banner
   const heroThumbIndices = slides.length <= 3
@@ -503,7 +495,7 @@ export default function OpenSeaSpotlightShowcase({ onPurchase }) {
                 <div className="os2-hero-stats-glass">
                   <div className="os2-hero-stat-col">
                     <span className="os2-hero-stat-label">{t("statFloorPrice").toUpperCase()}</span>
-                    <span className="os2-hero-stat-val">{featured.price} $GENO</span>
+                    <span className="os2-hero-stat-val">{formatCatalogFloorPrice(catalogFloorPrice)}</span>
                   </div>
                   <div className="os2-hero-stat-col">
                     <span className="os2-hero-stat-label">{t("statItemsCount").toUpperCase()}</span>

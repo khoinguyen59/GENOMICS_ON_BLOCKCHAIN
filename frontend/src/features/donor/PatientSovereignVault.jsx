@@ -37,11 +37,12 @@ import {
   computeWalletDatasetRoyalty,
   selectVaultDatasetsForAccount
 } from "../../utils/royaltyAccounting";
+import {
+  loadBlindTagsFromMemory,
+  saveBlindTagsToMemory
+} from "../../utils/blindTagMemoryStore";
 
 const DEFAULT_PUBLIC_COHORT_SALT = "GENOCHAIN_COHORT_SALT_V1";
-
-const getBlindTagsSessionKey = (addr) =>
-  addr ? `genochain_blind_tags_session_v1_${String(addr).toLowerCase()}` : "";
 
 function generatePrivateBlindSalt() {
   const bytes = new Uint8Array(16);
@@ -55,64 +56,11 @@ function generatePrivateBlindSalt() {
 }
 
 function loadBlindTagsFromSession(addr) {
-  const storageKey = getBlindTagsSessionKey(addr);
-  if (!storageKey || typeof window === "undefined" || !window.sessionStorage) return {};
-  try {
-    const raw = window.sessionStorage.getItem(storageKey);
-    if (!raw) return {};
-    const parsed = JSON.parse(raw);
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
-    const sanitized = {};
-    for (const [k, v] of Object.entries(parsed)) {
-      if (v && Array.isArray(v.entries)) {
-        const cleanEntries = v.entries
-          .filter((it) => it && typeof it.key === "string" && typeof it.value === "string")
-          .map((it) => ({ key: it.key.trim(), value: it.value.trim() }))
-          .filter((it) => it.key && it.value)
-          .slice(0, 16);
-        const cleanSalt = typeof v.salt === "string" ? v.salt.trim() : "";
-        const customSaltUsed = Boolean(
-          v.customSaltUsed || (cleanSalt && cleanSalt !== DEFAULT_PUBLIC_COHORT_SALT)
-        );
-        sanitized[k] = {
-          entries: cleanEntries,
-          ...(cleanSalt ? { salt: cleanSalt } : {}),
-          customSaltUsed,
-        };
-      }
-    }
-    return sanitized;
-  } catch {
-    return {};
-  }
+  return loadBlindTagsFromMemory(addr);
 }
 
 function saveBlindTagsToSession(addr, mapObj) {
-  const storageKey = getBlindTagsSessionKey(addr);
-  if (!storageKey || typeof window === "undefined" || !window.sessionStorage) return;
-  try {
-    const toPersist = {};
-    for (const [k, v] of Object.entries(mapObj || {})) {
-      if (v && Array.isArray(v.entries)) {
-        const cleanSalt = typeof v.salt === "string" ? v.salt.trim() : "";
-        const customSaltUsed = Boolean(
-          v.customSaltUsed || (cleanSalt && cleanSalt !== DEFAULT_PUBLIC_COHORT_SALT)
-        );
-        // F27: Preserve custom salt in tab-scoped sessionStorage (purged immediately by
-        // clearBlindTagSessionStorage() on wallet disconnect/account switch) so reopening
-        // Edit Tags or reloading NEVER silently reverts private-salted tags to the public salt.
-        toPersist[k] = {
-          entries: v.entries
-            .filter((it) => it && it.key && it.value)
-            .map((it) => ({ key: String(it.key), value: String(it.value) }))
-            .slice(0, 16),
-          ...(cleanSalt ? { salt: cleanSalt } : {}),
-          customSaltUsed,
-        };
-      }
-    }
-    window.sessionStorage.setItem(storageKey, JSON.stringify(toPersist));
-  } catch {}
+  saveBlindTagsToMemory(addr, mapObj);
 }
 
 export default function PatientSovereignVault({

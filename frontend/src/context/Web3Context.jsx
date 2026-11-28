@@ -35,23 +35,16 @@ import {
   resolveIpfsRpcProbeUrls,
   resolveIpfsGatewayProbeUrls,
 } from "../utils/asyncResilience";
+import { clearBlindTagsMemoryStore } from "../utils/blindTagMemoryStore";
+import {
+  isExactTargetChain,
+  ensureWalletOnConfiguredChain
+} from "../utils/web3ChainHelpers";
 
 const Web3Context = createContext(null);
 
 function clearBlindTagSessionStorage() {
-  try {
-    if (typeof window === "undefined" || !window.sessionStorage) return;
-    const keysToRemove = [];
-    for (let i = 0; i < window.sessionStorage.length; i += 1) {
-      const k = window.sessionStorage.key(i);
-      if (k && k.startsWith("genochain_blind_tags_session_v1_")) {
-        keysToRemove.push(k);
-      }
-    }
-    for (const k of keysToRemove) {
-      window.sessionStorage.removeItem(k);
-    }
-  } catch {}
+  clearBlindTagsMemoryStore();
 }
 
 export function isLoopbackEndpointUrl(url) {
@@ -116,14 +109,7 @@ export const CONFIGURED_CHAIN_NAME = !HAS_VALID_CHAIN_CONFIG
     (CONFIGURED_CHAIN_ID === 31337 ? "Hardhat Localhost (31337)" : `EVM Network (${CONFIGURED_CHAIN_ID})`);
 
 function isSupportedTargetChain(chainIdHex) {
-  if (!HAS_VALID_CHAIN_CONFIG || CONFIGURED_CHAIN_ID <= 0) return false;
-  const num = Number(chainIdHex);
-  if (num === CONFIGURED_CHAIN_ID) return true;
-  // On default local dev (31337), also accept Ganache/Hardhat alias 1337 (0x539)
-  if (CONFIGURED_CHAIN_ID === 31337 && (chainIdHex === "0x7a69" || chainIdHex === "0x539" || num === 1337)) {
-    return true;
-  }
-  return false;
+  return isExactTargetChain(chainIdHex, CONFIGURED_CHAIN_ID, HAS_VALID_CHAIN_CONFIG);
 }
 
 // Singleton static-network JsonRpcProvider (null when unconfigured or non-31337 chain has no VITE_RPC_URL configured)
@@ -552,44 +538,21 @@ export function Web3Provider({ children }) {
 
     if (typeof window !== "undefined" && window.ethereum) {
       try {
-        let chainIdHex = await window.ethereum.request({ method: "eth_chainId" });
-        if (connectionEpochRef.current !== myEpoch) return null;
-        let isLocalChain = isSupportedTargetChain(chainIdHex);
-        if (!isLocalChain) {
-          try {
-            await window.ethereum.request({
-              method: "wallet_switchEthereumChain",
-              params: [{ chainId: CONFIGURED_CHAIN_HEX }]
-            });
-            if (connectionEpochRef.current !== myEpoch) return null;
-            chainIdHex = await window.ethereum.request({ method: "eth_chainId" });
-            if (connectionEpochRef.current !== myEpoch) return null;
-            isLocalChain = isSupportedTargetChain(chainIdHex);
-          } catch (switchErr) {
-            if (switchErr?.code === 4902 && CONFIGURED_RPC_URL) {
-              try {
-                await window.ethereum.request({
-                  method: "wallet_addEthereumChain",
-                  params: [
-                    {
-                      chainId: CONFIGURED_CHAIN_HEX,
-                      chainName: CONFIGURED_CHAIN_NAME,
-                      nativeCurrency: { name: "ETH", symbol: "ETH", decimals: 18 },
-                      rpcUrls: [CONFIGURED_RPC_URL]
-                    }
-                  ]
-                });
-                if (connectionEpochRef.current !== myEpoch) return null;
-                isLocalChain = true;
-              } catch {
-                showToast(`Please add and switch to ${CONFIGURED_CHAIN_NAME} in MetaMask.`, "error");
-                throw new Error(`Unsupported network. Please switch to ${CONFIGURED_CHAIN_NAME}.`);
-              }
-            } else {
-              showToast(`Please switch MetaMask network to ${CONFIGURED_CHAIN_NAME}.`, "error");
-              throw new Error(`Unsupported network. Please switch to ${CONFIGURED_CHAIN_NAME}.`);
-            }
-          }
+        let isLocalChain = false;
+        try {
+          const chainCheck = await ensureWalletOnConfiguredChain(window.ethereum, {
+            configuredChainId: CONFIGURED_CHAIN_ID,
+            configuredChainHex: CONFIGURED_CHAIN_HEX,
+            configuredChainName: CONFIGURED_CHAIN_NAME,
+            configuredRpcUrl: CONFIGURED_RPC_URL,
+            hasValidChainConfig: HAS_VALID_CHAIN_CONFIG,
+            isEpochStale: () => connectionEpochRef.current !== myEpoch
+          });
+          if (chainCheck?.stale || connectionEpochRef.current !== myEpoch) return null;
+          isLocalChain = Boolean(chainCheck?.ok);
+        } catch {
+          showToast(`Please switch MetaMask network to ${CONFIGURED_CHAIN_NAME}.`, "error");
+          throw new Error(`Unsupported network. Please switch to ${CONFIGURED_CHAIN_NAME}.`);
         }
         if (!isLocalChain) {
           showToast(`MetaMask is on an unsupported chain. Please switch to ${CONFIGURED_CHAIN_NAME}.`, "error");
@@ -1257,11 +1220,32 @@ export function Web3Provider({ children }) {
       }
     };
 
-    // F69: Guard EIP-1193 event subscription for minimal providers lacking .on() / .removeListener()
+    const handleProviderDisconnect = () => {
+      if (!alive || localAccountIndexRef.current !== null) return;
+      ++connectionEpochRef.current;
+      clearVaultMemoryCache();
+      clearLocalIpfsCache();
+      clearBlindTagSessionStorage();
+      accountRef.current = "";
+      signerRef.current = null;
+      providerRef.current = null;
+      contractsRef.current = null;
+      setAccount("");
+      setSigner(null);
+      setProvider(null);
+      setContracts(null);
+      setResearcherKeyPair(null);
+      setIsPubKeyRegisteredOnChain(false);
+      setGenoBalance(0);
+      setShowFaucetVoucherModal(false);
+    };
+
+    // F69 & FE-03: Guard EIP-1193 event subscription (accountsChanged, chainChanged, disconnect)
     const hasEthOn = typeof window.ethereum.on === "function";
     if (hasEthOn) {
       window.ethereum.on("accountsChanged", handleAccountsChanged);
       window.ethereum.on("chainChanged", handleChainChanged);
+      window.ethereum.on("disconnect", handleProviderDisconnect);
     }
 
     // Auto-detect existing connected accounts once on mount (only if already on Local Hardhat Chain 31337)
@@ -1288,6 +1272,7 @@ export function Web3Provider({ children }) {
       if (hasEthOn && typeof window.ethereum?.removeListener === "function") {
         window.ethereum.removeListener("accountsChanged", handleAccountsChanged);
         window.ethereum.removeListener("chainChanged", handleChainChanged);
+        window.ethereum.removeListener("disconnect", handleProviderDisconnect);
       }
       if (toastTimeoutRef.current) {
         clearTimeout(toastTimeoutRef.current);

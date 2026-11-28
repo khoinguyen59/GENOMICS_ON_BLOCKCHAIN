@@ -3,6 +3,9 @@ import { ethers } from "ethers";
 import { useWeb3, CONFIGURED_CHAIN_ID, CONFIGURED_CHAIN_NAME } from "../../context/Web3Context";
 import { useLanguage } from "../../context/LanguageContext";
 import { useDatasets } from "../../context/DatasetContext";
+import {
+  resolveTimelockProposalTarget
+} from "../../utils/timelockProposalHelper";
 import contractAddresses from "../../contracts/contractAddresses.json";
 import GenomicZkVerifierABI from "../../contracts/GenomicZkVerifierABI.json";
 import GenomicTimelockABI from "../../contracts/GenomicTimelockABI.json";
@@ -307,7 +310,8 @@ export default function AdminPortal() {
         isZkTimelock,
         timelockAddress,
         splitOwnershipDetected,
-        timelockMinDelay
+        timelockMinDelay,
+        timelockDelaysByAddress: Object.fromEntries(timelockDelayByOwner)
       });
       setFaucetEnabledInput(Boolean(fEnabled));
       setFaucetVoucherRequiredInput(Boolean(fVoucherReq));
@@ -1058,20 +1062,21 @@ export default function AdminPortal() {
         tokenDecimals: resolvedTokenDecimals,
       });
 
-      const targetSpecificTimelock =
-        (targetKey === "registry" && telemetry.isRegistryTimelock && telemetry.registryOwner) ||
-        (targetKey === "token" && telemetry.isTokenTimelock && telemetry.tokenOwner) ||
-        (targetKey === "nft" && telemetry.isNftTimelock && telemetry.nftOwner) ||
-        (targetKey === "zkVerifier" && telemetry.isZkTimelock && telemetry.zkVerifierOwner) ||
-        "";
-      const timelockAddr =
-        targetSpecificTimelock || telemetry.timelockAddress || telemetry.registryOwner || contractAddresses.GenomicTimelock;
-      if (!ethers.isAddress(timelockAddr)) {
+      let timelockAddr = "";
+      let delayBig = 0n;
+      try {
+        const resolvedTl = resolveTimelockProposalTarget({
+          targetKey,
+          telemetry,
+          fallbackTimelockAddress: contractAddresses.GenomicTimelock
+        });
+        timelockAddr = resolvedTl.timelockAddr;
+        delayBig = resolvedTl.delayBig;
+      } catch {
         throw new Error(lang === "vi" ? "Không tìm thấy địa chỉ GenomicTimelock." : "GenomicTimelock address unavailable.");
       }
 
       const salt = ethers.id(`GENOCHAIN_TIMELOCK_PROPOSAL_${timelockAction}_${Math.floor(Date.now() / 1000)}`);
-      const delayBig = BigInt(telemetry.timelockMinDelay || 0);
       const scheduleCalldata = timelockIface.encodeFunctionData("schedule", [
         target,
         0n,

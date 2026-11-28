@@ -216,17 +216,64 @@ export function collectProductionConnectOrigins(env) {
   return Array.from(origins);
 }
 
-function stripLoopbackCspForNonLocalChains(chainIdOrFlag, connectAllowlist = []) {
-  // R2-L4 / F76: Fail closed (strip loopback CSP origins) whenever chainId is non-31337 OR unknown/missing,
-  // and narrow connect-src from broad `https:` to explicit allowlisted origins when configured.
+export function collectLocalConnectOrigins(env = {}) {
+  const rawList = [
+    process.env.VITE_CSP_CONNECT_ALLOWLIST ?? env.VITE_CSP_CONNECT_ALLOWLIST ?? "",
+    process.env.VITE_CSP_CONNECT_ORIGINS ?? env.VITE_CSP_CONNECT_ORIGINS ?? "",
+    process.env.VITE_KUBO_GATEWAY ?? env.VITE_KUBO_GATEWAY ?? "",
+    process.env.VITE_KUBO_RPC ?? env.VITE_KUBO_RPC ?? "",
+    process.env.VITE_GATEWAY_URL ?? env.VITE_GATEWAY_URL ?? "",
+    process.env.VITE_PRIVATE_GATEWAY_URL ?? env.VITE_PRIVATE_GATEWAY_URL ?? "",
+    process.env.VITE_IPFS_GATEWAY_URL ?? env.VITE_IPFS_GATEWAY_URL ?? "",
+    process.env.VITE_RPC_URL ?? env.VITE_RPC_URL ?? "",
+  ]
+    .join(",")
+    .split(/[\s,]+/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+
+  const origins = new Set();
+  for (const item of rawList) {
+    try {
+      const parsed = new URL(item);
+      if (parsed.protocol === "http:" || parsed.protocol === "https:" || parsed.protocol === "ws:" || parsed.protocol === "wss:") {
+        origins.add(parsed.origin);
+      }
+    } catch {}
+  }
+  return Array.from(origins);
+}
+
+function stripLoopbackCspForNonLocalChains(chainIdOrFlag, connectAllowlist = [], localExtraOrigins = []) {
+  // R2-L4 / F76 / FE-04: Fail closed (strip ALL loopback CSP origins AND remove wildcard `https:` from connect-src)
+  // whenever chainId is non-31337 OR unknown/missing, and strip public seed directories from non-local dist/ (FE-01).
   const isNonLocal =
     typeof chainIdOrFlag === "boolean"
       ? chainIdOrFlag
       : normalizePositiveChainId(chainIdOrFlag) !== "31337";
+  let resolvedOutDir = path.resolve(__dirname, "dist");
   return {
     name: "genochain-prod-csp-hardening",
+    configResolved(resolvedCfg) {
+      if (resolvedCfg?.build?.outDir) {
+        resolvedOutDir = path.resolve(resolvedCfg.root || __dirname, resolvedCfg.build.outDir);
+      }
+    },
     transformIndexHtml(html) {
-      if (!isNonLocal) return html;
+      if (!isNonLocal) {
+        if (!Array.isArray(localExtraOrigins) || localExtraOrigins.length === 0) return html;
+        return html.replace(
+          /(<meta\s+http-equiv="Content-Security-Policy"\s+content=")([^"]+)(")/i,
+          (_m, prefix, policy, suffix) => {
+            const updated = policy.replace(/connect-src\s+([^;]+)/i, (_cm, existing) => {
+              const tokens = new Set(existing.trim().split(/\s+/).filter(Boolean));
+              for (const orig of localExtraOrigins) tokens.add(orig);
+              return `connect-src ${Array.from(tokens).join(" ")}`;
+            });
+            return `${prefix}${updated}${suffix}`;
+          }
+        );
+      }
       return html.replace(
         /(<meta\s+http-equiv="Content-Security-Policy"\s+content=")([^"]+)(")/i,
         (_m, prefix, policy, suffix) => {
@@ -235,13 +282,32 @@ function stripLoopbackCspForNonLocalChains(chainIdOrFlag, connectAllowlist = [])
             .replace(/\s{2,}/g, " ")
             .replace(/;\s+/g, "; ")
             .trim();
-          if (Array.isArray(connectAllowlist) && connectAllowlist.length > 0) {
-            const narrowed = `connect-src 'self' ${connectAllowlist.join(" ")}`;
-            cleaned = cleaned.replace(/connect-src\s+[^;]+/i, narrowed);
-          }
+          const narrowed =
+            Array.isArray(connectAllowlist) && connectAllowlist.length > 0
+              ? `connect-src 'self' ${connectAllowlist.join(" ")}`
+              : "connect-src 'self'";
+          cleaned = cleaned.replace(/connect-src\s+[^;]+/i, narrowed);
           return `${prefix}${cleaned}${suffix}`;
         }
       );
+    },
+    closeBundle() {
+      if (!isNonLocal) return;
+      for (const pubDataSubdir of ["datasets", "samples", "downloaded"]) {
+        const candidateDir = path.join(resolvedOutDir, pubDataSubdir);
+        if (fs.existsSync(candidateDir)) {
+          const entries = fs.readdirSync(candidateDir);
+          for (const entry of entries) {
+            const fp = path.join(candidateDir, entry);
+            if (fs.statSync(fp).isFile()) {
+              fs.unlinkSync(fp);
+            }
+          }
+          try {
+            fs.rmdirSync(candidateDir);
+          } catch {}
+        }
+      }
     },
   };
 }
@@ -279,6 +345,7 @@ export default defineConfig(({ mode }) => {
     }
   }
   const connectAllowlist = isNonLocal ? collectProductionConnectOrigins(env) : [];
+  const localExtraOrigins = isNonLocal ? [] : collectLocalConnectOrigins(env);
   return {
     define: {
       __GENOCHAIN_NON_LOCAL_CHAIN__: JSON.stringify(isNonLocal),
@@ -286,7 +353,7 @@ export default defineConfig(({ mode }) => {
       __GENOCHAIN_BAKED_CHAIN_ID__: JSON.stringify(bakedChainId),
       __GENOCHAIN_CHAIN_ADDRESS_MISMATCH__: JSON.stringify(isChainAddressMismatch),
     },
-    plugins: [react(), stripLoopbackCspForNonLocalChains(isNonLocal, connectAllowlist)],
+    plugins: [react(), stripLoopbackCspForNonLocalChains(isNonLocal, connectAllowlist, localExtraOrigins)],
     resolve: {
       alias: {
         ethers: path.resolve(__dirname, "node_modules/ethers"),

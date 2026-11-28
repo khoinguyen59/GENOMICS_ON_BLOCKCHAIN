@@ -718,10 +718,10 @@ async function main() {
 
   const khvVcf = loadRequiredGenomicFile("data/diverse_real_datasets/KHV_chr12_1000genomes.vcf");
   const actn3Vcf = loadRequiredGenomicFile("data/diverse_real_datasets/ACTN3_muscle_performance_rs1815739.vcf");
-  const aldh2Vcf = loadRequiredGenomicFile("frontend/public/samples/ALDH2_alcohol_flush_rs671.vcf");
-  const lctVcf = loadRequiredGenomicFile("frontend/public/samples/LCT_lactose_intolerance_rs4988235.vcf");
-  const cyp1a2Vcf = loadRequiredGenomicFile("frontend/public/samples/CYP1A2_caffeine_metabolism_rs762551.vcf");
-  const abcc11Vcf = loadRequiredGenomicFile("frontend/public/samples/ABCC11_earwax_type_rs17822931.vcf");
+  const aldh2Vcf = loadRequiredGenomicFile("data/seed_samples/ALDH2_alcohol_flush_rs671.vcf");
+  const lctVcf = loadRequiredGenomicFile("data/seed_samples/LCT_lactose_intolerance_rs4988235.vcf");
+  const cyp1a2Vcf = loadRequiredGenomicFile("data/seed_samples/CYP1A2_caffeine_metabolism_rs762551.vcf");
+  const abcc11Vcf = loadRequiredGenomicFile("data/seed_samples/ABCC11_earwax_type_rs17822931.vcf");
   const herc2Vcf = loadRequiredGenomicFile("data/diverse_real_datasets/HERC2_eye_color_rs12913832.vcf");
   const tas2r38Vcf = loadRequiredGenomicFile("data/diverse_real_datasets/TAS2R38_bitter_taste_rs713598.vcf");
   const edarVcf = loadRequiredGenomicFile("data/diverse_real_datasets/EDAR_hair_thickness_rs3827760.vcf");
@@ -997,7 +997,7 @@ async function main() {
       consequence: "snv_sequencing_read",
       zygosity: "Multi-read Q30",
       assembly: "GRCh38",
-      ancestry: "Illumina Sequencing Platform (HANCESTRO:0004)",
+      ancestry: "Global Reference Benchmark (HANCESTRO:0004)",
       hpoTerm: "SO:0001483 (snv_sequencing_read FASTQ Q30)",
       region: "Global Sequencing Benchmark",
       bloodGroup: "O+",

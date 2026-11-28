@@ -88,6 +88,8 @@ import {
   isBlockRangeLimitError,
   runWithConcurrency
 } from "../utils/asyncResilience.js";
+import { recordMintedBlindTagsInMemory } from "../utils/blindTagMemoryStore.js";
+import { measureCiphertextWireTelemetry } from "../utils/web3ChainHelpers.js";
 
 export {
   queryFilterChunked,
@@ -435,7 +437,8 @@ export async function publishGenomicDataset({
   registryAddress = null,
   sessionStore = typeof window !== "undefined" ? window.sessionStorage : null,
   onStepProgress,
-  onChunkProgress
+  onChunkProgress,
+  onEncryptionTelemetry
 }) {
   if (!account || !signer) {
     throw new Error("Wallet not connected.");
@@ -541,20 +544,12 @@ export async function publishGenomicDataset({
         } catch {}
       }
     } catch {}
-    if (sessionStore && account && mintedDataId && Number.isSafeInteger(mintedDataId) && mintedDataId > 0) {
-      try {
-        const storageKey = `genochain_blind_tags_session_v1_${String(account).toLowerCase()}`;
-        const existingRaw = sessionStore.getItem(storageKey);
-        const existingMap = existingRaw ? JSON.parse(existingRaw) : {};
-        const safeMap =
-          existingMap && typeof existingMap === "object" && !Array.isArray(existingMap) ? existingMap : {};
-        safeMap[mintedDataId] = {
-          entries: blindTagEntries.slice(0, 16),
-          salt: effectiveBlindTagSalt,
-          customSaltUsed: effectiveBlindTagSalt !== "GENOCHAIN_COHORT_SALT_V1",
-        };
-        sessionStore.setItem(storageKey, JSON.stringify(safeMap));
-      } catch {}
+    if (account && mintedDataId && Number.isSafeInteger(mintedDataId) && mintedDataId > 0) {
+      recordMintedBlindTagsInMemory(account, mintedDataId, {
+        entries: blindTagEntries.slice(0, 16),
+        salt: effectiveBlindTagSalt,
+        customSaltUsed: effectiveBlindTagSalt !== "GENOCHAIN_COHORT_SALT_V1",
+      });
     }
     return mintedDataId;
   };
@@ -682,8 +677,46 @@ export async function publishGenomicDataset({
       onProgress: onChunkProgress,
       includeKeyHex: false
     });
+    if (typeof onEncryptionTelemetry === "function") {
+      const pBytes = encryptedRaw.payload;
+      const ivHex = Array.from(pBytes.subarray(24, 36)).map((b) => b.toString(16).padStart(2, "0")).join("");
+      const chunk0Len = new DataView(pBytes.buffer, pBytes.byteOffset, pBytes.byteLength).getUint32(20, false);
+      const tagHex = Array.from(pBytes.subarray(24 + chunk0Len - 16, 24 + chunk0Len))
+        .map((b) => b.toString(16).padStart(2, "0"))
+        .join("");
+      onEncryptionTelemetry(
+        measureCiphertextWireTelemetry({
+          plaintextBytes: typeof rawFileText === "string" ? rawFileText : null,
+          plaintextSize: fileSize || encryptedRaw.totalPlaintextSize,
+          encryptedBytes: pBytes,
+          ivHex,
+          tagHex,
+          dataHash: encryptedRaw.rawDataHash,
+          encryptionFormat: "GNC2 (64KB AES-256-GCM)",
+          sessionStage: "UPLOAD_SESSION_VERIFIED"
+        })
+      );
+    }
   } else {
     encryptedRaw = await encryptGenomicData(rawFileText, null, { includeKeyHex: false });
+    if (typeof onEncryptionTelemetry === "function") {
+      const ct = encryptedRaw.ciphertext;
+      const tagHex = Array.from(ct.subarray(ct.length - 16))
+        .map((b) => b.toString(16).padStart(2, "0"))
+        .join("");
+      onEncryptionTelemetry(
+        measureCiphertextWireTelemetry({
+          plaintextBytes: rawFileText,
+          plaintextSize: fileSize || new TextEncoder().encode(typeof rawFileText === "string" ? rawFileText : "").length,
+          encryptedBytes: encryptedRaw.payload,
+          ivHex: encryptedRaw.ivHex,
+          tagHex,
+          dataHash: encryptedRaw.rawDataHash,
+          encryptionFormat: "AES-256-GCM",
+          sessionStage: "UPLOAD_SESSION_VERIFIED"
+        })
+      );
+    }
   }
 
   const clinicalPdf = generateClinicalPdfReport({

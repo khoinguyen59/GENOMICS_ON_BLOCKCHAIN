@@ -631,6 +631,107 @@
   color: #4b5563;
 }
 
+/* ADD-03a: Responsive desktop compact tuning so Vietnamese + connected wallet + dev badge
+   fit cleanly without clipping or horizontal overflow at 1280px, 1366px, and 1440px */
+@media (max-width: 1520px) {
+  .os2-top-navbar {
+    padding: 0 12px;
+    gap: 8px;
+  }
+
+  .os2-top-search-wrap {
+    flex: 1 1 160px;
+    max-width: 240px;
+    min-width: 120px;
+  }
+
+  .os2-top-search-box {
+    padding: 0 9px;
+    gap: 6px;
+  }
+
+  .os2-search-input {
+    font-size: 13px;
+  }
+
+  .os2-top-right {
+    gap: 6px;
+    flex-shrink: 0;
+  }
+
+  .os2-role-btn {
+    padding: 0 8px;
+    font-size: 12px;
+  }
+
+  .os2-wallet-cluster {
+    gap: 6px;
+  }
+
+  .os2-faucet-btn {
+    padding: 0 9px;
+    font-size: 12px;
+    gap: 4px;
+  }
+
+  .os2-wallet-pill {
+    padding: 0 4px 0 7px;
+    gap: 5px;
+  }
+
+  .os2-wallet-bal {
+    font-size: 12px;
+  }
+
+  .os2-wallet-addr {
+    padding: 0 6px;
+    font-size: 12px;
+  }
+
+  .os2-lang-btn {
+    padding: 0 6px;
+    font-size: 11.5px;
+  }
+
+  .os2-disconnect-btn,
+  .os2-lang-mini-btn,
+  .os2-profile-avatar-btn {
+    width: 32px;
+    min-width: 32px;
+    height: 32px;
+    padding: 0;
+    flex-shrink: 0;
+  }
+}
+
+@media (max-width: 1350px) {
+  .os2-top-navbar {
+    padding: 0 10px;
+    gap: 6px;
+  }
+
+  .os2-top-search-wrap {
+    flex: 1 1 130px;
+    max-width: 195px;
+    min-width: 105px;
+  }
+
+  .os2-role-btn {
+    padding: 0 7px;
+    font-size: 11.5px;
+  }
+
+  .os2-faucet-btn {
+    padding: 0 7px;
+    font-size: 11.5px;
+  }
+
+  #navbar-dev-signer-badge {
+    font-size: 9.5px !important;
+    padding: 2px 4px !important;
+  }
+}
+
 /* --------------------------------------------------------------------------
    4. SUB-NAVIGATION ROW (OpenSeaSpotlightShowcase.jsx)
    -------------------------------------------------------------------------- */

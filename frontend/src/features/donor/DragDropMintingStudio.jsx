@@ -3,6 +3,8 @@ import { ethers } from "ethers";
 import { useWeb3 } from "../../context/Web3Context";
 import { useLanguage } from "../../context/LanguageContext";
 import { PRESET_CATALOG, parseVcfMetadata } from "../../services/vcfService";
+import { KHV_1000G_MULTI_LOCUS_VCF } from "../../services/vcf/presetSyntheticSamples";
+import { measureCiphertextWireTelemetry } from "../../utils/web3ChainHelpers";
 import {
   encryptGenomicData,
   encryptGenomicDataChunked,
@@ -14,27 +16,11 @@ import { SealedCipherIcon, VerifiedBadgeIcon, RefreshSpinIcon, DataOwnerShieldIc
 import ClinvarSampleBar from "./ClinvarSampleBar";
 import PipelineProgressMonitor from "./PipelineProgressMonitor";
 
-const INITIAL_VCF_CONTENT =
-  `##fileformat=VCFv4.2\n` +
-  `##fileDate=20261110\n` +
-  `##source=1000Genomes_Phase3_KHV_WGS\n` +
-  `##reference=GRCh38\n` +
-  `##contig=<ID=chr12,length=133275309,assembly=GRCh38>\n` +
-  `##INFO=<ID=AF,Number=A,Type=Float,Description="Global Allele Frequency">\n` +
-  `##INFO=<ID=KHV_AF,Number=A,Type=Float,Description="Allele Frequency in 1000 Genomes Kinh in Ho Chi Minh City, Vietnam">\n` +
-  `##INFO=<ID=GENE,Number=1,Type=String,Description="Gene Symbol">\n` +
-  `##INFO=<ID=TRAIT,Number=1,Type=String,Description="Genomic Trait or Analysis Locus">\n` +
-  `##INFO=<ID=DP,Number=1,Type=Integer,Description="Total Depth Across Cohort">\n` +
-  `##INFO=<ID=ANN,Number=.,Type=String,Description="Functional annotations">\n` +
-  `##FORMAT=<ID=GT,Number=1,Type=String,Description="Genotype">\n` +
-  `##FORMAT=<ID=DP,Number=1,Type=Integer,Description="Read Depth">\n` +
-  `##FORMAT=<ID=GQ,Number=1,Type=Integer,Description="Genotype Quality">\n` +
-  `#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\t1000G_KHV_VN_01\n` +
-  `chr12\t111803962\trs671\tG\tA\t100\tPASS\tAF=0.380;KHV_AF=0.520;GENE=ALDH2;TRAIT=Alcohol_Dehydrogenase_Metabolism;DP=2400;ANN=A|missense_variant|MODERATE|ALDH2|transcript|NM_000690.4|c.1510G>A|p.Glu504Lys\tGT:DP:GQ\t0/1:42:99`;
+const INITIAL_VCF_CONTENT = KHV_1000G_MULTI_LOCUS_VCF;
 
 const INITIAL_VCF_BYTES = new TextEncoder().encode(INITIAL_VCF_CONTENT).length;
-const DEFAULT_TRAIT_EN = "1000 Genomes Project - Kinh in Ho Chi Minh City (KHV Cohort WGS)";
-const DEFAULT_TRAIT_VI = "1000 Genomes Project - Quần thể Hệ Gen Người Kinh TP.HCM (KHV Cohort WGS)";
+const DEFAULT_TRAIT_EN = PRESET_CATALOG.KHV_1000G.traitEn;
+const DEFAULT_TRAIT_VI = PRESET_CATALOG.KHV_1000G.genomicTrait;
 
 export default function DragDropMintingStudio({ onPublishSuccess }) {
   const { account, signer, getProviderAndSigner, contracts, showToast } = useWeb3();
@@ -74,8 +60,8 @@ export default function DragDropMintingStudio({ onPublishSuccess }) {
   const [geneSymbol, setGeneSymbol] = useState("ALDH2 / ADH1B Multi-locus Loci (chr12)");
   const [fileFormat, setFileFormat] = useState("VCF v4.2");
   const [ancestryRegion, setAncestryRegion] = useState("Vietnamese Kinh (1000 Genomes: KHV)");
-  const [bloodGroup, setBloodGroup] = useState("N/A");
-  const [clinicalSignificance, setClinicalSignificance] = useState("Physiological Traits");
+  const [bloodGroup, setBloodGroup] = useState("O+");
+  const [clinicalSignificance, setClinicalSignificance] = useState("Population Genetics");
   const [zygosity, setZygosity] = useState("0/1 Heterozygous");
   const [rawFileText, setRawFileText] = useState(INITIAL_VCF_CONTENT);
   const [priceGeno, setPriceGeno] = useState(100);
@@ -140,15 +126,17 @@ export default function DragDropMintingStudio({ onPublishSuccess }) {
           .map((b) => b.toString(16).padStart(2, "0"))
           .join("");
 
-        setLiveTransmissionAudit({
-          plaintextSizeInRam: new TextEncoder().encode(rawFileText).length,
-          plaintextBytesOverWire: 0,
-          ciphertextSize: encPreview.ciphertext.byteLength,
-          ivHex: ivHex,
-          tagHex: tagHex,
-          dataHash: encPreview.rawDataHash,
-          status: "VERIFIED: Zero Plaintext Leaked Across Network Boundary"
-        });
+        setLiveTransmissionAudit(
+          measureCiphertextWireTelemetry({
+            plaintextBytes: rawFileText,
+            encryptedBytes: encPreview.payload,
+            ivHex,
+            tagHex,
+            dataHash: encPreview.rawDataHash,
+            encryptionFormat: "AES-256-GCM",
+            sessionStage: "PREVIEW_RAM"
+          })
+        );
       } catch (e) {
         console.warn("Initial encryption preview note:", e);
       }
@@ -170,10 +158,10 @@ export default function DragDropMintingStudio({ onPublishSuccess }) {
       const previewSnippet = content.split("\n").slice(0, 100).join("\n");
       setRawFileText(
         `##fileformat=VCFv4.2\n` +
-        `##source=GA4GH_Crypt4GH_Streaming_Pipeline\n` +
+        `##source=GNC2_AES256GCM_Streaming_Pipeline\n` +
         `##file_size_bytes=${fileSize}\n` +
         `##preview_slice_bytes=${previewSliceBytes}\n` +
-        `##streaming_mode=64KB_BLOCK_SLICING\n` +
+        `##streaming_mode=GNC2_64KB_BLOCK_SLICING\n` +
         `##[PREVIEW_TRUNCATED: Displaying 256KB preview slice of ${(fileSize / (1024 * 1024)).toFixed(2)} MB dataset]\n` +
         previewSnippet
       );
@@ -224,19 +212,23 @@ export default function DragDropMintingStudio({ onPublishSuccess }) {
         const tagHex = Array.from(tagBytes).map((b) => b.toString(16).padStart(2, "0")).join("");
 
         setLiveTransmissionAudit({
-          plaintextSizeInRam: fileSize,
-          plaintextBytesOverWire: 0,
-          ciphertextSize: chunkRes.payload.byteLength,
+          ...measureCiphertextWireTelemetry({
+            plaintextBytes: content,
+            plaintextSize: fileSize,
+            encryptedBytes: chunkRes.payload,
+            ivHex,
+            tagHex,
+            dataHash: chunkRes.rawDataHash,
+            encryptionFormat: "GNC2 (64KB AES-256-GCM)",
+            sessionStage: "PREVIEW_RAM"
+          }),
           previewSliceBytes: new TextEncoder().encode(content).length,
-          ivHex: ivHex,
-          tagHex: tagHex,
-          dataHash: chunkRes.rawDataHash,
-          status: `VERIFIED: GA4GH Crypt4GH Streaming Engine Active (${(fileSize / (1024 * 1024)).toFixed(1)} MB full dataset, 256KB preview slice hashed) - 64KB Slices`
+          status: `PREVIEW_RAM: GNC2 AES-256-GCM Streaming Active (${(fileSize / (1024 * 1024)).toFixed(1)} MB full dataset, 256KB preview slice hashed) - 64KB Chunks`
         });
         showToast(
           langRef.current === "vi"
-            ? `Phát hiện tệp lớn (${(fileSize / (1024 * 1024)).toFixed(1)} MB): đã băm lát xem trước 256KB, bật chế độ luồng 64KB`
-            : `Large file detected (${(fileSize / (1024 * 1024)).toFixed(1)} MB): 256KB preview slice hashed, GA4GH Streaming Mode Active`
+            ? `Phát hiện tệp lớn (${(fileSize / (1024 * 1024)).toFixed(1)} MB): đã băm lát xem trước 256KB, bật chế độ luồng GNC2 64KB`
+            : `Large file detected (${(fileSize / (1024 * 1024)).toFixed(1)} MB): 256KB preview slice hashed, GNC2 Streaming Mode Active`
         );
       } catch (err) {
         console.warn("Chunked pre-encryption preview note:", err);
@@ -253,15 +245,17 @@ export default function DragDropMintingStudio({ onPublishSuccess }) {
           .map((b) => b.toString(16).padStart(2, "0"))
           .join("");
 
-        setLiveTransmissionAudit({
-          plaintextSizeInRam: new TextEncoder().encode(content).length,
-          plaintextBytesOverWire: 0,
-          ciphertextSize: encPreview.ciphertext.byteLength,
-          ivHex: ivHex,
-          tagHex: tagHex,
-          dataHash: encPreview.rawDataHash,
-          status: "VERIFIED: Zero Plaintext Leaked Across Network Boundary"
-        });
+        setLiveTransmissionAudit(
+          measureCiphertextWireTelemetry({
+            plaintextBytes: content,
+            encryptedBytes: encPreview.payload,
+            ivHex,
+            tagHex,
+            dataHash: encPreview.rawDataHash,
+            encryptionFormat: "AES-256-GCM",
+            sessionStage: "PREVIEW_RAM"
+          })
+        );
         showToast(
           langRef.current === "vi"
             ? `Đã phân tích & tiền mã hóa trong RAM: ${filename} (${fileSize.toLocaleString()} bytes)`
@@ -475,9 +469,11 @@ export default function DragDropMintingStudio({ onPublishSuccess }) {
         );
         return;
       } catch (err) {
-        console.warn("Preset fetch error:", err);
-        showToast(`${t("presetLoadErrorPrefix")}${preset.file}: ${err.message}`, "error");
-        return;
+        if (!preset.sampleContent) {
+          console.warn("Preset fetch error:", err);
+          showToast(`${t("presetLoadErrorPrefix")}${preset.file}: ${err.message}`, "error");
+          return;
+        }
       }
     }
 
@@ -586,6 +582,11 @@ export default function DragDropMintingStudio({ onPublishSuccess }) {
         royaltyBps: Number(royaltyBps) || 1000,
         blindTagSalt,
         onStepProgress: setPublishStep,
+        onEncryptionTelemetry: (telemetry) => {
+          if (telemetry && typeof telemetry === "object") {
+            setLiveTransmissionAudit(telemetry);
+          }
+        },
         onChunkProgress: (fraction, processed, total) => {
           setChunkProgress({
             percent: Math.round(fraction * 100),

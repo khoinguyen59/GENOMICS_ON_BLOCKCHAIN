@@ -1,0 +1,312 @@
+import { expect } from "chai";
+import fs from "fs";
+import path from "path";
+import {
+  computeCatalogFloorPrice,
+  formatCatalogFloorPrice,
+  resolveDatasetAttribution
+} from "../frontend/src/utils/catalogMetrics.js";
+import { resolveTimelockProposalTarget } from "../frontend/src/utils/timelockProposalHelper.js";
+import {
+  loadBlindTagsFromMemory,
+  recordMintedBlindTagsInMemory,
+  clearBlindTagsMemoryStore
+} from "../frontend/src/utils/blindTagMemoryStore.js";
+import {
+  isExactTargetChain,
+  ensureWalletOnConfiguredChain,
+  measureCiphertextWireTelemetry
+} from "../frontend/src/utils/web3ChainHelpers.js";
+import { PRESET_CATALOG } from "../frontend/src/services/vcf/presetCatalog.js";
+import { KHV_1000G_MULTI_LOCUS_VCF } from "../frontend/src/services/vcf/presetSyntheticSamples.js";
+import { parseVcfMetadata } from "../frontend/src/services/vcf/vcfParser.js";
+import { encryptGenomicData, encryptGenomicDataChunked } from "../crypto/client_crypto.js";
+
+describe("Cluster C10 — Frontend Behavioral Unit Suite (FE-01..06, ADD-03a..e, TEST-05)", function () {
+  this.timeout(60_000);
+
+  it("ADD-03c: computeCatalogFloorPrice returns min Active listing price (featured=100 vs Active=50 -> 50) and N/A when 0 Active", function () {
+    const catalog = [
+      { dataId: 1, price: 100, status: "Active" }, // featured hero item
+      { dataId: 2, price: 10, status: "Paused" },  // paused item must NOT lower floor
+      { dataId: 3, price: 5, status: "Revoked" },  // revoked item must NOT lower floor
+      { dataId: 4, price: 50, status: "Active" },  // cheaper Active item -> true floor!
+    ];
+    const floor = computeCatalogFloorPrice(catalog);
+    expect(floor).to.equal(50);
+    expect(formatCatalogFloorPrice(floor)).to.equal("50 $GENO");
+
+    // When no Active listings exist, floor price must be null -> "N/A"
+    const noActive = [
+      { dataId: 1, price: 40, status: "Paused" },
+      { dataId: 2, price: 25, status: "Revoked" },
+    ];
+    expect(computeCatalogFloorPrice(noActive)).to.equal(null);
+    expect(formatCatalogFloorPrice(computeCatalogFloorPrice(noActive))).to.equal("N/A");
+  });
+
+  it("ADD-03e: resolveDatasetAttribution never fabricates consortium/lab names from gene symbols and seedMetadata separates platform from ancestry", function () {
+    const missingLabDataset = {
+      dataId: 99,
+      geneSymbol: "ACTN3",
+      gene: "ACTN3 (rs1815739)",
+      currentOwner: "0x70997970C51812dc3A010C7d01b50e0d17dc79C8",
+    };
+    const attrEn = resolveDatasetAttribution(missingLabDataset, "en");
+    const attrVi = resolveDatasetAttribution(missingLabDataset, "vi");
+    expect(attrEn).to.not.include("Sports Genomics");
+    expect(attrVi).to.not.include("Sports Genomics");
+    expect(attrEn).to.include("0x7099...79C8");
+    expect(attrVi).to.include("0x7099...79C8");
+
+    const missingOwnerAndLab = { dataId: 100, geneSymbol: "HERC2" };
+    expect(resolveDatasetAttribution(missingOwnerAndLab, "en")).to.equal(
+      "Independent Data Provider (Unspecified Lab)"
+    );
+
+    const explicitLabDataset = {
+      dataId: 101,
+      geneSymbol: "HERC2",
+      labName: "HCMC Molecular Reference Lab",
+    };
+    expect(resolveDatasetAttribution(explicitLabDataset, "en")).to.equal("HCMC Molecular Reference Lab");
+
+    const seedMeta = JSON.parse(fs.readFileSync(path.resolve("frontend/src/contracts/seedMetadata.json"), "utf8"));
+    const seed11 = seedMeta.seeds.find((s) => Number(s.dataId) === 11);
+    expect(seed11.platform).to.equal("Illumina NovaSeq");
+    expect(seed11.ancestry).to.not.include("Illumina");
+  });
+
+  it("FE-01, ADD-03b & ADD-03d: all 13 presets carry valid synthetic sampleContent, KHV_1000G matches default multi-locus VCF, BAM/GNC2 labels align, and public/downloaded is clean", function () {
+    expect(fs.existsSync(path.resolve("frontend/public/downloaded"))).to.equal(false);
+
+    const dlPy = fs.readFileSync(path.resolve("scripts/datasets/download_real_sample.py"), "utf8");
+    expect(dlPy).to.not.include("frontend");
+    expect(dlPy).to.include("downloaded_real_samples");
+
+    const deployJs = fs.readFileSync(path.resolve("scripts/deploy/deploy.js"), "utf8");
+    expect(deployJs).to.not.include("frontend/public/samples");
+    expect(deployJs).to.include("data/seed_samples/");
+
+    const presetEntries = Object.values(PRESET_CATALOG);
+    expect(presetEntries.length).to.equal(13);
+    for (const p of presetEntries) {
+      expect(p.sampleContent, `Missing sampleContent on ${p.id}`).to.be.a("string").and.not.empty;
+      const parsed = parseVcfMetadata(p.sampleContent, p.file, "en");
+      expect(parsed.detectedFormat).to.be.a("string").and.not.equal("UNSPECIFIED");
+    }
+
+    // Default KHV_1000G multi-locus content matches KHV_chr12_1000genomes.vcf (3 variants: ALDH2 + ADH1B)
+    const diskKhv = fs.readFileSync(path.resolve("data/diverse_real_datasets/KHV_chr12_1000genomes.vcf"), "utf8").trim();
+    expect(KHV_1000G_MULTI_LOCUS_VCF.trim()).to.equal(diskKhv);
+
+    // BAM format label consistency across EN/VI
+    const bamEn = parseVcfMetadata("", "alignment.bam", "en");
+    const bamVi = parseVcfMetadata("", "alignment.bam", "vi");
+    expect(bamEn.detectedFormat).to.equal("BAM (Binary)");
+    expect(bamVi.detectedFormat).to.equal("BAM (Binary)");
+  });
+
+  it("FE-02: measureCiphertextWireTelemetry captures real upload-session IV/tag/wire-bytes and detects leaked plaintext probes", async function () {
+    const sampleVcf = KHV_1000G_MULTI_LOCUS_VCF;
+    const previewEnc = await encryptGenomicData(sampleVcf, null, { includeKeyHex: false });
+    const uploadEnc = await encryptGenomicData(sampleVcf, null, { includeKeyHex: false });
+
+    const previewTag = Buffer.from(previewEnc.ciphertext.subarray(previewEnc.ciphertext.length - 16)).toString("hex");
+    const uploadTag = Buffer.from(uploadEnc.ciphertext.subarray(uploadEnc.ciphertext.length - 16)).toString("hex");
+
+    const previewTel = measureCiphertextWireTelemetry({
+      plaintextBytes: sampleVcf,
+      encryptedBytes: previewEnc.payload,
+      ivHex: previewEnc.ivHex,
+      tagHex: previewTag,
+      dataHash: previewEnc.rawDataHash,
+      encryptionFormat: "AES-256-GCM",
+      sessionStage: "PREVIEW_RAM",
+    });
+    const uploadTel = measureCiphertextWireTelemetry({
+      plaintextBytes: sampleVcf,
+      encryptedBytes: uploadEnc.payload,
+      ivHex: uploadEnc.ivHex,
+      tagHex: uploadTag,
+      dataHash: uploadEnc.rawDataHash,
+      encryptionFormat: "AES-256-GCM",
+      sessionStage: "UPLOAD_SESSION_VERIFIED",
+    });
+
+    expect(uploadTel.ivHex).to.not.equal(previewTel.ivHex);
+    expect(uploadTel.tagHex).to.not.equal(previewTel.tagHex);
+    expect(uploadTel.plaintextBytesOverWire).to.equal(0);
+    expect(uploadTel.ciphertextSize).to.equal(uploadEnc.payload.byteLength);
+    expect(uploadTel.sessionStage).to.equal("UPLOAD_SESSION_VERIFIED");
+
+    // Negative check: if raw plaintext bytes leak into the wire buffer, plaintextBytesOverWire MUST be > 0!
+    const leakyWire = new TextEncoder().encode(sampleVcf);
+    const leakyTel = measureCiphertextWireTelemetry({
+      plaintextBytes: sampleVcf,
+      encryptedBytes: leakyWire,
+      encryptionFormat: "BROKEN",
+    });
+    expect(leakyTel.plaintextBytesOverWire).to.be.greaterThan(0);
+
+    // Chunked GNC2 session check
+    const gnc2Enc = await encryptGenomicDataChunked(sampleVcf, { includeKeyHex: false });
+    const gnc2Tel = measureCiphertextWireTelemetry({
+      plaintextBytes: sampleVcf,
+      encryptedBytes: gnc2Enc.payload,
+      ivHex: Buffer.from(gnc2Enc.payload.subarray(24, 36)).toString("hex"),
+      dataHash: gnc2Enc.rawDataHash,
+      encryptionFormat: "GNC2 (64KB AES-256-GCM)",
+      sessionStage: "UPLOAD_SESSION_VERIFIED",
+    });
+    expect(gnc2Tel.plaintextBytesOverWire).to.equal(0);
+    expect(gnc2Tel.encryptionFormat).to.include("GNC2");
+  });
+
+  it("FE-03: enforces exact 31337 chainId (rejects 1337), re-verifies eth_chainId after wallet_addEthereumChain, selects per-contract Timelock delay, and keeps blind tags out of sessionStorage", async function () {
+    // 1. Exact chain ID check: 1337 (0x539) MUST be rejected when configuredChainId === 31337
+    expect(isExactTargetChain("0x7a69", 31337, true)).to.equal(true);
+    expect(isExactTargetChain(31337, 31337, true)).to.equal(true);
+    expect(isExactTargetChain("0x539", 31337, true)).to.equal(false);
+    expect(isExactTargetChain(1337, 31337, true)).to.equal(false);
+
+    // 2. Post-wallet_addEthereumChain eth_chainId re-verification:
+    //    Case A: wallet adds chain on 4902 but user stays on 0x1 -> MUST return ok: false!
+    let currentHexA = "0x1";
+    const mockProviderStuck = {
+      async request({ method }) {
+        if (method === "eth_chainId") return currentHexA;
+        if (method === "wallet_switchEthereumChain") {
+          const e = new Error("Unrecognized chain");
+          e.code = 4902;
+          throw e;
+        }
+        if (method === "wallet_addEthereumChain") {
+          // Wallet added network config but did NOT switch active chain
+          return null;
+        }
+        return null;
+      },
+    };
+    const resStuck = await ensureWalletOnConfiguredChain(mockProviderStuck, {
+      configuredChainId: 31337,
+      configuredChainHex: "0x7a69",
+      configuredChainName: "Hardhat Localhost (31337)",
+      configuredRpcUrl: "http://127.0.0.1:8545",
+    });
+    expect(resStuck.ok).to.equal(false);
+
+    //    Case B: wallet adds chain on 4902 AND switches active chain to 0x7a69 -> returns ok: true!
+    let currentHexB = "0x1";
+    const mockProviderSwitched = {
+      async request({ method }) {
+        if (method === "eth_chainId") return currentHexB;
+        if (method === "wallet_switchEthereumChain") {
+          const e = new Error("Unrecognized chain");
+          e.code = 4902;
+          throw e;
+        }
+        if (method === "wallet_addEthereumChain") {
+          currentHexB = "0x7a69";
+          return null;
+        }
+        return null;
+      },
+    };
+    const resSwitched = await ensureWalletOnConfiguredChain(mockProviderSwitched, {
+      configuredChainId: 31337,
+      configuredChainHex: "0x7a69",
+      configuredChainName: "Hardhat Localhost (31337)",
+      configuredRpcUrl: "http://127.0.0.1:8545",
+    });
+    expect(resSwitched.ok).to.equal(true);
+
+    // 3. Two distinct Timelocks with different getMinDelay() values (86,400s vs 172,800s)
+    const tlRegistry = "0x1111111111111111111111111111111111111111";
+    const tlToken = "0x2222222222222222222222222222222222222222";
+    const telemetry = {
+      isRegistryTimelock: true,
+      registryOwner: tlRegistry,
+      isTokenTimelock: true,
+      tokenOwner: tlToken,
+      timelockAddress: tlRegistry,
+      timelockMinDelay: 86_400,
+      timelockDelaysByAddress: {
+        [tlRegistry.toLowerCase()]: 86_400,
+        [tlToken.toLowerCase()]: 172_800,
+      },
+    };
+    const regTarget = resolveTimelockProposalTarget({ targetKey: "registry", telemetry });
+    const tokTarget = resolveTimelockProposalTarget({ targetKey: "token", telemetry });
+    expect(regTarget.timelockAddr).to.equal(tlRegistry);
+    expect(regTarget.delayBig).to.equal(86_400n);
+    expect(tokTarget.timelockAddr).to.equal(tlToken);
+    expect(tokTarget.delayBig).to.equal(172_800n);
+
+    // 4. Blind tag memory store writes ZERO entries to window.sessionStorage and purges legacy keys
+    const fakeStore = new Map([["genochain_blind_tags_session_v1_0xabc", '{"1":{"entries":[{"key":"gene","value":"ALDH2"}]}}']]);
+    const prevWin = globalThis.window;
+    globalThis.window = {
+      sessionStorage: {
+        get length() {
+          return fakeStore.size;
+        },
+        key(idx) {
+          return Array.from(fakeStore.keys())[idx] ?? null;
+        },
+        getItem(k) {
+          return fakeStore.get(k) ?? null;
+        },
+        setItem(k, v) {
+          fakeStore.set(k, v);
+        },
+        removeItem(k) {
+          fakeStore.delete(k);
+        },
+      },
+    };
+    try {
+      recordMintedBlindTagsInMemory("0xAbC", 7, {
+        entries: [{ key: "gene", value: "ACTN3" }],
+        salt: "PRIVATE_COHORT_123",
+        customSaltUsed: true,
+      });
+      expect(fakeStore.size).to.equal(0);
+      const mem = loadBlindTagsFromMemory("0xabc");
+      expect(mem["7"].entries).to.deep.equal([{ key: "gene", value: "ACTN3" }]);
+      clearBlindTagsMemoryStore();
+      expect(loadBlindTagsFromMemory("0xabc")).to.deep.equal({});
+    } finally {
+      globalThis.window = prevWin;
+    }
+  });
+
+  it("FE-04: CSP fails closed to connect-src 'self' on non-local without allowlist and eliminates wildcard https:/ports on local", async function () {
+    const rawHtml = fs.readFileSync(path.resolve("frontend/index.html"), "utf8");
+    expect(rawHtml).to.include("default-src 'self';");
+    expect(rawHtml).to.not.include("127.0.0.1:*");
+    expect(rawHtml).to.not.include("localhost:*");
+    const localConnectMatch = rawHtml.match(/connect-src\s+([^;]+);/i);
+    expect(localConnectMatch).to.not.equal(null);
+    expect(localConnectMatch[1].split(/\s+/)).to.not.include("https:");
+
+    const prevChain = process.env.VITE_CHAIN_ID;
+    const prevAllow = process.env.VITE_CSP_CONNECT_ALLOWLIST;
+    try {
+      process.env.VITE_CHAIN_ID = "11155111";
+      delete process.env.VITE_CSP_CONNECT_ALLOWLIST;
+      const { default: viteConfigFactory } = await import("../frontend/vite.config.js");
+      const cfgNoAllow = viteConfigFactory({ mode: "production" });
+      const pluginNoAllow = cfgNoAllow.plugins.find((p) => p && p.name === "genochain-prod-csp-hardening");
+      const outNoAllow = pluginNoAllow.transformIndexHtml(rawHtml);
+      expect(outNoAllow).to.include("connect-src 'self';");
+      expect(outNoAllow).to.not.include("127.0.0.1");
+      expect(outNoAllow).to.not.include("localhost");
+    } finally {
+      if (prevChain === undefined) delete process.env.VITE_CHAIN_ID;
+      else process.env.VITE_CHAIN_ID = prevChain;
+      if (prevAllow === undefined) delete process.env.VITE_CSP_CONNECT_ALLOWLIST;
+      else process.env.VITE_CSP_CONNECT_ALLOWLIST = prevAllow;
+    }
+  });
+});

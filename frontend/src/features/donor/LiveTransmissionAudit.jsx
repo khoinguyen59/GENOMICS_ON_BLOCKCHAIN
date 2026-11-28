@@ -95,7 +95,7 @@ export default function LiveTransmissionAudit({ liveTransmissionAudit, rawFileTe
         <div className="audit-row-arrow">
           <NetworkMeshIcon size={18} color="var(--accent-emerald)" />
           <span style={{ fontSize: "10px", color: "var(--accent-emerald-text)", fontWeight: 700 }}>
-            AES-GCM
+            {liveTransmissionAudit.encryptionFormat?.startsWith("GNC2") ? "GNC2" : "AES-GCM"}
           </span>
         </div>
 
@@ -106,11 +106,13 @@ export default function LiveTransmissionAudit({ liveTransmissionAudit, rawFileTe
           </div>
           <div className="audit-box-sub">{t("auditWireSub")}</div>
           <div className="audit-metric-val" style={{ color: "var(--accent-emerald-text)" }}>
-            {t("auditZeroLeakageVal")}
+            {Number(liveTransmissionAudit.plaintextBytesOverWire ?? 0) === 0
+              ? t("auditZeroLeakageVal")
+              : `${Number(liveTransmissionAudit.plaintextBytesOverWire).toLocaleString()} B`}
           </div>
           <div className="audit-seq-preview">
             <code>
-              {`{\n  "alg": "AES-256-GCM",\n  "iv": "${liveTransmissionAudit.ivHex || ""}",\n  "tag": "${(liveTransmissionAudit.tagHex || "").substring(0, 16)}...",\n  "ciphertext_len": ${liveTransmissionAudit.ciphertextSize || 0}\n}`}
+              {`{\n  "alg": "${liveTransmissionAudit.encryptionFormat || "AES-256-GCM"}",\n  "stage": "${liveTransmissionAudit.sessionStage || "PREVIEW_RAM"}",\n  "iv": "${liveTransmissionAudit.ivHex || ""}",\n  "tag": "${(liveTransmissionAudit.tagHex || "").substring(0, 16)}...",\n  "ciphertext_len": ${liveTransmissionAudit.ciphertextSize || 0}\n}`}
             </code>
           </div>
         </div>

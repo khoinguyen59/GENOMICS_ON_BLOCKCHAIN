@@ -62,8 +62,8 @@ export function parseVcfMetadata(content, filename = "", lang = "vi") {
   if (cleanFilename.endsWith(".bam")) {
     return formatResult({
       detectedFormat: "BAM (Binary)",
-      detectedGene: "Binary Alignment Map (BAM Aligned Reads)",
-      detectedTrait: "Aligned Sequencing Reads Container (BAM Binary)",
+      detectedGene: isVi ? "Bản đồ Gióng hàng Nhị phân (BAM)" : "Binary Alignment Map (BAM Aligned Reads)",
+      detectedTrait: isVi ? "Dữ liệu Đọc Giải trình tự Đã gióng hàng (BAM Binary)" : "Aligned Sequencing Reads Container (BAM Binary)",
       detectedVariantClass: "SO:0001483 - Binary Alignment Map (BAM)",
       detectedRegion: "SAM/BAM Alignment Standard",
       detectedSubject: "ALIGN_BAM_LOCAL_01"

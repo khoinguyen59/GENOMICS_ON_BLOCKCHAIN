@@ -7,9 +7,7 @@ ctx = ssl.create_default_context()
 
 base_dir = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 out_dir = os.path.join(base_dir, "data", "downloaded_real_samples")
-frontend_pub_dir = os.path.join(base_dir, "frontend", "public", "downloaded")
 os.makedirs(out_dir, exist_ok=True)
-os.makedirs(frontend_pub_dir, exist_ok=True)
 
 samples = [
     {
@@ -56,7 +54,6 @@ print("=" * 70)
 failed = []
 for s in samples:
     out_path = os.path.join(out_dir, s["name"])
-    pub_path = os.path.join(frontend_pub_dir, s["name"])
     print(f"Downloading {s['name']}...")
     try:
         req = urllib.request.Request(s["url"], headers={"User-Agent": "Mozilla/5.0"})
@@ -64,9 +61,7 @@ for s in samples:
             data = resp.read()
         with open(out_path, "wb") as f:
             f.write(data)
-        with open(pub_path, "wb") as f:
-            f.write(data)
-        print(f"  [OK] Saved to {out_path} & {pub_path} ({len(data)} bytes)")
+        print(f"  [OK] Saved to {out_path} ({len(data)} bytes)")
         
         # Analyze lines:
         lines = data.decode('utf-8', errors='ignore').splitlines()

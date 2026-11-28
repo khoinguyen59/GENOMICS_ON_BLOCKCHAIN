@@ -304,7 +304,7 @@
       "assembly": "GRCh38",
       "format": "FASTQ (Reads)",
       "platform": "Illumina NovaSeq",
-      "ancestry": "Illumina Sequencing Platform (HANCESTRO:0004)",
+      "ancestry": "Global Reference Benchmark (HANCESTRO:0004)",
       "hpoTerm": "SO:0001483 (snv_sequencing_read FASTQ Q30)",
       "phenotypeLabel": "Human Whole Genome 30x Reads",
       "region": "Global Sequencing Benchmark",

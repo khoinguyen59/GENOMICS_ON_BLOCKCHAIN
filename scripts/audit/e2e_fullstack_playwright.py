@@ -458,6 +458,7 @@ async def run_e2e(base_url: str, rpc_url: str, ipfs_api: str, timeout_ms: int):
                 tmp_pk_path,
                 "--checkpoint",
                 str(tmp_checkpoint),
+                "--verify-ipfs-artifacts",
             ]
             try:
                 proc = subprocess.run(cmd, cwd=str(REPO_ROOT), capture_output=True, text=True, timeout=60)

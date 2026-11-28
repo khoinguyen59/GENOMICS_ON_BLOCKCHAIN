@@ -26,15 +26,24 @@ import re
 import sys
 import math
 import json
+import struct
 import base64
 import time
 import signal
 import atexit
 import hmac
 import hashlib
+import subprocess
 import threading
+import urllib.request
+import urllib.parse
+import urllib.error
+from contextlib import contextmanager
+from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from eth_abi import decode as abi_decode, encode as abi_encode
+from eth_account import Account
+from eth_account.messages import encode_defunct
 from web3 import Web3
 try:
     from web3.exceptions import BadFunctionCallOutput, ContractCustomError, ContractLogicError
@@ -80,6 +89,104 @@ KMS_ENVELOPE_MODE_V1 = "aws-kms-envelope-v1"
 DEFAULT_MAX_ROTATIONS_PER_HOUR = 20
 DEFAULT_RPC_CONNECT_RETRIES_WATCH = 5
 DEFAULT_RPC_CONNECT_BACKOFF_SEC = 0.5
+DEFAULT_MAX_CUMULATIVE_GAS_ETH = 0.5
+MAX_MONOLITHIC_VERIFY_BYTES = 32 * 1024 * 1024
+
+# Canonical 20 default Hardhat / Anvil mnemonic ("test test ... junk") accounts — forbidden when chainId != 31337 (DISP-02)
+KNOWN_HARDHAT_DEV_ADDRESSES = frozenset(
+    addr.lower()
+    for addr in (
+        "0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266",
+        "0x70997970C51812dc3A010C7d01b50e0d17dc79C8",
+        "0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC",
+        "0x90F79bf6EB2c4f870365E785982E1f101E93b906",
+        "0x15d34AAf54267DB7D7c367839AAf71A00a2C6A65",
+        "0x9965507D1a55bcC2695C58ba16FB37d819B0A4dc",
+        "0x976EA74026E726554dB657fA54763abd0C3a0aa9",
+        "0x14dC79964da2C08b23698B3D3cc7Ca32193d9955",
+        "0x23618e81E3f5cdF7f54C3d65f7FBc0aBf5B21E8f",
+        "0xa0Ee7A142d267C1f36714E4a8F75612F20a79720",
+        "0xBcd4042DE499D14e55001CcbB24a551F3b954096",
+        "0x71bE63f3384f5fb98995898A86B02Fb2426c5788",
+        "0xFABB0ac9d68B0B445fB7357272Ff202C5651694a",
+        "0x1CBd3b2770909D4e10f157cABC84C7264073C9Ec",
+        "0xdF3e18d64BC6A983f673Ab319CCaE4f1a57C7097",
+        "0xcd3B766CCDd6AE721141F452C550Ca635964ce71",
+        "0x2546BcD3c84621e976D8185a91A922aE77ECEc30",
+        "0xbDA5747bFD65F08deb54cb465eB87D40e51B197E",
+        "0xdD2FD4581271e230360230F9337D5c0430Bf44C0",
+        "0x8626f6940E2eb28930eFb4CeF49B2d1F2C9C1199",
+    )
+)
+
+
+def is_known_hardhat_dev_account(address: str | None) -> bool:
+    return str(address or "").strip().lower() in KNOWN_HARDHAT_DEV_ADDRESSES
+
+
+def wipe_bytearray(buf: bytearray | None) -> None:
+    if isinstance(buf, bytearray) and len(buf) > 0:
+        for idx in range(len(buf)):
+            buf[idx] = 0
+
+
+def enforce_restrictive_file_acl(target_path: str, *, is_directory: bool = False) -> None:
+    """DISP-01: Apply POSIX 0600/0700 AND Windows icacls user-only inheritance-stripped ACL."""
+    clean = str(target_path or "").strip()
+    if not clean or not os.path.exists(clean):
+        return
+    try:
+        os.chmod(clean, 0o700 if is_directory else 0o600)
+    except OSError:
+        pass
+    if sys.platform == "win32":
+        try:
+            domain = os.environ.get("USERDOMAIN", "").strip()
+            username = os.environ.get("USERNAME", "").strip()
+            ident = f"{domain}\\{username}" if (domain and username) else username
+            if ident:
+                perm = f"{ident}:(OI)(CI)F" if is_directory else f"{ident}:F"
+                subprocess.run(
+                    ["icacls", os.path.abspath(clean), "/inheritance:r", "/grant:r", perm],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=5,
+                    check=False,
+                )
+        except Exception:
+            pass
+
+
+def acquire_single_instance_lock(lock_path: str):
+    """DISP-02: Acquire a non-blocking cross-platform OS file lock to prevent duplicate dispatcher instances."""
+    abs_lock = os.path.abspath(lock_path)
+    parent = os.path.dirname(abs_lock)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    fh = open(abs_lock, "a+b")
+    try:
+        fh.seek(0)
+        if os.path.getsize(abs_lock) == 0:
+            fh.write(b"0")
+            fh.flush()
+        fh.seek(0)
+        if sys.platform == "win32":
+            import msvcrt
+
+            msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except Exception as exc:
+        try:
+            fh.close()
+        except Exception:
+            pass
+        raise RuntimeError(
+            f"Another capsule_dispatcher instance already holds lock {abs_lock}; refusing concurrent nonce race."
+        ) from exc
+    return fh
 
 # F52 / V4-S2-L2 / BOOST-V5-L02: Redaction patterns for RPC URL credentials (http/https/ws/wss), provider API keys (/v2/<key>, 2-seg & 3-seg hex tokens, root tokens), query tokens & Bearer headers
 _URL_BASIC_AUTH_RE = re.compile(r"((?:https?|wss?)://)([^/\s:@]+):([^/\s@]+)@", re.I)
@@ -256,13 +363,23 @@ def load_dispatcher_vault_key(
         return hashlib.sha256(env_secret.encode("utf-8")).digest()
 
     candidate_paths: list[str] = []
+    env_key_file = str(os.environ.get("DISPATCHER_VAULT_KEY_FILE") or "").strip()
+    if env_key_file:
+        candidate_paths.append(os.path.abspath(env_key_file))
+    env_key_dir = str(os.environ.get("LOCAL_VAULT_KEY_DIR") or "").strip()
+    if env_key_dir:
+        candidate_paths.append(os.path.join(os.path.abspath(env_key_dir), "dispatcher_vault.key"))
     env_vault_dir = str(os.environ.get("LOCAL_VAULT_DIR") or "").strip()
     if env_vault_dir:
+        candidate_paths.append(os.path.join(os.path.abspath(env_vault_dir), "keys", "dispatcher_vault.key"))
         candidate_paths.append(os.path.join(os.path.abspath(env_vault_dir), "dispatcher_vault.key"))
     if vault_file:
         vault_parent = os.path.dirname(os.path.abspath(vault_file))
         if vault_parent:
+            candidate_paths.append(os.path.join(vault_parent, "keys", "dispatcher_vault.key"))
             candidate_paths.append(os.path.join(vault_parent, "dispatcher_vault.key"))
+    # DISP-01: Default user-private key directory separated outside `.local/`
+    candidate_paths.append(os.path.join(os.path.expanduser("~"), ".genochain_vault_keys", "dispatcher_vault.key"))
     candidate_paths.append(os.path.join(base_dir, ".local", "dispatcher_vault.key"))
 
     seen: set[str] = set()
@@ -272,6 +389,7 @@ def load_dispatcher_vault_key(
             continue
         seen.add(norm)
         if os.path.exists(key_path):
+            enforce_restrictive_file_acl(key_path, is_directory=False)
             with open(key_path, "r", encoding="utf-8") as kf:
                 key_hex = kf.read().strip()
             key_bytes = bytes.fromhex(key_hex)
@@ -279,8 +397,8 @@ def load_dispatcher_vault_key(
                 raise ValueError(f"{key_path} must contain exactly 32 bytes (64 hex chars).")
             return key_bytes
     raise FileNotFoundError(
-        "Missing dispatcher vault key (LOCAL_VAULT_DIR/dispatcher_vault.key, .local/dispatcher_vault.key, or GENOCHAIN_SEED_VAULT_SECRET). "
-        "Refusing predictable key derivation."
+        "Missing dispatcher vault key (LOCAL_VAULT_KEY_DIR/dispatcher_vault.key, ~/.genochain_vault_keys/dispatcher_vault.key, "
+        "LOCAL_VAULT_DIR/dispatcher_vault.key, or GENOCHAIN_SEED_VAULT_SECRET). Refusing predictable key derivation."
     )
 
 
@@ -785,6 +903,33 @@ def start_health_server(
     return server, thread
 
 
+def unwrap_seed_key_envelope_bytes(
+    envelope_hex: str,
+    vault_key: bytes | bytearray,
+    *,
+    data_id: int | None = None,
+    key_role: str = "raw",
+    vault_version: int = 3,
+    allow_legacy_no_aad: bool = False,
+) -> bytearray:
+    """DISP-01: Unwrap AES-256-GCM vault envelope directly into a mutable zeroable 32-byte bytearray."""
+    blob = bytes.fromhex(str(envelope_hex or "").strip().removeprefix("0x").removeprefix("0X"))
+    if len(blob) < 12 + 16:
+        raise ValueError("Malformed seed key envelope: truncated nonce or GCM tag.")
+    nonce, ct_and_tag = blob[:12], blob[12:]
+    ver = int(vault_version)
+    if ver >= 3 or not allow_legacy_no_aad:
+        if data_id is None:
+            raise ValueError("data_id is required to authenticate AES-256-GCM AAD for vault envelope.")
+        aad = build_vault_envelope_aad(int(data_id), key_role, ver)
+    else:
+        aad = None
+    raw_key = AESGCM(bytes(vault_key)).decrypt(nonce, ct_and_tag, aad)
+    if len(raw_key) != 32:
+        raise ValueError(f"Decrypted seed key length mismatch (expected 32 bytes, got {len(raw_key)}).")
+    return bytearray(raw_key)
+
+
 def unwrap_seed_key_envelope(
     envelope_hex: str,
     vault_key: bytes,
@@ -800,21 +945,181 @@ def unwrap_seed_key_envelope(
     failing closed against cross-dataset envelope swaps. Legacy v1/v2 vaults without AAD are
     permitted ONLY when vault_version < 3 and allow_legacy_no_aad=True.
     """
-    blob = bytes.fromhex(str(envelope_hex or "").strip().removeprefix("0x").removeprefix("0X"))
-    if len(blob) < 12 + 16:
-        raise ValueError("Malformed seed key envelope: truncated nonce or GCM tag.")
-    nonce, ct_and_tag = blob[:12], blob[12:]
-    ver = int(vault_version)
-    if ver >= 3 or not allow_legacy_no_aad:
-        if data_id is None:
-            raise ValueError("data_id is required to authenticate AES-256-GCM AAD for vault envelope.")
-        aad = build_vault_envelope_aad(int(data_id), key_role, ver)
-    else:
-        aad = None
-    raw_key = AESGCM(vault_key).decrypt(nonce, ct_and_tag, aad)
-    if len(raw_key) != 32:
-        raise ValueError(f"Decrypted seed key length mismatch (expected 32 bytes, got {len(raw_key)}).")
-    return raw_key.hex()
+    buf = unwrap_seed_key_envelope_bytes(
+        envelope_hex,
+        vault_key,
+        data_id=data_id,
+        key_role=key_role,
+        vault_version=vault_version,
+        allow_legacy_no_aad=allow_legacy_no_aad,
+    )
+    try:
+        return bytes(buf).hex()
+    finally:
+        wipe_bytearray(buf)
+
+
+class OnDemandSeedVault:
+    """
+    DISP-01: Demo/seed-only custodial envelope store that keeps ONLY encrypted envelopes in RAM
+    between deliveries, unwraps a single dataset's DEK(s) on-demand into mutable `bytearray`s,
+    and scrubs those buffers to all-zeros immediately after capsule packaging.
+    """
+
+    def __init__(self, vault_file: str | None, base_dir: str):
+        self._vault_file = vault_file or ""
+        self._base_dir = base_dir
+        self._vault_ver = 3
+        self._aad_required = True
+        self._usage_profile = "demo-seed-only"
+        self._vault_data: dict = {}
+        self._items_by_id: dict[int, dict] = {}
+        self.reload()
+
+    @property
+    def usage_profile(self) -> str:
+        return self._usage_profile
+
+    def __len__(self) -> int:
+        return len(self._items_by_id)
+
+    def __contains__(self, data_id: object) -> bool:
+        try:
+            return int(data_id) in self._items_by_id  # type: ignore[arg-type]
+        except Exception:
+            return False
+
+    def keys(self):
+        return self._items_by_id.keys()
+
+    def reload(self) -> None:
+        if not self._vault_file or not os.path.exists(self._vault_file):
+            self._vault_data = {}
+            self._items_by_id = {}
+            return
+        enforce_restrictive_file_acl(self._vault_file, is_directory=False)
+        with open(self._vault_file, "r", encoding="utf-8") as vf:
+            data = json.load(vf)
+        if not isinstance(data, dict):
+            raise ValueError("Invalid custodial vault JSON root: expected object.")
+        vault_ver = int(data.get("vaultVersion", 1) or 1)
+        aad_required = bool(data.get("aadBinding") or vault_ver >= 3)
+        usage_prof = str(data.get("usageProfile") or "demo-seed-only").strip()
+        seed_items = data.get("seeds", [])
+        needs_local_key = any(
+            isinstance(it, dict)
+            and (
+                ("encryptedKeyEnvelopeHex" in it and "kmsKeyEnvelope" not in it)
+                or ("encryptedSummaryKeyEnvelopeHex" in it and "kmsSummaryKeyEnvelope" not in it)
+            )
+            for it in seed_items
+        )
+        ephemeral_vkey = (
+            bytearray(load_dispatcher_vault_key(self._base_dir, vault_data=data, vault_file=self._vault_file))
+            if needs_local_key
+            else None
+        )
+        parsed_items: dict[int, dict] = {}
+        try:
+            for item in seed_items:
+                if not isinstance(item, dict):
+                    continue
+                if "aesKeyHex" in item or "summaryKeyHex" in item:
+                    raise ValueError(
+                        f"Plaintext AES key detected in vault for dataId={item.get('dataId')} - blocked by INV-01."
+                    )
+                d_id = int(item["dataId"])
+                # Validate envelope integrity & AAD binding at load time, then immediately zero temporary buffers!
+                if "kmsKeyEnvelope" in item:
+                    tmp_hex = _invoke_kms_decrypt(item["kmsKeyEnvelope"], expected_data_id=d_id, key_role="raw")
+                    tmp_b = bytearray.fromhex(tmp_hex)
+                    wipe_bytearray(tmp_b)
+                elif "encryptedKeyEnvelopeHex" in item and ephemeral_vkey is not None:
+                    tmp_b = unwrap_seed_key_envelope_bytes(
+                        item["encryptedKeyEnvelopeHex"],
+                        ephemeral_vkey,
+                        data_id=d_id,
+                        key_role="raw",
+                        vault_version=vault_ver,
+                        allow_legacy_no_aad=(not aad_required),
+                    )
+                    wipe_bytearray(tmp_b)
+                else:
+                    continue
+                if "kmsSummaryKeyEnvelope" in item:
+                    tmp_s_hex = _invoke_kms_decrypt(item["kmsSummaryKeyEnvelope"], expected_data_id=d_id, key_role="summary")
+                    tmp_sb = bytearray.fromhex(tmp_s_hex)
+                    wipe_bytearray(tmp_sb)
+                elif "encryptedSummaryKeyEnvelopeHex" in item and ephemeral_vkey is not None:
+                    tmp_sb = unwrap_seed_key_envelope_bytes(
+                        item["encryptedSummaryKeyEnvelopeHex"],
+                        ephemeral_vkey,
+                        data_id=d_id,
+                        key_role="summary",
+                        vault_version=vault_ver,
+                        allow_legacy_no_aad=(not aad_required),
+                    )
+                    wipe_bytearray(tmp_sb)
+                parsed_items[d_id] = dict(item)
+        finally:
+            wipe_bytearray(ephemeral_vkey)
+
+        self._vault_ver = vault_ver
+        self._aad_required = aad_required
+        self._usage_profile = usage_prof
+        self._vault_data = {k: v for k, v in data.items() if k != "seeds"}
+        self._items_by_id = parsed_items
+
+    @contextmanager
+    def checkout_ephemeral_keys(self, data_id: int):
+        """Unwrap (raw_dek_bytearray, summary_dek_bytearray | None) on-demand and wipe both on exit."""
+        d_id = int(data_id)
+        item = self._items_by_id.get(d_id)
+        if item is None:
+            raise KeyError(f"Dataset #{d_id} envelope not present in custodial vault.")
+        needs_local = (
+            ("encryptedKeyEnvelopeHex" in item and "kmsKeyEnvelope" not in item)
+            or ("encryptedSummaryKeyEnvelopeHex" in item and "kmsSummaryKeyEnvelope" not in item)
+        )
+        vkey_buf = (
+            bytearray(load_dispatcher_vault_key(self._base_dir, vault_data=self._vault_data, vault_file=self._vault_file))
+            if needs_local
+            else None
+        )
+        raw_buf: bytearray | None = None
+        sum_buf: bytearray | None = None
+        try:
+            if "kmsKeyEnvelope" in item:
+                raw_buf = bytearray.fromhex(
+                    _invoke_kms_decrypt(item["kmsKeyEnvelope"], expected_data_id=d_id, key_role="raw")
+                )
+            else:
+                raw_buf = unwrap_seed_key_envelope_bytes(
+                    item["encryptedKeyEnvelopeHex"],
+                    vkey_buf,  # type: ignore[arg-type]
+                    data_id=d_id,
+                    key_role="raw",
+                    vault_version=self._vault_ver,
+                    allow_legacy_no_aad=(not self._aad_required),
+                )
+            if "kmsSummaryKeyEnvelope" in item:
+                sum_buf = bytearray.fromhex(
+                    _invoke_kms_decrypt(item["kmsSummaryKeyEnvelope"], expected_data_id=d_id, key_role="summary")
+                )
+            elif "encryptedSummaryKeyEnvelopeHex" in item:
+                sum_buf = unwrap_seed_key_envelope_bytes(
+                    item["encryptedSummaryKeyEnvelopeHex"],
+                    vkey_buf,  # type: ignore[arg-type]
+                    data_id=d_id,
+                    key_role="summary",
+                    vault_version=self._vault_ver,
+                    allow_legacy_no_aad=(not self._aad_required),
+                )
+            yield raw_buf, sum_buf
+        finally:
+            wipe_bytearray(vkey_buf)
+            wipe_bytearray(raw_buf)
+            wipe_bytearray(sum_buf)
 
 
 _B64URL_RE = re.compile(r"^[A-Za-z0-9_-]*={0,2}$")
@@ -1003,11 +1308,11 @@ def _compute_capsule_envelope_mac(
 
 
 def package_rsa_capsule(
-    aes_key_hex: str,
+    aes_key_hex: str | bytes | bytearray,
     buyer_pubkey_jwk_str: str,
     buyer_addr: str,
     owner_addr: str,
-    summary_key_hex: str | None = None,
+    summary_key_hex: str | bytes | bytearray | None = None,
 ) -> str:
     """Wrap raw AES key (and optional independent summary PDF AES key) with buyer's RSA-OAEP (>= 2048-bit) public key."""
     pubkey = import_jwk_rsa_pubkey(buyer_pubkey_jwk_str)
@@ -1016,61 +1321,399 @@ def package_rsa_capsule(
         algorithm=hashes.SHA256(),
         label=None,
     )
-    clean_aes_hex = aes_key_hex.strip()
-    if clean_aes_hex.lower().startswith("0x"):
-        clean_aes_hex = clean_aes_hex[2:]
-    raw_key_bytes = bytes.fromhex(clean_aes_hex)
-    if len(raw_key_bytes) != 32:
-        raise ValueError(f"Invalid AES-256 key length: expected 32 bytes, got {len(raw_key_bytes)}.")
+    raw_buf: bytearray | None = None
+    sum_buf: bytearray | None = None
+    try:
+        if isinstance(aes_key_hex, (bytes, bytearray)):
+            raw_buf = bytearray(aes_key_hex)
+        else:
+            clean_aes_hex = str(aes_key_hex).strip()
+            if clean_aes_hex.lower().startswith("0x"):
+                clean_aes_hex = clean_aes_hex[2:]
+            raw_buf = bytearray.fromhex(clean_aes_hex)
+        if len(raw_buf) != 32:
+            raise ValueError(f"Invalid AES-256 key length: expected 32 bytes, got {len(raw_buf)}.")
 
-    ciphertext = pubkey.encrypt(raw_key_bytes, oaep_padding)
-    key_cipher_hex = ciphertext.hex()
-    if len(key_cipher_hex) < 512 or len(key_cipher_hex) % 2 != 0 or set(key_cipher_hex) == {"0"}:
-        raise ValueError(
-            f"Generated keyCipher failed RFC 8017 length/non-zero check (len={len(key_cipher_hex)} < 512)."
+        ciphertext = pubkey.encrypt(bytes(raw_buf), oaep_padding)
+        key_cipher_hex = ciphertext.hex()
+        if len(key_cipher_hex) < 512 or len(key_cipher_hex) % 2 != 0 or set(key_cipher_hex) == {"0"}:
+            raise ValueError(
+                f"Generated keyCipher failed RFC 8017 length/non-zero check (len={len(key_cipher_hex)} < 512)."
+            )
+
+        version = "GENO-ASYM-RSA-OAEP-v2"
+        algorithm = f"RSA-OAEP-{pubkey.key_size}/SHA-256"
+        timestamp_ms = int(time.time() * 1000)
+        capsule = {
+            "version": version,
+            "algorithm": algorithm,
+            "authMode": "hmac-v1",
+            "owner": owner_addr,
+            "recipient": buyer_addr,
+            "keyCipher": key_cipher_hex,
+            "timestamp": timestamp_ms,
+        }
+        sum_cipher_hex = ""
+        if summary_key_hex is not None:
+            if isinstance(summary_key_hex, (bytes, bytearray)):
+                if len(summary_key_hex) > 0:
+                    sum_buf = bytearray(summary_key_hex)
+                    if len(sum_buf) != 32:
+                        raise ValueError(f"Invalid summaryKey byte length: expected 32 bytes, got {len(sum_buf)}.")
+                    sum_ciphertext = pubkey.encrypt(bytes(sum_buf), oaep_padding)
+                    sum_cipher_hex = sum_ciphertext.hex()
+                    capsule["summaryKeyCipher"] = sum_cipher_hex
+            elif str(summary_key_hex).strip() != "":
+                clean_sum_hex = str(summary_key_hex).strip()
+                if clean_sum_hex.lower().startswith("0x"):
+                    clean_sum_hex = clean_sum_hex[2:]
+                if len(clean_sum_hex) != 64:
+                    raise ValueError(
+                        f"Invalid summaryKeyHex length: expected 64 hex chars (32 bytes), got {len(clean_sum_hex)}."
+                    )
+                try:
+                    sum_buf = bytearray.fromhex(clean_sum_hex)
+                except ValueError as hex_err:
+                    raise ValueError("Invalid summaryKeyHex: non-hex characters detected.") from hex_err
+                if len(sum_buf) != 32:
+                    raise ValueError(f"Invalid summaryKeyHex byte length: expected 32 bytes, got {len(sum_buf)}.")
+                sum_ciphertext = pubkey.encrypt(bytes(sum_buf), oaep_padding)
+                sum_cipher_hex = sum_ciphertext.hex()
+                capsule["summaryKeyCipher"] = sum_cipher_hex
+        capsule["envelopeMac"] = _compute_capsule_envelope_mac(
+            bytes(raw_buf),
+            version=version,
+            algorithm=algorithm,
+            owner=owner_addr,
+            recipient=buyer_addr,
+            timestamp=timestamp_ms,
+            key_cipher_hex=key_cipher_hex,
+            summary_key_cipher_hex=sum_cipher_hex,
+        )
+        return json.dumps(capsule, separators=(",", ":"))
+    finally:
+        wipe_bytearray(raw_buf)
+        wipe_bytearray(sum_buf)
+
+
+class ArtifactVerificationError(ValueError):
+    """Base error raised when pre-delivery ciphertext hash or DEK authentication fails (DISP-02)."""
+
+
+class ArtifactHashMismatchError(ArtifactVerificationError):
+    """Raised when streamed IPFS artifact SHA-256 does not match the on-chain hash anchor."""
+
+
+class ArtifactDecryptionError(ArtifactVerificationError):
+    """Raised when the custodial DEK fails authenticated AES-256-GCM / GNC2 decryption."""
+
+
+def build_gnc2_chunk_aad_37b(
+    chunk_size: int,
+    chunk_index: int,
+    chunk_count: int,
+    total_plaintext_size: int,
+    stream_id: bytes,
+) -> bytes:
+    """DISP-02: Build exact 37-byte GNC2 base AAD matching crypto/core/streaming.js:50-77."""
+    if len(stream_id) != 12:
+        raise ArtifactDecryptionError(f"Invalid GNC2 streamId length: {len(stream_id)} != 12")
+    is_final = 1 if chunk_index == (chunk_count - 1) else 0
+    return struct.pack(
+        ">4sIIIQB12s",
+        b"GNC2",
+        int(chunk_size),
+        int(chunk_index),
+        int(chunk_count),
+        int(total_plaintext_size),
+        is_final,
+        bytes(stream_id),
+    )
+
+
+def _read_exact_with_hash(stream, n: int, hasher) -> bytes:
+    out = bytearray()
+    rem = int(n)
+    while rem > 0:
+        piece = stream.read(min(65536, rem))
+        if not piece:
+            break
+        hasher.update(piece)
+        out.extend(piece)
+        rem -= len(piece)
+    return bytes(out)
+
+
+def verify_single_artifact_stream(
+    stream,
+    *,
+    dek_bytes: bytes | bytearray,
+    expected_sha256_hex: str | None = None,
+    role_label: str = "raw",
+) -> dict:
+    """
+    DISP-02: Stream-verify BOTH:
+      1. Full-file SHA-256 digest against on-chain `rawDataHash` / `summaryHash` (bounded RAM, 0 full-file buffering for GNC2), AND
+      2. Authenticated AES-256-GCM decryption using `dek_bytes` across ALL chunks (`GNC2` 37B AAD) or monolithic AES-GCM.
+    Raises ArtifactHashMismatchError on SHA-256 mismatch and ArtifactDecryptionError on wrong key / tampered GCM tag.
+    """
+    if len(dek_bytes) != 32:
+        raise ArtifactDecryptionError(f"Invalid {role_label} DEK length: expected 32 bytes, got {len(dek_bytes)}.")
+    norm_expected = str(expected_sha256_hex or "").strip().lower().removeprefix("0x")
+    if norm_expected == ("0" * 64):
+        norm_expected = ""
+
+    hasher = hashlib.sha256()
+    aesgcm = AESGCM(bytes(dek_bytes))
+    head4 = _read_exact_with_hash(stream, 4, hasher)
+    if len(head4) < 4:
+        raise ArtifactDecryptionError(f"Truncated {role_label} ciphertext stream (< 4 bytes).")
+
+    if head4 == b"GNC2":
+        hdr_rest = _read_exact_with_hash(stream, 16, hasher)
+        if len(hdr_rest) != 16:
+            raise ArtifactDecryptionError(f"Truncated {role_label} GNC2 20-byte header.")
+        chunk_size, chunk_count, total_plain = struct.unpack(">IIQ", hdr_rest)
+        if chunk_size == 0 or chunk_count == 0 or chunk_size > 16 * 1024 * 1024:
+            raise ArtifactDecryptionError(
+                f"Malformed {role_label} GNC2 header (chunkSize={chunk_size}, chunkCount={chunk_count})."
+            )
+        stream_id: bytes | None = None
+        decrypted_total = 0
+        dec_error: Exception | None = None
+        for idx in range(chunk_count):
+            len_buf = _read_exact_with_hash(stream, 4, hasher)
+            if len(len_buf) != 4:
+                dec_error = ArtifactDecryptionError(f"Truncated {role_label} GNC2 chunk #{idx} length prefix.")
+                break
+            (packed_len,) = struct.unpack(">I", len_buf)
+            if packed_len < 28 or packed_len > (chunk_size + 64):
+                dec_error = ArtifactDecryptionError(f"Invalid {role_label} GNC2 chunk #{idx} length ({packed_len}).")
+                break
+            iv12 = _read_exact_with_hash(stream, 12, hasher)
+            ct_tag = _read_exact_with_hash(stream, packed_len - 12, hasher)
+            if len(iv12) != 12 or len(ct_tag) != (packed_len - 12):
+                dec_error = ArtifactDecryptionError(f"Truncated {role_label} GNC2 chunk #{idx} body.")
+                break
+            if idx == 0:
+                stream_id = iv12
+            if dec_error is None:
+                aad37 = build_gnc2_chunk_aad_37b(chunk_size, idx, chunk_count, total_plain, stream_id)  # type: ignore[arg-type]
+                try:
+                    pt_buf = bytearray(aesgcm.decrypt(iv12, ct_tag, aad37))
+                    decrypted_total += len(pt_buf)
+                    wipe_bytearray(pt_buf)
+                except Exception as gcm_exc:
+                    dec_error = ArtifactDecryptionError(
+                        f"{role_label} GNC2 chunk #{idx} AES-GCM authentication failed (wrong DEK or tampered ciphertext): {gcm_exc}"
+                    )
+        # Drain any trailing bytes so full-file SHA-256 is computed over 100% of the stream first!
+        trailing = 0
+        while True:
+            extra = stream.read(65536)
+            if not extra:
+                break
+            hasher.update(extra)
+            trailing += len(extra)
+        actual_sha = hasher.hexdigest()
+        if norm_expected and actual_sha != norm_expected:
+            raise ArtifactHashMismatchError(
+                f"{role_label} artifact SHA-256 mismatch (actual={actual_sha}, expected={norm_expected})."
+            )
+        if dec_error is not None:
+            raise dec_error
+        if trailing > 0 or decrypted_total != total_plain:
+            raise ArtifactDecryptionError(
+                f"{role_label} GNC2 length mismatch (plain={decrypted_total}, header={total_plain}, trailing={trailing})."
+            )
+        return {"format": "GNC2", "sha256": actual_sha, "plaintextBytes": decrypted_total, "chunks": chunk_count}
+
+    # Monolithic AES-256-GCM: 12B IV || ciphertext || 16B tag
+    mono_buf = bytearray(head4)
+    while True:
+        piece = stream.read(65536)
+        if not piece:
+            break
+        hasher.update(piece)
+        if len(mono_buf) + len(piece) > MAX_MONOLITHIC_VERIFY_BYTES:
+            raise ArtifactDecryptionError(
+                f"{role_label} non-GNC2 artifact exceeds {MAX_MONOLITHIC_VERIFY_BYTES} B monolithic verification ceiling."
+            )
+        mono_buf.extend(piece)
+    actual_sha = hasher.hexdigest()
+    if norm_expected and actual_sha != norm_expected:
+        wipe_bytearray(mono_buf)
+        raise ArtifactHashMismatchError(
+            f"{role_label} artifact SHA-256 mismatch (actual={actual_sha}, expected={norm_expected})."
+        )
+    if len(mono_buf) < 28:
+        wipe_bytearray(mono_buf)
+        raise ArtifactDecryptionError(f"Truncated {role_label} monolithic AES-GCM payload ({len(mono_buf)} B < 28 B).")
+    try:
+        pt_mono = bytearray(aesgcm.decrypt(bytes(mono_buf[:12]), bytes(mono_buf[12:]), None))
+        plain_len = len(pt_mono)
+        wipe_bytearray(pt_mono)
+    except Exception as gcm_exc:
+        raise ArtifactDecryptionError(
+            f"{role_label} monolithic AES-GCM authentication failed (wrong DEK or tampered ciphertext): {gcm_exc}"
+        ) from gcm_exc
+    finally:
+        wipe_bytearray(mono_buf)
+    return {"format": "AES-256-GCM", "sha256": actual_sha, "plaintextBytes": plain_len, "chunks": 1}
+
+
+def _open_dispatcher_artifact_stream(
+    cid: str,
+    *,
+    data_id: int,
+    chain_id: int,
+    registry_address: str,
+    ipfs_gateway_url: str = "",
+    siwe_domain: str = "",
+    kubo_rpc_url: str = "",
+    private_key: str | None = None,
+    timeout_sec: float = 30.0,
+):
+    clean_cid = str(cid or "").strip()
+    gw_base = str(ipfs_gateway_url or "").strip().rstrip("/")
+    if gw_base:
+        if not private_key:
+            raise ValueError("Private IPFS Gateway fetch requires DISPATCHER_PRIVATE_KEY / --private-key-file for EIP-4361 SIWE signing.")
+        acct = Account.from_key(private_key)
+        parsed = urllib.parse.urlsplit(gw_base)
+        eff_dom = str(siwe_domain or parsed.netloc).strip().lower()
+        base_path = parsed.path.rstrip("/")
+        full_uri = f"{parsed.scheme}://{parsed.netloc}{base_path}/ipfs/{urllib.parse.quote(clean_cid, safe='')}"
+        ts_now = int(time.time())
+        nonce = f"disp-{os.urandom(12).hex()}"
+        issued = datetime.fromtimestamp(ts_now, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        exp = datetime.fromtimestamp(ts_now + 180, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        siwe_msg = "\n".join(
+            [
+                f"{eff_dom} wants you to sign in with your Ethereum account:",
+                Web3.to_checksum_address(acct.address),
+                "",
+                f"Authorize GenoChain Private IPFS Gateway download of dataset #{int(data_id)} artifact {clean_cid}.",
+                "",
+                f"URI: {full_uri}",
+                "Version: 1",
+                f"Chain ID: {int(chain_id)}",
+                f"Nonce: {nonce}",
+                f"Issued At: {issued}",
+                f"Expiration Time: {exp}",
+                "Resources:",
+                f"- urn:genochain:registry:{str(registry_address).strip().lower()}",
+                "- urn:genochain:action:fetch",
+                f"- urn:genochain:data-id:{int(data_id)}",
+                f"- urn:genochain:cid:{clean_cid}",
+            ]
+        )
+        sig_hex = acct.sign_message(encode_defunct(text=siwe_msg)).signature.hex()
+        if not sig_hex.startswith("0x"):
+            sig_hex = "0x" + sig_hex
+        req = urllib.request.Request(
+            f"{gw_base}/ipfs/{urllib.parse.quote(clean_cid, safe='')}",
+            method="GET",
+            headers={
+                "Host": eff_dom,
+                "X-GenoChain-Data-Id": str(int(data_id)),
+                "X-GenoChain-Address": Web3.to_checksum_address(acct.address),
+                "X-GenoChain-Timestamp": str(ts_now),
+                "X-GenoChain-Nonce": nonce,
+                "X-GenoChain-Signature": sig_hex,
+                "X-GenoChain-Domain": eff_dom,
+                "X-GenoChain-Uri": full_uri,
+            },
+        )
+        return urllib.request.urlopen(req, timeout=timeout_sec)
+
+    kubo_base = str(kubo_rpc_url or "http://127.0.0.1:5001").strip().rstrip("/")
+    if kubo_base.endswith("/api/v0"):
+        kubo_base = kubo_base[:-7]
+    req_kubo = urllib.request.Request(
+        f"{kubo_base}/api/v0/cat?arg={urllib.parse.quote(clean_cid, safe='')}&offline=true",
+        method="POST",
+    )
+    return urllib.request.urlopen(req_kubo, timeout=timeout_sec)
+
+
+def verify_dataset_artifacts_before_delivery(
+    *,
+    registry,
+    registry_abi: list,
+    data_id: int,
+    data_fields: dict,
+    data_item,
+    raw_dek_buf: bytes | bytearray,
+    summary_dek_buf: bytes | bytearray | None,
+    chain_id: int,
+    registry_address: str,
+    ipfs_gateway_url: str = "",
+    siwe_domain: str = "",
+    kubo_rpc_url: str = "",
+    private_key: str | None = None,
+) -> dict:
+    """
+    DISP-02: Verify full-file SHA-256 AND DEK decryption for `rawCiphertextCid` AND (when summary DEK
+    is present) `summaryCiphertextCid` BEFORE wrapping or submitting `storeTransformedCapsule`.
+    """
+    raw_cid = str(data_fields.get("rawCiphertextCid", data_item[4] if len(data_item) > 4 else "") or "").strip()
+    sum_cid = str(data_fields.get("summaryCiphertextCid", data_item[5] if len(data_item) > 5 else "") or "").strip()
+    raw_hash_raw = data_fields.get("rawDataHash", data_item[3] if len(data_item) > 3 else b"")
+    expected_raw_sha = (
+        Web3.to_hex(raw_hash_raw)[2:].lower()
+        if isinstance(raw_hash_raw, (bytes, bytearray))
+        else str(raw_hash_raw or "").strip().lower().removeprefix("0x")
+    )
+    expected_sum_sha = ""
+    if hasattr(registry.functions, "getArtifactHashes"):
+        try:
+            ah = registry.functions.getArtifactHashes(int(data_id)).call()
+            if ah and len(ah) >= 2:
+                expected_sum_sha = (
+                    Web3.to_hex(ah[1])[2:].lower()
+                    if isinstance(ah[1], (bytes, bytearray))
+                    else str(ah[1] or "").strip().lower().removeprefix("0x")
+                )
+        except Exception:
+            expected_sum_sha = ""
+
+    with _open_dispatcher_artifact_stream(
+        raw_cid,
+        data_id=data_id,
+        chain_id=chain_id,
+        registry_address=registry_address,
+        ipfs_gateway_url=ipfs_gateway_url,
+        siwe_domain=siwe_domain,
+        kubo_rpc_url=kubo_rpc_url,
+        private_key=private_key,
+    ) as raw_stream:
+        raw_info = verify_single_artifact_stream(
+            raw_stream,
+            dek_bytes=raw_dek_buf,
+            expected_sha256_hex=expected_raw_sha,
+            role_label="raw",
         )
 
-    version = "GENO-ASYM-RSA-OAEP-v2"
-    algorithm = f"RSA-OAEP-{pubkey.key_size}/SHA-256"
-    timestamp_ms = int(time.time() * 1000)
-    capsule = {
-        "version": version,
-        "algorithm": algorithm,
-        "authMode": "hmac-v1",
-        "owner": owner_addr,
-        "recipient": buyer_addr,
-        "keyCipher": key_cipher_hex,
-        "timestamp": timestamp_ms,
-    }
-    sum_cipher_hex = ""
-    if summary_key_hex is not None and str(summary_key_hex).strip() != "":
-        clean_sum_hex = str(summary_key_hex).strip()
-        if clean_sum_hex.lower().startswith("0x"):
-            clean_sum_hex = clean_sum_hex[2:]
-        if len(clean_sum_hex) != 64:
-            raise ValueError(
-                f"Invalid summaryKeyHex length: expected 64 hex chars (32 bytes), got {len(clean_sum_hex)}."
+    sum_info = None
+    if summary_dek_buf is not None and len(summary_dek_buf) > 0 and sum_cid:
+        with _open_dispatcher_artifact_stream(
+            sum_cid,
+            data_id=data_id,
+            chain_id=chain_id,
+            registry_address=registry_address,
+            ipfs_gateway_url=ipfs_gateway_url,
+            siwe_domain=siwe_domain,
+            kubo_rpc_url=kubo_rpc_url,
+            private_key=private_key,
+        ) as sum_stream:
+            sum_info = verify_single_artifact_stream(
+                sum_stream,
+                dek_bytes=summary_dek_buf,
+                expected_sha256_hex=expected_sum_sha,
+                role_label="summary",
             )
-        try:
-            sum_key_bytes = bytes.fromhex(clean_sum_hex)
-        except ValueError as hex_err:
-            raise ValueError("Invalid summaryKeyHex: non-hex characters detected.") from hex_err
-        if len(sum_key_bytes) != 32:
-            raise ValueError(f"Invalid summaryKeyHex byte length: expected 32 bytes, got {len(sum_key_bytes)}.")
-        sum_ciphertext = pubkey.encrypt(sum_key_bytes, oaep_padding)
-        sum_cipher_hex = sum_ciphertext.hex()
-        capsule["summaryKeyCipher"] = sum_cipher_hex
-    capsule["envelopeMac"] = _compute_capsule_envelope_mac(
-        raw_key_bytes,
-        version=version,
-        algorithm=algorithm,
-        owner=owner_addr,
-        recipient=buyer_addr,
-        timestamp=timestamp_ms,
-        key_cipher_hex=key_cipher_hex,
-        summary_key_cipher_hex=sum_cipher_hex,
-    )
-    return json.dumps(capsule, separators=(",", ":"))
+    return {"raw": raw_info, "summary": sum_info}
 
 
 RESEARCHER_KEY_REGISTERED_TOPIC0 = Web3.to_hex(
@@ -1386,6 +2029,7 @@ def load_checkpoint(
         "dispatchedKeys": {},
         "quarantined": {},
         "rotationHistory": {},
+        "cumulativeGasWeiSpent": 0,
     }
     if not os.path.exists(checkpoint_file):
         return default_cp
@@ -1455,6 +2099,7 @@ def load_checkpoint(
             "dispatchedKeys": _sanitize_order_records(raw.get("dispatchedKeys"), ts_field="dispatchedAt"),
             "quarantined": _sanitize_order_records(raw.get("quarantined"), ts_field="timestamp"),
             "rotationHistory": raw.get("rotationHistory") if isinstance(raw.get("rotationHistory"), dict) else {},
+            "cumulativeGasWeiSpent": _parse_optional_int(raw.get("cumulativeGasWeiSpent"), min_value=0) or 0,
         }
     except Exception:
         return default_cp
@@ -1520,6 +2165,7 @@ def save_checkpoint(checkpoint_file: str, checkpoint: dict, latest_block: int) -
         "dispatchedKeys": checkpoint.get("dispatchedKeys", {}),
         "quarantined": _sanitize_checkpoint_reasons(checkpoint.get("quarantined", {})),
         "rotationHistory": checkpoint.get("rotationHistory", {}),
+        "cumulativeGasWeiSpent": _parse_optional_int(checkpoint.get("cumulativeGasWeiSpent"), min_value=0) or 0,
     }
     init_start = _parse_optional_int(checkpoint.get("initialStartBlock"), min_value=0)
     if last_blk_int == 0 and init_start is not None:
@@ -1947,8 +2593,8 @@ def build_rbf_tx_for_order(
     *,
     registry,
     registry_abi: list,
-    seed_keys: dict,
-    seed_summary_keys: dict,
+    seed_keys: dict | OnDemandSeedVault,
+    seed_summary_keys: dict | None = None,
     error_selector_map: dict[str, str],
     data_id: int,
     buyer: str,
@@ -1990,13 +2636,23 @@ def build_rbf_tx_for_order(
         raise _RbfUnrecoverableError("requeue", "missing_pubkey", saved_inflight_pubkey_hash)
     _cur_pk_hash = compute_pubkey_hash(_pk)
     try:
-        _cap_json = package_rsa_capsule(
-            seed_keys[data_id],
-            _pk,
-            buyer,
-            _owner,
-            summary_key_hex=seed_summary_keys.get(data_id),
-        )
+        if isinstance(seed_keys, OnDemandSeedVault):
+            with seed_keys.checkout_ephemeral_keys(data_id) as (_raw_b, _sum_b):
+                _cap_json = package_rsa_capsule(
+                    _raw_b,
+                    _pk,
+                    buyer,
+                    _owner,
+                    summary_key_hex=_sum_b,
+                )
+        else:
+            _cap_json = package_rsa_capsule(
+                seed_keys[data_id],
+                _pk,
+                buyer,
+                _owner,
+                summary_key_hex=(seed_summary_keys or {}).get(data_id),
+            )
     except (ValueError, json.JSONDecodeError, TypeError, UnsupportedAlgorithm) as pkg_err:
         raise _RbfUnrecoverableError("quarantine", f"invalid_rsa_pubkey: {pkg_err}", _cur_pk_hash) from pkg_err
     return registry.functions.storeTransformedCapsule(data_id, buyer, _cap_json), _cur_pk_hash
@@ -2750,14 +3406,76 @@ def main():
         default="127.0.0.1",
         help="Dia chi bind cua HTTP health/metrics server (mac dinh: 127.0.0.1)",
     )
+    parser.add_argument(
+        "--ipfs-gateway",
+        default=os.getenv("DISPATCHER_IPFS_GATEWAY") or os.getenv("IPFS_ACCESS_GATEWAY_URL", ""),
+        help="URL Private IPFS Access Gateway de tai va xac minh ciphertext qua EIP-4361 SIWE truoc khi giao khoa",
+    )
+    parser.add_argument(
+        "--siwe-domain",
+        default=os.getenv("SIWE_DOMAIN") or os.getenv("GATEWAY_DOMAIN", ""),
+        help="Domain EIP-4361 SIWE khi xac thuc voi Private IPFS Access Gateway",
+    )
+    parser.add_argument(
+        "--kubo-rpc",
+        default=os.getenv("IPFS_RPC", "http://127.0.0.1:5001"),
+        help="Endpoint Kubo RPC cuc bo khi xac minh artifact truc tiep (mac dinh: http://127.0.0.1:5001)",
+    )
+    parser.add_argument(
+        "--verify-ipfs-artifacts",
+        action="store_true",
+        default=str(os.getenv("DISPATCHER_VERIFY_IPFS_ARTIFACTS", "")).strip().lower() in ("1", "true", "yes"),
+        help="Bat buoc stream kiem SHA-256 toan tep va giai ma thu AES-GCM/GNC2 cho raw & summary truoc khi giao capsule",
+    )
+    parser.add_argument(
+        "--max-cumulative-gas-eth",
+        type=float,
+        default=float(os.getenv("DISPATCHER_MAX_CUMULATIVE_GAS_ETH", str(DEFAULT_MAX_CUMULATIVE_GAS_ETH))),
+        help=f"Tran ngan sach phi gas tich luy toi da (ETH) cua daemon (mac dinh: {DEFAULT_MAX_CUMULATIVE_GAS_ETH} ETH)",
+    )
+    parser.add_argument(
+        "--confirmations",
+        type=int,
+        default=int(os.getenv("DISPATCHER_CONFIRMATIONS", "1")),
+        help="So block xac nhan toi thieu truoc khi ghi nhan giao capsule hoan tat (mac dinh: 1)",
+    )
+    parser.add_argument(
+        "--lock-file",
+        default=os.getenv("DISPATCHER_LOCK_FILE", ""),
+        help="Duong dan tep khoa single-instance (mac dinh: <checkpoint>.lock)",
+    )
     args = parser.parse_args()
     json_logs = bool(args.json_logs)
+
+    # DISP-02 / F59: Reject --private-key on process argv immediately (visible in ps / /proc/cmdline)
+    if any(arg == "--private-key" or arg.startswith("--private-key=") for arg in sys.argv[1:]):
+        emit_log(
+            json_logs,
+            "error",
+            "deprecated_private_key_cli_flag",
+            "[ERROR] DEPRECATED: --private-key CLI flag is rejected because it exposes secrets in process argv (ps / /proc/cmdline). "
+            "Migrate to --private-key-file, DISPATCHER_PRIVATE_KEY_FILE, or Docker secrets (/run/secrets/dispatcher_private_key).",
+        )
+        sys.exit(2)
+
     max_rotations_per_hour = max(1, int(args.max_rotations_per_hour))
     max_gas_limit = max(21_000, int(args.max_gas_limit))
     max_fee_gwei = max(0.001, float(args.max_fee_gwei))
     max_fee_wei = max(1, int(Web3.to_wei(max_fee_gwei, "gwei")))
     receipt_timeout = max(0.5, float(args.receipt_timeout))
     max_key_reg_expansions = max(0, int(args.max_key_reg_expansions))
+    ipfs_gateway_url = str(args.ipfs_gateway or "").strip()
+    siwe_domain = str(args.siwe_domain or "").strip()
+    kubo_rpc_url = str(args.kubo_rpc or "http://127.0.0.1:5001").strip()
+    explicit_kubo_flag = any(arg == "--kubo-rpc" or arg.startswith("--kubo-rpc=") for arg in sys.argv[1:]) or bool(
+        str(os.getenv("IPFS_RPC", "")).strip()
+    )
+    verify_ipfs_artifacts = bool(args.verify_ipfs_artifacts or ipfs_gateway_url or explicit_kubo_flag)
+    max_cumulative_gas_eth = float(args.max_cumulative_gas_eth)
+    max_cumulative_gas_wei = (
+        int(Web3.to_wei(max_cumulative_gas_eth, "ether")) if max_cumulative_gas_eth > 0 else 0
+    )
+    required_confirmations = max(1, int(args.confirmations))
 
     emit_log(json_logs, "info", "startup", "=" * 75)
     emit_log(json_logs, "info", "startup", "[DAEMON] AUTOMATED GENOMICS CAPSULE DISPATCHER - GENOCHAIN PROTOCOL")
@@ -2806,7 +3524,7 @@ def main():
     )
 
     vault_stat_sig = get_vault_file_stat_sig(seed_vault_file)
-    seed_keys, seed_summary_keys = load_vault_keys(seed_vault_file, base_dir)
+    vault_store = OnDemandSeedVault(seed_vault_file, base_dir)
 
     raw_reg_override = str(args.registry_address or "").strip()
     if raw_reg_override:
@@ -2824,11 +3542,15 @@ def main():
         registryAddress=registry_address,
         deployedBlock=deployed_block,
         vaultFile=seed_vault_file,
-        seedKeyCount=len(seed_keys),
+        seedKeyCount=len(vault_store),
+        usageProfile=vault_store.usage_profile,
     )
     if not json_logs:
-        print(f"[+] So luong seed keys nap   : {len(seed_keys)} datasets ({seed_vault_file})")
-    if len(seed_keys) == 0:
+        print(
+            f"[+] So luong seed envelopes  : {len(vault_store)} datasets "
+            f"({seed_vault_file}, profile={vault_store.usage_profile}, 0 persistent plaintext DEKs)"
+        )
+    if len(vault_store) == 0:
         emit_log(
             json_logs,
             "warn",
@@ -2837,17 +3559,7 @@ def main():
             vaultFile=seed_vault_file,
         )
 
-    # F59: Warn clearly when deprecated --private-key CLI flag is supplied on argv (visible in ps / /proc/cmdline)
-    if any(arg == "--private-key" or arg.startswith("--private-key=") for arg in sys.argv[1:]):
-        emit_log(
-            json_logs,
-            "warn",
-            "deprecated_private_key_cli_flag",
-            "[WARN] DEPRECATED: --private-key CLI flag exposes secrets in process argv (ps / /proc/cmdline). "
-            "Migrate to --private-key-file or Docker secrets (/run/secrets/dispatcher_private_key).",
-        )
-
-    # Fail fast on missing or malformed --private-key / --private-key-file BEFORE touching chain state
+    # Fail fast on missing or malformed DISPATCHER_PRIVATE_KEY / --private-key-file BEFORE touching chain state
     resolved_private_key = (args.private_key or "").strip() or None
     if not resolved_private_key:
         pk_file_candidates = [
@@ -2951,6 +3663,16 @@ def main():
                 chainId=live_chain_id,
             )
             sys.exit(1)
+    if live_chain_id != 31337 and is_known_hardhat_dev_account(worker_account):
+        emit_log(
+            json_logs,
+            "error",
+            "hardhat_dev_key_forbidden_non_local",
+            f"[!] Tu choi khoa Hardhat/Anvil mac dinh ({worker_account}) tren mang khong phai local Hardhat (chainId={live_chain_id}).",
+            chainId=live_chain_id,
+            worker=worker_account,
+        )
+        sys.exit(1)
     registry = w3.eth.contract(address=registry_address, abi=registry_abi)
     error_selector_map = build_error_selector_map(registry_abi, nft_abi)
 
@@ -2964,6 +3686,23 @@ def main():
         if args.checkpoint
         else os.path.join(default_vault_dir, "dispatcher_checkpoint.json")
     )
+    lock_file_path = (
+        os.path.abspath(str(args.lock_file).strip())
+        if str(args.lock_file or "").strip()
+        else f"{checkpoint_file}.lock"
+    )
+    try:
+        instance_lock_fh = acquire_single_instance_lock(lock_file_path)
+    except Exception as lock_err:
+        emit_log(
+            json_logs,
+            "error",
+            "single_instance_lock_busy",
+            f"[!] {lock_err}",
+            lockFile=lock_file_path,
+        )
+        sys.exit(1)
+
     chunk_size = max(1, int(args.chunk_size))
     max_cycles = args.max_cycles if args.max_cycles is not None else (0 if args.watch else 1)
     poll_interval = max(0.2, float(args.interval))
@@ -2976,7 +3715,7 @@ def main():
         "chainId": live_chain_id,
         "lastBlock": deployed_block,
         "cyclesTotal": 0,
-        "seedKeyCount": len(seed_keys),
+        "seedKeyCount": len(vault_store),
         "dispatchedTotal": 0,
         "quarantinedTotal": 0,
         "skippedTotal": 0,
@@ -3014,13 +3753,28 @@ def main():
         cp_quarantined.pop(key, None)
 
     def _shutdown_health_server():
-        nonlocal health_server
+        nonlocal health_server, instance_lock_fh
         srv = health_server
         health_server = None
         if srv is not None:
             try:
                 srv.shutdown()
                 srv.server_close()
+            except Exception:
+                pass
+        lk = instance_lock_fh
+        instance_lock_fh = None
+        if lk is not None:
+            try:
+                if sys.platform == "win32":
+                    import msvcrt
+
+                    lk.seek(0)
+                    msvcrt.locking(lk.fileno(), msvcrt.LK_UNLCK, 1)
+            except Exception:
+                pass
+            try:
+                lk.close()
             except Exception:
                 pass
 
@@ -3051,19 +3805,17 @@ def main():
             cur_vault_sig = get_vault_file_stat_sig(seed_vault_file)
             if cur_vault_sig != vault_stat_sig:
                 try:
-                    new_keys, new_sum_keys = load_vault_keys(seed_vault_file, base_dir)
-                    seed_keys = new_keys
-                    seed_summary_keys = new_sum_keys
+                    vault_store.reload()
                     vault_stat_sig = cur_vault_sig
                     with metrics_lock:
-                        metrics_state["seedKeyCount"] = len(seed_keys)
+                        metrics_state["seedKeyCount"] = len(vault_store)
                     emit_log(
                         json_logs,
                         "info",
                         "vault_reloaded",
-                        f"[+] Da hot-reload custodial vault: {len(seed_keys)} dataset keys ({seed_vault_file})",
+                        f"[+] Da hot-reload custodial vault: {len(vault_store)} dataset envelopes ({seed_vault_file})",
                         vaultFile=seed_vault_file,
-                        seedKeyCount=len(seed_keys),
+                        seedKeyCount=len(vault_store),
                     )
                 except Exception as vault_err:
                     emit_log(
@@ -3210,7 +3962,7 @@ def main():
                     elif is_truncated_cold_start and cold_start_expansions < max_key_reg_expansions:
                         if r_lower not in latest_key_reg_pos or pos > latest_key_reg_pos[r_lower]:
                             latest_key_reg_pos[r_lower] = pos
-                        for d_id in seed_keys.keys():
+                        for d_id in vault_store.keys():
                             if cold_start_expansions >= max_key_reg_expansions:
                                 break
                             cand_key = f"{int(d_id)}:{r_lower}"
@@ -3272,8 +4024,8 @@ def main():
                     return build_rbf_tx_for_order(
                         registry=registry,
                         registry_abi=registry_abi,
-                        seed_keys=seed_keys,
-                        seed_summary_keys=seed_summary_keys,
+                        seed_keys=vault_store,
+                        seed_summary_keys=None,
                         error_selector_map=error_selector_map,
                         data_id=_d_id,
                         buyer=_buyer,
@@ -3460,7 +4212,7 @@ def main():
                     skipped_count += 1
                     continue
 
-                if data_id not in seed_keys:
+                if data_id not in vault_store:
                     has_tracked_state = (
                         task["confirmedOrder"]
                         or order_key in pending_orders
@@ -3975,15 +4727,113 @@ def main():
                             buyer=buyer,
                         )
 
-                    # Wrap AES session key(s) with strict RSA >= 2048-bit validation
+                    # DISP-01 & DISP-02: Unwrap DEK(s) on-demand into zeroable buffers, stream-verify full-file
+                    # SHA-256 + AES-GCM/GNC2 decryption for BOTH raw and summary BEFORE wrapping or sending TX!
                     try:
-                        capsule_json = package_rsa_capsule(
-                            seed_keys[data_id],
-                            buyer_pubkey,
-                            buyer,
-                            dataset_owner,
-                            summary_key_hex=seed_summary_keys.get(data_id),
+                        with vault_store.checkout_ephemeral_keys(data_id) as (raw_dek_buf, sum_dek_buf):
+                            if verify_ipfs_artifacts:
+                                verify_dataset_artifacts_before_delivery(
+                                    registry=registry,
+                                    registry_abi=registry_abi,
+                                    data_id=data_id,
+                                    data_fields=data_fields,
+                                    data_item=data_item,
+                                    raw_dek_buf=raw_dek_buf,
+                                    summary_dek_buf=sum_dek_buf,
+                                    chain_id=chain_id,
+                                    registry_address=registry_address,
+                                    ipfs_gateway_url=ipfs_gateway_url,
+                                    siwe_domain=siwe_domain,
+                                    kubo_rpc_url=kubo_rpc_url,
+                                    private_key=resolved_private_key,
+                                )
+                            capsule_json = package_rsa_capsule(
+                                raw_dek_buf,
+                                buyer_pubkey,
+                                buyer,
+                                dataset_owner,
+                                summary_key_hex=sum_dek_buf,
+                            )
+                    except ArtifactVerificationError as art_err:
+                        quarantined[order_key] = {
+                            "dataId": data_id,
+                            "buyer": buyer,
+                            "isEscrow": bool(is_pending_escrow or task.get("isEscrow", False)),
+                            "pubkeyHash": pubkey_hash,
+                            "reason": f"artifact_verification_failed: {art_err}"[:240],
+                            "timestamp": int(time.time()),
+                        }
+                        pending_orders.pop(order_key, None)
+                        quarantined_count += 1
+                        emit_log(
+                            json_logs,
+                            "error",
+                            "artifact_verification_halted",
+                            f"    [HALT] Dung giao capsule dataId={data_id}, buyer={buyer[:10]}... (0 gas, KHONG goi storeTransformedCapsule): {art_err}",
+                            dataId=data_id,
+                            buyer=buyer,
+                            error=str(art_err)[:240],
                         )
+                        continue
+                    except urllib.error.HTTPError as http_err:
+                        if int(getattr(http_err, "code", 0) or 0) in (401, 403, 404):
+                            quarantined[order_key] = {
+                                "dataId": data_id,
+                                "buyer": buyer,
+                                "isEscrow": bool(is_pending_escrow or task.get("isEscrow", False)),
+                                "pubkeyHash": pubkey_hash,
+                                "reason": f"gateway_artifact_access_denied_http_{http_err.code}: {redact_sensitive_url_text(http_err)}"[:240],
+                                "timestamp": int(time.time()),
+                            }
+                            pending_orders.pop(order_key, None)
+                            quarantined_count += 1
+                            emit_log(
+                                json_logs,
+                                "error",
+                                "gateway_artifact_access_denied",
+                                f"    [HALT] Gateway tu choi doc artifact HTTP {http_err.code} cho dataId={data_id}, buyer={buyer[:10]}... (0 gas).",
+                                dataId=data_id,
+                                buyer=buyer,
+                                statusCode=int(http_err.code),
+                            )
+                            continue
+                        mark_pending_order(
+                            pending_orders,
+                            order_key,
+                            data_id,
+                            buyer,
+                            is_pending_escrow,
+                            redact_sensitive_url_text(f"ipfs_artifact_fetch_transient: {http_err}"),
+                        )
+                        skipped_count += 1
+                        emit_log(
+                            json_logs,
+                            "warn",
+                            "ipfs_artifact_fetch_transient",
+                            f"    [!] Loi tam thoi khi tai artifact IPFS dataId={data_id}, buyer={buyer[:10]}... -> luu pendingOrders (0 gas): {redact_sensitive_url_text(http_err)}",
+                            dataId=data_id,
+                            buyer=buyer,
+                        )
+                        continue
+                    except (urllib.error.URLError, TimeoutError, ConnectionError, OSError) as net_err:
+                        mark_pending_order(
+                            pending_orders,
+                            order_key,
+                            data_id,
+                            buyer,
+                            is_pending_escrow,
+                            redact_sensitive_url_text(f"ipfs_artifact_network_error: {net_err}"),
+                        )
+                        skipped_count += 1
+                        emit_log(
+                            json_logs,
+                            "warn",
+                            "ipfs_artifact_network_error",
+                            f"    [!] Loi ket noi IPFS/Gateway khi xac minh artifact dataId={data_id}, buyer={buyer[:10]}... -> luu pendingOrders (0 gas): {redact_sensitive_url_text(net_err)}",
+                            dataId=data_id,
+                            buyer=buyer,
+                        )
+                        continue
                     except Exception as wrap_err:
                         quarantined[order_key] = {
                             "dataId": data_id,
@@ -4203,6 +5053,39 @@ def main():
                         )
                         continue
 
+                    # DISP-02: Enforce cumulative gas budget ceiling across the daemon lifetime
+                    tx_fee_per_gas_wei = int(
+                        fee_params.get("maxFeePerGas") or fee_params.get("gasPrice") or 0
+                    )
+                    projected_tx_wei = int(gas_limit) * max(0, tx_fee_per_gas_wei)
+                    spent_gas_wei = int(checkpoint.get("cumulativeGasWeiSpent", 0) or 0)
+                    if max_cumulative_gas_wei > 0 and (spent_gas_wei + projected_tx_wei) > max_cumulative_gas_wei:
+                        budget_msg = (
+                            f"cumulative_gas_budget_exceeded: spent={spent_gas_wei} + projected={projected_tx_wei} "
+                            f"> budget={max_cumulative_gas_wei} wei ({max_cumulative_gas_eth} ETH)"
+                        )
+                        mark_pending_order(
+                            pending_orders,
+                            order_key,
+                            data_id,
+                            buyer,
+                            is_pending_escrow,
+                            budget_msg,
+                        )
+                        skipped_count += 1
+                        emit_log(
+                            json_logs,
+                            "error",
+                            "cumulative_gas_budget_exceeded",
+                            f"    [HALT] Vuot ngan sach gas tich luy cho dataId={data_id}, buyer={buyer[:10]}... (0 gas): {budget_msg}",
+                            dataId=data_id,
+                            buyer=buyer,
+                            spentWei=spent_gas_wei,
+                            projectedWei=projected_tx_wei,
+                            budgetWei=max_cumulative_gas_wei,
+                        )
+                        continue
+
                     # Bidirectional nonce reconciliation against pending pool before signing/sending
                     next_nonce = w3.eth.get_transaction_count(worker_account, "pending")
 
@@ -4330,6 +5213,17 @@ def main():
                             nonce=int(tx_dict["nonce"]),
                         )
                         continue
+                    eff_gas_price_wei = int(
+                        getattr(receipt, "effectiveGasPrice", None)
+                        or (receipt.get("effectiveGasPrice") if isinstance(receipt, dict) else 0)
+                        or tx_dict.get("maxFeePerGas")
+                        or tx_dict.get("gasPrice")
+                        or 0
+                    )
+                    checkpoint["cumulativeGasWeiSpent"] = int(checkpoint.get("cumulativeGasWeiSpent", 0) or 0) + (
+                        int(receipt.gasUsed) * max(0, eff_gas_price_wei)
+                    )
+
                     if receipt.status != 1:
                         try:
                             next_nonce = w3.eth.get_transaction_count(worker_account, "pending")
@@ -4389,6 +5283,59 @@ def main():
                             txHash=tx_hex,
                         )
                         continue
+
+                    if required_confirmations > 1:
+                        mined_blk = int(receipt.blockNumber)
+                        conf_deadline = time.monotonic() + receipt_timeout
+                        while not stop_event.is_set():
+                            cur_head = int(w3.eth.block_number)
+                            if (cur_head - mined_blk + 1) >= required_confirmations:
+                                break
+                            if time.monotonic() >= conf_deadline:
+                                break
+                            stop_event.wait(min(0.5, max(0.05, conf_deadline - time.monotonic())))
+                        cur_head = int(w3.eth.block_number)
+                        if (cur_head - mined_blk + 1) < required_confirmations:
+                            has_unresolved_inflight_nonce = True
+                            mark_pending_order(
+                                pending_orders,
+                                order_key,
+                                data_id,
+                                buyer,
+                                is_pending_escrow,
+                                f"awaiting_confirmations ({cur_head - mined_blk + 1}/{required_confirmations})",
+                                clear_inflight=False,
+                            )
+                            try:
+                                save_checkpoint(checkpoint_file, checkpoint, saved_block)
+                            except Exception:
+                                pass
+                            skipped_count += 1
+                            emit_log(
+                                json_logs,
+                                "warn",
+                                "awaiting_confirmations",
+                                f"    [!] Giao dich da mine tai block #{mined_blk} nhung chua du {required_confirmations} confirmations "
+                                f"(hien tai {cur_head - mined_blk + 1}/{required_confirmations}) -> giu inFlightTxHash.",
+                                dataId=data_id,
+                                buyer=buyer,
+                                confirmations=cur_head - mined_blk + 1,
+                                requiredConfirmations=required_confirmations,
+                            )
+                            continue
+                        receipt = w3.eth.get_transaction_receipt(tx_hash)
+                        if receipt is None or int(receipt.status) != 1:
+                            mark_pending_order(
+                                pending_orders,
+                                order_key,
+                                data_id,
+                                buyer,
+                                is_pending_escrow,
+                                "reorg_or_reverted_after_confirmations",
+                                clear_inflight=True,
+                            )
+                            skipped_count += 1
+                            continue
 
                     dispatched_count += 1
                     if is_key_rotation:

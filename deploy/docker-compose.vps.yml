@@ -185,6 +185,15 @@ services:
       - "${DISPATCHER_MAX_GAS_LIMIT:-3000000}"
       - --max-fee-gwei
       - "${DISPATCHER_MAX_FEE_GWEI:-100}"
+      - --max-cumulative-gas-eth
+      - "${DISPATCHER_MAX_CUMULATIVE_GAS_ETH:-0.5}"
+      - --confirmations
+      - "${DISPATCHER_CONFIRMATIONS:-2}"
+      - --ipfs-gateway
+      - "http://ipfs-access-gateway:8090"
+      - --siwe-domain
+      - "${SIWE_DOMAIN:-${GATEWAY_DOMAIN:-}}"
+      - --verify-ipfs-artifacts
       - --json-logs
       - --health-host
       - "0.0.0.0"
@@ -204,6 +213,10 @@ services:
       - MAX_ROTATIONS_PER_HOUR=${MAX_ROTATIONS_PER_HOUR:-20}
       - DISPATCHER_MAX_GAS_LIMIT=${DISPATCHER_MAX_GAS_LIMIT:-3000000}
       - DISPATCHER_MAX_FEE_GWEI=${DISPATCHER_MAX_FEE_GWEI:-100}
+      - DISPATCHER_MAX_CUMULATIVE_GAS_ETH=${DISPATCHER_MAX_CUMULATIVE_GAS_ETH:-0.5}
+      - DISPATCHER_CONFIRMATIONS=${DISPATCHER_CONFIRMATIONS:-2}
+      - IPFS_GATEWAY_URL=http://ipfs-access-gateway:8090
+      - SIWE_DOMAIN=${SIWE_DOMAIN:-${GATEWAY_DOMAIN:-}}
       - AWS_REGION=${AWS_REGION:-}
       - AWS_KMS_KEY_ID=${AWS_KMS_KEY_ID:-}
       - AWS_ACCESS_KEY_ID=${AWS_ACCESS_KEY_ID:-}

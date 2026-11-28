@@ -10033,10 +10033,15 @@ try:
         with open(vault_path, "w", encoding="utf-8") as vf:
             json.dump({"vaultVersion": 2, "seeds": [{"dataId": 1, "encryptedKeyEnvelopeHex": env_hex}]}, vf)
 
+        # DISP-02: Pass worker signing key via restricted secret file (--private-key-file) rather than process argv
+        pk_file = os.path.join(td, "worker_pk.secret")
+        with open(pk_file, "w", encoding="utf-8") as pkf:
+            pkf.write(WORKER.key.hex())
+
         cmd = [
             sys.executable, os.path.abspath("scripts/demo/capsule_dispatcher.py"),
             "--rpc-url", f"http://127.0.0.1:{port}",
-            "--private-key", WORKER.key.hex(),
+            "--private-key-file", pk_file,
             "--vault-file", vault_path,
             "--checkpoint", ckpt_path,
             "--registry-address", REG_ADDR,

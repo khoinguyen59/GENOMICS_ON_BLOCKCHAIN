@@ -1,7 +1,9 @@
 import hre from "hardhat";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import crypto from "node:crypto";
+import { spawnSync } from "node:child_process";
 import {
   encryptGenomicData,
   generateClinicalPdfReport,
@@ -27,6 +29,37 @@ function parseEnvFlag(name) {
   return val === "1" || val === "true" || val === "yes";
 }
 
+function enforceUserOnlyFileAcl(targetPath, isDirectory = false) {
+  try {
+    fs.chmodSync(targetPath, isDirectory ? 0o700 : 0o600);
+  } catch {}
+  if (process.platform === "win32") {
+    try {
+      const userIdent = process.env.USERDOMAIN && process.env.USERNAME
+        ? `${process.env.USERDOMAIN}\\${process.env.USERNAME}`
+        : (os.userInfo().username || process.env.USERNAME || "");
+      if (userIdent) {
+        const perm = isDirectory ? `${userIdent}:(OI)(CI)F` : `${userIdent}:F`;
+        spawnSync("icacls", [targetPath, "/inheritance:r", "/grant:r", perm], { stdio: "ignore" });
+      }
+    } catch {}
+  }
+}
+
+function resolveDefaultVaultKeyDir() {
+  const explicitKeyDir = String(process.env.LOCAL_VAULT_KEY_DIR || "").trim();
+  if (explicitKeyDir) return path.resolve(explicitKeyDir);
+  const explicitVaultDir = String(process.env.LOCAL_VAULT_DIR || "").trim();
+  if (explicitVaultDir) {
+    // Keep test-isolated LOCAL_VAULT_DIR self-contained inside a separated `keys/` subdirectory
+    // while honoring a pre-created `<LOCAL_VAULT_DIR>/dispatcher_vault.key` in legacy unit tests.
+    const legacyTestKey = path.join(path.resolve(explicitVaultDir), "dispatcher_vault.key");
+    if (fs.existsSync(legacyTestKey)) return path.resolve(explicitVaultDir);
+    return path.join(path.resolve(explicitVaultDir), "keys");
+  }
+  return path.join(os.homedir(), ".genochain_vault_keys");
+}
+
 function loadOrCreateDispatcherVaultKey() {
   if (process.env.GENOCHAIN_SEED_VAULT_SECRET) {
     const secret = String(process.env.GENOCHAIN_SEED_VAULT_SECRET);
@@ -49,15 +82,18 @@ function loadOrCreateDispatcherVaultKey() {
       },
     };
   }
-  const localDir = path.resolve(process.env.LOCAL_VAULT_DIR || ".local");
-  if (!fs.existsSync(localDir)) {
-    fs.mkdirSync(localDir, { recursive: true, mode: 0o700 });
+  // DISP-01: Separate dispatcher_vault.key outside `.local/` (never co-located with dispatcher_seed_vault.json by default)
+  const keyDir = resolveDefaultVaultKeyDir();
+  if (!fs.existsSync(keyDir)) {
+    fs.mkdirSync(keyDir, { recursive: true, mode: 0o700 });
   }
-  const keyPath = path.join(localDir, "dispatcher_vault.key");
+  enforceUserOnlyFileAcl(keyDir, true);
+  const keyPath = path.join(keyDir, "dispatcher_vault.key");
   if (fs.existsSync(keyPath)) {
+    enforceUserOnlyFileAcl(keyPath, false);
     const hex = fs.readFileSync(keyPath, "utf8").trim();
     if (!/^[0-9a-fA-F]{64}$/.test(hex)) {
-      throw new Error("Invalid .local/dispatcher_vault.key format (expected 64 hex chars).");
+      throw new Error("Invalid dispatcher_vault.key format (expected 64 hex chars).");
     }
     return {
       key: Buffer.from(hex, "hex"),
@@ -66,6 +102,7 @@ function loadOrCreateDispatcherVaultKey() {
   }
   const randomKey = crypto.randomBytes(32);
   fs.writeFileSync(keyPath, randomKey.toString("hex"), { mode: 0o600 });
+  enforceUserOnlyFileAcl(keyPath, false);
   return {
     key: randomKey,
     kdfMeta: { mode: "keyfile", algorithm: "raw-256" },
@@ -1214,7 +1251,11 @@ async function main() {
       encryptedKeyEnvelopeHex: wrapSeedKeyForVault(enc.keyHex, dispatcherVault.key, c.dataId, "raw", 3),
       encryptedSummaryKeyEnvelopeHex: wrapSeedKeyForVault(summaryKeyHex, dispatcherVault.key, c.dataId, "summary", 3),
       rawDataHash: enc.rawDataHash,
+      summaryHash: encPdf.rawDataHash,
     });
+  }
+  if (dispatcherVault?.key && Buffer.isBuffer(dispatcherVault.key)) {
+    dispatcherVault.key.fill(0);
   }
   } else {
     console.log("\n[PROD] SKIP_SEEDING=1 -> Skipped demo funding, seed ZK bounties, and 13 demo genomic cohorts.");
@@ -1401,6 +1442,7 @@ async function main() {
   if (!skipSeeding) {
     const secretKeyStore = {
       vaultVersion: 3,
+      usageProfile: "demo-seed-only",
       aadBinding: VAULT_AAD_DOMAIN,
       vaultKdf: dispatcherVaultMeta,
       deployerAddress: deployer.address,
@@ -1411,6 +1453,7 @@ async function main() {
       JSON.stringify(secretKeyStore, null, 2),
       { mode: 0o600 }
     );
+    enforceUserOnlyFileAcl(vaultOutPath, false);
     console.log(
       `[SECURITY] Seed secret envelopes saved strictly to ${vaultOutPath} (vaultVersion=3, aad=${VAULT_AAD_DOMAIN}, kdf=${dispatcherVaultMeta.algorithm})`
     );

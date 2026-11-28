@@ -198,10 +198,11 @@ describe("Wave 5 Final Polish Remediation Verification Suite (8 H/M Blockers + 1
       registry,
       "DisputeWindowActive"
     );
-    // 1-second pause/unpause trick inside grace cannot wipe out the 15m grace window (conserves >= 15m Active grace)!
-    await (await registry.connect(newOwner).updateDataStatus(2n, 1)).wait();
-    await advanceTime(2);
-    await (await registry.connect(newOwner).updateDataStatus(2n, 0)).wait();
+    // Wave 9 stronger invariant: 1-second re-pause trick inside the 15m grace REVERTS PauseCooldownActive()!
+    await expect(registry.connect(newOwner).updateDataStatus(2n, 1)).to.be.revertedWithCustomError(
+      registry,
+      "PauseCooldownActive"
+    );
     expect(await registry.getEscrowLockDeadline(2n, buyer2.address)).to.be.gte(unpauseTs2 + 15n * 60n);
     await expect(registry.connect(seller).releaseEscrow(2n, buyer2.address)).to.be.revertedWithCustomError(
       registry,
@@ -215,7 +216,8 @@ describe("Wave 5 Final Polish Remediation Verification Suite (8 H/M Blockers + 1
     const k1 = await makeKeyAndCapsule(buyer, seller.address);
     await (await registry.connect(buyer).registerResearcherPublicKey(k1.pubStr)).wait();
 
-    // 1. Secondary owner pulsing 2s every 14m58s (100x) CANNOT extend past grantExpiry (24h) OR infinitely lock 30d escrow!
+    // 1. Wave 9 stronger invariant: 898s (< 15m) re-pause REVERTS PauseCooldownActive(); pulsing 2s every 15m1s (100x)
+    // CANNOT extend past grantExpiry + actual pause seconds OR infinitely lock 30d escrow!
     await (await registry.connect(seller).registerGenomicData(ethers.id("w5-2nd-1a-24h"), CID_A, CID_B, CID_C, URI_A, PRICE, DURATION_24H, 1000)).wait();
     await (await registry.connect(buyer).grantAccessWithEscrow(1n, DURATION_24H, PRICE)).wait();
     await (await registry.connect(seller).storeTransformedCapsule(1n, buyer.address, k1.capsule)).wait();
@@ -225,20 +227,25 @@ describe("Wave 5 Final Polish Remediation Verification Suite (8 H/M Blockers + 1
     await (await registry.connect(newOwner).updateDataStatus(1n, 1)).wait();
     await advanceTime(2);
     await (await registry.connect(newOwner).updateDataStatus(1n, 0)).wait();
+    await advanceTime(895);
+    await expect(registry.connect(newOwner).updateDataStatus(1n, 1)).to.be.revertedWithCustomError(
+      registry,
+      "PauseCooldownActive"
+    );
+    await advanceTime(10);
     for (let i = 0; i < 100; i++) {
-      await advanceTime(898);
+      if (i > 0) await advanceTime(901);
       await (await registry.connect(newOwner).updateDataStatus(1n, 1)).wait();
       await advanceTime(2);
       await (await registry.connect(newOwner).updateDataStatus(1n, 0)).wait();
     }
-    // Wave 6 BOOST-V5-M02 stronger invariant: credits bounded actual pause seconds (~303s) without infinite pulsing lockup
     const dl1After = await registry.getEscrowLockDeadline(1n, buyer.address);
     const now1After = BigInt((await ethers.provider.getBlock("latest")).timestamp);
     expect(dl1After).to.be.lte(grant1.expiresAt + 360n);
     expect(dl1After).to.be.lt(now1After);
     await (await registry.connect(seller).releaseEscrow(1n, buyer.address)).wait();
 
-    // Also on a 30d license: 5x 2s pulsing every 14m58s CANNOT lock seller past 24h + actual pause seconds!
+    // Also on a 30d license: 5x 2s pulsing every 15m1s CANNOT lock seller past 24h + actual pause seconds!
     await (await registry.connect(seller).registerGenomicData(ethers.id("w5-2nd-1a-30d"), CID_A, CID_B, CID_C, URI_A, PRICE, DURATION_30D, 1000)).wait();
     await (await registry.connect(buyer).grantAccessWithEscrow(2n, DURATION_24H, PRICE)).wait();
     await (await registry.connect(seller).storeTransformedCapsule(2n, buyer.address, k1.capsule)).wait();
@@ -249,7 +256,7 @@ describe("Wave 5 Final Polish Remediation Verification Suite (8 H/M Blockers + 1
     await advanceTime(2);
     await (await registry.connect(newOwner).updateDataStatus(2n, 0)).wait();
     for (let i = 0; i < 5; i++) {
-      await advanceTime(898);
+      await advanceTime(901);
       await (await registry.connect(newOwner).updateDataStatus(2n, 1)).wait();
       await advanceTime(2);
       await (await registry.connect(newOwner).updateDataStatus(2n, 0)).wait();
@@ -260,7 +267,8 @@ describe("Wave 5 Final Polish Remediation Verification Suite (8 H/M Blockers + 1
     expect(dl2After).to.be.lt(now2After);
     await (await registry.connect(seller).releaseEscrow(2n, buyer.address)).wait();
 
-    // 2. Alice2 double-pulse (pause 24h -> unpause -> immediate re-pause 15m1s -> unpause) CANNOT erase 15m Active grace!
+    // 2. Wave 9 stronger invariant: Alice2 immediate double-pulse after 24h pause REVERTS PauseCooldownActive(),
+    // guaranteeing buyer full uninterrupted 15m Active grace!
     await (await registry.connect(seller).registerGenomicData(ethers.id("w5-2nd-1c"), CID_A, CID_B, CID_C, URI_A, PRICE, DURATION_30D, 1000)).wait();
     await (await registry.connect(buyer).grantAccessWithEscrow(3n, DURATION_24H, PRICE)).wait();
     await (await registry.connect(seller).storeTransformedCapsule(3n, buyer.address, k1.capsule)).wait();
@@ -268,19 +276,21 @@ describe("Wave 5 Final Polish Remediation Verification Suite (8 H/M Blockers + 1
     await advanceTime(2);
     await (await registry.connect(newOwner).updateDataStatus(3n, 1)).wait();
     await advanceTime(DURATION_24H);
-    await (await registry.connect(newOwner).updateDataStatus(3n, 0)).wait();
-    await (await registry.connect(newOwner).updateDataStatus(3n, 1)).wait();
-    await advanceTime(901);
     const unpRc = await (await registry.connect(newOwner).updateDataStatus(3n, 0)).wait();
     const unpTs = BigInt((await ethers.provider.getBlock(unpRc.blockNumber)).timestamp);
-    expect(await registry.getEscrowLockDeadline(3n, buyer.address)).to.be.gte(unpTs + 15n * 60n - 5n);
+    await expect(registry.connect(newOwner).updateDataStatus(3n, 1)).to.be.revertedWithCustomError(
+      registry,
+      "PauseCooldownActive"
+    );
+    expect(await registry.getEscrowLockDeadline(3n, buyer.address)).to.be.gte(unpTs + 15n * 60n);
     await expect(registry.connect(seller).releaseEscrow(3n, buyer.address)).to.be.revertedWithCustomError(
       registry,
       "DisputeWindowActive"
     );
     await (await registry.connect(buyer).disputeCapsule(3n)).wait();
 
-    // 3. Alice2 1-second unpause blip (12h pause -> 1s blip -> 18h pause = 30h total) CANNOT block buyer claimEscrowRefund!
+    // 3. Wave 9 stronger invariant: 1-second unpause blip REVERTS PauseCooldownActive(); AND after 15m Active +
+    // 18h pause (30h cumulative stuck-paused), buyer STILL unlocks 100% claimEscrowRefund!
     await (await registry.connect(seller).registerGenomicData(ethers.id("w5-2nd-1d"), CID_A, CID_B, CID_C, URI_A, PRICE, DURATION_30D, 1000)).wait();
     await (await registry.connect(buyer).grantAccessWithEscrow(4n, DURATION_24H, PRICE)).wait();
     await (await registry.connect(seller).storeTransformedCapsule(4n, buyer.address, k1.capsule)).wait();
@@ -289,6 +299,11 @@ describe("Wave 5 Final Polish Remediation Verification Suite (8 H/M Blockers + 1
     await (await registry.connect(newOwner).updateDataStatus(4n, 1)).wait();
     await advanceTime(12 * 3600);
     await (await registry.connect(newOwner).updateDataStatus(4n, 0)).wait();
+    await expect(registry.connect(newOwner).updateDataStatus(4n, 1)).to.be.revertedWithCustomError(
+      registry,
+      "PauseCooldownActive"
+    );
+    await advanceTime(15 * 60 + 1);
     await (await registry.connect(newOwner).updateDataStatus(4n, 1)).wait();
     await advanceTime(18 * 3600);
     const balBefore = await token.balanceOf(buyer.address);

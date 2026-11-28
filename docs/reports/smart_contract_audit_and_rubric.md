@@ -13,7 +13,7 @@
 | Yêu cầu đề bài | Hiện thực trong mã nguồn | Vị trí chính xác | Kiểm thử xác nhận |
 | :--- | :--- | :--- | :--- |
 | **`registerGenomicData()`** — Đăng ký hash dữ liệu DNA kèm đặc điểm kiểu hình (CID Metadata JSON) | Đăng ký `rawDataHash`, 3 CID IPFS (`rawCid`, `summaryCid`, `metadataCid`), giá `$GENO`, thời hạn, royalty EIP-2981 và đúc `GenomicNFT`; biến thể `registerGenomicDataBundle()` neo đủ 3 hash + blind tags; biến thể Commit-Reveal chống front-running. | [GenomicsRegistry.sol](../../contracts/GenomicsRegistry.sol#L497-L532) | [RubricAndSecurityAudit.test.js](../../test/RubricAndSecurityAudit.test.js) (Nhóm 1) |
-| **`grantAccess()`** — Cấp quyền truy cập cho ví nhà nghiên cứu sau khi thanh toán | Thu đủ `$GENO`, ghi nhận giấy phép có thời hạn `accessDuration`, tách dòng tiền theo EIP-2981; hàm `grantAccess(dataId, maxPrice)` bắt buộc chống trượt giá MEV; biến thể `grantAccessWithEscrow(dataId, disputeWindow, maxPrice)` giữ ký quỹ an toàn. | [GenomicsRegistry.sol](../../contracts/GenomicsRegistry.sol#L632-L670) | [RubricAndSecurityAudit.test.js](../../test/RubricAndSecurityAudit.test.js) (Nhóm 1, 3) |
+| **`grantAccess()`** — Cấp quyền truy cập cho ví nhà nghiên cứu sau khi thanh toán | Thu đủ `$GENO`, ghi nhận giấy phép có thời hạn `accessDuration`, tách dòng tiền theo EIP-2981; hàm `grantAccess(dataId, maxPrice)` bắt buộc chống trượt giá MEV; biến thể `grantAccessWithEscrow(dataId, disputeWindow, maxPrice)` giữ ký quỹ an toàn. | [GenomicsRegistry.sol](../../contracts/GenomicsRegistry.sol#L632-L673) | [RubricAndSecurityAudit.test.js](../../test/RubricAndSecurityAudit.test.js) (Nhóm 1, 3) |
 | **`updateDataStatus()`** — Tạm dừng chia sẻ hoặc thu hồi quyền bất cứ lúc nào | Cho phép chủ sở hữu NFT chuyển `Active <-> Paused` và `Revoked` (thu hồi vĩnh viễn không thể khôi phục qua `ConsentPermanentlyRevoked`). | [GenomicsRegistry.sol](../../contracts/GenomicsRegistry.sol#L838-L844) | [RubricAndSecurityAudit.test.js](../../test/RubricAndSecurityAudit.test.js) (Nhóm 1) |
 | **Ràng buộc 1 — Bảo mật quyền hạn** | Modifier `onlyMutableDataOwner(dataId)` kiểm tra trực tiếp `ERC721.ownerOf(tokenId)` hiện tại cho `updateDataPrice()`, `updateDataStatus()`, `grantDirectAccess()`. Người lạ hoặc chủ cũ sau chuyển nhượng bị chặn bằng `NotDataOwner()`. | [GenomicsRegistry.sol](../../contracts/GenomicsRegistry.sol#L838-L872) | [RubricAndSecurityAudit.test.js](../../test/RubricAndSecurityAudit.test.js) (Nhóm 2) |
 | **Ràng buộc 2 — Kiểm tra tính hợp lệ thanh toán** | `_validatePurchase()` kiểm tra dữ liệu `Active`, chặn tự mua (`OwnerCannotBuyOwnData`), kiểm tra `maxPrice` (`PriceExceedsMax`), và `SafeERC20.safeTransferFrom` bắt buộc người mua đủ số dư & `approve` `$GENO`. | [GenomicsRegistry.sol](../../contracts/GenomicsRegistry.sol#L636-L645) | [RubricAndSecurityAudit.test.js](../../test/RubricAndSecurityAudit.test.js) (Nhóm 2) |
@@ -23,7 +23,7 @@
 | Yêu cầu đề bài | Hiện thực trong mã nguồn | Vị trí chính xác | Kiểm thử xác nhận |
 | :--- | :--- | :--- | :--- |
 | **ERC-20 (`GenomicToken` / `$GENO`)** | Token thanh toán chuẩn `ERC20` + `ERC20Burnable` + `Ownable2Step`, trần cung cứng `MAX_TOTAL_SUPPLY = 100,000,000 $GENO`, faucet có cooldown 1 giờ + khóa chống spam EIP-1153 + chế độ voucher ECDSA cho mạng công khai. | [GenomicToken.sol](../../contracts/GenomicToken.sol#L26-L282) | [RubricAndSecurityAudit.test.js](../../test/RubricAndSecurityAudit.test.js) (Nhóm 4) |
-| **NFT (`GenomicNFT` / `GNFT`)** | Mỗi bộ dữ liệu tương ứng 1 NFT duy nhất (`ERC721URIStorage`), lưu trữ thông tin CID và `rawDataHash`, chỉ duy nhất `GenomicsRegistry` được đúc (`OnlyRegistry`), kiểm tra định dạng CID, tokenURI UTF-8 & JSON capsule UTF-8 (`validateCapsule`). | [GenomicNFT.sol](../../contracts/GenomicNFT.sol#L178-L370), [validateCapsule](../../contracts/GenomicNFT.sol#L743-L785) | [RubricAndSecurityAudit.test.js](../../test/RubricAndSecurityAudit.test.js) (Nhóm 4) |
+| **NFT (`GenomicNFT` / `GNFT`)** | Mỗi bộ dữ liệu tương ứng 1 NFT duy nhất (`ERC721URIStorage`), lưu trữ thông tin CID và `rawDataHash`, chỉ duy nhất `GenomicsRegistry` được đúc (`OnlyRegistry`), kiểm tra định dạng CID, tokenURI UTF-8 & JSON capsule UTF-8 (`validateCapsule`). | [GenomicNFT.sol](../../contracts/GenomicNFT.sol#L178-L421), [validateCapsule](../../contracts/GenomicNFT.sol#L743-L785) | [RubricAndSecurityAudit.test.js](../../test/RubricAndSecurityAudit.test.js) (Nhóm 4) |
 | **Payment & EIP-2981 Royalty + Reuse 5%** | `_settleRoyaltyPayment()` tự động chia doanh thu theo `royaltyInfo(tokenId, amount)` (mặc định 90% chủ sở hữu NFT hiện tại / 10% tác giả gốc). Hàm `recordStudyReuse()` thu thêm phí tái sử dụng 5% (`REUSE_FEE_BPS = 500`) kèm chống trượt giá và chống ghi nhận trùng biên lai. | [GenomicsRegistry.sol](../../contracts/GenomicsRegistry.sol#L1397-L1447) | [RubricAndSecurityAudit.test.js](../../test/RubricAndSecurityAudit.test.js) (Nhóm 4) |
 
 ---
@@ -38,13 +38,13 @@ flowchart TD
     Reg -->|"Mint & EIP-2981 royaltyInfo"| NFT["GenomicNFT (18,662 B)"]
     Reg -->|"Transfer / SafeERC20"| Token["GenomicToken $GENO (5,626 B)"]
     Reg -->|"Ủy quyền trạng thái metadata & blind tags"| Meta["GenomicsMetadataStore (11,519 B)\nonlyRegistry"]
-    Reg -->|"Ủy quyền sổ cái escrow & grant"| Escrow["GenomicsEscrowEngine (12,762 B)\nonlyRegistry"]
+    Reg -->|"Ủy quyền sổ cái escrow & grant"| Escrow["GenomicsEscrowEngine (12,168 B)\nonlyRegistry"]
     Meta -->|"Kiểm tra bằng chứng Groth16"| ZK["GenomicZkVerifier (19,639 B)"]
 ```
 
 - **`GenomicsMetadataStore` (11,519 B):** Lưu bản ghi metadata gọn, hash tài liệu (PDF + JSON), khóa công khai nhà nghiên cứu (kiểm soát ASCII in được `0x20..0x7E` + khoảng trắng hợp lệ chống tiêm `0xff`), blind tags và cam kết commit-reveal. Mọi hàm ghi đều gắn `onlyRegistry`.
-- **`GenomicsEscrowEngine` (12,762 B):** Quản lý bảng ghi ký quỹ `EscrowDeposit`, thời hạn `accessGrants`, và kho chứa `buyerCapsules`. Hợp đồng này **không giữ bất kỳ đồng `$GENO` nào** — toàn bộ việc chuyển tiền nằm ở `GenomicsRegistry`.
-- **Lợi ích:** Tổng headroom còn lại của `GenomicsRegistry` là **`1,472 bytes`** dưới ngưỡng EIP-170 và **`141 bytes`** dưới ngưỡng initcode EIP-3860 (`49,011 / 49,152 B`; `GenomicNFT` còn **`5,914 bytes`**, `GenomicZkVerifier` còn **`4,937 bytes`**, `GenomicsMetadataStore` còn **`13,057 bytes`**, `GenomicsEscrowEngine` còn **`11,814 bytes`**), đồng thời giảm thiểu diện tích tấn công tài chính về duy nhất một hợp đồng lưu ký.
+- **`GenomicsEscrowEngine` (12,168 B):** Quản lý bảng ghi ký quỹ `EscrowDeposit`, thời hạn `accessGrants`, máy trạng thái `PauseState` phẳng `O(1)` với `REPAUSE_COOLDOWN = 15m` (`PauseCooldownActive()`) + ân hạn đơn lẻ chính xác, và kho chứa `buyerCapsules`. Hợp đồng này **không giữ bất kỳ đồng `$GENO` nào** — toàn bộ việc chuyển tiền nằm ở `GenomicsRegistry`.
+- **Lợi ích:** Tổng headroom còn lại của `GenomicsRegistry` là **`1,472 bytes`** dưới ngưỡng EIP-170 và **`735 bytes`** raw initcode / **`639 bytes`** live Cancun deploy (`48,417 B` raw / `48,513 B` +96 B constructor args trên ngưỡng EIP-3860 `49,152 B`; `GenomicNFT` còn **`5,914 bytes`**, `GenomicZkVerifier` còn **`4,937 bytes`**, `GenomicsMetadataStore` còn **`13,057 bytes`**, `GenomicsEscrowEngine` còn **`12,408 bytes`**), đồng thời giảm thiểu diện tích tấn công tài chính về duy nhất một hợp đồng lưu ký.
 
 ---
 
@@ -112,7 +112,7 @@ flowchart TD
 
 | # | Tình huống biên | Cơ chế xử lý trong hợp đồng | Tham chiếu kiểm chứng |
 | :--- | :--- | :--- | :--- |
-| **1** | Chuyển nhượng `GenomicNFT` khi hợp đồng ký quỹ (Escrow) đang mở | Escrow giải ngân cho `dep.seller` đã ghi nhận tại thời điểm ký quỹ, không trả cho người mua NFT sau này để tránh chiếm đoạt doanh thu giao dịch trước khi chuyển nhượng. | [EscrowGuarantee.test.js](../../test/adversarial/agent2/EscrowGuarantee.test.js#L110) (`A2-E03`) |
+| **1** | Chuyển nhượng `GenomicNFT` khi hợp đồng ký quỹ (Escrow) đang mở | Escrow giải ngân cho `dep.seller` đã ghi nhận tại thời điểm ký quỹ, không trả cho người mua NFT sau này để tránh chiếm đoạt doanh thu giao dịch trước khi chuyển nhượng. | [EscrowGuarantee.test.js](../../test/adversarial/agent2/EscrowGuarantee.test.js#L113) (`A2-E03`) |
 | **2** | Chuyển nhượng `GenomicNFT` làm lộ quyền worker ủy quyền cũ | Callback `resetAuthorizedWorkersForToken()` tự động tăng `workerEpoch`, vô hiệu hóa toàn bộ worker cũ với chi phí `O(1)`. | [GenomicNFT.sol](../../contracts/GenomicNFT.sol#L838-L849) |
 | **3** | Phí tái sử dụng 5% (`recordStudyReuse`) với giá nhỏ hoặc bị front-run tăng giá | Ép tối thiểu `1 wei` để tránh làm tròn về `0`, kiểm tra `reuseFee <= maxFee` (`PriceExceedsMax`), và khóa `studyCommitments` chống ghi nhận trùng biên lai (`StudyReuseAlreadyRecorded`). | [GenomicsRegistry.sol](../../contracts/GenomicsRegistry.sol#L1401-L1416) |
 | **4** | Faucet `$GENO` bị bot hoặc hợp đồng nhà máy gọi hàng loạt | Chặn địa chỉ có bytecode (`extcodesize == 0`), khóa EIP-1153 1 lần/tx, cooldown 1 giờ 2 chiều (`msg.sender` và `to`), giới hạn theo giờ (`50,000 $GENO`) và cho phép bật chế độ ECDSA voucher (`claimFaucetWithVoucher`). | [GenomicToken.sol](../../contracts/GenomicToken.sol#L196-L282) |
@@ -124,13 +124,13 @@ flowchart TD
 
 ## 5. Kết Quả Kiểm Định Thực Tế Trên Workspace
 
-Tất cả công cụ dưới đây được chạy trực tiếp trên mã nguồn hiện tại sau khi hoàn tất Waves 1–8:
+Tất cả công cụ dưới đây được chạy trực tiếp trên mã nguồn hiện tại sau khi hoàn tất Waves 1–9:
 
 | Công cụ / Bộ kiểm thử | Lệnh thực thi | Kết quả thực tế | Trạng thái |
 | :--- | :--- | :--- | :---: |
 | **Solhint Linter** | `npm run lint:sol` (`--max-warnings 0`) | `0` errors, `0` warnings trên toàn bộ `contracts/**/*.sol` | **PASS** |
-| **EIP-170 & EIP-3860 Size** | `python scripts/audit/check_eip170.py` | 7/7 hợp đồng đạt chuẩn (`GenomicsRegistry`: `23,104 / 24,576 B`, dư `1,472 B`, init `49,011 / 49,152 B` dư `141 B`; `GenomicNFT`: `18,662 / 24,576 B`, dư `5,914 B`; `GenomicZkVerifier`: `19,639 / 24,576 B`, dư `4,937 B`; `GenomicsMetadataStore`: `11,519 / 24,576 B`, dư `13,057 B`; `GenomicsEscrowEngine`: `12,762 / 24,576 B`, dư `11,814 B`, init `13,036 / 49,152 B`) | **PASS** |
-| **Slither Static Analysis** | `python scripts/audit/parse_slither.py docs/reports/slither_latest.json` | `0` High, `0` Medium trong toàn bộ `contracts/` sản xuất (`103` raw detectors: `83` prod `0H/0M/46L/37I`, `20` excluded mocks) | **PASS** |
+| **EIP-170 & EIP-3860 Size** | `python scripts/audit/check_eip170.py` | 7/7 hợp đồng đạt chuẩn (`GenomicsRegistry`: `23,104 / 24,576 B`, dư `1,472 B`, init `48,417 B` / deploy +96 B args `48,513 / 49,152 B` dư `639 B`; `GenomicNFT`: `18,662 / 24,576 B`, dư `5,914 B`; `GenomicZkVerifier`: `19,639 / 24,576 B`, dư `4,937 B`; `GenomicsMetadataStore`: `11,519 / 24,576 B`, dư `13,057 B`; `GenomicsEscrowEngine`: `12,168 / 24,576 B`, dư `12,408 B`, init `12,442 / 49,152 B`) | **PASS** |
+| **Slither Static Analysis** | `python scripts/audit/parse_slither.py docs/reports/slither_latest.json` | `0` High, `0` Medium trong toàn bộ `contracts/` sản xuất (`100` raw detectors: `80` prod `0H/0M/44L/36I`, `20` excluded mocks) | **PASS** |
 | **Post-Deploy Verification** | `npx hardhat run scripts/deploy/verify_deployment.js --network localhost` | Kiểm tra node local (`chainId=31337`): `failures=0, warnings=0` | **PASS** |
 | **Rubric & Security Audit Tests** | `npx hardhat test test/RubricAndSecurityAudit.test.js` | `13 passing` (bao phủ trọn Nhóm 1–5) | **PASS** |
-| **Full Hardhat Test Suite** | `npm test` | **`638 passing`** (`42` tệp kiểm thử: `56` test hồi quy trong `RemediationRegression.test.js` cùng `Wave1..Wave8RemediationVerification.test.js` & `13` test đối chiếu đề bài) | **PASS** |
+| **Full Hardhat Test Suite** | `npm test` | **`641 passing`** (`43` tệp kiểm thử: `56` test hồi quy trong `RemediationRegression.test.js` cùng `Wave1..Wave9RemediationVerification.test.js` & `13` test đối chiếu đề bài) | **PASS** |

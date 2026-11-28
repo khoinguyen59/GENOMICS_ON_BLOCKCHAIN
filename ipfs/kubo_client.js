@@ -848,15 +848,17 @@ function assertSafeHeaderToken(val, label) {
 }
 
 const SAFE_UPLOAD_SUFFIX_TOKEN =
-  "(?:raw|report|summary|meta|metadata|pdf|enc|cipher|payload|artifact|phenopacket|vcf|fastq|fasta|bam|cram|json|\\d{1,6}|v\\d{1,3})";
+  "(?:raw|report|summary|meta|metadata|pdf|enc|cipher|payload|artifact|phenopacket|vcf|fastq|fasta|fa|bam|cram|json|\\d{1,6}|v\\d{1,3})";
 
 const SAFE_UPLOAD_FILENAME_BASENAME_RE = new RegExp(
-  `^(?:payload|report|metadata|summary|raw|pdf|cipher|artifact|DONOR_[0-9A-Fa-f]{8,64}(?:_${SAFE_UPLOAD_SUFFIX_TOKEN})*|genochain_artifact_[0-9a-f]{8}(?:_${SAFE_UPLOAD_SUFFIX_TOKEN})*|phenopacket_(?:DONOR_[0-9A-Fa-f]{8,64}|meta|seed\\d{1,6}|cohort(?:_${SAFE_UPLOAD_SUFFIX_TOKEN})*)|(?:genochain|cohort|dataset|sample|summary|raw|enc|cipher|seed\\d{1,6})(?:_${SAFE_UPLOAD_SUFFIX_TOKEN})+)$`,
+  `^(?:payload|report|metadata|summary|raw|pdf|cipher|artifact|DONOR_(?!\\d+(?:_|$))[0-9A-Fa-f]{8,64}(?:_${SAFE_UPLOAD_SUFFIX_TOKEN})*|genochain_artifact_[0-9a-f]{8}(?:_${SAFE_UPLOAD_SUFFIX_TOKEN})*|phenopacket_(?:DONOR_(?!\\d+(?:_|$))[0-9A-Fa-f]{8,64}|meta|seed\\d{1,6}|cohort(?:_${SAFE_UPLOAD_SUFFIX_TOKEN})*)|(?:genochain|cohort|dataset|sample|summary|raw|enc|cipher|seed\\d{1,6})(?:_${SAFE_UPLOAD_SUFFIX_TOKEN})+)$`,
   "i"
 );
 
 const PROHIBITED_FILENAME_PII_RE =
-  /(?:@|\b(?:patient|mrn|ssn|dob|hospital|clinic|realname|john|jane|smith|doe|nguyen|tran|pham)\b|\b\d{3}\s+\d{2}\s+\d{4}\b|\b\d{8,11}\b|\b(?:19|20)\d{2}\s*(?:0[1-9]|1[0-2])\s*(?:0[1-9]|[12]\d|3[01])\b)/i;
+  /(?:@|\b(?:patient|mrn|ssn|dob|hospital|clinic|realname|john|jane|smith|doe|nguyen|tran|pham)\b|\b\d{3}\s+\d{2}\s+\d{4}\b|\b\d{8,}\b|\b(?:19|20)\d{2}\s*(?:0[1-9]|1[0-2])\s*(?:0[1-9]|[12]\d|3[01])\b)/i;
+
+const SAFE_UPLOAD_EXT_RE = /^\.(?:enc|bin|json|vcf|fastq|fasta|fa|bam|gz|pdf|txt|csv|tsv|c4gh)$/i;
 
 function fnv1a32AliasHex(str) {
   let h = 0x811c9dc5;
@@ -903,9 +905,12 @@ export function sanitizeNonPiiUploadFilename(rawFileName, defaultBase = "payload
     extPart = normReqExt;
   } else {
     const dotIdx = cleaned.lastIndexOf(".");
-    if (dotIdx > 0 && cleaned.length - dotIdx <= 13 && /^\.[A-Za-z0-9]{1,12}$/.test(cleaned.slice(dotIdx))) {
-      basePart = cleaned.slice(0, dotIdx);
-      extPart = cleaned.slice(dotIdx).toLowerCase();
+    if (dotIdx > 0) {
+      const candExt = cleaned.slice(dotIdx);
+      if (SAFE_UPLOAD_EXT_RE.test(candExt)) {
+        basePart = cleaned.slice(0, dotIdx);
+        extPart = candExt.toLowerCase();
+      }
     }
   }
   const baseNoTrailingDot = basePart.replace(/\.+$/, "");

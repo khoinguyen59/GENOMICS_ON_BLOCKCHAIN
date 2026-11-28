@@ -169,7 +169,7 @@ export function Web3Provider({ children }) {
   const [signer, setSigner] = useState(null);
   const [provider, setProvider] = useState(null);
 
-  // ECIES Non-extractable Keypair
+  // RSA-OAEP Non-extractable Keypair
   const [researcherKeyPair, setResearcherKeyPair] = useState(null);
   const [isPubKeyRegisteredOnChain, setIsPubKeyRegisteredOnChain] = useState(false);
 

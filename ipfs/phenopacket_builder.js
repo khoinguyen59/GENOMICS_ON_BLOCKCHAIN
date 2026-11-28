@@ -258,6 +258,40 @@ function normalizeAcmgClassification(rawValue) {
   return "BENIGN";
 }
 
+const MAX_PHENOPACKET_TREE_DEPTH = 24;
+
+function collectProhibitedTreeErrors(node, fieldPath = "", errors = [], seenNodes = new WeakSet(), depth = 0) {
+  if (errors.length >= 128) return errors;
+  if (depth > MAX_PHENOPACKET_TREE_DEPTH) {
+    errors.push(
+      `Phenopacket nesting depth exceeds maximum allowed limit (${MAX_PHENOPACKET_TREE_DEPTH})${fieldPath ? ` at ${fieldPath}` : ""}`
+    );
+    return errors;
+  }
+  if (node === null || node === undefined) return errors;
+  if (typeof node === "string") {
+    if (hasProhibitedClinicalTerm(node)) {
+      errors.push(`INV-11 prohibited pathological term/CURIE '${node.trim()}' in ${fieldPath || "root"}`);
+    }
+    return errors;
+  }
+  if (typeof node !== "object") return errors;
+  if (seenNodes.has(node)) return errors;
+  seenNodes.add(node);
+  if (Array.isArray(node)) {
+    for (let i = 0; i < node.length; i++) {
+      collectProhibitedTreeErrors(node[i], `${fieldPath}[${i}]`, errors, seenNodes, depth + 1);
+      if (errors.length >= 128) break;
+    }
+    return errors;
+  }
+  for (const [k, v] of Object.entries(node)) {
+    collectProhibitedTreeErrors(v, fieldPath ? `${fieldPath}.${k}` : k, errors, seenNodes, depth + 1);
+    if (errors.length >= 128) break;
+  }
+  return errors;
+}
+
 function resolveBloodGroupSnomedCurie(bloodGroup) {
   return BLOOD_GROUP_SNOMED_MAP[bloodGroup] || "SNOMED:365636006";
 }
@@ -314,6 +348,18 @@ export function buildPhenopacket({
           `INV-11 fail-closed policy violation: prohibited phenotype '${p?.id || p?.label}' is rejected (non-pathological payloads only).`
         );
       }
+    }
+  }
+  for (const [fieldName, fieldVal] of [
+    ["ancestry", ancestry],
+    ["consequence", consequence],
+    ["platform", platform],
+    ["genomeAssembly", genomeAssembly],
+  ]) {
+    if (hasProhibitedClinicalTerm(fieldVal)) {
+      throw new Error(
+        `INV-11 fail-closed policy violation: prohibited ${fieldName} '${fieldVal}' is rejected (non-pathological payloads only).`
+      );
     }
   }
   const cleanClinicalSignificance = rawClinicalSig;
@@ -396,7 +442,7 @@ export function buildPhenopacket({
       ]
     : [];
 
-  return {
+  const phenopacket = {
     id: `phenopacket-${safeSubjectId}`,
     files: files,
     // Strict GA4GH v2 Individual schema (zero non-standard fields; bloodGroup modeled in measurements LOINC:882-1)
@@ -624,6 +670,13 @@ export function buildPhenopacket({
       ],
     },
   };
+  // SW-V8-S5-L03 / INV-11: Run identical recursive prohibited-term tree scan on built Phenopacket
+  // so buildPhenopacket() fails closed symmetrically with validatePhenopacketSchema().
+  const builtTreeErrors = collectProhibitedTreeErrors(phenopacket);
+  if (builtTreeErrors.length > 0) {
+    throw new Error(`INV-11 fail-closed policy violation: ${builtTreeErrors[0]}`);
+  }
+  return phenopacket;
 }
 
 /**
@@ -713,32 +766,9 @@ export function validatePhenopacketSchema(phenopacket) {
     }
   }
 
-  // SW-V7-S5-L01 / INV-11: Recursively enforce prohibited pathological clinical terms & CURIEs across the
-  // entire Phenopacket document tree (diseases, phenotypes, interpretations, biosamples, medicalActions,
-  // measurements, files, and externalReferences) with cycle/depth guards.
-  const seenNodes = new WeakSet();
-  const scanProhibitedTree = (node, fieldPath, depth = 0) => {
-    if (depth > 24 || node === null || node === undefined) return;
-    if (typeof node === "string") {
-      if (hasProhibitedClinicalTerm(node)) {
-        errors.push(`INV-11 prohibited pathological term/CURIE '${node.trim()}' in ${fieldPath}`);
-      }
-      return;
-    }
-    if (typeof node !== "object") return;
-    if (seenNodes.has(node)) return;
-    seenNodes.add(node);
-    if (Array.isArray(node)) {
-      for (let i = 0; i < node.length; i++) {
-        scanProhibitedTree(node[i], `${fieldPath}[${i}]`, depth + 1);
-      }
-      return;
-    }
-    for (const [k, v] of Object.entries(node)) {
-      scanProhibitedTree(v, fieldPath ? `${fieldPath}.${k}` : k, depth + 1);
-    }
-  };
-  scanProhibitedTree(phenopacket, "");
+  // SW-V7-S5-L01 / TW-V8-S5-L01 / INV-11: Recursively enforce prohibited pathological clinical terms & CURIEs
+  // across the entire Phenopacket document tree with cycle guards and FAIL-CLOSED nesting depth > 24 rejection.
+  collectProhibitedTreeErrors(phenopacket, "", errors);
 
   // Validate that every emitted ontology CURIE prefix is declared in metaData.resources
   if (phenopacket.metaData && Array.isArray(phenopacket.metaData.resources)) {

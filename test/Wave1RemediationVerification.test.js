@@ -611,29 +611,40 @@ describe("Wave 1 Full Remediation Verification Suite (F01..F12, F14, F15, F17, F
     await (await registry.connect(seller).releaseEscrow(2n, buyer.address)).wait();
     expect(await token.balanceOf(seller.address)).to.equal(sBal2 + PRICE);
 
-    // Case C (Second-order F07+F01 + Wave 7 SW-W6-S1-02 / TW-S1-W6-02 stronger invariant):
-    // newOwner 4 x 23h blackout pulsing leaves strictly bounded +15m Active grace (NOT +24h/+92h, and NOT 0s-grace drain!);
-    // immediately after 15m5s Active elapses, buyer cannot dispute and dep.seller releases escrow cleanly!
+    // Case C (Wave 9 stronger REPAUSE_COOLDOWN = 15m invariant):
+    // Rapid <15m blackout pulsing now REVERTS PauseCooldownActive() on-chain; spacing pauses by >= 15m
+    // caps cross-owner credit finitely (15m uninterrupted grace after crossing 48h), and any post-expiry
+    // 4th 23h pause CANNOT resurrect the expired escrow so dep.seller releases cleanly!
     const hC = ethers.keccak256(ethers.toUtf8Bytes("f07-case-c-pulse"));
     await (await registry.connect(seller).registerGenomicData(hC, CID_A, CID_B, CID_C, URI_A, PRICE, DURATION_24H, 1000)).wait();
     await (await registry.connect(buyer).grantAccessWithEscrow(3n, DURATION_24H, PRICE)).wait();
     await (await registry.connect(seller).storeTransformedCapsule(3n, buyer.address, kb1.capsule)).wait();
     await (await nft.connect(seller).transferFrom(seller.address, newOwner.address, 3n)).wait();
     let lastUnpTsC = 0n;
-    for (let p = 0; p < 4; p++) {
+    for (let p = 0; p < 3; p++) {
+      if (p > 0) {
+        await expect(registry.connect(newOwner).updateDataStatus(3n, 1)).to.be.revertedWithCustomError(
+          registry,
+          "PauseCooldownActive"
+        );
+        await advanceTime(15 * 60 + 1);
+      }
       await (await registry.connect(newOwner).updateDataStatus(3n, 1)).wait();
       await advanceTime(23 * 3600);
       const rcUnpC = await (await registry.connect(newOwner).updateDataStatus(3n, 0)).wait();
       lastUnpTsC = BigInt((await ethers.provider.getBlock(rcUnpC.blockNumber)).timestamp);
     }
     const dlC = await registry.getEscrowLockDeadline(3n, buyer.address);
-    expect(dlC).to.be.gte(lastUnpTsC + 15n * 60n - 5n);
-    expect(dlC).to.be.lte(lastUnpTsC + 15n * 60n);
+    expect(dlC).to.equal(lastUnpTsC + 15n * 60n);
     await expect(registry.connect(seller).releaseEscrow(3n, buyer.address)).to.be.revertedWithCustomError(
       registry,
       "DisputeWindowActive"
     );
+    // After 15m+5s uninterrupted Active grace expires, even a 4th 23h pause CANNOT resurrect the escrow!
     await advanceTime(15 * 60 + 5);
+    await (await registry.connect(newOwner).updateDataStatus(3n, 1)).wait();
+    await advanceTime(23 * 3600);
+    await (await registry.connect(newOwner).updateDataStatus(3n, 0)).wait();
     await expect(registry.connect(buyer).disputeCapsule(3n)).to.be.revertedWithCustomError(registry, "DisputeWindowExpired");
     await (await registry.connect(seller).releaseEscrow(3n, buyer.address)).wait();
 

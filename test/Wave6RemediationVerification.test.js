@@ -269,14 +269,16 @@ describe("Wave 6 Final Surgical Micro-Fix Verification Suite (S1 Escrow + S2 Gat
     const unp2bTs = BigInt((await ethers.provider.getBlock(unp2bRc.blockNumber)).timestamp);
     expect(await registry.getEscrowLockDeadline(2n, buyer.address)).to.equal(unp2bTs + 15n * 60n);
 
-    // Immediate 15m1s double-pulse after PoC 2A MUST STILL preserve full 15m grace!
-    await (await registry.connect(newOwner).updateDataStatus(2n, 1)).wait();
-    await advanceTime(901);
-    const unp2b2Rc = await (await registry.connect(newOwner).updateDataStatus(2n, 0)).wait();
-    const unp2b2Ts = BigInt((await ethers.provider.getBlock(unp2b2Rc.blockNumber)).timestamp);
-    expect(await registry.getEscrowLockDeadline(2n, buyer.address)).to.be.gte(unp2b2Ts + 15n * 60n - 5n);
+    // Wave 9 stronger invariant: Immediate double-pulse after PoC 2A REVERTS PauseCooldownActive(),
+    // guaranteeing buyer full 15m uninterrupted Active grace!
+    await expect(registry.connect(newOwner).updateDataStatus(2n, 1)).to.be.revertedWithCustomError(
+      registry,
+      "PauseCooldownActive"
+    );
+    expect(await registry.getEscrowLockDeadline(2n, buyer.address)).to.equal(unp2bTs + 15n * 60n);
 
-    // PoC 2B (Post-delivery 1-2s carry-over with short 6-minute pause crossing 48h completedDl): MUST give full 15m!
+    // PoC 2B (Wave 9 stronger invariant): 898s (< 15m) re-pause REVERTS PauseCooldownActive();
+    // pausing 6 minutes after 15m cooldown (still strictly before 48h completedDl) gives full 15m grace!
     await (await registry.connect(seller).registerGenomicData(ethers.id("w6-poc-2b"), CID_A, CID_B, CID_C, URI_A, PRICE, DURATION_30D, 1000)).wait();
     await (await registry.connect(buyer).grantAccessWithEscrow(3n, DURATION_24H, PRICE)).wait();
     await (await registry.connect(seller).storeTransformedCapsule(3n, buyer.address, k1.capsule)).wait();
@@ -287,28 +289,37 @@ describe("Wave 6 Final Surgical Micro-Fix Verification Suite (S1 Escrow + S2 Gat
     await (await registry.connect(newOwner).updateDataStatus(3n, 1)).wait();
     await advanceTime(DURATION_24H);
     await (await registry.connect(newOwner).updateDataStatus(3n, 0)).wait();
-    // Advance to 47h40m, emit 2s priming pause, wait 14m58s (rem = 2s!), pause 6 minutes crossing 48h!
+    // Advance to 47h40m, emit 2s priming pause, verify 895s re-pause reverts PauseCooldownActive(), then at 47h55m05s pause 6m crossing 48h!
     await advanceTime(23 * 3600 + 39 * 60 + 40);
     await (await registry.connect(newOwner).updateDataStatus(3n, 1)).wait();
     await advanceTime(2);
     await (await registry.connect(newOwner).updateDataStatus(3n, 0)).wait();
-    await advanceTime(898); // rem == 2s!
+    await advanceTime(895);
+    await expect(registry.connect(newOwner).updateDataStatus(3n, 1)).to.be.revertedWithCustomError(
+      registry,
+      "PauseCooldownActive"
+    );
+    await advanceTime(10); // >= 15m cooldown elapsed, still ~4m50s before 48h!
     await (await registry.connect(newOwner).updateDataStatus(3n, 1)).wait();
     await advanceTime(360); // 6m pause crossing completedDl = 48h
     const unp2cRc = await (await registry.connect(newOwner).updateDataStatus(3n, 0)).wait();
     const unp2cTs = BigInt((await ethers.provider.getBlock(unp2cRc.blockNumber)).timestamp);
     expect(await registry.getEscrowLockDeadline(3n, buyer.address)).to.equal(unp2cTs + 15n * 60n);
 
-    // 2nd-order Infinite 25h Loop check: Pause 25h -> wait 14m58s -> Pause 25h -> wait 3s -> MUST expire & release!
-    await advanceTime(898); // Buyer received 14m58s Active
+    // 2nd-order Infinite 25h Loop check (Wave 9): 895s re-pause REVERTS PauseCooldownActive();
+    // once 15m+1s Active elapses, grace expired -> subsequent 25h pause CANNOT resurrect & seller releases cleanly!
+    await advanceTime(895);
+    await expect(registry.connect(newOwner).updateDataStatus(3n, 1)).to.be.revertedWithCustomError(
+      registry,
+      "PauseCooldownActive"
+    );
+    await advanceTime(10); // > 15m Active -> grace expired!
     await (await registry.connect(newOwner).updateDataStatus(3n, 1)).wait();
     await advanceTime(25 * 3600);
     await (await registry.connect(newOwner).updateDataStatus(3n, 0)).wait();
-    await advanceTime(5); // Buyer now received > 15m total Active -> grace permanently expired!
     await (await registry.connect(seller).releaseEscrow(3n, buyer.address)).wait();
 
-    // 2nd-order S1-A1 / S1-A2 / S1-B Hardening (4-bucket Active-clock ring + 12h carry cap):
-    // S1-A1: 2-step priming + 58m pause starting strictly before 48h MUST give full 900s grace (not 454s!)
+    // S1-A1 (Wave 9): 450s (< 15m) re-pause REVERTS PauseCooldownActive(); post-cooldown 58m pause starting before 48h gives full 900s grace!
     await (await registry.connect(seller).registerGenomicData(ethers.id("w6-s1-a1-58m"), CID_A, CID_B, CID_C, URI_A, PRICE, DURATION_30D, 1000)).wait();
     await (await registry.connect(buyer).grantAccessWithEscrow(4n, DURATION_24H, PRICE)).wait();
     await (await registry.connect(seller).storeTransformedCapsule(4n, buyer.address, k1.capsule)).wait();
@@ -317,22 +328,24 @@ describe("Wave 6 Final Surgical Micro-Fix Verification Suite (S1 Escrow + S2 Gat
     await (await registry.connect(newOwner).updateDataStatus(4n, 1)).wait();
     await advanceTime(DURATION_24H);
     await (await registry.connect(newOwner).updateDataStatus(4n, 0)).wait();
-    await advanceTime(23 * 3600 + 44 * 60);
+    await advanceTime(23 * 3600 + 40 * 60);
     await (await registry.connect(newOwner).updateDataStatus(4n, 1)).wait();
     await advanceTime(1);
     await (await registry.connect(newOwner).updateDataStatus(4n, 0)).wait();
     await advanceTime(450);
-    await (await registry.connect(newOwner).updateDataStatus(4n, 1)).wait();
-    await advanceTime(1);
-    await (await registry.connect(newOwner).updateDataStatus(4n, 0)).wait();
-    await advanceTime(445);
+    await expect(registry.connect(newOwner).updateDataStatus(4n, 1)).to.be.revertedWithCustomError(
+      registry,
+      "PauseCooldownActive"
+    );
+    await advanceTime(455); // total 905s > 15m cooldown, still ~4m50s before 48h!
     await (await registry.connect(newOwner).updateDataStatus(4n, 1)).wait();
     await advanceTime(3480); // 58m pause starting before 48h!
     const unpA1Rc = await (await registry.connect(newOwner).updateDataStatus(4n, 0)).wait();
     const unpA1Ts = BigInt((await ethers.provider.getBlock(unpA1Rc.blockNumber)).timestamp);
     expect(await registry.getEscrowLockDeadline(4n, buyer.address)).to.equal(unpA1Ts + 15n * 60n);
 
-    // S1-B: 61m double-pulse right after crossing 48h MUST preserve full ~15m grace (blocks 0s-grace cap wipeout!)
+    // S1-B (Wave 9): Immediate 61m double-pulse right after crossing 48h REVERTS PauseCooldownActive(),
+    // preserving full 15m uninterrupted Active grace!
     await (await registry.connect(seller).registerGenomicData(ethers.id("w6-s1-b-61m"), CID_A, CID_B, CID_C, URI_A, PRICE, DURATION_30D, 1000)).wait();
     await (await registry.connect(buyer).grantAccessWithEscrow(5n, DURATION_24H, PRICE)).wait();
     await (await registry.connect(seller).storeTransformedCapsule(5n, buyer.address, k1.capsule)).wait();
@@ -344,12 +357,13 @@ describe("Wave 6 Final Surgical Micro-Fix Verification Suite (S1 Escrow + S2 Gat
     await advanceTime(23 * 3600 + 58 * 60);
     await (await registry.connect(newOwner).updateDataStatus(5n, 1)).wait();
     await advanceTime(180);
-    await (await registry.connect(newOwner).updateDataStatus(5n, 0)).wait();
-    await (await registry.connect(newOwner).updateDataStatus(5n, 1)).wait();
-    await advanceTime(3661); // 61m immediate re-pause!
     const unpB1Rc = await (await registry.connect(newOwner).updateDataStatus(5n, 0)).wait();
     const unpB1Ts = BigInt((await ethers.provider.getBlock(unpB1Rc.blockNumber)).timestamp);
-    expect(await registry.getEscrowLockDeadline(5n, buyer.address)).to.be.gte(unpB1Ts + 15n * 60n - 5n);
+    await expect(registry.connect(newOwner).updateDataStatus(5n, 1)).to.be.revertedWithCustomError(
+      registry,
+      "PauseCooldownActive"
+    );
+    expect(await registry.getEscrowLockDeadline(5n, buyer.address)).to.equal(unpB1Ts + 15n * 60n);
     await expect(registry.connect(seller).releaseEscrow(5n, buyer.address)).to.be.revertedWithCustomError(
       registry,
       "DisputeWindowActive"

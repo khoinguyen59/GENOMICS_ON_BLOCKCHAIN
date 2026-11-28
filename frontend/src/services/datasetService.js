@@ -1,7 +1,7 @@
 /**
  * Dataset Service
  * Orchestrates client-side encryption, IPFS decentralization, smart contract transactions,
- * ECIES/PRE key capsule exchange, and in-memory cryptographic verification.
+ * RSA-OAEP/PRE key capsule exchange, and in-memory cryptographic verification.
  */
 import { ethers } from "ethers";
 import {

@@ -721,7 +721,7 @@ export function parseExternalGroth16Proof(explicitProofInput) {
       c: [toCoord(c[0], "c[0]"), toCoord(c[1], "c[1]")],
     },
     variantCommitment: parsedCommitment,
-    bountyId: parseOptionalUint(rawObj.bountyId, "bountyId", 1n),
+    bountyId: parseOptionalUint(rawObj.bountyId, "bountyId", 0n),
     vkEpoch: parseOptionalUint(rawObj.vkEpoch, "vkEpoch", 1n),
     donorAddress: parseOptionalNonEmptyString(rawObj.donorAddress, "donorAddress"),
     targetTraitId: parseOptionalNonEmptyString(rawObj.targetTraitId, "targetTraitId"),

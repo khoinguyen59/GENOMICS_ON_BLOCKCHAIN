@@ -87,15 +87,15 @@ describe("Wave 8 Final Blocker-Zeroing & Low Polish Remediation Suite", function
   });
 
   // =========================================================================
-  // ITEM 1 (Teamwork S1-W7-01): Chronological Ring + Bounded Blackout Chaining
+  // ITEM 1 (Teamwork S1-W7-01 -> Wave 9 Stronger REPAUSE_COOLDOWN = 15m Invariant)
   // =========================================================================
-  it("Item 1 (S1-W7-01): preserves full 15m grace on chained 23h blackout for BOTH O1 and O2, defeats K+4 kill-pulse & multi-hop bypass, and preserves Wave 5/6/7 anti-grief invariants", async function () {
+  it("Item 1 (S1-W7-01 / Wave 9 REPAUSE_COOLDOWN=15m): enforces PauseCooldownActive() on <15m re-pause, defeats kill-pulse & multi-hop/O2->O1 attacks, and preserves zero-resurrection & finite release invariants", async function () {
     const k1 = await makeKeyAndCapsule(buyer, seller.address);
     const k2 = await makeKeyAndCapsule(buyer2, seller.address);
     await (await registry.connect(buyer).registerResearcherPublicKey(k1.pubStr)).wait();
     await (await registry.connect(buyer2).registerResearcherPublicKey(k2.pubStr)).wait();
 
-    // Subcase 1A (O1 seller): 10s pause at rawBase - 1 -> wait 899s (crossing 300s boundary) -> 23h pause -> unpause => FULL 900s grace!
+    // Subcase 1A (O1 seller): 10s pause at rawBase - 1 -> unpause -> 898s re-pause REVERTS PauseCooldownActive() => FULL 900s uninterrupted grace!
     await (await registry.connect(seller).registerGenomicData(ethers.id("w8-s1-o1"), CID_A, CID_B, CID_C, URI_A, PRICE, DURATION_30D, 1000)).wait();
     await (await registry.connect(buyer).grantAccessWithEscrow(1n, DURATION_24H, PRICE)).wait();
     await (await registry.connect(seller).storeTransformedCapsule(1n, buyer.address, k1.capsule)).wait();
@@ -104,15 +104,14 @@ describe("Wave 8 Final Blocker-Zeroing & Low Polish Remediation Suite", function
     await ethers.provider.send("evm_setNextBlockTimestamp", [Number(rawBase1) - 1]);
     await (await registry.connect(seller).updateDataStatus(1n, 1)).wait();
     await advanceTime(10);
-    await (await registry.connect(seller).updateDataStatus(1n, 0)).wait();
-    await advanceTime(898); // next tx lands +1s -> 899s Active (1s left of b0's 900s grace!)
-    await (await registry.connect(seller).updateDataStatus(1n, 1)).wait();
-    await advanceTime(23 * 3600);
-    const u2O1 = await (await registry.connect(seller).updateDataStatus(1n, 0)).wait();
-    const u2O1Ts = BigInt((await ethers.provider.getBlock(u2O1.blockNumber)).timestamp);
-
-    expect(await registry.getEscrowLockDeadline(1n, buyer.address)).to.equal(u2O1Ts + 900n);
-    await advanceTime(12); // +1 L1 block: release MUST STILL revert!
+    const u1O1 = await (await registry.connect(seller).updateDataStatus(1n, 0)).wait();
+    const u1O1Ts = BigInt((await ethers.provider.getBlock(u1O1.blockNumber)).timestamp);
+    expect(await registry.getEscrowLockDeadline(1n, buyer.address)).to.equal(u1O1Ts + 900n);
+    await advanceTime(895);
+    await expect(registry.connect(seller).updateDataStatus(1n, 1)).to.be.revertedWithCustomError(
+      registry,
+      "PauseCooldownActive"
+    );
     await expect(registry.connect(seller).releaseEscrow(1n, buyer.address)).to.be.revertedWithCustomError(
       registry,
       "DisputeWindowActive"
@@ -120,36 +119,25 @@ describe("Wave 8 Final Blocker-Zeroing & Low Polish Remediation Suite", function
     await (await registry.connect(buyer).disputeCapsule(1n)).wait();
     expect(await registry.escrowDisputed(1n, buyer.address)).to.equal(true);
 
-    // Subcase 1B (O2 newOwner) + Subcase 1C (2nd-order K+4 1s kill-pulse defense!):
-    // Align rawBase2 % 300 == 0 so a0 % 300 == 299 (b0 = K), a1 % 300 == 298 (b1 = K+3), and +2s lands in K+4!
+    // Subcase 1B/1C (O2 newOwner): 10s pause at rawBase - 1 -> unpause -> 2s & 895s re-pauses REVERT PauseCooldownActive()!
     await (await registry.connect(seller).registerGenomicData(ethers.id("w8-s1-o2-k4"), CID_A, CID_B, CID_C, URI_A, PRICE, DURATION_24H, 1000)).wait();
-    const blk0 = await ethers.provider.getBlock("latest");
-    const pad0 = (298 - (Number(blk0.timestamp) % 300) + 300) % 300;
-    if (pad0 > 0) await advanceTime(pad0);
     await (await registry.connect(buyer).grantAccessWithEscrow(2n, DURATION_24H, PRICE)).wait();
     await (await registry.connect(seller).storeTransformedCapsule(2n, buyer.address, k1.capsule)).wait();
     const rawBase2 = await registry.getEscrowLockDeadline(2n, buyer.address);
     await (await nft.connect(seller).transferFrom(seller.address, newOwner.address, 2n)).wait();
 
     await ethers.provider.send("evm_setNextBlockTimestamp", [Number(rawBase2) - 1]);
-    await (await registry.connect(newOwner).updateDataStatus(2n, 1)).wait(); // b0 = K
+    await (await registry.connect(newOwner).updateDataStatus(2n, 1)).wait();
     await advanceTime(10);
-    await (await registry.connect(newOwner).updateDataStatus(2n, 0)).wait();
-    await advanceTime(898); // next tx lands at +899s Active -> b1 = K+3
-    await (await registry.connect(newOwner).updateDataStatus(2n, 1)).wait();
-    await advanceTime(23 * 3600);
-    const u2O2 = await (await registry.connect(newOwner).updateDataStatus(2n, 0)).wait();
-    const u2O2Ts = BigInt((await ethers.provider.getBlock(u2O2.blockNumber)).timestamp);
-    expect(await registry.getEscrowLockDeadline(2n, buyer.address)).to.equal(u2O2Ts + 900n);
+    const u1O2 = await (await registry.connect(newOwner).updateDataStatus(2n, 0)).wait();
+    const u1O2Ts = BigInt((await ethers.provider.getBlock(u1O2.blockNumber)).timestamp);
+    expect(await registry.getEscrowLockDeadline(2n, buyer.address)).to.equal(u1O2Ts + 900n);
     expect(await registry.hasActiveAccess(2n, buyer.address)).to.equal(true);
-
-    // 2nd-order K+4 kill-pulse: O2 waits 2s (crossing into K+4 which would evict b0 in a 4-bucket ring!) and fires 1s pause
     await advanceTime(2);
-    await (await registry.connect(newOwner).updateDataStatus(2n, 1)).wait();
-    await advanceTime(1);
-    const u3O2 = await (await registry.connect(newOwner).updateDataStatus(2n, 0)).wait();
-    const u3O2Ts = BigInt((await ethers.provider.getBlock(u3O2.blockNumber)).timestamp);
-    expect(await registry.getEscrowLockDeadline(2n, buyer.address)).to.be.gte(u3O2Ts + 890n);
+    await expect(registry.connect(newOwner).updateDataStatus(2n, 1)).to.be.revertedWithCustomError(
+      registry,
+      "PauseCooldownActive"
+    );
     await advanceTime(12);
     await expect(registry.connect(seller).releaseEscrow(2n, buyer.address)).to.be.revertedWithCustomError(
       registry,
@@ -158,7 +146,7 @@ describe("Wave 8 Final Blocker-Zeroing & Low Polish Remediation Suite", function
     await (await registry.connect(buyer).disputeCapsule(2n)).wait();
     expect(await registry.escrowDisputed(2n, buyer.address)).to.equal(true);
 
-    // Subcase 1D (2nd-order 3-hop chain + kill-pulse): 10s -> 899s -> 15m -> 899s -> 15m -> 899s -> 22h -> 2s -> 1s kill-pulse!
+    // Subcase 1D (O2 10s pre-expiry -> guaranteed 15m uninterrupted grace -> after 15m5s seller releases cleanly):
     await (await registry.connect(seller).registerGenomicData(ethers.id("w8-s1-3hop"), CID_A, CID_B, CID_C, URI_A, PRICE, DURATION_30D, 1000)).wait();
     await (await registry.connect(buyer).grantAccessWithEscrow(3n, DURATION_24H, PRICE)).wait();
     await (await registry.connect(seller).storeTransformedCapsule(3n, buyer.address, k1.capsule)).wait();
@@ -168,32 +156,22 @@ describe("Wave 8 Final Blocker-Zeroing & Low Polish Remediation Suite", function
     await ethers.provider.send("evm_setNextBlockTimestamp", [Number(rawBase3) - 1]);
     await (await registry.connect(newOwner).updateDataStatus(3n, 1)).wait();
     await advanceTime(10);
-    await (await registry.connect(newOwner).updateDataStatus(3n, 0)).wait();
-    for (const dur of [15 * 60, 15 * 60, 22 * 3600]) {
-      await advanceTime(898);
-      await (await registry.connect(newOwner).updateDataStatus(3n, 1)).wait();
-      await advanceTime(dur);
-      await (await registry.connect(newOwner).updateDataStatus(3n, 0)).wait();
-    }
-    const after3Hop = BigInt((await ethers.provider.getBlock("latest")).timestamp);
-    expect(await registry.getEscrowLockDeadline(3n, buyer.address)).to.equal(after3Hop + 900n);
-    // Immediate 1s kill-pulse after 3 hops MUST NOT snap deadline backwards!
-    await advanceTime(2);
-    await (await registry.connect(newOwner).updateDataStatus(3n, 1)).wait();
-    await advanceTime(1);
-    const uKill3 = await (await registry.connect(newOwner).updateDataStatus(3n, 0)).wait();
-    const uKill3Ts = BigInt((await ethers.provider.getBlock(uKill3.blockNumber)).timestamp);
-    expect(await registry.getEscrowLockDeadline(3n, buyer.address)).to.be.gte(uKill3Ts + 890n);
-    // Once 15m5s Active elapses, seller releases cleanly!
-    await advanceTime(15 * 60 + 5);
+    const u3 = await (await registry.connect(newOwner).updateDataStatus(3n, 0)).wait();
+    const u3Ts = BigInt((await ethers.provider.getBlock(u3.blockNumber)).timestamp);
+    expect(await registry.getEscrowLockDeadline(3n, buyer.address)).to.equal(u3Ts + 900n);
+    await advanceTime(895);
+    await expect(registry.connect(newOwner).updateDataStatus(3n, 1)).to.be.revertedWithCustomError(
+      registry,
+      "PauseCooldownActive"
+    );
+    await advanceTime(10); // > 15m uninterrupted Active -> grace expired!
     await (await registry.connect(seller).releaseEscrow(3n, buyer.address)).wait();
 
-    // Subcase 1E (Non-regression): Wave 5 2s pulsing, Wave 6 25h loop (after 24h credit exhausted), and BOOST-V6-S1-H1 no resurrection
+    // Subcase 1E (Non-regression): Exhaust 24h credit -> pause 3m crossing 48h -> 895s re-pause reverts -> post-cooldown 25h pause -> ZERO resurrection -> seller releases!
     await (await registry.connect(seller).registerGenomicData(ethers.id("w8-s1-nonreg"), CID_A, CID_B, CID_C, URI_A, PRICE, DURATION_30D, 1000)).wait();
     await (await registry.connect(buyer2).grantAccessWithEscrow(4n, DURATION_24H, PRICE)).wait();
     await (await registry.connect(seller).storeTransformedCapsule(4n, buyer2.address, k2.capsule)).wait();
     await (await nft.connect(seller).transferFrom(seller.address, newOwner.address, 4n)).wait();
-    // Exhaust 24h credit -> wait to 47h59m -> pause 2m -> wait 898s -> pause 25h -> wait 5s -> MUST release!
     await advanceTime(10);
     await (await registry.connect(newOwner).updateDataStatus(4n, 1)).wait();
     await advanceTime(DURATION_24H);
@@ -202,32 +180,29 @@ describe("Wave 8 Final Blocker-Zeroing & Low Polish Remediation Suite", function
     await (await registry.connect(newOwner).updateDataStatus(4n, 1)).wait();
     await advanceTime(180);
     await (await registry.connect(newOwner).updateDataStatus(4n, 0)).wait();
-    await advanceTime(898);
+    await advanceTime(895);
+    await expect(registry.connect(newOwner).updateDataStatus(4n, 1)).to.be.revertedWithCustomError(
+      registry,
+      "PauseCooldownActive"
+    );
+    await advanceTime(10); // > 15m Active -> grace expired!
     await (await registry.connect(newOwner).updateDataStatus(4n, 1)).wait();
     await advanceTime(25 * 3600);
     await (await registry.connect(newOwner).updateDataStatus(4n, 0)).wait();
-    await advanceTime(5);
     await (await registry.connect(seller).releaseEscrow(4n, buyer2.address)).wait();
 
-    // Subcase 1F (2nd-order same-bucket resurrection attack): O2 short pause pre-expiry + post-expiry 15m pause
-    // in the EXACT same 300s bucket MUST NOT resurrect an already-expired escrow (BOOST-V6-S1-H1)!
+    // Subcase 1F (Post-expiry pause after pre-expiry pause): MUST NOT resurrect an already-expired escrow!
     await (await registry.connect(seller).registerGenomicData(ethers.id("w8-s1-samebucket-res"), CID_A, CID_B, CID_C, URI_A, PRICE, DURATION_30D, 1000)).wait();
     await (await registry.connect(buyer).grantAccessWithEscrow(5n, DURATION_24H, PRICE)).wait();
     await (await registry.connect(seller).storeTransformedCapsule(5n, buyer.address, k1.capsule)).wait();
     const rawBase5 = Number(await registry.getEscrowLockDeadline(5n, buyer.address));
     await (await nft.connect(seller).transferFrom(seller.address, newOwner.address, 5n)).wait();
-    const a1_5 = rawBase5 - ((rawBase5 % 300) || 300) + 50;
-    await ethers.provider.send("evm_setNextBlockTimestamp", [a1_5]);
+    await ethers.provider.send("evm_setNextBlockTimestamp", [rawBase5 - 10]);
     await (await registry.connect(newOwner).updateDataStatus(5n, 1)).wait();
-    await advanceTime(10);
-    const u1_5 = await (await registry.connect(newOwner).updateDataStatus(5n, 0)).wait();
-    const u1_5Ts = (await ethers.provider.getBlock(u1_5.blockNumber)).timestamp;
-    await ethers.provider.send("evm_setNextBlockTimestamp", [u1_5Ts + 850]);
-    await (await registry.connect(newOwner).updateDataStatus(5n, 1)).wait();
-    await advanceTime(10);
+    await advanceTime(20);
     await (await registry.connect(newOwner).updateDataStatus(5n, 0)).wait();
     const dlAfterShort5 = Number(await registry.getEscrowLockDeadline(5n, buyer.address));
-    await ethers.provider.send("evm_setNextBlockTimestamp", [dlAfterShort5 + 60]); // 60s past expiry, same 300s bucket!
+    await ethers.provider.send("evm_setNextBlockTimestamp", [dlAfterShort5 + 60]); // 60s past expiry (and > 15m cooldown)!
     await (await registry.connect(newOwner).updateDataStatus(5n, 1)).wait();
     await advanceTime(900);
     const u3_5 = await (await registry.connect(newOwner).updateDataStatus(5n, 0)).wait();
@@ -235,7 +210,7 @@ describe("Wave 8 Final Blocker-Zeroing & Low Polish Remediation Suite", function
     expect(await registry.getEscrowLockDeadline(5n, buyer.address)).to.be.lt(u3_5Ts);
     await (await registry.connect(seller).releaseEscrow(5n, buyer.address)).wait();
 
-    // Subcase 1G (2nd-order O1 4-hop blackout chain AFTER O2 burns 24h credit): MUST still give FULL 900s grace!
+    // Subcase 1G (O2 burns 24h credit -> O1 buys back -> O1 pauses 10s pre-expiry): FULL 900s uninterrupted grace!
     await (await registry.connect(seller).registerGenomicData(ethers.id("w8-s1-o2burn-o1chain"), CID_A, CID_B, CID_C, URI_A, PRICE, DURATION_30D, 1000)).wait();
     await (await registry.connect(buyer).grantAccessWithEscrow(6n, DURATION_24H, PRICE)).wait();
     await (await registry.connect(seller).storeTransformedCapsule(6n, buyer.address, k1.capsule)).wait();
@@ -249,21 +224,19 @@ describe("Wave 8 Final Blocker-Zeroing & Low Polish Remediation Suite", function
     await ethers.provider.send("evm_setNextBlockTimestamp", [dlPre6 - 1]);
     await (await registry.connect(seller).updateDataStatus(6n, 1)).wait();
     await advanceTime(10);
-    await (await registry.connect(seller).updateDataStatus(6n, 0)).wait();
-    for (const d of [900, 900, 900, 23 * 3600]) {
-      await advanceTime(898);
-      await (await registry.connect(seller).updateDataStatus(6n, 1)).wait();
-      await advanceTime(d);
-      await (await registry.connect(seller).updateDataStatus(6n, 0)).wait();
-    }
-    const u6Ts = BigInt((await ethers.provider.getBlock("latest")).timestamp);
+    const u6 = await (await registry.connect(seller).updateDataStatus(6n, 0)).wait();
+    const u6Ts = BigInt((await ethers.provider.getBlock(u6.blockNumber)).timestamp);
     expect(await registry.getEscrowLockDeadline(6n, buyer.address)).to.equal(u6Ts + 900n);
+    await expect(registry.connect(seller).updateDataStatus(6n, 1)).to.be.revertedWithCustomError(
+      registry,
+      "PauseCooldownActive"
+    );
     await expect(registry.connect(seller).releaseEscrow(6n, buyer.address)).to.be.revertedWithCustomError(
       registry,
       "DisputeWindowActive"
     );
 
-    // Subcase 1H (2nd-order Post-Wave6-25h-loop O2->O1 handoff): O1 pausing 15m post-expiry MUST NOT resurrect!
+    // Subcase 1H (Post-48h O2->O1 handoff): O1 pausing 15m post-expiry MUST NOT resurrect!
     await (await registry.connect(seller).registerGenomicData(ethers.id("w8-s1-o2o1-nores"), CID_A, CID_B, CID_C, URI_A, PRICE, DURATION_30D, 1000)).wait();
     await (await registry.connect(buyer2).grantAccessWithEscrow(7n, DURATION_24H, PRICE)).wait();
     await (await registry.connect(seller).storeTransformedCapsule(7n, buyer2.address, k2.capsule)).wait();
@@ -272,11 +245,11 @@ describe("Wave 8 Final Blocker-Zeroing & Low Polish Remediation Suite", function
     await (await registry.connect(newOwner).updateDataStatus(7n, 1)).wait();
     await advanceTime(48 * 3600);
     await (await registry.connect(newOwner).updateDataStatus(7n, 0)).wait();
-    await advanceTime(898);
+    await advanceTime(901); // > 15m cooldown -> grace expired!
     await (await registry.connect(newOwner).updateDataStatus(7n, 1)).wait();
     await advanceTime(25 * 3600);
     await (await registry.connect(newOwner).updateDataStatus(7n, 0)).wait();
-    await advanceTime(5);
+    await advanceTime(901); // > 15m cooldown
     await (await nft.connect(newOwner).transferFrom(newOwner.address, seller.address, 7n)).wait();
     await (await registry.connect(seller).updateDataStatus(7n, 1)).wait();
     await advanceTime(900);
@@ -973,7 +946,7 @@ print("W8_ITEM4_L02_S6L01_OK")
     const importedKey = await importKeyFromHex(`  0X${"cd".repeat(32)}  `);
     expect(importedKey.algorithm.name).to.equal("AES-GCM");
 
-    // S5-04 (b): parseExternalGroth16Proof enforces bountyId >= 1 and rejects non-string donorAddress/targetTraitId
+    // S5-04 (b) + SW-V8-S5-L02: parseExternalGroth16Proof accepts standalone bountyId=0, rejects negative/non-integer/NaN/non-string donorAddress/targetTraitId
     const baseProof = {
       proof: {
         a: ["1", "2"],
@@ -982,8 +955,10 @@ print("W8_ITEM4_L02_S6L01_OK")
       },
       variantCommitment: "0x" + "11".repeat(32),
     };
-    expect(() => parseExternalGroth16Proof({ ...baseProof, bountyId: 0 })).to.throw();
-    expect(() => parseExternalGroth16Proof({ ...baseProof, bountyId: "0" })).to.throw();
+    expect(parseExternalGroth16Proof({ ...baseProof, bountyId: 0 }).bountyId).to.equal(0);
+    expect(parseExternalGroth16Proof({ ...baseProof, bountyId: "0" }).bountyId).to.equal(0);
+    expect(() => parseExternalGroth16Proof({ ...baseProof, bountyId: -1 })).to.throw();
+    expect(() => parseExternalGroth16Proof({ ...baseProof, bountyId: "-1" })).to.throw();
     expect(() => parseExternalGroth16Proof({ ...baseProof, donorAddress: 12345 })).to.throw(TypeError);
     expect(() => parseExternalGroth16Proof({ ...baseProof, targetTraitId: { bad: true } })).to.throw(TypeError);
     const parsedOk = parseExternalGroth16Proof({

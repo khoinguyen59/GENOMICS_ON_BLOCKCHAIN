@@ -170,7 +170,7 @@ Toàn bộ hệ thống đã được kiểm thử thực tế theo chuẩn **We
 
 | Nhóm kiểm tra | Hạng mục thực tế | Lệnh kiểm thử thực tế | Kết quả ghi nhận |
 | :--- | :--- | :--- | :---: |
-| **Smart Contract (Mocha/Hardhat)** | 638 Unit, Adversarial, Invariant, Fuzzing, Regression (`RemediationRegression.test.js` & `Wave1..Wave8RemediationVerification.test.js`) & OWASP Top 10 (2026) Tests (42 tệp) | `npx hardhat test` | **638/638 PASS (100%)** |
+| **Smart Contract (Mocha/Hardhat)** | 641 Unit, Adversarial, Invariant, Fuzzing, Regression (`RemediationRegression.test.js` & `Wave1..Wave9RemediationVerification.test.js`) & OWASP Top 10 (2026) Tests (43 tệp) | `npx hardhat test` | **641/641 PASS (100%)** |
 | **OWASP Top 10 (2026) & DeFiHackLabs** | 25 Tests phòng thủ SC01-SC10 & Định chuẩn $\Delta \text{Balance} = 0$ | `npx hardhat test test/OwaspTop10SmartContract2026Defense.test.js` | **25/25 PASS (100%)** |
 | **Independent Stress Suite & Diverse Datasets** | 24 kiểm định đối kháng độc lập + 14 kịch bản đa định dạng sinh học (INV-11) + toàn bộ 23/23 script `scripts/audit/*.mjs` | `independent_stress_suite.mjs` & `test_diverse_datasets_e2e.mjs` | **24/24, 14/14 & 23/23 PASS (100%)** |
 | **UI/UX Adversarial & WCAG 2.2 AA** | 15 kiểm định tĩnh UI/XSS/Sanitizer (`sanitizeGenomicMetadata`/`sanitizeMetadataTree`, 10/10 modal dialogs trên 5 component) + 764/764 khóa i18n (`658` khóa tĩnh `t()`/`tRef.current()`) + 52 online / 37 offline kịch bản axe-core (`wcag22aa`, SC 1.4.11 SVG icon-only, `:hover`, `#dev-signer-confirm-modal`, `#navbar-dev-signer-badge`, `#ipfs-degraded-banner`) + 4/4 live E2E Playwright | `ui_ux_adversarial_suite.mjs`, `audit_ui_ux_axe.py`, `e2e_fullstack_playwright.py` | **15/15, 52/52, 37/37 & 4/4 PASS (0 Violations)** |

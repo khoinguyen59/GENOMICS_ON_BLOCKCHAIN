@@ -1397,8 +1397,17 @@ print("FIX70F_REVIEW_PY_OK")
     await (await registry.connect(buyer).registerResearcherPublicKey(JSON.stringify(pubJwk1))).wait();
     await (await registry.connect(seller).storeTransformedCapsule(1n, buyer.address, cap1)).wait();
 
-    // Pause for 5 minutes (< 15m grace) and unpause 3 times rapidly; verify buyer still cannot abuse refund mid-window
+    // Wave 9 stronger invariant (REPAUSE_COOLDOWN = 15m while activeEscrowCount > 0):
+    // Rapid re-pause < 15m after unpause REVERTS PauseCooldownActive(), guaranteeing full 15m uninterrupted grace;
+    // pauses spaced >= 15m apart still succeed and buyer cannot abuse refund mid-window.
     for (let i = 0; i < 3; i++) {
+      if (i > 0) {
+        await expect(registry.connect(seller).updateDataStatus(1n, 1)).to.be.revertedWithCustomError(
+          registry,
+          "PauseCooldownActive"
+        );
+        await advanceTime(15 * 60 + 1);
+      }
       await (await registry.connect(seller).updateDataStatus(1n, 1)).wait();
       await advanceTime(300);
       await expect(registry.connect(buyer).claimEscrowRefund(1n)).to.be.revertedWithCustomError(
@@ -1408,7 +1417,8 @@ print("FIX70F_REVIEW_PY_OK")
       await (await registry.connect(seller).updateDataStatus(1n, 0)).wait();
     }
 
-    // Even if seller pauses right after delivery, buyer can still honestly confirm & release escrow
+    // After 15m cooldown elapses, seller pauses -> buyer can still honestly confirm & release escrow
+    await advanceTime(15 * 60 + 1);
     await (await registry.connect(seller).updateDataStatus(1n, 1)).wait();
     const balBefore = await token.balanceOf(seller.address);
     await (await registry.connect(buyer).confirmCapsuleAndReleaseEscrow(1n)).wait();

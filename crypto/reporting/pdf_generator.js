@@ -4,17 +4,30 @@
  * @module crypto/reporting/pdf_generator
  */
 
+function safeToString(val) {
+  if (val === null || val === undefined) return "";
+  if (typeof val === "string") return val;
+  if (typeof val === "number" || typeof val === "boolean" || typeof val === "bigint") {
+    return String(val);
+  }
+  try {
+    return String(val);
+  } catch {
+    return "";
+  }
+}
+
 /**
  * Cleanly normalize Vietnamese diacritics and special characters to their
  * clean Latin equivalents for standard PDF-1.4 Type1 / Helvetica font rendering,
  * eliminating corrupt UTF-8 multi-byte mojibake, CR/LF stream injection, and broken escape sequences.
- * Preserves falsy numeric values such as 0 (F40).
- * @param {string|number} str 
+ * Preserves falsy numeric values such as 0 (F40) and safely handles null-prototype objects (SW-V8-S5-L04).
+ * @param {string|number} str
  * @returns {string}
  */
 export function normalizeVietnameseText(str) {
   if (str === null || str === undefined) return "";
-  return String(str)
+  return safeToString(str)
     .replace(/\u2014/g, "--")
     .replace(/\u2013/g, "-")
     .normalize("NFD")
@@ -48,7 +61,7 @@ export function escapePdfLiteral(str) {
  * @returns {number}
  */
 export function estimateHelveticaLineWidthPt(text, fontSize = 11) {
-  const s = String(text ?? "");
+  const s = safeToString(text);
   let emUnits = 0;
   for (let i = 0; i < s.length; i++) {
     const ch = s[i];
@@ -120,7 +133,7 @@ export function wrapPdfTextLines(text, fontSize = 11, maxWidthPt = 496) {
 
 function resolveCohortInterpretationBullets(rawInfo = {}) {
   const { gene, disease, variant } = rawInfo && typeof rawInfo === "object" ? rawInfo : {};
-  const context = `${String(gene ?? "")} ${String(disease ?? "")} ${String(variant ?? "")}`.toLowerCase();
+  const context = `${safeToString(gene)} ${safeToString(disease)} ${safeToString(variant)}`.toLowerCase();
 
   if (/\b(fastq|novaseq|wgs\s*reads|sequencing\s*read|srr\d+)\b/.test(context)) {
     return [
@@ -200,7 +213,7 @@ function resolveCohortInterpretationBullets(rawInfo = {}) {
  * @returns {Uint8Array}
  */
 export function encodeWinAnsiBytes(str) {
-  const text = String(str ?? "");
+  const text = safeToString(str);
   const bytes = new Uint8Array(text.length);
   for (let i = 0; i < text.length; i++) {
     const code = text.charCodeAt(i);
@@ -231,7 +244,7 @@ export function generateClinicalPdfReport(rawParams = {}) {
     date = new Date().toISOString().split("T")[0],
     fontName = "Helvetica",
   } = params;
-  const safeFontName = String(fontName || "Helvetica").replace(/[^A-Za-z0-9-]/g, "") || "Helvetica";
+  const safeFontName = safeToString(fontName || "Helvetica").replace(/[^A-Za-z0-9-]/g, "") || "Helvetica";
   const maxWidthPt = 496; // Strictly <= 512pt usable width inside MediaBox [0 0 612 792] (50pt L/R margins)
 
   const ops = [
@@ -253,11 +266,11 @@ export function generateClinicalPdfReport(rawParams = {}) {
     }
   };
 
-  emitWrapped(`Report Date: ${date ?? ""}`, 11, 28, 15);
-  emitWrapped(`Sample Pseudonym ID: ${subjectId ?? ""}`, 11, 18, 15);
-  emitWrapped(`Genomic Cohort / Trait: ${disease ?? ""}`, 11, 18, 15);
-  emitWrapped(`Target Locus / Gene: ${gene ?? ""}`, 11, 18, 15);
-  emitWrapped(`Identified Molecular Variant: ${variant ?? ""}`, 11, 18, 15);
+  emitWrapped(`Report Date: ${safeToString(date)}`, 11, 28, 15);
+  emitWrapped(`Sample Pseudonym ID: ${safeToString(subjectId)}`, 11, 18, 15);
+  emitWrapped(`Genomic Cohort / Trait: ${safeToString(disease)}`, 11, 18, 15);
+  emitWrapped(`Target Locus / Gene: ${safeToString(gene)}`, 11, 18, 15);
+  emitWrapped(`Identified Molecular Variant: ${safeToString(variant)}`, 11, 18, 15);
 
   emitWrapped("MOLECULAR INTERPRETATION & ANNOTATION:", 12, 26, 16);
   const bullets = resolveCohortInterpretationBullets({ gene, disease, variant });

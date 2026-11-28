@@ -37,7 +37,7 @@ def sync(check_only: bool = False) -> int:
             print(f"[OK] {cname} ABI matches compiled artifact ({len(abi)} entries)")
         else:
             os.makedirs(os.path.dirname(dest), exist_ok=True)
-            with open(dest, "w", encoding="utf-8") as f:
+            with open(dest, "w", encoding="utf-8", newline="\n") as f:
                 json.dump(abi, f, indent=2)
                 f.write("\n")
             print(f"[OK] Synced {cname} ABI ({len(abi)} entries) -> {dest}")

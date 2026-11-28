@@ -141,6 +141,13 @@ describe("Wave 7 Final Surgical Remediation Verification Suite (S1 Escrow + S2 G
     await (await registry.connect(newOwner).updateDataStatus(3n, 0)).wait();
     await advanceTime(10 * 60);
     await (await nft.connect(newOwner).transferFrom(newOwner.address, seller.address, 3n)).wait();
+    // Wave 9 stronger invariant: 10m (< 15m) re-pause while escrow is still open REVERTS PauseCooldownActive();
+    // after 15m cooldown elapses, O1 pausing 25h post-expiry STILL causes ZERO resurrection!
+    await expect(registry.connect(seller).updateDataStatus(3n, 1)).to.be.revertedWithCustomError(
+      registry,
+      "PauseCooldownActive"
+    );
+    await advanceTime(5 * 60 + 2);
     await (await registry.connect(seller).updateDataStatus(3n, 1)).wait();
     await advanceTime(25 * 3600);
     const unp3Rc = await (await registry.connect(seller).updateDataStatus(3n, 0)).wait();
@@ -292,46 +299,38 @@ describe("Wave 7 Final Surgical Remediation Verification Suite (S1 Escrow + S2 G
     await (await registry.connect(buyer).registerResearcherPublicKey(k1.pubStr)).wait();
     await (await registry.connect(buyer2).registerResearcherPublicKey(k2.pubStr)).wait();
 
-    // Subcase A: Same-bucket 48h pause -> 8s Active -> 12h re-pause -> 1s kill-pulse
+    // Subcase A (Wave 9 stronger REPAUSE_COOLDOWN = 15m invariant): 48h pause -> unpause -> 8s Active ->
+    // 12h re-pause & 1s kill-pulse REVERT PauseCooldownActive(), guaranteeing full 15m uninterrupted Active grace!
     await (await registry.connect(seller).registerGenomicData(ethers.id("w7-capwall-same"), CID_A, CID_B, CID_C, URI_A, PRICE, DURATION_24H, 1000)).wait();
     await (await registry.connect(buyer).grantAccessWithEscrow(1n, DURATION_24H, PRICE)).wait();
     await (await registry.connect(seller).storeTransformedCapsule(1n, buyer.address, k1.capsule)).wait();
     await (await nft.connect(seller).transferFrom(seller.address, newOwner.address, 1n)).wait();
 
-    // Align safely well inside a 300s bucket (mod 300 == 50)
-    const blkA = await ethers.provider.getBlock("latest");
-    const padA = (50 - (Number(blkA.timestamp) % 300) + 300) % 300;
-    if (padA > 0) await advanceTime(padA);
-
     await (await registry.connect(newOwner).updateDataStatus(1n, 1)).wait();
     await advanceTime(48 * 3600);
-    await (await registry.connect(newOwner).updateDataStatus(1n, 0)).wait();
-    await advanceTime(8);
-    await (await registry.connect(newOwner).updateDataStatus(1n, 1)).wait();
-    await advanceTime(12 * 3600);
     const unpA1 = await (await registry.connect(newOwner).updateDataStatus(1n, 0)).wait();
     const tsA1 = BigInt((await ethers.provider.getBlock(unpA1.blockNumber)).timestamp);
-
     expect(await registry.getEscrowLockDeadline(1n, buyer.address)).to.equal(tsA1 + 15n * 60n);
     expect(await registry.hasActiveAccess(1n, buyer.address)).to.equal(true);
+    await advanceTime(8);
+    await expect(registry.connect(newOwner).updateDataStatus(1n, 1)).to.be.revertedWithCustomError(
+      registry,
+      "PauseCooldownActive"
+    );
     await expect(registry.connect(seller).releaseEscrow(1n, buyer.address)).to.be.revertedWithCustomError(
       registry,
       "DisputeWindowActive"
     );
 
-    // 1s kill-pulse inside the same bucket MUST NOT snap lockDl backwards
-    await advanceTime(1);
-    await (await registry.connect(newOwner).updateDataStatus(1n, 1)).wait();
-    await advanceTime(1);
-    const unpA2 = await (await registry.connect(newOwner).updateDataStatus(1n, 0)).wait();
-    const tsA2 = BigInt((await ethers.provider.getBlock(unpA2.blockNumber)).timestamp);
-    expect(await registry.getEscrowLockDeadline(1n, buyer.address)).to.equal(tsA2 + 15n * 60n);
-
-    // Once 15m5s Active elapses, seller releases cleanly
+    // Once 15m5s uninterrupted Active elapses, post-cooldown 12h pause CANNOT resurrect and seller releases cleanly!
     await advanceTime(15 * 60 + 5);
+    await (await registry.connect(newOwner).updateDataStatus(1n, 1)).wait();
+    await advanceTime(12 * 3600);
+    await (await registry.connect(newOwner).updateDataStatus(1n, 0)).wait();
     await (await registry.connect(seller).releaseEscrow(1n, buyer.address)).wait();
 
-    // Subcase B: Crossing 300s boundary (299 -> 300) with 48h pause -> 1s Active -> 23h re-pause -> 1s kill-pulse
+    // Subcase B (Wave 9 stronger REPAUSE_COOLDOWN = 15m invariant): 48h pause -> unpause -> 1s re-pause REVERTS
+    // PauseCooldownActive(); Buyer 1 disputes during guaranteed 15m grace, Buyer 2 settles cleanly after 15m5s!
     await (await registry.connect(seller).registerGenomicData(ethers.id("w7-capwall-cross300"), CID_A, CID_B, CID_C, URI_A, PRICE, DURATION_24H, 1000)).wait();
     await (await registry.connect(buyer).grantAccessWithEscrow(2n, DURATION_24H, PRICE)).wait();
     await (await registry.connect(buyer2).grantAccessWithEscrow(2n, DURATION_24H, PRICE)).wait();
@@ -339,35 +338,22 @@ describe("Wave 7 Final Surgical Remediation Verification Suite (S1 Escrow + S2 G
     await (await registry.connect(seller).storeTransformedCapsule(2n, buyer2.address, k2.capsule)).wait();
     await (await nft.connect(seller).transferFrom(seller.address, newOwner.address, 2n)).wait();
 
-    // Align so the next tx (`updateDataStatus(2n, 1)`) mines at Active clock `a % 300 == 299`
-    const blkB = await ethers.provider.getBlock("latest");
-    const padB = (298 - (Number(blkB.timestamp) % 300) + 300) % 300;
-    if (padB > 0) await advanceTime(padB);
-
-    await (await registry.connect(newOwner).updateDataStatus(2n, 1)).wait(); // lands at a % 300 == 299 (bucket b)
-    await advanceTime(48 * 3600);
-    await (await registry.connect(newOwner).updateDataStatus(2n, 0)).wait();
-    // Next tx mines +1s Active -> crosses into a % 300 == 0 (bucket b+1)!
     await (await registry.connect(newOwner).updateDataStatus(2n, 1)).wait();
-    await advanceTime(23 * 3600);
+    await advanceTime(48 * 3600);
     const unpB1 = await (await registry.connect(newOwner).updateDataStatus(2n, 0)).wait();
     const tsB1 = BigInt((await ethers.provider.getBlock(unpB1.blockNumber)).timestamp);
 
-    const dlB1 = await registry.getEscrowLockDeadline(2n, buyer.address);
-    expect(dlB1).to.be.gte(tsB1 + 15n * 60n - 5n);
+    expect(await registry.getEscrowLockDeadline(2n, buyer.address)).to.equal(tsB1 + 15n * 60n);
+    await expect(registry.connect(newOwner).updateDataStatus(2n, 1)).to.be.revertedWithCustomError(
+      registry,
+      "PauseCooldownActive"
+    );
     await expect(registry.connect(seller).releaseEscrow(2n, buyer.address)).to.be.revertedWithCustomError(
       registry,
       "DisputeWindowActive"
     );
 
-    // 1s kill-pulse across the boundary MUST still preserve ~15m Active grace!
-    await (await registry.connect(newOwner).updateDataStatus(2n, 1)).wait();
-    await advanceTime(1);
-    const unpB2 = await (await registry.connect(newOwner).updateDataStatus(2n, 0)).wait();
-    const tsB2 = BigInt((await ethers.provider.getBlock(unpB2.blockNumber)).timestamp);
-    expect(await registry.getEscrowLockDeadline(2n, buyer.address)).to.be.gte(tsB2 + 15n * 60n - 10n);
-
-    // Buyer 1 disputes during grace; Buyer 2 waits 15m5s Active and seller releases cleanly!
+    // Buyer 1 disputes during guaranteed 15m uninterrupted grace; Buyer 2 waits 15m5s Active and seller releases cleanly!
     await (await registry.connect(buyer).disputeCapsule(2n)).wait();
     expect(await registry.escrowDisputed(2n, buyer.address)).to.equal(true);
     await advanceTime(15 * 60 + 5);

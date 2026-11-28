@@ -2543,6 +2543,7 @@ def _validate_siwe_domain_and_uri(
     *,
     expected_domain: str | None = None,
     expected_path: str | None = None,
+    expected_base_path: str | None = None,
     require_binding: bool = False,
 ) -> tuple[bool, str, str | None, str | None]:
     """
@@ -2578,8 +2579,12 @@ def _validate_siwe_domain_and_uri(
         if "//" in req_path or any(seg in (".", "..") for seg in req_path.split("/")):
             return False, "Invalid X-GenoChain-Uri: dot segments or double slashes are prohibited.", None, None
         if expected_path:
-            if not (req_path == expected_path or req_path.endswith(expected_path)):
-                return False, f"SIWE X-GenoChain-Uri path mismatch (got '{req_path}', expected '{expected_path}').", None, None
+            base_prefix = str(expected_base_path or "").strip().rstrip("/")
+            if base_prefix and not base_prefix.startswith("/"):
+                base_prefix = "/" + base_prefix
+            valid_path = f"{base_prefix}{expected_path}" if base_prefix else expected_path
+            if req_path != valid_path:
+                return False, f"SIWE X-GenoChain-Uri path mismatch (got '{req_path}', expected '{valid_path}').", None, None
         norm_uri = uri_val
 
     return True, "ok", dom, norm_uri
@@ -2905,6 +2910,7 @@ def verify_siwe_request(
     claimed_uri: str | None = None,
     expected_domain: str | None = None,
     expected_path: str | None = None,
+    expected_base_path: str | None = None,
     require_domain_binding: bool = False,
 ) -> tuple[bool, str, str | None]:
     """
@@ -2951,6 +2957,7 @@ def verify_siwe_request(
         claimed_uri,
         expected_domain=expected_domain,
         expected_path=expected_path,
+        expected_base_path=expected_base_path,
         require_binding=require_domain_binding,
     )
     if not ok_dom:
@@ -3008,6 +3015,7 @@ def verify_siwe_upload_request(
     claimed_uri: str | None = None,
     expected_domain: str | None = None,
     expected_path: str | None = None,
+    expected_base_path: str | None = None,
     require_domain_binding: bool = False,
 ) -> tuple[bool, str, str | None, str | None]:
     """
@@ -3044,6 +3052,7 @@ def verify_siwe_upload_request(
         claimed_uri,
         expected_domain=expected_domain,
         expected_path=expected_path,
+        expected_base_path=expected_base_path,
         require_binding=require_domain_binding,
     )
     if not ok_dom:
@@ -3446,16 +3455,69 @@ class PublicMetadataCatalogIndex:
         self._refresh_seq: int = 0
         self._invalidation_epoch: int = 0
         self._invalidated_during_refresh: set[str] = set()
+        self._inflight_private_mhs: dict[str, int] = {}
         self._refresh_event: threading.Event = threading.Event()
         self._refresh_event.set()
         self.rpc_refresh_count: int = 0
 
-    def invalidate_dag_refs_cache(self, root_mh: str | None = None, child_mhs=None) -> None:
+    def acquire_inflight_private_mhs(self, mhs) -> set[str]:
+        """
+        SW-V8-S2-L01 / BOOST-V8-S2-L01: Reference-count in-flight private root & DAG-PB child leaf
+        multihashes BEFORE SQLite commit so concurrent catalog refreshes or unauthenticated GETs
+        NEVER re-populate `_public_metadata_mhs` during the Kubo-pin -> SQLite-commit window.
+        """
+        targets: set[str] = set()
+        for raw in (mhs or ()):
+            s = str(raw or "").strip()
+            if s:
+                targets.add(_try_canonical_multihash(s) or s)
+        if not targets:
+            return set()
+        with self._lock:
+            for mh_key in targets:
+                self._inflight_private_mhs[mh_key] = self._inflight_private_mhs.get(mh_key, 0) + 1
+                self._public_metadata_mhs.discard(mh_key)
+                self._dag_refs_missing_cache.pop(mh_key, None)
+                self._dag_child_absent_cache.pop(mh_key, None)
+            if self._refresh_in_progress:
+                self._invalidated_during_refresh.update(targets)
+                self._invalidation_epoch += 1
+        return targets
+
+    def release_inflight_private_mhs(self, mhs) -> None:
+        """Release reference-counted in-flight private multihashes in `finally:` strictly AFTER commit/eviction."""
+        if not mhs:
+            return
+        targets: set[str] = set()
+        for raw in mhs:
+            s = str(raw or "").strip()
+            if s:
+                targets.add(_try_canonical_multihash(s) or s)
+        if not targets:
+            return
+        with self._lock:
+            for mh_key in targets:
+                rem = self._inflight_private_mhs.get(mh_key, 0) - 1
+                if rem <= 0:
+                    self._inflight_private_mhs.pop(mh_key, None)
+                else:
+                    self._inflight_private_mhs[mh_key] = rem
+            if self._refresh_in_progress:
+                self._invalidated_during_refresh.update(targets)
+                self._invalidation_epoch += 1
+
+    def invalidate_dag_refs_cache(
+        self,
+        root_mh: str | None = None,
+        child_mhs=None,
+        *,
+        reset_refresh_ttl: bool = True,
+    ) -> None:
         """
         Clear negative (missing/errored/absent) DAG-refs cache entries AND immediately evict
         newly pinned root + child leaf multihashes from `_public_metadata_mhs` (F54 / Wave 7 / SW-V7-S2-M01).
-        Invalidates the catalog snapshot TTL whenever any targeted multihash was cached as public
-        or absent/missing, and tracks concurrent in-flight refresh evictions via `_invalidation_epoch`.
+        Invalidates the catalog snapshot TTL whenever `reset_refresh_ttl=True` and any targeted multihash was
+        cached as public or absent/missing, and tracks concurrent in-flight refresh evictions via `_invalidation_epoch`.
         """
         targets: set[str] = set()
         if root_mh:
@@ -3476,10 +3538,10 @@ class PublicMetadataCatalogIndex:
                         had_negative = True
                     if self._dag_child_absent_cache.pop(mh_key, None) is not None:
                         had_negative = True
-                    if mh_key in self._public_metadata_mhs:
+                    if mh_key in self._public_metadata_mhs or mh_key in self._inflight_private_mhs:
                         self._public_metadata_mhs.discard(mh_key)
                         had_public = True
-                if had_public or had_negative:
+                if reset_refresh_ttl and (had_public or had_negative):
                     self._last_refresh_mono = 0.0
                 if self._refresh_in_progress:
                     self._invalidated_during_refresh.update(targets)
@@ -3954,11 +4016,12 @@ class PublicMetadataCatalogIndex:
                         self._known_owners,
                         self._first_incomplete_dag_data_id,
                     ) = computed_snapshot
+                    inflight_priv = set(self._inflight_private_mhs.keys())
                     if self._invalidation_epoch != start_inv_epoch:
-                        self._public_metadata_mhs = new_public_mhs - self._invalidated_during_refresh
+                        self._public_metadata_mhs = (new_public_mhs - self._invalidated_during_refresh) - inflight_priv
                         self._last_refresh_mono = 0.0
                     else:
-                        self._public_metadata_mhs = new_public_mhs
+                        self._public_metadata_mhs = new_public_mhs - inflight_priv
                         self._last_refresh_mono = finish_mono
                     self._last_failed_refresh_mono = 0.0
                 else:
@@ -3979,9 +4042,11 @@ class PublicMetadataCatalogIndex:
         mh = _try_canonical_multihash(cid)
         if not mh:
             return False
-        # Non-blocking fast path for already-known CIDs while a routine TTL refresh is in flight
+        # Non-blocking fast path for in-flight private uploads & already-known CIDs while a routine TTL refresh is in flight
         now_mono = time.monotonic()
         with self._lock:
+            if mh in self._inflight_private_mhs:
+                return False
             if (
                 self._refresh_in_progress
                 and self._last_refresh_mono > 0.0
@@ -3993,14 +4058,18 @@ class PublicMetadataCatalogIndex:
                     return True
         self._run_refresh_if_needed(force_unseen=False)
         with self._lock:
-            if mh in self._private_mhs:
+            if mh in self._inflight_private_mhs or mh in self._private_mhs:
                 return False
             if mh in self._public_metadata_mhs:
                 return True
         # Unseen multihash: subject to strict global forced-refresh cooldown (max 1 RPC per min_forced_refresh_sec)
         self._run_refresh_if_needed(force_unseen=True)
         with self._lock:
-            return mh in self._public_metadata_mhs and mh not in self._private_mhs
+            return (
+                mh in self._public_metadata_mhs
+                and mh not in self._private_mhs
+                and mh not in self._inflight_private_mhs
+            )
 
     def get_first_registrant(
         self,
@@ -5661,19 +5730,34 @@ class GdprErasureReconciler:
         excluding_mhs: set[str] | None = None,
         all_datasets: list[dict] | None = None,
         out_owners_by_mh: dict[str, set[str]] | None = None,
+        out_preferred_owner_by_mh: dict[str, str] | None = None,
     ) -> tuple[set[str], bool]:
         """
         Collect root AND UnixFS DAG-PB child multihashes still referenced by any other active/non-revoked
         on-chain dataset or remaining tracked_pins/pending_uploads row, so leaf provenance purge NEVER
         deletes a shared leaf still referenced by another active dataset or another owner's pin.
-        Optionally populates `out_owners_by_mh` with live referencing owner addresses per root/child MH
-        so cross-owner shared leaves cleanly re-attribute when an earlier uploader revokes (SW-V7-S2-M02 T4c/T4d).
+        Enforces canonical ascending-dataId First-Claimant Ownership parity (SW-V8-S2-M01) for cold-seeded
+        `sha_verified == 0` datasets so later front-runners cannot hijack shared leaves or block purges.
+        Optionally populates `out_owners_by_mh` (all live referencing owners) and `out_preferred_owner_by_mh`
+        (lowest active dataId's live nftOwner preferred over originalCreator/tracked/pending, TW-V8-S2-L01).
         """
         excl_cids = excluding_cids or set()
         excl_mhs = excluding_mhs or set()
         active_cids: list[str] = []
         active_mhs: set[str] = set()
         cid_owners: dict[str, set[str]] = {}
+        best_rank_by_cid: dict[str, tuple[int, int, int, str]] = {}
+        best_rank_by_mh: dict[str, tuple[int, int, int, str]] = {}
+
+        def _record_preferred(
+            target_map: dict[str, tuple[int, int, int, str]],
+            key: str,
+            rank: tuple[int, int, int, str],
+        ) -> None:
+            prev = target_map.get(key)
+            if prev is None or rank < prev:
+                target_map[key] = rank
+
         datasets = all_datasets
         if datasets is None:
             getter = getattr(self.registry_adapter, "get_all_datasets", None)
@@ -5684,27 +5768,24 @@ class GdprErasureReconciler:
                     return set(), False
             else:
                 datasets = []
-        ds_candidates: list[tuple[str, str, set[str]]] = []
+        sorted_datasets = sorted(
+            [ds for ds in datasets if isinstance(ds, dict)],
+            key=lambda d: int(d.get("dataId") or 0),
+        )
+        ds_entries: list[tuple[int, int, str, str, set[str], str, str]] = []
         ds_mhs: set[str] = set()
-        for ds in datasets:
-            if not isinstance(ds, dict):
-                continue
-            ds_id = int(ds.get("dataId", 0))
-            if excluding_data_id is not None and ds_id == excluding_data_id:
-                continue
-            if int(ds.get("status", -1)) == 2:
-                continue
+        for ds in sorted_datasets:
+            ds_id = int(ds.get("dataId") or 0)
+            status = int(ds.get("status", -1))
             owner_l = str(ds.get("currentOwner") or "").strip().lower()
             creator_l = _resolve_item_original_creator(self.registry_adapter, ds)
             ds_owners = {a for a in (owner_l, creator_l) if a}
             for field in ("rawCid", "summaryCid", "metadataCid"):
                 c_val = str(ds.get(field) or "").strip()
-                if not c_val or c_val in excl_cids:
+                if not c_val:
                     continue
                 c_mh = _try_canonical_multihash(c_val)
-                if c_mh and c_mh in excl_mhs:
-                    continue
-                ds_candidates.append((c_val, c_mh or "", ds_owners))
+                ds_entries.append((ds_id, status, owner_l, creator_l, ds_owners, c_val, c_mh or ""))
                 if c_mh:
                     ds_mhs.add(c_mh)
         with self._lock:
@@ -5728,20 +5809,47 @@ class GdprErasureReconciler:
                         pup_l = str(pup or "").strip().lower()
                         if pmh and pup_l and pup_l != "unknown":
                             prov_lookup[str(pmh)] = pup_l
-            # Ignore unauthorized on-chain datasets claiming a CID whose gateway-verified provenance
-            # belongs to a different uploader (blocks front-runner metadataCid hijacking & purge DoS!).
-            for c_val, c_mh, ds_owners in ds_candidates:
+            # SW-V8-S2-M01: Exact parity with PublicMetadataCatalogIndex & authorize_cid_access:
+            # 1) If sha_verified > 0 provenance exists, ONLY its uploader (owner/originalCreator) is authorized.
+            # 2) Otherwise (cold-seeded / sha_verified == 0), ONLY the earliest on-chain First-Claimant
+            #    (lowest ascending dataId referencing c_mh) is authorized — later front-runners are rejected!
+            first_claimant_by_mh: dict[str, set[str]] = {}
+            for ds_id, status, owner_l, creator_l, ds_owners, c_val, c_mh in ds_entries:
                 if c_mh:
                     prov_owner = prov_lookup.get(c_mh)
-                    if prov_owner and (not ds_owners or prov_owner not in ds_owners):
-                        continue
+                    if prov_owner:
+                        if not ds_owners or prov_owner not in ds_owners:
+                            continue
+                    else:
+                        first_owners = first_claimant_by_mh.get(c_mh)
+                        if first_owners is not None:
+                            if not ds_owners or not (ds_owners & first_owners):
+                                continue
+                        elif ds_owners:
+                            first_claimant_by_mh[c_mh] = set(ds_owners)
+                if excluding_data_id is not None and ds_id == excluding_data_id:
+                    continue
+                if status == 2:
+                    continue
+                if c_val in excl_cids or (c_mh and c_mh in excl_mhs):
+                    continue
                 active_cids.append(c_val)
                 if c_mh:
                     active_mhs.add(c_mh)
                     if out_owners_by_mh is not None and ds_owners:
                         out_owners_by_mh.setdefault(c_mh, set()).update(ds_owners)
+                    if out_preferred_owner_by_mh is not None:
+                        if owner_l:
+                            _record_preferred(best_rank_by_mh, c_mh, (0, ds_id, 0, owner_l))
+                        elif creator_l:
+                            _record_preferred(best_rank_by_mh, c_mh, (0, ds_id, 1, creator_l))
                 if out_owners_by_mh is not None and ds_owners:
                     cid_owners.setdefault(c_val, set()).update(ds_owners)
+                if out_preferred_owner_by_mh is not None:
+                    if owner_l:
+                        _record_preferred(best_rank_by_cid, c_val, (0, ds_id, 0, owner_l))
+                    elif creator_l:
+                        _record_preferred(best_rank_by_cid, c_val, (0, ds_id, 1, creator_l))
             for c_val, m_val in tracked_rows:
                 c_s = str(c_val or "").strip()
                 m_s = str(m_val or "").strip() or (_try_canonical_multihash(c_s) or "")
@@ -5752,11 +5860,15 @@ class GdprErasureReconciler:
                 active_cids.append(c_s)
                 if m_s:
                     active_mhs.add(m_s)
-                if out_owners_by_mh is not None and m_s:
+                if m_s:
                     p_owner = prov_lookup.get(m_s)
                     if p_owner:
-                        cid_owners.setdefault(c_s, set()).add(p_owner)
-                        out_owners_by_mh.setdefault(m_s, set()).add(p_owner)
+                        if out_owners_by_mh is not None:
+                            cid_owners.setdefault(c_s, set()).add(p_owner)
+                            out_owners_by_mh.setdefault(m_s, set()).add(p_owner)
+                        if out_preferred_owner_by_mh is not None:
+                            _record_preferred(best_rank_by_cid, c_s, (1, 0, 0, p_owner))
+                            _record_preferred(best_rank_by_mh, m_s, (1, 0, 0, p_owner))
             for c_val, m_val, up_val in pending_rows:
                 c_s = str(c_val or "").strip()
                 m_s = str(m_val or "").strip() or (_try_canonical_multihash(c_s) or "")
@@ -5767,17 +5879,24 @@ class GdprErasureReconciler:
                 active_cids.append(c_s)
                 if m_s:
                     active_mhs.add(m_s)
-                if out_owners_by_mh is not None:
-                    up_l = str(up_val or "").strip().lower()
-                    if up_l and up_l != "unknown":
+                up_l = str(up_val or "").strip().lower()
+                if up_l and up_l != "unknown":
+                    if out_owners_by_mh is not None:
                         cid_owners.setdefault(c_s, set()).add(up_l)
                         if m_s:
                             out_owners_by_mh.setdefault(m_s, set()).add(up_l)
-        if out_owners_by_mh is None:
+                    if out_preferred_owner_by_mh is not None:
+                        _record_preferred(best_rank_by_cid, c_s, (1, 0, 0, up_l))
+                        if m_s:
+                            _record_preferred(best_rank_by_mh, m_s, (1, 0, 0, up_l))
+        if out_owners_by_mh is None and out_preferred_owner_by_mh is None:
             child_mhs, refs_ok = self._collect_dag_child_mhs_safe(active_cids)
             return active_mhs | child_mhs, refs_ok
         list_refs_fn = getattr(self.kubo_adapter, "list_dag_refs", None)
         if not callable(list_refs_fn):
+            if out_preferred_owner_by_mh is not None:
+                for k_mh, r_val in best_rank_by_mh.items():
+                    out_preferred_owner_by_mh[k_mh] = r_val[3]
             return active_mhs, True
         child_mhs: set[str] = set()
         refs_ok = True
@@ -5799,12 +5918,18 @@ class GdprErasureReconciler:
                 refs_ok = False
                 continue
             c_owners = cid_owners.get(c_s)
+            c_pref = best_rank_by_cid.get(c_s)
             for rc in refs:
                 cmh = _try_canonical_multihash(rc)
                 if cmh and cmh != root_mh:
                     child_mhs.add(cmh)
-                    if c_owners:
+                    if out_owners_by_mh is not None and c_owners:
                         out_owners_by_mh.setdefault(cmh, set()).update(c_owners)
+                    if out_preferred_owner_by_mh is not None and c_pref is not None:
+                        _record_preferred(best_rank_by_mh, cmh, c_pref)
+        if out_preferred_owner_by_mh is not None:
+            for k_mh, r_val in best_rank_by_mh.items():
+                out_preferred_owner_by_mh[k_mh] = r_val[3]
         return active_mhs | child_mhs, refs_ok
 
     def _reattribute_shared_leaves_to_live_owners(
@@ -5813,11 +5938,13 @@ class GdprErasureReconciler:
         revoked_owners: set[str],
         live_owners_by_mh: dict[str, set[str]],
         *,
+        preferred_owner_by_mh: dict[str, str] | None = None,
         pin_gen_before: int | None = None,
     ) -> tuple[int, bool]:
         """
-        Atomically transfer `sha_verified = 2` DAG-PB leaf provenance away from a revoked/expired uploader
-        to a live referencing owner when another owner's root still shares the 256 KiB leaf (T4c/T4d).
+        Atomically transfer `sha_verified = 2` DAG-PB leaf provenance away from a revoked/expired/transferred-out
+        uploader to the lowest active dataId's current live nftOwner when another owner's root still shares the
+        256 KiB leaf (SW-V7-S2-M02 T4c/T4d & TW-V8-S2-L01).
         Returns `(transferred_count, generation_matched)`.
         """
         if not leaf_mhs:
@@ -5840,9 +5967,8 @@ class GdprErasureReconciler:
                 cur_up = str(row[0] or "").strip().lower()
                 if not cur_up or cur_up in live_owners:
                     continue
-                if revoked_owners and cur_up not in revoked_owners:
-                    continue
-                new_owner = sorted(live_owners)[0]
+                pref = (preferred_owner_by_mh or {}).get(lmh)
+                new_owner = pref if (pref and pref in live_owners) else sorted(live_owners)[0]
                 cur = self._conn.execute(
                     "UPDATE upload_provenance SET uploader = ?, created_at = ?, sha256 = '', sha_verified = 2 "
                     "WHERE multihash = ? AND sha_verified = 2 AND uploader = ?",
@@ -5947,6 +6073,7 @@ class GdprErasureReconciler:
         checked_leaf_mhs = {str(r[0]) for r in pending_rows if int(r[2] or 0) == 1}
         still_ref_leaf_mhs: set[str] = set()
         still_ref_leaf_owners: dict[str, set[str]] = {}
+        still_ref_leaf_preferred: dict[str, str] = {}
         still_ref_leaf_ok = True
         pin_gen_before = 0
         if checked_leaf_mhs:
@@ -5954,6 +6081,7 @@ class GdprErasureReconciler:
                 pin_gen_before = _read_pin_commit_generation(self._conn)
             still_ref_leaf_mhs, still_ref_leaf_ok = self._collect_still_referenced_mhs(
                 out_owners_by_mh=still_ref_leaf_owners,
+                out_preferred_owner_by_mh=still_ref_leaf_preferred,
             )
 
         flushed = 0
@@ -6009,8 +6137,9 @@ class GdprErasureReconciler:
                 )
                 if still_pinned is None and still_pending is None and not has_authorized_active_anchor:
                     if is_leaf_only:
-                        if mh_s not in still_ref_leaf_mhs and prov_ver in (0, 2) and (
-                            not allowed_leaf_owners or prov_up in allowed_leaf_owners
+                        if mh_s not in still_ref_leaf_mhs and bool(prov_up) and (
+                            prov_ver == 2
+                            or (prov_ver == 0 and (not allowed_leaf_owners or prov_up in allowed_leaf_owners))
                         ):
                             cur = self._conn.execute(
                                 "DELETE FROM upload_provenance WHERE multihash = ? AND sha_verified IN (0, 2) AND uploader = ? AND created_at <= ?",
@@ -6018,15 +6147,16 @@ class GdprErasureReconciler:
                             )
                             if cur.rowcount and cur.rowcount > 0:
                                 flushed += 1
-                        elif mh_s in still_ref_leaf_mhs and prov_ver == 2 and (
-                            not allowed_leaf_owners or prov_up in allowed_leaf_owners
-                        ):
-                            # SW-V7-S2-M02 T4d: Shared leaf is still referenced by another live owner's root;
-                            # transfer upload_provenance away from the revoked/expired uploader so the leaf
-                            # never stays stuck on the revoked owner or fails purge when the live owner revokes.
+                        elif mh_s in still_ref_leaf_mhs and prov_ver == 2 and bool(prov_up):
+                            # SW-V7-S2-M02 T4d + TW-V8-S2-L01: Shared leaf is still referenced by another live owner's root;
+                            # transfer upload_provenance away from the revoked/transferred-out uploader to the lowest active
+                            # dataId's current live nftOwner so multi-hop transfers never strand a sha_verified=2 leaf.
                             live_owners = still_ref_leaf_owners.get(mh_s) or set()
                             if live_owners and prov_up not in live_owners:
-                                new_owner = sorted(live_owners)[0]
+                                pref_owner = still_ref_leaf_preferred.get(mh_s)
+                                new_owner = (
+                                    pref_owner if (pref_owner and pref_owner in live_owners) else sorted(live_owners)[0]
+                                )
                                 self._conn.execute(
                                     "UPDATE upload_provenance SET uploader = ?, created_at = ?, sha256 = '', sha_verified = 2 "
                                     "WHERE multihash = ? AND sha_verified = 2 AND uploader = ?",
@@ -6076,7 +6206,8 @@ class GdprErasureReconciler:
             return []
         if not callable(getattr(self.registry_adapter, "get_all_datasets", None)):
             return []
-        now = int(self._now_fn() if now_ts is None else now_ts)
+        now_f = float(self._now_fn() if now_ts is None else now_ts)
+        now = int(now_f)
         cutoff = now - self._orphan_ttl
         with self._lock:
             rows = self._conn.execute(
@@ -6260,7 +6391,7 @@ class GdprErasureReconciler:
                                 set(orphan_child_mhs),
                                 set(cids_to_unpin),
                                 {mh_s} if mh_s else set(),
-                                float(cutoff),
+                                now_f,
                                 owner_f_str,
                             )
                         )
@@ -6293,10 +6424,12 @@ class GdprErasureReconciler:
             with self._lock:
                 orphan_pin_gen_before = _read_pin_commit_generation(self._conn)
             orphan_live_owners: dict[str, set[str]] = {}
+            orphan_preferred_owners: dict[str, str] = {}
             still_ref_mhs, still_ref_ok = self._collect_still_referenced_mhs(
                 excluding_cids=all_excl_cids,
                 excluding_mhs=all_excl_mhs,
                 out_owners_by_mh=orphan_live_owners,
+                out_preferred_owner_by_mh=orphan_preferred_owners,
             )
             # If still_ref_ok is False (transient Kubo/RPC fault), STILL queue candidate leaves so
             # _flush_pending_provenance_purges() re-verifies fail-closed on the next healthy cycle instead
@@ -6310,6 +6443,7 @@ class GdprErasureReconciler:
                         shared_leaves,
                         owner_set,
                         orphan_live_owners,
+                        preferred_owner_by_mh=orphan_preferred_owners,
                         pin_gen_before=orphan_pin_gen_before,
                     )
                     if not gen_ok:
@@ -6689,16 +6823,18 @@ class GdprErasureReconciler:
                     with self._lock:
                         leaf_pin_gen_before = _read_pin_commit_generation(self._conn)
                     live_owners_by_mh: dict[str, set[str]] = {}
+                    preferred_owner_by_mh: dict[str, str] = {}
                     still_ref_mhs, still_ref_ok = self._collect_still_referenced_mhs(
                         excluding_data_id=data_id,
                         excluding_cids=set(unpinned_ok_cids),
                         excluding_mhs=unpinned_mhs,
                         all_datasets=all_ds if all_ds else None,
                         out_owners_by_mh=live_owners_by_mh,
+                        out_preferred_owner_by_mh=preferred_owner_by_mh,
                     )
-                    # SW-V7-S2-M02 (T4c): Re-attribute any shared 256 KiB leaf still referenced by another
-                    # live owner's root away from the revoked uploader so ownership never gets stuck on the
-                    # revoked owner and subsequent GDPR revocation by the live owner cleanly purges the leaf!
+                    # SW-V7-S2-M02 (T4c) + TW-V8-S2-L01: Re-attribute any shared 256 KiB leaf still referenced by another
+                    # live owner's root away from the revoked uploader to the lowest active dataId's current live nftOwner
+                    # so ownership never gets stuck on the revoked/intermediate owner and full revocation cleanly purges it!
                     leaves_to_queue = (candidate_leaf_mhs - still_ref_mhs) if still_ref_ok else set(candidate_leaf_mhs)
                     if still_ref_ok:
                         shared_ref_leaves = candidate_leaf_mhs & still_ref_mhs
@@ -6707,6 +6843,7 @@ class GdprErasureReconciler:
                                 shared_ref_leaves,
                                 revoked_owner_set,
                                 live_owners_by_mh,
+                                preferred_owner_by_mh=preferred_owner_by_mh,
                                 pin_gen_before=leaf_pin_gen_before,
                             )
                             if not gen_ok:
@@ -7157,9 +7294,13 @@ def create_gateway_server(
     ineligible_cache_ttl_sec: float = DEFAULT_INELIGIBLE_CACHE_TTL_SEC,
     auth_get_wallet_max_keys: int = 10_000,
     expected_siwe_domain: str = "",
+    gateway_base_path: str = "",
 ):
     """Create a BoundedThreadingHTTPServer serving /ipfs/<cid>, /api/v0/upload, /healthz, and /metrics."""
     eff_expected_siwe_domain = str(expected_siwe_domain or "").strip().lower()
+    eff_gateway_base_path = str(gateway_base_path or "").strip().rstrip("/")
+    if eff_gateway_base_path and not eff_gateway_base_path.startswith("/"):
+        eff_gateway_base_path = "/" + eff_gateway_base_path
     eff_policy = str(upload_policy or DEFAULT_UPLOAD_POLICY).strip().lower()
     if eff_policy not in VALID_UPLOAD_POLICIES:
         raise ValueError(f"Invalid upload_policy '{upload_policy}': expected one of {VALID_UPLOAD_POLICIES}")
@@ -8017,6 +8158,7 @@ def create_gateway_server(
                 claimed_uri=claimed_uri or None,
                 expected_domain=bound_domain_target or None,
                 expected_path="/api/v0/upload",
+                expected_base_path=eff_gateway_base_path or None,
                 require_domain_binding=bool(eff_expected_siwe_domain),
             )
             if not ok_sig or not recovered_addr or not norm_sha:
@@ -8254,6 +8396,7 @@ def create_gateway_server(
             spool = tempfile.SpooledTemporaryFile(max_size=1024 * 1024, dir=spool_dir)
             committed = False
             bytes_spooled = 0
+            acquired_inflight_mhs: set[str] = set()
             upload_body_deadline = time.monotonic() + eff_upload_body_deadline
             unpin_fn = getattr(kubo_adapter, "unpin_cid", None)
 
@@ -8659,6 +8802,10 @@ def create_gateway_server(
                     return
 
                 # Write & pin to Kubo strictly AFTER on-chain provenance, atomic claim & nonce consumption succeed!
+                # SW-V8-S2-L01 / BOOST-V8-S2-L01: Acquire in-flight private MH guard BEFORE Kubo pin so no
+                # concurrent unauthenticated GET or catalog refresh can re-expose pin_mh prior to SQLite commit!
+                if pin_mh and pin_mh not in acquired_inflight_mhs:
+                    acquired_inflight_mhs |= catalog_index.acquire_inflight_private_mhs((pin_mh,))
                 wrote_or_pinned = already_pinned or staged_unpinned
                 if only_hash_mode:
                     try:
@@ -8710,12 +8857,13 @@ def create_gateway_server(
                             self._send_json(502, {"error": "Upstream storage pin failed."})
                             return
 
-                # V4-S2-M1 / V5-S2-M1 / Wave 7: Evict any short-TTL absent-CID cache entry immediately once
-                # Kubo pins pin_res["cid"], then resolve UnixFS DAG-PB child leaf multihashes right after pinning
-                # so > 256 KiB leaf blocks receive uploader provenance atomically inside commit(). For codec == 0x70
-                # (DAG-PB) roots, do NOT silently swallow list_dag_refs failure: retry once, log redacted error, rollback & fail closed 502!
+                # V4-S2-M1 / V5-S2-M1 / Wave 7 / SW-V8-S2-L01: Evict any short-TTL absent-CID cache entry immediately once
+                # Kubo pins pin_res["cid"] WITHOUT resetting _last_refresh_mono prior to commit (in-flight guard blocks
+                # unauthenticated leaks until commit completes), then resolve UnixFS DAG-PB child leaf multihashes right
+                # after pinning so > 256 KiB leaf blocks receive uploader provenance atomically inside commit(). For codec
+                # == 0x70 (DAG-PB) roots, retry once, log redacted error, rollback & fail closed 502 on failure.
                 if pin_mh:
-                    catalog_index.invalidate_dag_refs_cache(pin_mh)
+                    catalog_index.invalidate_dag_refs_cache(pin_mh, reset_refresh_ttl=False)
                 upload_child_mhs: set[str] = set()
                 if pin_res.get("cid") and pin_mh:
                     list_refs_fn = getattr(kubo_adapter, "list_dag_refs", None)
@@ -8755,9 +8903,17 @@ def create_gateway_server(
                                 if cmh and cmh != pin_mh:
                                     upload_child_mhs.add(cmh)
                         if upload_child_mhs:
-                            # SW-V7-S2-M01: Immediately evict newly pinned child leaf MHs BEFORE SQLite commit()
-                            # to close even the pre-commit window where a pre-registered metadataCid leaf could leak.
-                            catalog_index.invalidate_dag_refs_cache(pin_mh, child_mhs=upload_child_mhs)
+                            # SW-V7-S2-M01 + SW-V8-S2-L01 / BOOST-V8-S2-L01: Hold in-flight private MH guard across
+                            # all newly pinned child leaves & evict from _public_metadata_mhs WITHOUT resetting
+                            # _last_refresh_mono until AFTER SQLite commit() persists provenance!
+                            new_child_mhs = upload_child_mhs - acquired_inflight_mhs
+                            if new_child_mhs:
+                                acquired_inflight_mhs |= catalog_index.acquire_inflight_private_mhs(new_child_mhs)
+                            catalog_index.invalidate_dag_refs_cache(
+                                pin_mh,
+                                child_mhs=upload_child_mhs,
+                                reset_refresh_ttl=False,
+                            )
 
                 # Atomic SQLite commit reusing verified on-chain provenance (0 extra RPC calls).
                 # L-PY-03: Use post-stream commit_now so slow multi-minute uploads do not get premature quota expiry.
@@ -8828,6 +8984,8 @@ def create_gateway_server(
                 if pin_mh or upload_child_mhs:
                     catalog_index.invalidate_dag_refs_cache(pin_mh, child_mhs=upload_child_mhs)
             finally:
+                if acquired_inflight_mhs:
+                    catalog_index.release_inflight_private_mhs(acquired_inflight_mhs)
                 _drain_and_rollback_deferred()
                 upload_limiter.release_rollback_guard(res_token)
                 if not committed:
@@ -9047,6 +9205,7 @@ def create_gateway_server(
                 claimed_uri=claimed_uri or None,
                 expected_domain=bound_domain_target or None,
                 expected_path=f"{prefix}{cid}",
+                expected_base_path=eff_gateway_base_path or None,
                 require_domain_binding=bool(eff_expected_siwe_domain),
             )
             if not ok_sig or not recovered_addr:

@@ -66,4 +66,6 @@ interface IGenomicsMetadataErrors {
     error ResearcherPublicKeyNotSet();
     /// @notice Thrown when legacy unanchored registration is disabled by governance policy.
     error LegacyRegistrationDisabled();
+    /// @notice Thrown when re-pausing a dataset during the 15-minute post-unpause cooldown while an active escrow exists.
+    error PauseCooldownActive();
 }

@@ -37,33 +37,7 @@ contract GenomicsEscrowEngine is IGenomicsMetadataErrors {
         uint256 disputeWindow;
     }
 
-    /// @notice Active-clock grace bucket (width 300s; 8-slot ring + single-blackout tracking prevent resurrection & snaps).
-    struct GraceBucket {
-        uint256 bucketId;
-        uint256 minPa;
-        uint256 minOldTotal;
-        uint256 maxA;
-        uint256 lastUnpausedAt;
-    }
-
-    /// @notice Continuous >= 15m blackout chain anchor (address(0) = global bounded chain; owner = seller chain).
-    struct OwnerChain {
-        uint256 originA;
-        uint256 originOther;
-        uint256 originAt;
-        uint256 endA;
-    }
-
-    /// @notice Per-(bucket, actor) pause duration & single >= 15m blackout anchor (address(0) = global; owner = seller).
-    struct ActorBucket {
-        uint256 paused;
-        uint256 longMinA;
-        uint256 originA;
-        uint256 originOther;
-        uint256 originAt;
-    }
-
-    /// @notice Active pause, revocation, and Active-clock 8-bucket grace ring for a dataset.
+    /// @notice Flat O(1) pause, revocation, active-escrow counter, and single-pause post-unpause grace state for a dataset.
     struct PauseState {
         uint256 pausedAt;
         uint256 revokedAt;
@@ -71,10 +45,11 @@ contract GenomicsEscrowEngine is IGenomicsMetadataErrors {
         address revokePauser;
         uint256 revokePauseDur;
         uint256 totalPausedSeconds;
-        uint256 latestBucketId;
-        mapping(uint256 => GraceBucket) buckets;
-        mapping(uint256 => mapping(address => ActorBucket)) actorBuckets;
-        mapping(address => OwnerChain) ownerChains;
+        uint256 lastPauseStartedAt;
+        uint256 lastUnpausedAt;
+        uint256 lastEscrowUnpausedAt;
+        address lastPauser;
+        uint256 activeEscrowCount;
     }
 
     /// @notice Single-slot packed seller + global pause baselines recorded at escrow open and capsule delivery.
@@ -95,6 +70,8 @@ contract GenomicsEscrowEngine is IGenomicsMetadataErrors {
     uint8 private constant MAX_ROTATION_ESCROW_EXTENSIONS = 2;
     /// @notice Bounded finite buyer refund/dispute window when a delivered dataset is revoked or cross-owner paused.
     uint256 private constant REVOKE_REFUND_GRACE = 24 hours;
+    /// @notice Uninterrupted post-unpause cooldown (15 minutes) enforced on Active -> Paused while any escrow is active.
+    uint256 private constant REPAUSE_COOLDOWN = 15 minutes;
 
     address private immutable REGISTRY;
     GenomicNFT private immutable GENOMIC_NFT;
@@ -186,77 +163,47 @@ contract GenomicsEscrowEngine is IGenomicsMetadataErrors {
         }
     }
 
-    function _actorLongOk(
-        ActorBucket storage ab,
-        uint256 grantedAt,
-        EscrowPauseBase storage pb,
-        uint256 maxOtherCredit,
-        uint256 rawBase,
-        uint256 chainedGraceA,
-        bool isGlobal
-    ) internal view returns (bool) {
-        if (ab.longMinA == 0) return false;
-        unchecked {
-            if ((ab.longMinA - 1) < chainedGraceA) return true;
-            if (!(ab.originAt > grantedAt)) return false;
-            uint256 pbTotal = pb.totalPaused;
-            if (isGlobal) return ab.originA + pbTotal < rawBase;
-            uint256 pbSeller = pb.sellerPaused;
-            uint256 pbOther = pbTotal > pbSeller ? pbTotal - pbSeller : 0;
-            uint256 oPriorOther = ab.originOther > pbOther ? ab.originOther - pbOther : 0;
-            if (oPriorOther > maxOtherCredit) oPriorOther = maxOtherCredit;
-            return ab.originA + ab.originOther + pbSeller < rawBase + oPriorOther;
-        }
-    }
+    function _completedEscrowDeadlineWithRem(
+        uint256 dataId,
+        address buyer,
+        uint256 rawBase
+    ) internal view returns (uint256 completedDl, uint256 remOtherCredit) {
+        EscrowDeposit storage d = escrowDeposits[dataId][buyer];
+        PauseState storage ps = _pauseState[dataId];
+        EscrowPauseBase storage pb = _escrowPausedBase[dataId][buyer];
 
-    function _applyActiveGraceBuckets(
-        PauseState storage ps,
-        uint256 grantedAt,
-        EscrowPauseBase storage pb,
-        address seller,
-        uint256 sellerDelta,
-        uint256 maxOtherCredit,
-        uint256 rawBase,
-        uint256 completedDl
-    ) internal view returns (uint256) {
-        uint256 remainingSeller = 0;
-        uint256 chainedGraceA = 0;
-        uint256 pbTotal = pb.totalPaused;
-        unchecked {
-            uint256 latestBid = ps.latestBucketId;
-            uint256 endBid = latestBid + 1;
-            uint256 startBid = latestBid > 7 ? latestBid - 7 : 0;
-            for (uint256 b = startBid; b < endBid; ++b) {
-                remainingSeller += ps.actorBuckets[b][seller].paused;
-            }
-            for (uint256 bid = startBid; bid < endBid; ++bid) {
-                ActorBucket storage sb = ps.actorBuckets[bid][seller];
-                uint256 laterSeller = remainingSeller;
-                remainingSeller -= sb.paused;
-                GraceBucket storage gb = ps.buckets[bid & 7];
-                if (!(gb.lastUnpausedAt > grantedAt) || gb.bucketId != bid) continue;
-                uint256 priorTotal = gb.minOldTotal > pbTotal ? gb.minOldTotal - pbTotal : 0;
-                uint256 priorSeller = sellerDelta > laterSeller ? sellerDelta - laterSeller : 0;
-                if (priorSeller > priorTotal) priorSeller = priorTotal;
-                uint256 priorOther = priorTotal - priorSeller;
-                if (priorOther > maxOtherCredit) priorOther = maxOtherCredit;
-                bool ok = gb.minPa < rawBase + priorSeller + priorOther;
-                for (uint256 k = (ok ? 2 : (priorOther < maxOtherCredit ? 0 : 1)); k < 2; ++k) {
-                    ActorBucket storage ab = k == 0 ? ps.actorBuckets[bid][address(0)] : sb;
-                    if (_actorLongOk(ab, grantedAt, pb, maxOtherCredit, rawBase, chainedGraceA, k == 0)) {
-                        ok = true;
-                        break;
-                    }
-                }
-                if (ok) {
-                    uint256 graceA = gb.maxA + 15 minutes;
-                    if (graceA > chainedGraceA) chainedGraceA = graceA;
-                    uint256 endWall = graceA + ps.totalPausedSeconds;
-                    if (endWall > completedDl) completedDl = endWall;
+        uint256 sellerPaused = _ownerPausedSeconds[dataId][d.seller];
+        uint256 sellerDelta = sellerPaused > pb.sellerPaused ? sellerPaused - pb.sellerPaused : 0;
+        uint256 totalDelta = ps.totalPausedSeconds > pb.totalPaused ? ps.totalPausedSeconds - pb.totalPaused : 0;
+        uint256 otherDelta = totalDelta > sellerDelta ? totalDelta - sellerDelta : 0;
+
+        uint256 grantedAt = d.depositTime;
+        if (d.capsuleDelivered) {
+            AccessGrant storage g = accessGrants[dataId][buyer];
+            grantedAt = g.grantedAt;
+            if (g.expiresAt > 0 && rawBase > g.expiresAt) rawBase = g.expiresAt;
+        }
+        uint256 maxOtherCredit = rawBase > grantedAt ? rawBase - grantedAt : 0;
+        uint256 creditedOther = otherDelta > maxOtherCredit ? maxOtherCredit : otherDelta;
+        remOtherCredit = maxOtherCredit - creditedOther;
+        completedDl = rawBase + sellerDelta + creditedOther;
+
+        // Single-pause post-unpause 15m grace (guaranteed uninterrupted by 15m REPAUSE_COOLDOWN while activeEscrowCount > 0):
+        if (ps.lastUnpausedAt > grantedAt && ps.lastPauseStartedAt > 0) {
+            uint256 lastDur = ps.lastUnpausedAt > ps.lastPauseStartedAt ? ps.lastUnpausedAt - ps.lastPauseStartedAt : 0;
+            uint256 priorTotal = totalDelta > lastDur ? totalDelta - lastDur : 0;
+            uint256 lastSellerDur = ps.lastPauser == d.seller ? (sellerDelta > lastDur ? lastDur : sellerDelta) : 0;
+            uint256 priorSeller = sellerDelta - lastSellerDur;
+            if (priorSeller > priorTotal) priorSeller = priorTotal;
+            uint256 priorOther = priorTotal - priorSeller;
+            if (priorOther > maxOtherCredit) priorOther = maxOtherCredit;
+            if (ps.lastPauseStartedAt < rawBase + priorSeller + priorOther) {
+                uint256 graceEnd = ps.lastUnpausedAt + REPAUSE_COOLDOWN;
+                if (graceEnd > completedDl) {
+                    completedDl = graceEnd;
                 }
             }
         }
-        return completedDl;
     }
 
     function _escrowDeadlines(
@@ -267,27 +214,7 @@ contract GenomicsEscrowEngine is IGenomicsMetadataErrors {
         EscrowDeposit storage d = escrowDeposits[dataId][buyer];
         PauseState storage ps = _pauseState[dataId];
         uint256 remOtherCredit;
-        {
-            EscrowPauseBase storage pb = _escrowPausedBase[dataId][buyer];
-            uint256 sellerPaused = _ownerPausedSeconds[dataId][d.seller];
-            uint256 sellerDelta = sellerPaused > pb.sellerPaused ? sellerPaused - pb.sellerPaused : 0;
-            uint256 totalDelta = ps.totalPausedSeconds > pb.totalPaused ? ps.totalPausedSeconds - pb.totalPaused : 0;
-            uint256 otherDelta = totalDelta > sellerDelta ? totalDelta - sellerDelta : 0;
-
-            uint256 grantedAt = d.depositTime;
-            if (d.capsuleDelivered) {
-                AccessGrant storage g = accessGrants[dataId][buyer];
-                grantedAt = g.grantedAt;
-                if (g.expiresAt > 0 && rawBase > g.expiresAt) rawBase = g.expiresAt;
-            }
-            uint256 maxOtherCredit = rawBase > grantedAt ? rawBase - grantedAt : 0;
-            uint256 creditedOther = otherDelta > maxOtherCredit ? maxOtherCredit : otherDelta;
-            remOtherCredit = maxOtherCredit - creditedOther;
-            completedDl = _applyActiveGraceBuckets(
-                ps, grantedAt, pb, d.seller, sellerDelta, maxOtherCredit, rawBase,
-                rawBase + sellerDelta + creditedOther
-            );
-        }
+        (completedDl, remOtherCredit) = _completedEscrowDeadlineWithRem(dataId, buyer, rawBase);
         if (ps.revokedAt > 0) {
             if (ps.revokedAt < completedDl) {
                 uint256 revBase = completedDl;
@@ -436,6 +363,9 @@ contract GenomicsEscrowEngine is IGenomicsMetadataErrors {
             sellerPaused: uint128(_ownerPausedSeconds[dataId][seller]),
             totalPaused: uint128(_pauseState[dataId].totalPausedSeconds)
         });
+        unchecked {
+            ++_pauseState[dataId].activeEscrowCount;
+        }
         _resetEscrowFlags(dataId, buyer);
     }
 
@@ -478,6 +408,11 @@ contract GenomicsEscrowEngine is IGenomicsMetadataErrors {
     ) internal returns (bool settled, address seller, uint256 amount) {
         EscrowDeposit storage dep = escrowDeposits[dataId][buyer];
         if (!_isEscrowPending(dep)) return (false, address(0), 0);
+        if (_pauseState[dataId].activeEscrowCount > 0) {
+            unchecked {
+                --_pauseState[dataId].activeEscrowCount;
+            }
+        }
         uint256 preservedExpiry = (!isRevoked && dep.capsuleDelivered) ? _effectiveGrantExpiry(dataId, buyer) : 0;
         _resetEscrowFlags(dataId, buyer);
         seller = dep.seller;
@@ -497,6 +432,11 @@ contract GenomicsEscrowEngine is IGenomicsMetadataErrors {
 
     function _finalizeRefund(uint256 dataId, address buyer) internal returns (uint256 refundAmount) {
         EscrowDeposit storage dep = escrowDeposits[dataId][buyer];
+        if (_isEscrowPending(dep) && _pauseState[dataId].activeEscrowCount > 0) {
+            unchecked {
+                --_pauseState[dataId].activeEscrowCount;
+            }
+        }
         refundAmount = dep.amount;
         dep.refunded = true;
         _resetEscrowFlags(dataId, buyer);
@@ -688,54 +628,10 @@ contract GenomicsEscrowEngine is IGenomicsMetadataErrors {
         return _finalizeRefund(dataId, buyer);
     }
 
-    function _recordUnpauseGrace(
-        PauseState storage ps,
-        uint256 pa,
-        uint256 oldTotal,
-        uint256 oldOwnerPaused,
-        address pauser,
-        uint256 dur
-    ) internal {
-        unchecked {
-            uint256 a = pa > oldTotal ? pa - oldTotal : 0;
-            uint256 bid = a / 300;
-            bool isLong = dur > 15 minutes - 1;
-            uint256 oldOther = oldTotal > oldOwnerPaused ? oldTotal - oldOwnerPaused : 0;
-            for (uint256 k = 0; k < 2; ++k) {
-                address who = k == 0 ? address(0) : pauser;
-                OwnerChain storage c = ps.ownerChains[who];
-                if (!(a < c.endA)) {
-                    c.originA = a;
-                    c.originOther = k == 0 ? 0 : oldOther;
-                    c.originAt = block.timestamp;
-                    c.endA = a + 15 minutes;
-                } else if (isLong) {
-                    uint256 nextEnd = a + 15 minutes;
-                    if (nextEnd > c.endA) c.endA = nextEnd;
-                }
-                ActorBucket storage ab = ps.actorBuckets[bid][who];
-                if (k == 1) ab.paused += dur;
-                if (isLong && ab.longMinA == 0) {
-                    ab.longMinA = a + 1;
-                    ab.originA = c.originA;
-                    ab.originOther = c.originOther;
-                    ab.originAt = c.originAt;
-                }
-            }
-            GraceBucket storage gb = ps.buckets[bid & 7];
-            if (gb.lastUnpausedAt == 0 || gb.bucketId != bid) {
-                gb.bucketId = bid;
-                gb.minPa = pa;
-                gb.minOldTotal = oldTotal;
-            }
-            gb.maxA = a;
-            gb.lastUnpausedAt = block.timestamp;
-            ps.latestBucketId = bid;
-        }
-    }
-
     /**
      * @notice Record pause-blackout and revocation timing updates when a dataset transitions Active <-> Paused/Revoked.
+     * @dev Enforces `REPAUSE_COOLDOWN` (15 minutes) on `Active -> Paused` while `activeEscrowCount[dataId] > 0`;
+     *      GDPR Art. 17 `Active -> Revoked` and `Paused -> Revoked` ALWAYS execute with 0s cooldown.
      * @param dataId Dataset identifier.
      * @param oldStatus Previous DataStatus numeric code.
      * @param newStatus Target DataStatus numeric code.
@@ -755,6 +651,13 @@ contract GenomicsEscrowEngine is IGenomicsMetadataErrors {
             ps.revokedAt = effRevokeAt;
             ps.statusActor = actor;
         } else if (oldStatus == 0 && newStatus == 1) {
+            if (
+                ps.activeEscrowCount > 0 &&
+                ps.lastEscrowUnpausedAt > 0 &&
+                block.timestamp < ps.lastEscrowUnpausedAt + REPAUSE_COOLDOWN
+            ) {
+                revert PauseCooldownActive();
+            }
             ps.pausedAt = block.timestamp;
             ps.statusActor = actor;
         } else if (oldStatus == 1 && newStatus == 0) {
@@ -763,10 +666,14 @@ contract GenomicsEscrowEngine is IGenomicsMetadataErrors {
                 uint256 dur = block.timestamp - pa;
                 address pauser = ps.statusActor != address(0) ? ps.statusActor : actor;
                 uint256 oldTotal = ps.totalPausedSeconds;
-                uint256 oldOwnerPaused = _ownerPausedSeconds[dataId][pauser];
-                _ownerPausedSeconds[dataId][pauser] = oldOwnerPaused + dur;
+                _ownerPausedSeconds[dataId][pauser] += dur;
                 ps.totalPausedSeconds = oldTotal + dur;
-                _recordUnpauseGrace(ps, pa, oldTotal, oldOwnerPaused, pauser, dur);
+                ps.lastPauseStartedAt = pa;
+                ps.lastUnpausedAt = block.timestamp;
+                ps.lastPauser = pauser;
+                if (ps.activeEscrowCount > 0) {
+                    ps.lastEscrowUnpausedAt = block.timestamp;
+                }
                 ps.pausedAt = 0;
                 ps.statusActor = address(0);
             }
@@ -932,6 +839,15 @@ contract GenomicsEscrowEngine is IGenomicsMetadataErrors {
     function rescueTokens(address tokenAddress, address to, uint256 amount) external onlyRegistry {
         if (tokenAddress == address(0) || to == address(0)) revert InvalidRecipient();
         IERC20(tokenAddress).safeTransfer(to, amount);
+    }
+
+    /**
+     * @notice Return the number of currently pending (unreleased, unrefunded) escrow deposits for a dataset.
+     * @param dataId Dataset identifier.
+     * @return count Active pending escrow count.
+     */
+    function activeEscrowCount(uint256 dataId) external view returns (uint256 count) {
+        return _pauseState[dataId].activeEscrowCount;
     }
 
     /**

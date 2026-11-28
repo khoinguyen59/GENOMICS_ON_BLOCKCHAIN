@@ -6,6 +6,12 @@ import sys
 EIP170_RUNTIME_LIMIT = 24576
 EIP3860_INITCODE_LIMIT = 49152
 
+# Static ABI-encoded constructor argument byte lengths for live deployment initcode verification
+# (e.g., GenomicsRegistry(address _paymentToken, address _genomicNFT, address initialOwner) = 3 * 32 = 96 B).
+DEPLOY_CONSTRUCTOR_ARG_BYTES = {
+    "GenomicsRegistry": 96,
+}
+
 REQUIRED_PRODUCTION_CONTRACTS = {
     "GenomicNFT",
     "GenomicTimelock",
@@ -45,19 +51,28 @@ def main() -> int:
         contract_name = data.get("contractName") or os.path.basename(artifact_path).replace(".json", "")
         found_production.add(contract_name)
 
+        arg_bytes = DEPLOY_CONSTRUCTOR_ARG_BYTES.get(contract_name, 0)
+        deploy_init_size = init_size + arg_bytes
         rt_ok = deployed_size <= EIP170_RUNTIME_LIMIT
-        init_ok = init_size <= EIP3860_INITCODE_LIMIT
+        init_ok = deploy_init_size <= EIP3860_INITCODE_LIMIT
         status = "PASS" if (rt_ok and init_ok) else "FAIL"
         if not (rt_ok and init_ok):
             failures.append(
-                f"{contract_name}: runtime={deployed_size}/{EIP170_RUNTIME_LIMIT}, init={init_size}/{EIP3860_INITCODE_LIMIT}"
+                f"{contract_name}: runtime={deployed_size}/{EIP170_RUNTIME_LIMIT}, "
+                f"init={init_size} (+{arg_bytes} B args = {deploy_init_size})/{EIP3860_INITCODE_LIMIT}"
             )
 
+        deploy_suffix = (
+            f" | DeployInit(+{arg_bytes}B args): {deploy_init_size:5}/{EIP3860_INITCODE_LIMIT} B "
+            f"(margin {EIP3860_INITCODE_LIMIT - deploy_init_size:5} B)"
+            if arg_bytes > 0
+            else ""
+        )
         print(
             f"Contract: {contract_name:24} "
             f"Runtime: {deployed_size:5}/{EIP170_RUNTIME_LIMIT} B (margin {EIP170_RUNTIME_LIMIT - deployed_size:5} B) | "
-            f"Init: {init_size:5}/{EIP3860_INITCODE_LIMIT} B (margin {EIP3860_INITCODE_LIMIT - init_size:5} B) | "
-            f"[{status}]"
+            f"Init: {init_size:5}/{EIP3860_INITCODE_LIMIT} B (margin {EIP3860_INITCODE_LIMIT - init_size:5} B)"
+            f"{deploy_suffix} | [{status}]"
         )
 
     missing = sorted(REQUIRED_PRODUCTION_CONTRACTS - found_production)

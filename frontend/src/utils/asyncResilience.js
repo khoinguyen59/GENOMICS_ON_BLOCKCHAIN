@@ -192,6 +192,9 @@ function stripHtmlTagsQuoteAware(input) {
   let i = 0;
   // Track dangerous container tags already proven to have no closing tag ahead (keeps scanning strictly O(N))
   const noClosingTag = new Set();
+  // TW-V8-S4-L01: Track balanced attribute-free safe inline format tags so stray closing tags
+  // (e.g. `</b>` left behind after `<b onclick=alert(1)>hi</b>` or bare `</span>`/`</a>`) are stripped.
+  const openSafeTags = new Map();
 
   while (i < n) {
     if (input.charCodeAt(i) !== 60 /* '<' */) {
@@ -260,7 +263,16 @@ function stripHtmlTagsQuoteAware(input) {
 
     const rawTag = input.slice(i, tagEnd + 1);
     if (SAFE_INLINE_FORMAT_TAG_RE.test(rawTag)) {
-      out += rawTag;
+      if (!isClosing) {
+        openSafeTags.set(tagNameLower, (openSafeTags.get(tagNameLower) || 0) + 1);
+        out += rawTag;
+      } else {
+        const openCount = openSafeTags.get(tagNameLower) || 0;
+        if (openCount > 0) {
+          openSafeTags.set(tagNameLower, openCount - 1);
+          out += rawTag;
+        }
+      }
       i = tagEnd + 1;
       continue;
     }

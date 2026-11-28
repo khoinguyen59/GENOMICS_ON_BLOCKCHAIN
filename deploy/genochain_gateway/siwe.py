@@ -10,13 +10,16 @@ import threading
 import urllib.request
 import urllib.parse
 import urllib.error
+from datetime import datetime, timezone
 from web3 import Web3
 from eth_account import Account
 from eth_account.messages import encode_defunct
 from ._common import (
     DEFAULT_MAX_NONCES_PER_ADDRESS,
+    DEFAULT_MAX_NONCES_PER_SUBNET,
     DEFAULT_NONCE_TTL_SEC,
     DEFAULT_UPLOAD_MAX_NONCES_PER_ADDRESS,
+    DEFAULT_UPLOAD_MAX_NONCES_PER_SUBNET,
     MAX_AUTH_SKEW_SEC,
     MAX_DATA_ID_DIGITS,
     MAX_TS_DIGITS,
@@ -25,10 +28,50 @@ from ._common import (
     SHA256_HEX_RE,
 )
 from .cid import validate_cid
+from .netutil import normalize_subnet_quota_key
 from .provenance_store import _ensure_column, _open_sqlite_db, _sqlite_write_tx
 
 
 SIWE_CTRL_RE = re.compile(r"[\r\n\x00-\x1f\x7f]")
+_LOCAL_DEV_DOMAIN_STATE = {"domain": "127.0.0.1:8090"}
+
+
+def _set_active_local_dev_domain(domain_host_port: str) -> None:
+    clean = str(domain_host_port or "").strip().lower()
+    if clean and not SIWE_CTRL_RE.search(clean):
+        _LOCAL_DEV_DOMAIN_STATE["domain"] = clean
+
+
+def _get_active_local_dev_domain() -> str:
+    return _LOCAL_DEV_DOMAIN_STATE["domain"]
+
+
+def _format_eip4361_iso8601(ts_sec: int) -> str:
+    return datetime.fromtimestamp(int(ts_sec), tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _resolve_eip4361_domain_and_uri(
+    chain_id: int,
+    domain: str | None,
+    uri: str | None,
+    default_path: str,
+) -> tuple[str, str]:
+    norm_domain = str(domain or "").strip().lower()
+    norm_uri = str(uri or "").strip()
+    if (norm_domain and SIWE_CTRL_RE.search(norm_domain)) or (norm_uri and SIWE_CTRL_RE.search(norm_uri)):
+        raise ValueError("Invalid SIWE domain/uri: control characters are prohibited.")
+    if not norm_domain and norm_uri:
+        parsed_u = urllib.parse.urlsplit(norm_uri)
+        if parsed_u.netloc:
+            norm_domain = parsed_u.netloc.lower()
+    if not norm_domain:
+        if int(chain_id) not in (31337, 1337):
+            raise ValueError("EIP-4361 SIWE domain is mandatory on non-local chains (chain_id != 31337).")
+        norm_domain = _get_active_local_dev_domain()
+    if not norm_uri:
+        scheme = "http" if norm_domain.startswith(("127.0.0.1", "localhost", "[::1]")) else "https"
+        norm_uri = f"{scheme}://{norm_domain}{default_path}"
+    return norm_domain, norm_uri
 
 
 def _validate_siwe_domain_and_uri(
@@ -95,29 +138,41 @@ def build_siwe_auth_message(
     domain: str | None = None,
     uri: str | None = None,
 ) -> str:
-    """Build canonical domain-bound EIP-191 authorization message for private IPFS ciphertext fetch."""
-    norm_domain = str(domain or "").strip().lower()
-    norm_uri = str(uri or "").strip()
-    if (norm_domain and SIWE_CTRL_RE.search(norm_domain)) or (norm_uri and SIWE_CTRL_RE.search(norm_uri)):
-        raise ValueError("Invalid SIWE domain/uri: control characters are prohibited.")
-    use_v2 = bool(norm_domain or norm_uri)
-    lines = ["GENOCHAIN_IPFS_GATEWAY_AUTH_V2" if use_v2 else "GENOCHAIN_IPFS_GATEWAY_AUTH_V1"]
-    if norm_domain:
-        lines.append(f"domain:{norm_domain}")
-    if norm_uri:
-        lines.append(f"uri:{norm_uri}")
-    lines.extend(
+    """Build standard EIP-4361 SIWE message for private IPFS ciphertext fetch (GW-03; domainless V1 eliminated)."""
+    eff_domain, eff_uri = _resolve_eip4361_domain_and_uri(
+        chain_id=int(chain_id),
+        domain=domain,
+        uri=uri,
+        default_path=f"/ipfs/{cid}",
+    )
+    checksum_addr = Web3.to_checksum_address(address)
+    ts_int = int(timestamp)
+    issued_at = _format_eip4361_iso8601(ts_int)
+    exp_at = _format_eip4361_iso8601(ts_int + MAX_AUTH_SKEW_SEC)
+    reg_lower = str(registry_address).strip().lower()
+    safe_nonce = str(nonce).strip()
+    if not safe_nonce or SIWE_CTRL_RE.search(safe_nonce):
+        raise ValueError("Invalid SIWE nonce.")
+    return "\n".join(
         [
-            f"chainId:{int(chain_id)}",
-            f"registry:{str(registry_address).lower()}",
-            f"dataId:{int(data_id)}",
-            f"cid:{str(cid)}",
-            f"address:{str(address).lower()}",
-            f"timestamp:{int(timestamp)}",
-            f"nonce:{str(nonce)}",
+            f"{eff_domain} wants you to sign in with your Ethereum account:",
+            checksum_addr,
+            "",
+            f"Authorize GenoChain Private IPFS Gateway download of dataset #{int(data_id)} artifact {str(cid)}.",
+            "",
+            f"URI: {eff_uri}",
+            "Version: 1",
+            f"Chain ID: {int(chain_id)}",
+            f"Nonce: {safe_nonce}",
+            f"Issued At: {issued_at}",
+            f"Expiration Time: {exp_at}",
+            "Resources:",
+            f"- urn:genochain:registry:{reg_lower}",
+            "- urn:genochain:action:fetch",
+            f"- urn:genochain:data-id:{int(data_id)}",
+            f"- urn:genochain:cid:{str(cid)}",
         ]
     )
-    return "\n".join(lines)
 
 
 def build_siwe_upload_message(
@@ -130,31 +185,43 @@ def build_siwe_upload_message(
     domain: str | None = None,
     uri: str | None = None,
 ) -> str:
-    """Build canonical domain-bound EIP-191 authorization message for authenticated IPFS upload."""
+    """Build standard EIP-4361 SIWE message for authenticated IPFS upload bound to contentSha256 (GW-03)."""
     clean_sha = str(content_sha256 or "").strip().lower()
     if clean_sha.startswith("0x"):
         clean_sha = clean_sha[2:]
-    norm_domain = str(domain or "").strip().lower()
-    norm_uri = str(uri or "").strip()
-    if (norm_domain and SIWE_CTRL_RE.search(norm_domain)) or (norm_uri and SIWE_CTRL_RE.search(norm_uri)):
-        raise ValueError("Invalid SIWE domain/uri: control characters are prohibited.")
-    use_v2 = bool(norm_domain or norm_uri)
-    lines = ["GENOCHAIN_IPFS_GATEWAY_UPLOAD_V2" if use_v2 else "GENOCHAIN_IPFS_GATEWAY_UPLOAD_V1"]
-    if norm_domain:
-        lines.append(f"domain:{norm_domain}")
-    if norm_uri:
-        lines.append(f"uri:{norm_uri}")
-    lines.extend(
+    eff_domain, eff_uri = _resolve_eip4361_domain_and_uri(
+        chain_id=int(chain_id),
+        domain=domain,
+        uri=uri,
+        default_path="/api/v0/upload",
+    )
+    checksum_addr = Web3.to_checksum_address(address)
+    ts_int = int(timestamp)
+    issued_at = _format_eip4361_iso8601(ts_int)
+    exp_at = _format_eip4361_iso8601(ts_int + MAX_AUTH_SKEW_SEC)
+    reg_lower = str(registry_address).strip().lower()
+    safe_nonce = str(nonce).strip()
+    if not safe_nonce or SIWE_CTRL_RE.search(safe_nonce):
+        raise ValueError("Invalid SIWE nonce.")
+    return "\n".join(
         [
-            f"chainId:{int(chain_id)}",
-            f"registry:{str(registry_address).lower()}",
-            f"contentSha256:{clean_sha}",
-            f"address:{str(address).lower()}",
-            f"timestamp:{int(timestamp)}",
-            f"nonce:{str(nonce)}",
+            f"{eff_domain} wants you to sign in with your Ethereum account:",
+            checksum_addr,
+            "",
+            f"Authorize GenoChain Private IPFS Gateway upload with SHA-256 {clean_sha}.",
+            "",
+            f"URI: {eff_uri}",
+            "Version: 1",
+            f"Chain ID: {int(chain_id)}",
+            f"Nonce: {safe_nonce}",
+            f"Issued At: {issued_at}",
+            f"Expiration Time: {exp_at}",
+            "Resources:",
+            f"- urn:genochain:registry:{reg_lower}",
+            "- urn:genochain:action:upload",
+            f"- urn:genochain:sha256:{clean_sha}",
         ]
     )
-    return "\n".join(lines)
 
 
 class NonceStore:
@@ -173,6 +240,8 @@ class NonceStore:
         upload_max_entries: int | None = None,
         max_entries_per_address: int = DEFAULT_MAX_NONCES_PER_ADDRESS,
         upload_max_entries_per_address: int = DEFAULT_UPLOAD_MAX_NONCES_PER_ADDRESS,
+        max_entries_per_subnet: int | None = None,
+        upload_max_entries_per_subnet: int | None = None,
     ):
         self._ttl = max(60, int(ttl_sec))
         self._max_entries = max(1, int(max_entries))
@@ -183,6 +252,18 @@ class NonceStore:
         )
         self._max_entries_per_address = max(1, int(max_entries_per_address))
         self._upload_max_entries_per_address = max(1, int(upload_max_entries_per_address))
+        self._explicit_subnet_cap = max_entries_per_subnet is not None
+        self._explicit_upload_subnet_cap = upload_max_entries_per_subnet is not None
+        self._max_entries_per_subnet = (
+            max(1, int(max_entries_per_subnet))
+            if max_entries_per_subnet is not None
+            else min(DEFAULT_MAX_NONCES_PER_SUBNET, max(1, (self._max_entries * 3) // 4))
+        )
+        self._upload_max_entries_per_subnet = (
+            max(1, int(upload_max_entries_per_subnet))
+            if upload_max_entries_per_subnet is not None
+            else min(DEFAULT_UPLOAD_MAX_NONCES_PER_SUBNET, max(1, (self._upload_max_entries * 3) // 4))
+        )
         self._db_path = str(db_path or ":memory:")
         self._lock = threading.Lock()
         self._conn = _open_sqlite_db(self._db_path)
@@ -193,12 +274,14 @@ class NonceStore:
                     key TEXT PRIMARY KEY,
                     namespace TEXT NOT NULL DEFAULT 'download',
                     address TEXT NOT NULL DEFAULT '',
+                    subnet_bucket TEXT NOT NULL DEFAULT '',
                     expires_at INTEGER NOT NULL
                 )
                 """
             )
             _ensure_column(self._conn, "nonces", "namespace", "TEXT NOT NULL DEFAULT 'download'")
             _ensure_column(self._conn, "nonces", "address", "TEXT NOT NULL DEFAULT ''")
+            _ensure_column(self._conn, "nonces", "subnet_bucket", "TEXT NOT NULL DEFAULT ''")
             # Backfill legacy rows where address was not yet stored explicitly (`ns:addr:nonce`)
             legacy_rows = self._conn.execute(
                 "SELECT key FROM nonces WHERE address = '' OR address IS NULL"
@@ -224,6 +307,22 @@ class NonceStore:
             self._conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_nonces_ns_addr_exp ON nonces(namespace, address, expires_at)"
             )
+            self._conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_nonces_ns_subnet_exp ON nonces(namespace, subnet_bucket, expires_at)"
+            )
+
+    def _resolve_subnet_bucket_and_cap(self, client_ip: str | None, ns: str, bucket_cap: int) -> tuple[str, int | None]:
+        bucket = normalize_subnet_quota_key(client_ip)
+        if not bucket:
+            return "", None
+        is_loop = bucket.startswith("loopback:")
+        if ns == "upload":
+            if is_loop and not self._explicit_upload_subnet_cap:
+                return bucket, None
+            return bucket, min(bucket_cap, self._upload_max_entries_per_subnet)
+        if is_loop and not self._explicit_subnet_cap:
+            return bucket, None
+        return bucket, min(bucket_cap, self._max_entries_per_subnet)
 
     def _prune_expired_locked(self, now: int) -> None:
         # Strictly '< now' (never '<= now') so boundary timestamp T + TTL is still protected.
@@ -260,12 +359,13 @@ class NonceStore:
         now_ts: int | None = None,
         *,
         namespace: str = "download",
+        client_ip: str | None = None,
     ) -> str:
         """
-        Strictly READ-ONLY check of unexpired nonce capacity for (namespace, address).
-        Returns 'ok', 'wallet_saturated', or 'saturated' without mutating SQLite or WAL state.
+        Strictly READ-ONLY check of unexpired nonce capacity for (namespace, address, subnet).
+        Returns 'ok', 'wallet_saturated', 'subnet_saturated', or 'saturated' without mutating SQLite or WAL state.
         Filters `expires_at >= now` (matching `_prune_expired_locked`'s strict `< now`) so
-        expired nonces never lock out a wallet pre-ecrecover.
+        expired nonces never lock out a wallet pre-ecrecover, and NEVER LRU-evicts unexpired nonces (GW-02).
         """
         now = int(time.time() if now_ts is None else now_ts)
         ns = str(namespace or "download").strip().lower() or "download"
@@ -275,6 +375,7 @@ class NonceStore:
             self._upload_max_entries_per_address if ns == "upload" else self._max_entries_per_address
         )
         wallet_cap = min(bucket_cap, raw_wallet_cap)
+        subnet_bucket, subnet_cap = self._resolve_subnet_bucket_and_cap(client_ip, ns, bucket_cap)
         with self._lock:
             addr_count = int(
                 self._conn.execute(
@@ -284,6 +385,15 @@ class NonceStore:
             )
             if addr_count >= wallet_cap:
                 return "wallet_saturated"
+            if subnet_cap is not None and subnet_bucket:
+                sub_count = int(
+                    self._conn.execute(
+                        "SELECT COUNT(*) FROM nonces WHERE namespace = ? AND subnet_bucket = ? AND expires_at >= ?",
+                        (ns, subnet_bucket, now),
+                    ).fetchone()[0]
+                )
+                if sub_count >= subnet_cap:
+                    return "subnet_saturated"
             ns_count = int(
                 self._conn.execute(
                     "SELECT COUNT(*) FROM nonces WHERE namespace = ? AND expires_at >= ?",
@@ -301,16 +411,25 @@ class NonceStore:
         now_ts: int | None = None,
         *,
         namespace: str = "download",
+        client_ip: str | None = None,
     ) -> str:
         """
-        Atomically record (namespace, address, nonce).
-        Returns 'ok', 'replay', 'wallet_saturated', or 'saturated'.
+        Atomically record (namespace, address, nonce, subnet_bucket).
+        Returns 'ok', 'replay', 'wallet_saturated', 'subnet_saturated', or 'saturated'.
+        GW-02 Invariant: NEVER evicts unexpired nonces (`expires_at >= now`); checks `replay` BEFORE
+        saturation caps so replaying a used unexpired signature is rejected 100% even when full!
         """
         now = int(time.time() if now_ts is None else now_ts)
         ns = str(namespace or "download").strip().lower() or "download"
         addr_l = str(address or "").strip().lower()
         key = self._make_key(addr_l, nonce, ns)
         expires_at = now + self._ttl
+        bucket_cap = self._upload_max_entries if ns == "upload" else self._max_entries
+        raw_wallet_cap = (
+            self._upload_max_entries_per_address if ns == "upload" else self._max_entries_per_address
+        )
+        wallet_cap = min(bucket_cap, raw_wallet_cap)
+        subnet_bucket, subnet_cap = self._resolve_subnet_bucket_and_cap(client_ip, ns, bucket_cap)
         with self._lock, _sqlite_write_tx(self._conn):
             self._prune_expired_locked(now)
             existing = self._conn.execute(
@@ -319,11 +438,6 @@ class NonceStore:
             ).fetchone()
             if existing is not None:
                 return "replay"
-            bucket_cap = self._upload_max_entries if ns == "upload" else self._max_entries
-            raw_wallet_cap = (
-                self._upload_max_entries_per_address if ns == "upload" else self._max_entries_per_address
-            )
-            wallet_cap = min(bucket_cap, raw_wallet_cap)
             addr_count = int(
                 self._conn.execute(
                     "SELECT COUNT(*) FROM nonces WHERE namespace = ? AND address = ?",
@@ -332,6 +446,15 @@ class NonceStore:
             )
             if addr_count >= wallet_cap:
                 return "wallet_saturated"
+            if subnet_cap is not None and subnet_bucket:
+                sub_count = int(
+                    self._conn.execute(
+                        "SELECT COUNT(*) FROM nonces WHERE namespace = ? AND subnet_bucket = ?",
+                        (ns, subnet_bucket),
+                    ).fetchone()[0]
+                )
+                if sub_count >= subnet_cap:
+                    return "subnet_saturated"
             ns_count = int(
                 self._conn.execute(
                     "SELECT COUNT(*) FROM nonces WHERE namespace = ?",
@@ -341,8 +464,8 @@ class NonceStore:
             if ns_count >= bucket_cap:
                 return "saturated"
             self._conn.execute(
-                "INSERT INTO nonces(key, namespace, address, expires_at) VALUES(?, ?, ?, ?)",
-                (key, ns, addr_l, expires_at),
+                "INSERT INTO nonces(key, namespace, address, subnet_bucket, expires_at) VALUES(?, ?, ?, ?, ?)",
+                (key, ns, addr_l, subnet_bucket, expires_at),
             )
             return "ok"
 
@@ -452,22 +575,25 @@ def verify_siwe_request(
         expected_domain=expected_domain,
         expected_path=expected_path,
         expected_base_path=expected_base_path,
-        require_binding=require_domain_binding,
+        require_binding=require_domain_binding or (int(chain_id) not in (31337, 1337)),
     )
     if not ok_dom:
         return False, dom_err, None
 
-    canonical_msg = build_siwe_auth_message(
-        chain_id=chain_id,
-        registry_address=registry_address,
-        data_id=parsed_data_id,
-        cid=cid,
-        address=claimed_address,
-        timestamp=ts,
-        nonce=nonce,
-        domain=norm_dom,
-        uri=norm_uri,
-    )
+    try:
+        canonical_msg = build_siwe_auth_message(
+            chain_id=chain_id,
+            registry_address=registry_address,
+            data_id=parsed_data_id,
+            cid=cid,
+            address=claimed_address,
+            timestamp=ts,
+            nonce=nonce,
+            domain=norm_dom,
+            uri=norm_uri,
+        )
+    except ValueError as err_v:
+        return False, str(err_v), None
     try:
         recovered = Account.recover_message(encode_defunct(text=canonical_msg), signature=signature)
     except Exception:
@@ -481,6 +607,8 @@ def verify_siwe_request(
         if status_c != "ok":
             if status_c == "wallet_saturated":
                 err_msg = "Per-wallet download nonce ceiling reached; retry shortly."
+            elif status_c == "subnet_saturated":
+                err_msg = "Per-subnet download nonce ceiling reached; retry shortly."
             elif status_c == "saturated":
                 err_msg = "Download nonce bucket saturated; retry shortly."
             else:
@@ -547,21 +675,24 @@ def verify_siwe_upload_request(
         expected_domain=expected_domain,
         expected_path=expected_path,
         expected_base_path=expected_base_path,
-        require_binding=require_domain_binding,
+        require_binding=require_domain_binding or (int(chain_id) not in (31337, 1337)),
     )
     if not ok_dom:
         return False, dom_err, None, None
 
-    canonical_msg = build_siwe_upload_message(
-        chain_id=chain_id,
-        registry_address=registry_address,
-        content_sha256=clean_sha,
-        address=claimed_address,
-        timestamp=ts,
-        nonce=nonce,
-        domain=norm_dom,
-        uri=norm_uri,
-    )
+    try:
+        canonical_msg = build_siwe_upload_message(
+            chain_id=chain_id,
+            registry_address=registry_address,
+            content_sha256=clean_sha,
+            address=claimed_address,
+            timestamp=ts,
+            nonce=nonce,
+            domain=norm_dom,
+            uri=norm_uri,
+        )
+    except ValueError as err_v:
+        return False, str(err_v), None, None
     try:
         recovered = Account.recover_message(encode_defunct(text=canonical_msg), signature=signature)
     except Exception:
@@ -575,6 +706,8 @@ def verify_siwe_upload_request(
         if status_c != "ok":
             if status_c == "wallet_saturated":
                 err_msg = "Per-wallet upload nonce ceiling reached; retry shortly."
+            elif status_c == "subnet_saturated":
+                err_msg = "Per-subnet upload nonce ceiling reached; retry shortly."
             elif status_c == "saturated":
                 err_msg = "Upload nonce bucket saturated; retry shortly."
             else:

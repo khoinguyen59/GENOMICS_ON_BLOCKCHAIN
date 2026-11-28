@@ -32,6 +32,7 @@ from ._common import (
     DEFAULT_MAX_UPLOAD_BYTES_PER_HOUR,
     DEFAULT_MAX_UPLOAD_BYTES_PER_IP_PER_HOUR,
     DEFAULT_MAX_WORKERS,
+    DEFAULT_MIN_DOWNLOAD_BYTES_PER_SEC,
     DEFAULT_MIN_UPLOAD_GENO,
     DEFAULT_MIN_UPLOAD_WEI,
     DEFAULT_ORPHAN_PIN_TTL_SEC,
@@ -156,6 +157,16 @@ def main():
     parser.add_argument("--host", default=os.getenv("GATEWAY_BIND_HOST", "127.0.0.1"))
     parser.add_argument("--port", type=int, default=int(os.getenv("GATEWAY_PORT", "8090")))
     parser.add_argument("--rpc-url", default=os.getenv("RPC_URL", "http://127.0.0.1:8545"))
+    parser.add_argument(
+        "--fallback-rpc-urls",
+        default=os.getenv("FALLBACK_RPC_URLS", ""),
+        help="Optional comma-separated fallback EVM RPC URLs for high availability (GW-04)",
+    )
+    parser.add_argument(
+        "--rpc-block-tag",
+        default=os.getenv("GATEWAY_RPC_BLOCK_TAG", "latest"),
+        help="Block identifier for registry state reads: latest, safe, or finalized (default: latest; GW-04)",
+    )
     parser.add_argument("--kubo-rpc", default=os.getenv("KUBO_RPC_URL", "http://127.0.0.1:5001"))
     # Fail-closed CORS default: empty string never emits wildcard Access-Control-Allow-Origin: *
     parser.add_argument("--cors-origin", default=os.getenv("CORS_ALLOWED_ORIGIN", ""))
@@ -312,7 +323,19 @@ def main():
         "--max-concurrent-downloads-per-ip",
         type=int,
         default=int(os.getenv("GATEWAY_MAX_CONCURRENT_DOWNLOADS_PER_IP", str(DEFAULT_MAX_CONCURRENT_DOWNLOADS_PER_IP))),
-        help=f"Maximum concurrent active download streams per client IP (default: {DEFAULT_MAX_CONCURRENT_DOWNLOADS_PER_IP})",
+        help=f"Maximum concurrent active download streams per client IP/subnet (default: {DEFAULT_MAX_CONCURRENT_DOWNLOADS_PER_IP})",
+    )
+    parser.add_argument(
+        "--max-concurrent-downloads-global",
+        type=int,
+        default=int(os.getenv("GATEWAY_MAX_CONCURRENT_DOWNLOADS_GLOBAL", "0")),
+        help="Maximum concurrent active download streams globally (0 = auto reserve /healthz headroom; GW-01)",
+    )
+    parser.add_argument(
+        "--min-download-bytes-per-sec",
+        type=int,
+        default=int(os.getenv("GATEWAY_MIN_DOWNLOAD_BYTES_PER_SEC", str(DEFAULT_MIN_DOWNLOAD_BYTES_PER_SEC))),
+        help=f"Minimum sustained download read rate in B/s before slow-read abort (default: {DEFAULT_MIN_DOWNLOAD_BYTES_PER_SEC}; GW-01)",
     )
     parser.add_argument(
         "--max-concurrent-uploads-per-wallet",
@@ -397,6 +420,11 @@ def main():
     with open(abi_file, "r", encoding="utf-8") as f:
         registry_abi = json.load(f)
 
+    fallback_w3_list = [
+        Web3(Web3.HTTPProvider(u.strip(), request_kwargs={"timeout": DEFAULT_RPC_TIMEOUT_SEC}))
+        for u in str(args.fallback_rpc_urls or "").split(",")
+        if u.strip()
+    ]
     w3 = Web3(Web3.HTTPProvider(args.rpc_url, request_kwargs={"timeout": DEFAULT_RPC_TIMEOUT_SEC}))
     if not connect_rpc_with_retry(
         w3,
@@ -404,8 +432,15 @@ def main():
         retries=args.rpc_connect_retries,
         initial_backoff_sec=args.rpc_connect_backoff_sec,
     ):
-        print(f"[!] Cannot connect to EVM RPC at {redact_sensitive_url_text(args.rpc_url)}")
-        sys.exit(1)
+        promoted = None
+        for idx, fw3 in enumerate(fallback_w3_list):
+            if connect_rpc_with_retry(fw3, "fallback_rpc", retries=1, initial_backoff_sec=0.0):
+                promoted = fallback_w3_list.pop(idx)
+                break
+        if promoted is None:
+            print(f"[!] Cannot connect to EVM RPC at {redact_sensitive_url_text(args.rpc_url)}")
+            sys.exit(1)
+        w3 = promoted
 
     try:
         chain_id, registry_address = validate_startup_chain_and_registry(
@@ -441,7 +476,13 @@ def main():
             start_block = bounded_start
         max_initial_lookback_blocks = DEFAULT_LOG_CHUNK_SIZE
 
-    reg_adapter = Web3RegistryAdapter(w3, registry_address, registry_abi)
+    reg_adapter = Web3RegistryAdapter(
+        w3,
+        registry_address,
+        registry_abi,
+        fallback_w3_list=fallback_w3_list,
+        block_identifier=args.rpc_block_tag,
+    )
     kubo_adapter = KuboHttpAdapter(
         args.kubo_rpc,
         stream_timeout_sec=max(float(args.upload_body_deadline_sec), float(args.download_stream_deadline_sec)),
@@ -486,6 +527,10 @@ def main():
         upload_idle_timeout_sec=args.upload_idle_timeout_sec,
         download_stream_deadline_sec=args.download_stream_deadline_sec,
         max_concurrent_downloads_per_ip=args.max_concurrent_downloads_per_ip,
+        max_concurrent_downloads_global=(
+            args.max_concurrent_downloads_global if args.max_concurrent_downloads_global > 0 else None
+        ),
+        min_download_bytes_per_sec=args.min_download_bytes_per_sec,
         max_concurrent_uploads_per_wallet=args.max_concurrent_uploads_per_wallet,
         max_concurrent_uploads_per_ip=args.max_concurrent_uploads_per_ip,
         max_concurrent_uploads_global=(

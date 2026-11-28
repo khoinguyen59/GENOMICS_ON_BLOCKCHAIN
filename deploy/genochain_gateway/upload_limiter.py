@@ -14,6 +14,7 @@ from ._common import (
     DEFAULT_MAX_UPLOAD_BYTES_PER_HOUR,
 )
 from .cid import _normalize_sha256_hex, _try_canonical_multihash
+from .netutil import normalize_rate_limit_ip_key
 from .provenance_store import (
     ProvenanceStore,
     _ensure_column,
@@ -196,7 +197,7 @@ class UploadRateLimiter:
         ).fetchone()
         addr_count = int(row_addr[0])
         addr_bytes = int(row_addr[1])
-        ip_key = str(client_ip or "").strip().lower()
+        ip_key = normalize_rate_limit_ip_key(client_ip).lower() if str(client_ip or "").strip() else ""
         track_ip = bool(ip_key and ip_key != "unknown")
         ip_count = 0
         ip_bytes = 0
@@ -316,7 +317,7 @@ class UploadRateLimiter:
     ) -> tuple[bool, str, str | None]:
         """Atomically check and reserve upload slot + estimated bytes for an in-flight upload (per-signer, per-IP & global)."""
         addr_key = str(address).lower()
-        ip_key = str(client_ip or "").strip().lower()
+        ip_key = normalize_rate_limit_ip_key(client_ip).lower() if str(client_ip or "").strip() else ""
         if ip_key == "unknown":
             ip_key = ""
         est = max(0, int(estimated_bytes))
@@ -874,13 +875,16 @@ class UploadRateLimiter:
                 addr_key = str(fallback_address).strip().lower() or "unknown"
             else:
                 addr_key = "unknown"
-            ip_key = str(
+            raw_commit_ip = str(
                 (info.get("client_ip") if info is not None else "")
                 or fallback_client_ip
                 or ""
-            ).strip().lower()
-            if ip_key == "unknown":
-                ip_key = ""
+            ).strip()
+            ip_key = (
+                ""
+                if (not raw_commit_ip or raw_commit_ip.lower() == "unknown")
+                else normalize_rate_limit_ip_key(raw_commit_ip).lower()
+            )
             sha = _normalize_sha256_hex(
                 content_sha256 if content_sha256 is not None else (info.get("content_sha256") if info else "")
             )
@@ -1139,7 +1143,7 @@ class UploadRateLimiter:
 
     def check_allowed(self, address: str, pending_bytes: int, now_ts: int, client_ip: str = "") -> tuple[bool, str]:
         addr_key = str(address).lower()
-        ip_key = str(client_ip or "").strip().lower()
+        ip_key = normalize_rate_limit_ip_key(client_ip).lower() if str(client_ip or "").strip() else ""
         if ip_key == "unknown":
             ip_key = ""
         est = max(0, int(pending_bytes))

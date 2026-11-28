@@ -90,11 +90,17 @@ services:
       - --upload-policy
       - "${GATEWAY_UPLOAD_POLICY:-onchain-eligible}"
       - --trusted-proxy-cidrs
-      - "${GATEWAY_TRUSTED_PROXY_CIDRS:-172.16.0.0/12,10.0.0.0/8,192.168.0.0/16}"
+      - "${GATEWAY_TRUSTED_PROXY_CIDRS:-172.29.240.0/28}"
       - --auth-get-ip-rate-per-min
       - "${GATEWAY_AUTH_GET_IP_RATE_PER_MIN:-300}"
+      - --fallback-rpc-urls
+      - "${FALLBACK_RPC_URLS:-}"
+      - --rpc-block-tag
+      - "${GATEWAY_RPC_BLOCK_TAG:-latest}"
     environment:
       - RPC_URL=${RPC_URL}
+      - FALLBACK_RPC_URLS=${FALLBACK_RPC_URLS:-}
+      - GATEWAY_RPC_BLOCK_TAG=${GATEWAY_RPC_BLOCK_TAG:-latest}
       - EXPECTED_CHAIN_ID=${EXPECTED_CHAIN_ID:-}
       - REGISTRY_ADDRESS=${REGISTRY_ADDRESS:-}
       - DEPLOYED_BLOCK=${DEPLOYED_BLOCK:-}
@@ -117,7 +123,7 @@ services:
       - GATEWAY_MIN_UPLOAD_WEI=${GATEWAY_MIN_UPLOAD_WEI:-1000000000000000}
       - GATEWAY_MIN_UPLOAD_GENO=${GATEWAY_MIN_UPLOAD_GENO:-1000000000000000000}
       - GATEWAY_ORPHAN_PIN_TTL_SEC=${GATEWAY_ORPHAN_PIN_TTL_SEC:-3600}
-      - GATEWAY_TRUSTED_PROXY_CIDRS=${GATEWAY_TRUSTED_PROXY_CIDRS:-172.16.0.0/12,10.0.0.0/8,192.168.0.0/16}
+      - GATEWAY_TRUSTED_PROXY_CIDRS=${GATEWAY_TRUSTED_PROXY_CIDRS:-172.29.240.0/28}
       - GATEWAY_AUTH_GET_IP_RATE_PER_MIN=${GATEWAY_AUTH_GET_IP_RATE_PER_MIN:-300}
     ports:
       # Loopback-only binding for host-local Prometheus / Uptime Kuma scraping (never exposed publicly)
@@ -282,6 +288,9 @@ networks:
     internal: true
   genochain_egress:
     driver: bridge
+    ipam:
+      config:
+        - subnet: ${GENOCHAIN_EGRESS_SUBNET:-172.29.240.0/28}
 
 volumes:
   kubo_data:

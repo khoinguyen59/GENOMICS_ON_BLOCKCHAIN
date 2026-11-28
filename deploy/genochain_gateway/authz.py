@@ -193,6 +193,17 @@ def authorize_cid_access(
         return False, 502, "Upstream RPC unavailable while verifying access license."
 
     if not has_access:
+        disp_check_fn = getattr(registry_adapter, "is_authorized_dispatcher_for_delivery", None)
+        if callable(disp_check_fn):
+            try:
+                is_disp_ok = bool(disp_check_fn(int(data_id), signer_address, item))
+            except TypeError:
+                is_disp_ok = bool(disp_check_fn(int(data_id), signer_address))
+            except Exception as err:
+                _log_gateway_error(f"On-chain dispatcher auth lookup failed for dataset #{data_id}", err)
+                return False, 502, "Upstream RPC unavailable while verifying dispatcher role."
+            if is_disp_ok:
+                return True, 200, "authorized_dispatcher"
         return False, 403, f"Signer {signer_address} does not hold an active license for dataset #{data_id}."
 
     return True, 200, "licensed_buyer"

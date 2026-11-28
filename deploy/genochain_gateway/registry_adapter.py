@@ -33,11 +33,15 @@ def _unpack_genomic_data_tuple(raw) -> dict:
         "summaryCid": str(raw[5]),
         "metadataCid": str(raw[6]),
         "status": int(raw[9]),
+        "accessCount": int(raw[10]) if len(raw) > 10 else 0,
     }
 
 
+VALID_BLOCK_TAGS = frozenset({"latest", "safe", "finalized"})
+
+
 class Web3RegistryAdapter:
-    """Production on-chain adapter querying GenomicsRegistry via Web3.py."""
+    """Production on-chain adapter querying GenomicsRegistry via Web3.py with fallback RPCs & configurable block tag (GW-04)."""
 
     def __init__(
         self,
@@ -47,10 +51,19 @@ class Web3RegistryAdapter:
         *,
         zk_verifier_cache_ttl_sec: float = DEFAULT_ZK_VERIFIER_CACHE_TTL_SEC,
         max_creator_cache_entries: int = 100_000,
+        fallback_w3_list: list[Web3] | None = None,
+        block_identifier: str = "latest",
     ):
         self.w3 = w3
+        self._fallback_w3: list[Web3] = list(fallback_w3_list or [])
+        norm_tag = str(block_identifier or "latest").strip().lower()
+        self.block_identifier = norm_tag if norm_tag in VALID_BLOCK_TAGS else "latest"
         self.registry_address = Web3.to_checksum_address(registry_address)
         self.registry = w3.eth.contract(address=self.registry_address, abi=registry_abi)
+        self._fallback_registries = [
+            fw.eth.contract(address=self.registry_address, abi=registry_abi)
+            for fw in self._fallback_w3
+        ]
         self._abi = registry_abi
         self._cache_lock = threading.Lock()
         self._cached_payment_token: str | None = None
@@ -63,21 +76,65 @@ class Web3RegistryAdapter:
         self._empty_artifact_hash_ttl = float(DEFAULT_EMPTY_ARTIFACT_HASH_CACHE_TTL_SEC)
         self._original_creator_cache: dict[int, str] = {}
 
+    def _iter_providers(self) -> list[tuple[Web3, object]]:
+        pairs: list[tuple[Web3, object]] = [(self.w3, self.registry)]
+        fallback_regs = getattr(self, "_fallback_registries", None) or []
+        fallback_w3s = getattr(self, "_fallback_w3", None) or []
+        for fw, fr in zip(fallback_w3s, fallback_regs):
+            pairs.append((fw, fr))
+        return pairs
+
+    def _call_with_fallback(self, fn):
+        last_exc = None
+        tag = getattr(self, "block_identifier", "latest") or "latest"
+        for w3_inst, reg_inst in self._iter_providers():
+            try:
+                return fn(w3_inst, reg_inst, tag)
+            except Exception as exc:
+                err_l = str(exc).lower()
+                if "datanotfound" in err_l or "execution reverted" in err_l:
+                    raise
+                # If a local node doesn't support 'safe'/'finalized', retry once at 'latest' before failing over
+                if tag != "latest" and ("invalid block" in err_l or "unknown block" in err_l or "tag" in err_l):
+                    try:
+                        return fn(w3_inst, reg_inst, "latest")
+                    except Exception as exc2:
+                        last_exc = exc2
+                        continue
+                last_exc = exc
+        if last_exc is not None:
+            raise last_exc
+        raise RuntimeError("No RPC provider configured.")
+
+    @staticmethod
+    def _call_fn(contract_fn, block_tag: str):
+        if block_tag and block_tag != "latest":
+            try:
+                return contract_fn.call(block_identifier=block_tag)
+            except TypeError:
+                return contract_fn.call()
+        return contract_fn.call()
+
     def is_connected(self) -> bool:
-        try:
-            return bool(self.w3.is_connected())
-        except Exception:
-            return False
+        for w3_inst, _ in self._iter_providers():
+            try:
+                if bool(w3_inst.is_connected()):
+                    return True
+            except Exception:
+                continue
+        return False
 
     def get_block_number(self) -> int:
-        return int(self.w3.eth.block_number)
+        return int(self._call_with_fallback(lambda w3_i, _r, _t: w3_i.eth.block_number))
 
     def get_artifact_hashes(self, data_id: int) -> tuple[str, str, str] | None:
         """Query on-chain getArtifactHashes(dataId) -> normalized (rawDataHash, summaryHash, metadataHash)."""
         d_id = int(data_id)
         if d_id <= 0 or not hasattr(self.registry.functions, "getArtifactHashes"):
             return None
-        raw_h, sum_h, meta_h = self.registry.functions.getArtifactHashes(d_id).call()
+        raw_h, sum_h, meta_h = self._call_with_fallback(
+            lambda _w3, reg_i, tag: self._call_fn(reg_i.functions.getArtifactHashes(d_id), tag)
+        )
         return (
             _normalize_sha256_hex(raw_h),
             _normalize_sha256_hex(sum_h),
@@ -115,7 +172,9 @@ class Web3RegistryAdapter:
         return item
 
     def get_genomic_data(self, data_id: int) -> dict:
-        raw = self.registry.functions.getGenomicData(int(data_id)).call()
+        raw = self._call_with_fallback(
+            lambda _w3, reg_i, tag: self._call_fn(reg_i.functions.getGenomicData(int(data_id)), tag)
+        )
         return self._attach_artifact_hashes(_unpack_genomic_data_tuple(raw))
 
     def get_all_datasets(self, page_size: int = 100) -> list[dict]:
@@ -126,7 +185,11 @@ class Web3RegistryAdapter:
             offset = 0
             total = None
             while total is None or offset < total:
-                page_items, total_raw = self.registry.functions.getDataItemsPaginated(offset, safe_page).call()
+                page_items, total_raw = self._call_with_fallback(
+                    lambda _w3, reg_i, tag, off=offset: self._call_fn(
+                        reg_i.functions.getDataItemsPaginated(off, safe_page), tag
+                    )
+                )
                 total = int(total_raw)
                 if not page_items:
                     break
@@ -135,12 +198,55 @@ class Web3RegistryAdapter:
                 offset += len(page_items)
             return items
         if hasattr(self.registry.functions, "getAllDataItems"):
-            for raw in self.registry.functions.getAllDataItems().call():
+            all_raw = self._call_with_fallback(
+                lambda _w3, reg_i, tag: self._call_fn(reg_i.functions.getAllDataItems(), tag)
+            )
+            for raw in all_raw:
                 items.append(self._attach_artifact_hashes(_unpack_genomic_data_tuple(raw)))
         return items
 
     def has_active_access(self, data_id: int, buyer: str) -> bool:
-        return bool(self.registry.functions.hasActiveAccess(int(data_id), Web3.to_checksum_address(buyer)).call())
+        cs_buyer = Web3.to_checksum_address(buyer)
+        return bool(
+            self._call_with_fallback(
+                lambda _w3, reg_i, tag: self._call_fn(reg_i.functions.hasActiveAccess(int(data_id), cs_buyer), tag)
+            )
+        )
+
+    def is_authorized_dispatcher_for_delivery(self, data_id: int, caller: str, item: dict | None = None) -> bool:
+        """
+        DISP-02 (1): Verify limited ciphertext read permission for an active custodial dispatcher or
+        per-dataset worker ONLY when:
+          1. caller matches live `capsuleDispatcher` (non-zero, with `dispatcherDisabled[dataId] == False`)
+             OR `isAuthorizedWorker(dataId, caller) == True` (matching GenomicsRegistry.sol:376-379), AND
+          2. `dataId` currently has an active escrow or access order (`activeEscrowCount > 0` or `accessCount > 0`).
+        Random EOAs are ALWAYS denied even when `dispatcherDisabled == False`.
+        """
+        d_id = int(data_id)
+        if d_id <= 0 or not caller or not Web3.is_address(caller):
+            return False
+        cs_caller = Web3.to_checksum_address(caller)
+        caller_l = cs_caller.lower()
+
+        def _check(w3_i, reg_i, tag):
+            is_role = False
+            if hasattr(reg_i.functions, "capsuleDispatcher") and hasattr(reg_i.functions, "dispatcherDisabled"):
+                disp_addr = str(self._call_fn(reg_i.functions.capsuleDispatcher(), tag) or "").strip()
+                if disp_addr and int(disp_addr, 16) != 0 and disp_addr.lower() == caller_l:
+                    disabled = bool(self._call_fn(reg_i.functions.dispatcherDisabled(d_id), tag))
+                    if not disabled:
+                        is_role = True
+            if not is_role and hasattr(reg_i.functions, "isAuthorizedWorker"):
+                is_role = bool(self._call_fn(reg_i.functions.isAuthorizedWorker(d_id, cs_caller), tag))
+            if not is_role:
+                return False
+            if hasattr(reg_i.functions, "activeEscrowCount"):
+                if int(self._call_fn(reg_i.functions.activeEscrowCount(d_id), tag)) > 0:
+                    return True
+            acc_cnt = int((item or {}).get("accessCount", 0) or 0)
+            return acc_cnt > 0
+
+        return bool(self._call_with_fallback(_check))
 
     def get_original_creator(self, token_id: int) -> str | None:
         """Query immutable GenomicNFT.originalCreatorOf(tokenId) with bounded permanent cache."""

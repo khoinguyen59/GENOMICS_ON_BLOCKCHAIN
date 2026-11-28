@@ -40,8 +40,10 @@ from ._common import (
     DEFAULT_MAX_UPLOAD_BYTES_PER_HOUR,
     DEFAULT_MAX_UPLOAD_BYTES_PER_IP_PER_HOUR,
     DEFAULT_MAX_WORKERS,
+    DEFAULT_MIN_DOWNLOAD_BYTES_PER_SEC,
     DEFAULT_MIN_UPLOAD_GENO,
     DEFAULT_MIN_UPLOAD_WEI,
+    DEFAULT_SLOW_READ_GRACE_SEC,
     DEFAULT_UNAUTH_GET_RATE_PER_MIN,
     DEFAULT_UPLOAD_BODY_DEADLINE_SEC,
     DEFAULT_UPLOAD_IDLE_TIMEOUT_SEC,
@@ -57,7 +59,6 @@ from ._common import (
     MAX_UINT256,
     MAX_UPLOAD_BYTES,
     NONCE_RE,
-    POST_ECRECOVER_HALF_CLOSE_GRACE_SEC,
     SHA256_HEX_RE,
     SIG_65B_HEX_RE,
     STREAM_CHUNK_BYTES,
@@ -66,6 +67,7 @@ from ._common import (
     _log_gateway_error,
 )
 from .cid import _try_canonical_multihash, _try_cid_mh_and_codec, validate_cid
+from .download_guard import DownloadStreamGuard, _HalfCloseSocketReaper
 from .netutil import (
     SlidingWindowRateLimiter,
     _DeadlineRFile,
@@ -75,7 +77,7 @@ from .netutil import (
     sanitize_upload_filename,
 )
 from .upload_limiter import UploadRateLimiter
-from .siwe import NonceStore, verify_siwe_request, verify_siwe_upload_request
+from .siwe import NonceStore, _set_active_local_dev_domain, verify_siwe_request, verify_siwe_upload_request
 from .catalog_index import PublicMetadataCatalogIndex
 from .authz import authorize_cid_access
 
@@ -103,209 +105,6 @@ def render_gateway_metrics(metrics: dict) -> str:
         f"genochain_ipfs_gateway_gdpr_unpinned_cids_total {int(metrics.get('gdprUnpinnedCidsTotal', 0))}",
     ]
     return "\n".join(lines) + "\n"
-
-
-class _HalfCloseSocketReaper:
-    """
-    Bounded non-blocking RFC 9112 §9.6 half-close socket reaper (Nginx lingering_close pattern).
-
-    Eliminates Windows loopback WinError 10053 TCP RST races on early-aborted POST rejections
-    WITHOUT blocking HTTP worker threads:
-      - Worker thread writes HTTP response + SHUT_WR and returns immediately (< 1ms).
-      - shutdown_request() hands ownership of the already-SHUT_WR socket here.
-      - Single daemon thread owns a selectors.DefaultSelector() (epoll on Linux with zero 1024 FD cap,
-        kqueue on BSD/macOS, select on Windows) with strict caps (max 128 sockets, <= 50ms TTL,
-        <= 64 KiB non-blocking drain per socket) so any in-flight client body packet is silently
-        absorbed until peer FIN or deadline, preventing TCP RST without FD exhaustion or CPU spin.
-    """
-
-    def __init__(
-        self,
-        *,
-        max_sockets: int = 128,
-        linger_sec: float = POST_ECRECOVER_HALF_CLOSE_GRACE_SEC,
-        max_drain_bytes: int = UNAUTH_KERNEL_DRAIN_MAX_BYTES,
-    ):
-        self._max_sockets = max(8, int(max_sockets))
-        self._linger_sec = max(0.01, float(linger_sec))
-        self._max_drain_bytes = max(4096, int(max_drain_bytes))
-        self._lock = threading.Lock()
-        self._sockets: dict[socket.socket, list] = {}  # sock -> [deadline_mono, rem_bytes]
-        self._pending_add: list[tuple[socket.socket, float, int]] = []
-        self._wakeup = threading.Event()
-        self._stop = threading.Event()
-        self._thread: threading.Thread | None = None
-
-    def hand_off(self, sock: socket.socket) -> bool:
-        if sock is None:
-            return False
-        try:
-            if sock.fileno() < 0:
-                return False
-        except OSError:
-            return False
-        with self._lock:
-            if self._stop.is_set() or (len(self._sockets) + len(self._pending_add)) >= self._max_sockets:
-                return False
-            try:
-                sock.setblocking(False)
-            except OSError:
-                return False
-            self._pending_add.append((sock, time.monotonic() + self._linger_sec, self._max_drain_bytes))
-            if self._thread is None or not self._thread.is_alive():
-                self._thread = threading.Thread(
-                    target=self._run,
-                    name="GatewayHalfCloseReaper",
-                    daemon=True,
-                )
-                self._thread.start()
-            self._wakeup.set()
-            return True
-
-    @staticmethod
-    def _safe_close(sock: socket.socket) -> None:
-        try:
-            sock.close()
-        except OSError:
-            pass
-
-    @staticmethod
-    def _safe_unregister(sel: selectors.BaseSelector, sock: socket.socket) -> None:
-        try:
-            sel.unregister(sock)
-        except (KeyError, ValueError, OSError):
-            pass
-
-    def _run(self) -> None:
-        sel = selectors.DefaultSelector()
-        try:
-            while not self._stop.is_set():
-                now = time.monotonic()
-                to_close: list[socket.socket] = []
-                new_batch: list[tuple[socket.socket, float, int]] = []
-                with self._lock:
-                    if self._pending_add:
-                        new_batch = self._pending_add
-                        self._pending_add = []
-                for s, dl, rem in new_batch:
-                    try:
-                        if s.fileno() < 0:
-                            to_close.append(s)
-                            continue
-                        sel.register(s, selectors.EVENT_READ)
-                        with self._lock:
-                            self._sockets[s] = [dl, rem]
-                    except (OSError, ValueError, KeyError):
-                        to_close.append(s)
-
-                earliest_dl = now + 0.05
-                active_count = 0
-                with self._lock:
-                    for s, state in list(self._sockets.items()):
-                        dl = state[0]
-                        try:
-                            fd_ok = s.fileno() >= 0
-                        except OSError:
-                            fd_ok = False
-                        if (not fd_ok) or now >= dl or state[1] <= 0:
-                            self._sockets.pop(s, None)
-                            to_close.append(s)
-                        else:
-                            active_count += 1
-                            if dl < earliest_dl:
-                                earliest_dl = dl
-
-                for s in to_close:
-                    self._safe_unregister(sel, s)
-                    self._safe_close(s)
-
-                if active_count == 0:
-                    self._wakeup.wait(timeout=0.1)
-                    self._wakeup.clear()
-                    continue
-
-                wait_s = min(0.01, max(0.001, earliest_dl - time.monotonic()))
-                try:
-                    events = sel.select(timeout=wait_s)
-                except (OSError, ValueError):
-                    # Prune invalid FDs; if ValueError persists (e.g. OS FD limit), drain & close safely (zero CPU spin)
-                    prune: list[socket.socket] = []
-                    with self._lock:
-                        for s in list(self._sockets.keys()):
-                            try:
-                                if s.fileno() < 0:
-                                    self._sockets.pop(s, None)
-                                    prune.append(s)
-                            except OSError:
-                                self._sockets.pop(s, None)
-                                prune.append(s)
-                        if not prune:
-                            prune = list(self._sockets.keys())
-                            self._sockets.clear()
-                    for s in prune:
-                        self._safe_unregister(sel, s)
-                        self._safe_close(s)
-                    continue
-
-                close_now: list[socket.socket] = []
-                for key, _mask in events:
-                    s = key.fileobj
-                    with self._lock:
-                        st = self._sockets.get(s)
-                        if st is None:
-                            self._safe_unregister(sel, s)
-                            continue
-                        rem = int(st[1])
-                    done = False
-                    try:
-                        chunk = s.recv(min(4096, max(1, rem)))
-                        if not chunk:
-                            done = True
-                        else:
-                            rem -= len(chunk)
-                            if rem <= 0:
-                                done = True
-                    except BlockingIOError:
-                        pass
-                    except OSError:
-                        done = True
-                    with self._lock:
-                        if done:
-                            self._sockets.pop(s, None)
-                            close_now.append(s)
-                        elif s in self._sockets:
-                            self._sockets[s][1] = rem
-                for s in close_now:
-                    self._safe_unregister(sel, s)
-                    self._safe_close(s)
-        finally:
-            with self._lock:
-                remaining = list(self._sockets.keys()) + [item[0] for item in self._pending_add]
-                self._sockets.clear()
-                self._pending_add.clear()
-            for s in remaining:
-                self._safe_unregister(sel, s)
-                self._safe_close(s)
-            try:
-                sel.close()
-            except Exception:
-                pass
-
-    def stop(self) -> None:
-        self._stop.set()
-        self._wakeup.set()
-        t = self._thread
-        if t is not None and t.is_alive():
-            try:
-                t.join(timeout=1.0)
-            except Exception:
-                pass
-        with self._lock:
-            remaining = list(self._sockets.keys()) + [item[0] for item in self._pending_add]
-            self._sockets.clear()
-            self._pending_add.clear()
-        for s in remaining:
-            self._safe_close(s)
 
 
 class BoundedThreadingHTTPServer(ThreadingHTTPServer):
@@ -443,6 +242,9 @@ def create_gateway_server(
     upload_idle_timeout_sec: float = DEFAULT_UPLOAD_IDLE_TIMEOUT_SEC,
     download_stream_deadline_sec: float = DEFAULT_DOWNLOAD_STREAM_DEADLINE_SEC,
     max_concurrent_downloads_per_ip: int = DEFAULT_MAX_CONCURRENT_DOWNLOADS_PER_IP,
+    max_concurrent_downloads_global: int | None = None,
+    min_download_bytes_per_sec: int = DEFAULT_MIN_DOWNLOAD_BYTES_PER_SEC,
+    slow_read_grace_sec: float = DEFAULT_SLOW_READ_GRACE_SEC,
     max_concurrent_uploads_per_wallet: int = DEFAULT_MAX_CONCURRENT_UPLOADS_PER_WALLET,
     max_concurrent_uploads_per_ip: int = DEFAULT_MAX_CONCURRENT_UPLOADS_PER_IP,
     max_concurrent_uploads_global: int | None = None,
@@ -456,12 +258,20 @@ def create_gateway_server(
 ):
     """Create a BoundedThreadingHTTPServer serving /ipfs/<cid>, /api/v0/upload, /healthz, and /metrics."""
     eff_expected_siwe_domain = str(expected_siwe_domain or "").strip().lower()
+    if int(chain_id) not in (31337, 1337) and not eff_expected_siwe_domain:
+        raise ValueError(
+            f"SIWE_DOMAIN / expected_siwe_domain is mandatory on non-local chainId={chain_id} (GW-03 fail-closed)."
+        )
     eff_gateway_base_path = str(gateway_base_path or "").strip().rstrip("/")
     if eff_gateway_base_path and not eff_gateway_base_path.startswith("/"):
         eff_gateway_base_path = "/" + eff_gateway_base_path
     eff_policy = str(upload_policy or DEFAULT_UPLOAD_POLICY).strip().lower()
     if eff_policy not in VALID_UPLOAD_POLICIES:
         raise ValueError(f"Invalid upload_policy '{upload_policy}': expected one of {VALID_UPLOAD_POLICIES}")
+    if eff_policy == "open-dev" and int(chain_id) != 31337:
+        raise ValueError(
+            f"Upload policy 'open-dev' is strictly restricted to local chainId=31337 (got chainId={chain_id}; GW-04)."
+        )
     if isinstance(upload_allowlist, str):
         allowlist_set = {a.strip().lower() for a in upload_allowlist.split(",") if a.strip()}
     elif upload_allowlist:
@@ -523,8 +333,14 @@ def create_gateway_server(
             for owner_addr in known_owners:
                 ineligible_cache.pop(owner_addr, None)
 
-    active_downloads_lock = threading.Lock()
-    active_downloads_by_ip: dict[str, int] = {}
+    download_guard = DownloadStreamGuard(
+        max_per_ip=eff_max_dl_per_ip,
+        max_workers=max_workers,
+        max_global=max_concurrent_downloads_global,
+        min_bytes_per_sec=min_download_bytes_per_sec,
+        slow_read_grace_sec=slow_read_grace_sec,
+    )
+    local_domain_box = [f"{host or '127.0.0.1'}:{int(port) if int(port) > 0 else 8090}"]
 
     health_lock = threading.Lock()
     health_state = {
@@ -965,21 +781,21 @@ def create_gateway_server(
                 self.wfile.write(body)
 
         def _stream_cid_response(self, cid: str, *, content_type: str, verified_data_id: int | None, access_role: str):
-            """Stream Kubo block directly to HTTP client in 64 KiB chunks with per-IP concurrency cap & monotonic deadline."""
+            """Stream Kubo block in 64 KiB chunks with per-IP + global download caps, reserved /healthz headroom & slow-read abort."""
             client_ip = self._resolve_client_ip()
-            with active_downloads_lock:
-                cur_dl = active_downloads_by_ip.get(client_ip, 0)
-                if cur_dl >= eff_max_dl_per_ip:
-                    with metrics_lock:
-                        metrics["requestsDenied"] += 1
-                    self._send_json(429, {"error": "Too many concurrent downloads from this IP; retry shortly."})
-                    return
-                active_downloads_by_ip[client_ip] = cur_dl + 1
+            dl_ok, acquired_ip_key, dl_deny_msg = download_guard.try_acquire(client_ip)
+            if not dl_ok:
+                with metrics_lock:
+                    metrics["requestsDenied"] += 1
+                self._send_json(429, {"error": dl_deny_msg})
+                return
 
             sock = getattr(self, "connection", None)
             has_timeout_api = bool(sock is not None and hasattr(sock, "gettimeout") and hasattr(sock, "settimeout"))
             prev_timeout = None
-            stream_deadline = time.monotonic() + eff_download_stream_deadline
+            stream_started_mono = time.monotonic()
+            stream_deadline = stream_started_mono + eff_download_stream_deadline
+            stream_total_sent = 0
 
             def _apply_stream_deadline() -> bool:
                 rem = stream_deadline - time.monotonic()
@@ -987,12 +803,13 @@ def create_gateway_server(
                     return False
                 if has_timeout_api:
                     try:
-                        sock.settimeout(min(30.0, max(0.05, rem)))
+                        sock.settimeout(min(10.0, max(0.05, rem)))
                     except OSError:
                         pass
                 return True
 
             def _write_chunk_with_deadline(data_bytes) -> bool:
+                nonlocal stream_total_sent
                 if not data_bytes:
                     return True
                 if sock is not None and hasattr(sock, "send"):
@@ -1007,11 +824,15 @@ def create_gateway_server(
                         if n_sent <= 0:
                             raise BrokenPipeError("Socket closed while streaming response.")
                         written += n_sent
+                        stream_total_sent += n_sent
+                        if not download_guard.check_sustained_rate(stream_total_sent, stream_started_mono):
+                            return False
                     return True
                 if not _apply_stream_deadline():
                     return False
                 self.wfile.write(data_bytes)
-                return True
+                stream_total_sent += len(data_bytes)
+                return download_guard.check_sustained_rate(stream_total_sent, stream_started_mono)
 
             try:
                 if has_timeout_api:
@@ -1136,12 +957,7 @@ def create_gateway_server(
                         sock.settimeout(prev_timeout)
                     except OSError:
                         pass
-                with active_downloads_lock:
-                    rem_dl = active_downloads_by_ip.get(client_ip, 1) - 1
-                    if rem_dl <= 0:
-                        active_downloads_by_ip.pop(client_ip, None)
-                    else:
-                        active_downloads_by_ip[client_ip] = rem_dl
+                download_guard.release(acquired_ip_key)
 
         def do_OPTIONS(self):
             self.send_response(204)
@@ -1284,13 +1100,15 @@ def create_gateway_server(
                     metrics["requestsDenied"] += 1
                 self._send_json(401, {"error": "Nonce already used (replay rejected)."}, early_abort_post=True)
                 return
-            up_cap_pre = nonces.check_capacity(claimed_l, now_ts=now_val, namespace="upload")
-            if up_cap_pre in ("wallet_saturated", "saturated"):
+            up_cap_pre = nonces.check_capacity(claimed_l, now_ts=now_val, namespace="upload", client_ip=client_ip)
+            if up_cap_pre in ("wallet_saturated", "subnet_saturated", "saturated"):
                 with metrics_lock:
                     metrics["requestsDenied"] += 1
                 err_up_sat = (
                     "Per-wallet upload nonce ceiling reached; retry shortly."
                     if up_cap_pre == "wallet_saturated"
+                    else "Per-subnet upload nonce ceiling reached; retry shortly."
+                    if up_cap_pre == "subnet_saturated"
                     else "Upload nonce bucket saturated; retry shortly."
                 )
                 self._send_json(429, {"error": err_up_sat}, early_abort_post=True)
@@ -1299,7 +1117,10 @@ def create_gateway_server(
             claimed_domain = (self.headers.get("X-GenoChain-Domain") or "").strip()
             claimed_uri = (self.headers.get("X-GenoChain-Uri") or "").strip()
             req_host_hdr = (self.headers.get("Host") or "").strip().lower()
-            bound_domain_target = eff_expected_siwe_domain or (req_host_hdr if (claimed_domain or claimed_uri) else "")
+            if not claimed_domain and not claimed_uri and not eff_expected_siwe_domain and int(chain_id) in (31337, 1337):
+                claimed_domain = local_domain_box[0]
+                claimed_uri = f"http://{claimed_domain}{eff_gateway_base_path}/api/v0/upload"
+            bound_domain_target = eff_expected_siwe_domain or (req_host_hdr if (req_host_hdr and ":" in req_host_hdr) else local_domain_box[0])
 
             ok_sig, sig_reason, recovered_addr, norm_sha = verify_siwe_upload_request(
                 chain_id=chain_id,
@@ -1378,13 +1199,15 @@ def create_gateway_server(
                 return
 
             # C-01: Read-only upload nonce capacity check BEFORE eligibility RPCs & body spooling (TOCTOU guard)
-            up_cap_post = nonces.check_capacity(recovered_addr.lower(), now_ts=now_val, namespace="upload")
-            if up_cap_post in ("wallet_saturated", "saturated"):
+            up_cap_post = nonces.check_capacity(recovered_addr.lower(), now_ts=now_val, namespace="upload", client_ip=client_ip)
+            if up_cap_post in ("wallet_saturated", "subnet_saturated", "saturated"):
                 with metrics_lock:
                     metrics["requestsDenied"] += 1
                 err_up_sat = (
                     "Per-wallet upload nonce ceiling reached; retry shortly."
                     if up_cap_post == "wallet_saturated"
+                    else "Per-subnet upload nonce ceiling reached; retry shortly."
+                    if up_cap_post == "subnet_saturated"
                     else "Upload nonce bucket saturated; retry shortly."
                 )
                 self._send_json(429, {"error": err_up_sat}, early_abort_post=True)
@@ -1912,9 +1735,9 @@ def create_gateway_server(
                 # Consume isolated 'upload' nonce strictly AFTER eligibility, quota, SHA-256, catalog RPC
                 # & provenance claim succeed (so 502 outages NEVER burn the caller's upload nonce!)
                 consume_status = nonces.consume_checked(
-                    recovered_addr, nonce, now_ts=now_val, namespace="upload"
+                    recovered_addr, nonce, now_ts=now_val, namespace="upload", client_ip=client_ip
                 )
-                if consume_status in ("saturated", "wallet_saturated"):
+                if consume_status in ("saturated", "wallet_saturated", "subnet_saturated"):
                     try:
                         if (
                             already_pinned
@@ -1934,6 +1757,8 @@ def create_gateway_server(
                     err_sat = (
                         "Per-wallet upload nonce ceiling reached; retry shortly."
                         if consume_status == "wallet_saturated"
+                        else "Per-subnet upload nonce ceiling reached; retry shortly."
+                        if consume_status == "subnet_saturated"
                         else "Upload nonce bucket saturated; retry shortly."
                     )
                     self._send_json(429, {"error": err_sat})
@@ -2329,13 +2154,15 @@ def create_gateway_server(
                 self._send_json(401, {"error": "Nonce already used (replay rejected)."})
                 return
 
-            dl_cap_pre = nonces.check_capacity(claimed_l, now_ts=now_val, namespace="download")
-            if dl_cap_pre in ("wallet_saturated", "saturated"):
+            dl_cap_pre = nonces.check_capacity(claimed_l, now_ts=now_val, namespace="download", client_ip=client_ip)
+            if dl_cap_pre in ("wallet_saturated", "subnet_saturated", "saturated"):
                 with metrics_lock:
                     metrics["requestsDenied"] += 1
                 err_dl_sat = (
                     "Per-wallet download nonce ceiling reached; retry shortly."
                     if dl_cap_pre == "wallet_saturated"
+                    else "Per-subnet download nonce ceiling reached; retry shortly."
+                    if dl_cap_pre == "subnet_saturated"
                     else "Download nonce bucket saturated; retry shortly."
                 )
                 self._send_json(429, {"error": err_dl_sat})
@@ -2344,7 +2171,10 @@ def create_gateway_server(
             claimed_domain = (self.headers.get("X-GenoChain-Domain") or "").strip()
             claimed_uri = (self.headers.get("X-GenoChain-Uri") or "").strip()
             req_host_hdr = (self.headers.get("Host") or "").strip().lower()
-            bound_domain_target = eff_expected_siwe_domain or (req_host_hdr if (claimed_domain or claimed_uri) else "")
+            if not claimed_domain and not claimed_uri and not eff_expected_siwe_domain and int(chain_id) in (31337, 1337):
+                claimed_domain = local_domain_box[0]
+                claimed_uri = f"http://{claimed_domain}{eff_gateway_base_path}{prefix}{cid}"
+            bound_domain_target = eff_expected_siwe_domain or (req_host_hdr if (req_host_hdr and ":" in req_host_hdr) else local_domain_box[0])
 
             # 1. Verify cryptographic SIWE signature & check replay WITHOUT consuming nonce yet
             ok_sig, sig_reason, recovered_addr = verify_siwe_request(
@@ -2409,13 +2239,15 @@ def create_gateway_server(
                     return
 
                 # 3c. C-01: Re-check read-only download nonce capacity BEFORE EVM RPCs (TOCTOU guard)
-                dl_cap_post = nonces.check_capacity(wallet_l, now_ts=now_val, namespace="download")
-                if dl_cap_post in ("wallet_saturated", "saturated"):
+                dl_cap_post = nonces.check_capacity(wallet_l, now_ts=now_val, namespace="download", client_ip=client_ip)
+                if dl_cap_post in ("wallet_saturated", "subnet_saturated", "saturated"):
                     with metrics_lock:
                         metrics["requestsDenied"] += 1
                     err_dl_sat = (
                         "Per-wallet download nonce ceiling reached; retry shortly."
                         if dl_cap_post == "wallet_saturated"
+                        else "Per-subnet download nonce ceiling reached; retry shortly."
+                        if dl_cap_post == "subnet_saturated"
                         else "Download nonce bucket saturated; retry shortly."
                     )
                     self._send_json(429, {"error": err_dl_sat})
@@ -2446,13 +2278,17 @@ def create_gateway_server(
                     return
 
                 # 6. Atomically record 'download' nonce ONLY for verified + authorized requests (fail-closed 429 on saturation)
-                dl_consume_status = nonces.consume_checked(recovered_addr, nonce, now_ts=now_val, namespace="download")
-                if dl_consume_status in ("saturated", "wallet_saturated"):
+                dl_consume_status = nonces.consume_checked(
+                    recovered_addr, nonce, now_ts=now_val, namespace="download", client_ip=client_ip
+                )
+                if dl_consume_status in ("saturated", "wallet_saturated", "subnet_saturated"):
                     with metrics_lock:
                         metrics["requestsDenied"] += 1
                     err_sat = (
                         "Per-wallet download nonce ceiling reached; retry shortly."
                         if dl_consume_status == "wallet_saturated"
+                        else "Per-subnet download nonce ceiling reached; retry shortly."
+                        if dl_consume_status == "subnet_saturated"
                         else "Download nonce bucket saturated; retry shortly."
                     )
                     self._send_json(429, {"error": err_sat})
@@ -2480,7 +2316,13 @@ def create_gateway_server(
         max_workers=max_workers,
         header_read_deadline_sec=eff_header_deadline,
     )
+    bound_h, bound_p = server.server_address[0], server.server_address[1]
+    norm_bound_h = "127.0.0.1" if str(bound_h) in ("0.0.0.0", "", "::") else str(bound_h).lower()
+    local_domain_box[0] = f"{norm_bound_h}:{int(bound_p)}"
+    if int(chain_id) in (31337, 1337) and not eff_expected_siwe_domain:
+        _set_active_local_dev_domain(local_domain_box[0])
     server._owns_nonce_store = owns_nonce_store  # type: ignore[attr-defined]
+    server.gateway_download_guard = download_guard  # type: ignore[attr-defined]
     server.gateway_metrics = metrics  # type: ignore[attr-defined]
     server.gateway_metrics_lock = metrics_lock  # type: ignore[attr-defined]
     server.gateway_catalog_index = catalog_index  # type: ignore[attr-defined]

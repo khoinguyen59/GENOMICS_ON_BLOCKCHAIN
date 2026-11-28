@@ -138,6 +138,44 @@ def resolve_client_ip(
     return normalized_peer
 
 
+def normalize_rate_limit_ip_key(raw_ip: str | None) -> str:
+    """
+    GW-04: Normalize IPv6 client addresses to their canonical /64 prefix so an attacker rotating
+    2^64 interface identifiers within one /64 allocation shares a single rate-limit & quota bucket.
+    IPv4 addresses and non-IP keys (e.g. 0x... wallet addresses) remain unchanged.
+    """
+    text = str(raw_ip or "").strip()
+    if not text or text.startswith("0x") or text.startswith("0X"):
+        return text or "unknown"
+    addr = _parse_ip_address(text)
+    if addr is None:
+        return text
+    if isinstance(addr, ipaddress.IPv6Address):
+        if addr.is_loopback:
+            return "::1"
+        return str(ipaddress.IPv6Network((addr, 64), strict=False))
+    return str(addr)
+
+
+def normalize_subnet_quota_key(raw_ip: str | None) -> str:
+    """
+    GW-02: Normalize client IPs into IPv4 /24 or IPv6 /64 subnet buckets for NonceStore anti-saturation
+    quotas so multi-EOA Sybil floods from a single IP/subnet cannot starve clean IPs.
+    Loopback addresses return '' unless explicitly overridden so single-host test harnesses stay isolated.
+    """
+    text = str(raw_ip or "").strip()
+    if not text:
+        return ""
+    addr = _parse_ip_address(text)
+    if addr is None:
+        return ""
+    if addr.is_loopback:
+        return f"loopback:{addr}"
+    if isinstance(addr, ipaddress.IPv6Address):
+        return str(ipaddress.IPv6Network((addr, 64), strict=False))
+    return str(ipaddress.IPv4Network((addr, 24), strict=False))
+
+
 class SlidingWindowRateLimiter:
     """
     Thread-safe bounded sliding-window rate limiter with O(1) LRU eviction of oldest idle keys
@@ -182,7 +220,7 @@ class SlidingWindowRateLimiter:
             return False
         now = float(self._now_fn())
         cutoff = now - self._window_sec
-        k = str(key or "unknown")
+        k = normalize_rate_limit_ip_key(key)
         with self._lock:
             dq = self._buckets.get(k)
             if dq is None:
@@ -200,7 +238,7 @@ class SlidingWindowRateLimiter:
             return 0
         now = float(self._now_fn())
         cutoff = now - self._window_sec
-        k = str(key or "unknown")
+        k = normalize_rate_limit_ip_key(key)
         with self._lock:
             dq = self._buckets.get(k)
             if dq is None:
@@ -220,7 +258,7 @@ class SlidingWindowRateLimiter:
             return True
         now = float(self._now_fn())
         cutoff = now - self._window_sec
-        k = str(key or "unknown")
+        k = normalize_rate_limit_ip_key(key)
         with self._lock:
             dq = self._buckets.get(k)
             if dq is None:

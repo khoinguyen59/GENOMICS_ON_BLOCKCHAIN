@@ -978,9 +978,117 @@ export function sanitizeNonPiiUploadFilename(rawFileName, defaultBase = "payload
   return `genochain_artifact_${fnv1a32AliasHex(rawStr)}${extPart}`;
 }
 
-function resolveSiweDomainAndUri({ gatewayUrl = "", domain = "", uri = "", action = "fetch", cid = "" }) {
+const KECCAK_RC = [
+  0x0000000000000001n, 0x0000000000008082n, 0x800000000000808an, 0x8000000080008000n,
+  0x000000000000808bn, 0x0000000080000001n, 0x8000000080008081n, 0x8000000000008009n,
+  0x000000000000008an, 0x0000000000000088n, 0x0000000080008009n, 0x000000008000000an,
+  0x000000008000808bn, 0x800000000000008bn, 0x8000000000008089n, 0x8000000000008003n,
+  0x8000000000008002n, 0x8000000000000080n, 0x000000000000800an, 0x800000008000000an,
+  0x8000000080008081n, 0x8000000000008080n, 0x0000000080000001n, 0x8000000080008008n,
+];
+const KECCAK_ROTL = [
+  0n, 1n, 62n, 28n, 27n, 36n, 44n, 6n, 55n, 20n, 3n, 10n, 43n,
+  25n, 39n, 41n, 45n, 15n, 21n, 8n, 18n, 2n, 61n, 56n, 14n,
+];
+const MASK_64 = 0xffffffffffffffffn;
+
+function rotl64(x, n) {
+  return n === 0n ? x : (((x << n) | (x >> (64n - n))) & MASK_64);
+}
+
+function keccak256AsciiHex(asciiStr) {
+  const msg = new TextEncoder().encode(asciiStr);
+  const rate = 136;
+  const paddedLen = Math.ceil((msg.length + 1) / rate) * rate;
+  const buf = new Uint8Array(paddedLen);
+  buf.set(msg);
+  buf[msg.length] ^= 0x01;
+  buf[paddedLen - 1] ^= 0x80;
+
+  const state = new BigUint64Array(25);
+  const bc = new BigUint64Array(5);
+  const b = new BigUint64Array(25);
+
+  for (let off = 0; off < paddedLen; off += rate) {
+    for (let i = 0; i < 17; i++) {
+      let lane = 0n;
+      const base = off + i * 8;
+      for (let k = 0; k < 8; k++) lane |= BigInt(buf[base + k]) << BigInt(k * 8);
+      state[i] ^= lane;
+    }
+    for (let round = 0; round < 24; round++) {
+      for (let x = 0; x < 5; x++) {
+        bc[x] = state[x] ^ state[x + 5] ^ state[x + 10] ^ state[x + 15] ^ state[x + 20];
+      }
+      for (let x = 0; x < 5; x++) {
+        const t = bc[(x + 4) % 5] ^ rotl64(bc[(x + 1) % 5], 1n);
+        for (let y = 0; y < 25; y += 5) state[y + x] ^= t;
+      }
+      for (let x = 0; x < 5; x++) {
+        for (let y = 0; y < 5; y++) {
+          const idx = x + 5 * y;
+          const newIdx = y + 5 * ((2 * x + 3 * y) % 5);
+          b[newIdx] = rotl64(state[idx], KECCAK_ROTL[idx]);
+        }
+      }
+      for (let y = 0; y < 25; y += 5) {
+        for (let x = 0; x < 5; x++) {
+          state[y + x] = b[y + x] ^ ((~b[y + ((x + 1) % 5)] & MASK_64) & b[y + ((x + 2) % 5)]);
+        }
+      }
+      state[0] ^= KECCAK_RC[round];
+    }
+  }
+
+  let outHex = "";
+  for (let i = 0; i < 4; i++) {
+    let lane = state[i];
+    for (let k = 0; k < 8; k++) {
+      outHex += Number(lane & 0xffn).toString(16).padStart(2, "0");
+      lane >>= 8n;
+    }
+  }
+  return outHex;
+}
+
+export function toEip55ChecksumAddress(rawAddress) {
+  const clean = String(rawAddress || "").trim();
+  if (!/^0x[0-9a-fA-F]{40}$/.test(clean)) {
+    throw new Error(`Invalid Ethereum address for EIP-4361 SIWE: ${clean}`);
+  }
+  const lower = clean.slice(2).toLowerCase();
+  const hashHex = keccak256AsciiHex(lower);
+  let out = "0x";
+  for (let i = 0; i < 40; i++) {
+    const ch = lower[i];
+    out += parseInt(hashHex[i], 16) >= 8 ? ch.toUpperCase() : ch;
+  }
+  return out;
+}
+
+const SIWE_EXPIRATION_SPAN_SEC = 180;
+
+function formatEip4361Iso8601(tsSec) {
+  return new Date(Number(tsSec) * 1000).toISOString().replace(/\.\d{3}Z$/, "Z");
+}
+
+function resolveSiweDomainAndUri({
+  gatewayUrl = "",
+  domain = "",
+  uri = "",
+  action = "fetch",
+  cid = "",
+  chainId = 31337,
+}) {
   let resolvedDomain = typeof domain === "string" ? domain.trim().toLowerCase() : "";
   let resolvedUri = typeof uri === "string" ? uri.trim() : "";
+
+  if (resolvedDomain && HEADER_CTRL_RE.test(resolvedDomain)) {
+    throw new Error("Invalid SIWE domain: control characters are prohibited.");
+  }
+  if (resolvedUri && HEADER_CTRL_RE.test(resolvedUri)) {
+    throw new Error("Invalid SIWE URI: control characters are prohibited.");
+  }
 
   if (!resolvedDomain || !resolvedUri) {
     const rawGw = typeof gatewayUrl === "string" ? gatewayUrl.trim() : "";
@@ -995,6 +1103,15 @@ function resolveSiweDomainAndUri({ gatewayUrl = "", domain = "", uri = "", actio
       /^https?:\/\//i.test(window.location.origin)
     ) {
       fullBase = `${window.location.origin.replace(/\/+$/, "")}${rawGw.replace(/\/+$/, "")}`;
+    } else if (
+      !rawGw &&
+      Number(chainId) === 31337 &&
+      typeof window !== "undefined" &&
+      window.location &&
+      typeof window.location.origin === "string" &&
+      /^https?:\/\//i.test(window.location.origin)
+    ) {
+      fullBase = window.location.origin.replace(/\/+$/, "");
     }
     if (fullBase) {
       try {
@@ -1014,21 +1131,42 @@ function resolveSiweDomainAndUri({ gatewayUrl = "", domain = "", uri = "", actio
     }
   }
 
-  if (resolvedDomain && HEADER_CTRL_RE.test(resolvedDomain)) {
-    throw new Error("Invalid SIWE domain: control characters are prohibited.");
+  if (!resolvedDomain && resolvedUri) {
+    try {
+      const parsedUri = new URL(resolvedUri);
+      resolvedDomain = parsedUri.host.toLowerCase();
+    } catch {}
   }
-  if (resolvedUri && HEADER_CTRL_RE.test(resolvedUri)) {
-    throw new Error("Invalid SIWE URI: control characters are prohibited.");
+
+  if (!resolvedDomain) {
+    if (Number(chainId) !== 31337 && Number(chainId) !== 1337) {
+      throw new Error(
+        `EIP-4361 SIWE requires an explicit domain or gatewayUrl on non-local chainId=${chainId} (domainless V1 SIWE is prohibited).`
+      );
+    }
+    resolvedDomain = "127.0.0.1:8090";
   }
+
+  if (!resolvedUri) {
+    const scheme =
+      resolvedDomain.startsWith("127.0.0.1") ||
+      resolvedDomain.startsWith("localhost") ||
+      resolvedDomain.startsWith("[::1]")
+        ? "http"
+        : "https";
+    const reqPath = action === "upload" ? "/api/v0/upload" : `/ipfs/${encodeURIComponent(cid)}`;
+    resolvedUri = `${scheme}://${resolvedDomain}${reqPath}`;
+  }
+
   return { resolvedDomain, resolvedUri };
 }
 
 /**
- * Build canonical EIP-191 SIWE authorization headers matching deploy/ipfs_access_gateway.py.
- * - When `gatewayUrl` or `domain`/`uri` is provided (standard production & browser flows),
- *   emits domain/URI-bound `GENOCHAIN_IPFS_GATEWAY_{AUTH,UPLOAD}_V2` with `X-GenoChain-Domain`
- *   and `X-GenoChain-Uri` headers preventing cross-gateway signature replay (F44).
- * - Rejects CR/LF/control characters in all signed fields and headers.
+ * Build canonical EIP-4361 SIWE authorization headers matching deploy/genochain_gateway/siwe.py (GW-03).
+ * - Always emits standard EIP-4361 signed messages bound to domain, URI, chainId, registry, action,
+ *   and resource (`dataId`+`cid` or `contentSha256`) with `X-GenoChain-Domain` & `X-GenoChain-Uri`.
+ * - Fails closed on non-local chains (`chainId != 31337`) when domain/gatewayUrl is missing, and never
+ *   emits legacy domainless V1 strings.
  * @param {object} params
  * @returns {Promise<Record<string, string>>}
  */
@@ -1052,6 +1190,7 @@ export async function buildSiweGatewayHeaders({
     throw new Error("SIWE gateway auth requires an active EVM signer with signMessage().");
   }
   const resolvedAddress = assertSafeHeaderToken(address || (await signer.getAddress()) || "", "address");
+  const checksumAddress = toEip55ChecksumAddress(resolvedAddress);
   const resolvedRegistry = assertSafeHeaderToken(registryAddress || "", "registryAddress").toLowerCase();
   let resolvedChainId = Number(chainId);
   if (!Number.isInteger(resolvedChainId) || resolvedChainId <= 0) {
@@ -1063,6 +1202,8 @@ export async function buildSiweGatewayHeaders({
       ? Math.floor(Number(nowSec))
       : Math.floor(Date.now() / 1000);
   const resolvedNonce = assertSafeHeaderToken(nonce ? String(nonce) : generateRandomSiweNonce(), "nonce");
+  const issuedAt = formatEip4361Iso8601(ts);
+  const expirationTime = formatEip4361Iso8601(ts + SIWE_EXPIRATION_SPAN_SEC);
 
   if (action === "upload") {
     const cleanSha = assertSafeHeaderToken(contentSha256, "contentSha256").replace(/^0x/i, "").toLowerCase();
@@ -1074,29 +1215,35 @@ export async function buildSiweGatewayHeaders({
       domain,
       uri,
       action: "upload",
+      chainId: resolvedChainId,
     });
-    const useV2 = Boolean(resolvedDomain || resolvedUri);
     const canonicalLines = [
-      useV2 ? "GENOCHAIN_IPFS_GATEWAY_UPLOAD_V2" : "GENOCHAIN_IPFS_GATEWAY_UPLOAD_V1",
-      ...(resolvedDomain ? [`domain:${resolvedDomain}`] : []),
-      ...(resolvedUri ? [`uri:${resolvedUri}`] : []),
-      `chainId:${resolvedChainId}`,
-      `registry:${resolvedRegistry}`,
-      `contentSha256:${cleanSha}`,
-      `address:${resolvedAddress.toLowerCase()}`,
-      `timestamp:${ts}`,
-      `nonce:${resolvedNonce}`,
+      `${resolvedDomain} wants you to sign in with your Ethereum account:`,
+      checksumAddress,
+      "",
+      `Authorize GenoChain Private IPFS Gateway upload with SHA-256 ${cleanSha}.`,
+      "",
+      `URI: ${resolvedUri}`,
+      "Version: 1",
+      `Chain ID: ${resolvedChainId}`,
+      `Nonce: ${resolvedNonce}`,
+      `Issued At: ${issuedAt}`,
+      `Expiration Time: ${expirationTime}`,
+      "Resources:",
+      `- urn:genochain:registry:${resolvedRegistry}`,
+      "- urn:genochain:action:upload",
+      `- urn:genochain:sha256:${cleanSha}`,
     ];
     const signature = await signer.signMessage(canonicalLines.join("\n"));
     const headers = {
-      "X-GenoChain-Address": resolvedAddress,
+      "X-GenoChain-Address": checksumAddress,
       "X-GenoChain-Timestamp": String(ts),
       "X-GenoChain-Nonce": resolvedNonce,
       "X-GenoChain-Signature": signature,
       "X-GenoChain-Content-Sha256": cleanSha,
+      "X-GenoChain-Domain": resolvedDomain,
+      "X-GenoChain-Uri": resolvedUri,
     };
-    if (resolvedDomain) headers["X-GenoChain-Domain"] = resolvedDomain;
-    if (resolvedUri) headers["X-GenoChain-Uri"] = resolvedUri;
     if (filename) {
       headers["X-GenoChain-Filename"] = sanitizeNonPiiUploadFilename(filename, "payload");
     }
@@ -1114,31 +1261,36 @@ export async function buildSiweGatewayHeaders({
     uri,
     action: "fetch",
     cid: cleanCid,
+    chainId: resolvedChainId,
   });
-  const useV2 = Boolean(resolvedDomain || resolvedUri);
   const canonicalLines = [
-    useV2 ? "GENOCHAIN_IPFS_GATEWAY_AUTH_V2" : "GENOCHAIN_IPFS_GATEWAY_AUTH_V1",
-    ...(resolvedDomain ? [`domain:${resolvedDomain}`] : []),
-    ...(resolvedUri ? [`uri:${resolvedUri}`] : []),
-    `chainId:${resolvedChainId}`,
-    `registry:${resolvedRegistry}`,
-    `dataId:${parsedDataId}`,
-    `cid:${cleanCid}`,
-    `address:${resolvedAddress.toLowerCase()}`,
-    `timestamp:${ts}`,
-    `nonce:${resolvedNonce}`,
+    `${resolvedDomain} wants you to sign in with your Ethereum account:`,
+    checksumAddress,
+    "",
+    `Authorize GenoChain Private IPFS Gateway download of dataset #${parsedDataId} artifact ${cleanCid}.`,
+    "",
+    `URI: ${resolvedUri}`,
+    "Version: 1",
+    `Chain ID: ${resolvedChainId}`,
+    `Nonce: ${resolvedNonce}`,
+    `Issued At: ${issuedAt}`,
+    `Expiration Time: ${expirationTime}`,
+    "Resources:",
+    `- urn:genochain:registry:${resolvedRegistry}`,
+    "- urn:genochain:action:fetch",
+    `- urn:genochain:data-id:${parsedDataId}`,
+    `- urn:genochain:cid:${cleanCid}`,
   ];
   const signature = await signer.signMessage(canonicalLines.join("\n"));
-  const headers = {
+  return {
     "X-GenoChain-Data-Id": String(parsedDataId),
-    "X-GenoChain-Address": resolvedAddress,
+    "X-GenoChain-Address": checksumAddress,
     "X-GenoChain-Timestamp": String(ts),
     "X-GenoChain-Nonce": resolvedNonce,
     "X-GenoChain-Signature": signature,
+    "X-GenoChain-Domain": resolvedDomain,
+    "X-GenoChain-Uri": resolvedUri,
   };
-  if (resolvedDomain) headers["X-GenoChain-Domain"] = resolvedDomain;
-  if (resolvedUri) headers["X-GenoChain-Uri"] = resolvedUri;
-  return headers;
 }
 
 /**

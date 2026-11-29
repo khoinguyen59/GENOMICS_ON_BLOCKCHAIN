@@ -14,6 +14,7 @@ from ._common import (
     DEFAULT_MAX_UPLOADS_PER_HOUR,
     DEFAULT_MAX_UPLOAD_BYTES_PER_HOUR,
     DEFAULT_ORPHAN_PIN_TTL_SEC,
+    _log_gateway_error,
 )
 from .cid import _normalize_sha256_hex, _try_canonical_multihash, validate_cid
 from .netutil import normalize_rate_limit_ip_key
@@ -35,6 +36,12 @@ class UploadRateLimiter:
       across BOTH pending AND anchored pins (using persistent tracked_pins + optional live Kubo repo/stat).
     - Persists pending_uploads(cid, multihash, uploader, size_bytes, uploaded_at) for Orphan-Pin TTL GC.
     """
+
+    class _MintSessionCapacityError(RuntimeError):
+        """Raised when per-uploader or global active mint-session row limits are exceeded (HTTP 429)."""
+
+    class _UpstreamStorageError(RuntimeError):
+        """Raised when upstream private Kubo pin inspection fails during mint-state resume (HTTP 502)."""
 
     def __init__(
         self,
@@ -1460,13 +1467,21 @@ class UploadRateLimiter:
             return int(float(cr_row[0]))
         return 0
 
-    def _enforce_mint_session_capacity_locked(self, sess_id: str, up_l: str, now_i: int) -> None:
+    def _enforce_mint_session_capacity_locked(
+        self, sess_id: str, cids: list[str] | tuple[str, ...], up_l: str, now_i: int
+    ) -> None:
         ProvenanceStore.prune_expired_upload_sessions(self._conn, now_i)
         if not ProvenanceStore.has_active_session_id_for_uploader(self._conn, sess_id, up_l, now_i):
             if ProvenanceStore.count_active_upload_sessions_for_uploader(self._conn, up_l, now_i) >= 64:
-                raise RuntimeError("Per-uploader active mint session cap reached; retry shortly.")
-            if ProvenanceStore.count_active_upload_sessions_total(self._conn, now_i) >= 4096:
-                raise RuntimeError("Global active mint session cap reached; retry shortly.")
+                raise self._MintSessionCapacityError("Per-uploader active mint session cap reached; retry shortly.")
+        unique_cids = list(dict.fromkeys(str(c).strip() for c in (cids or []) if str(c or "").strip()))
+        existing_rows = ProvenanceStore.count_existing_active_upload_session_rows(
+            self._conn, sess_id, up_l, unique_cids, now_i
+        )
+        new_rows_needed = max(0, len(unique_cids) - existing_rows)
+        if new_rows_needed > 0:
+            if ProvenanceStore.count_active_upload_sessions_total(self._conn, now_i) + new_rows_needed > 4096:
+                raise self._MintSessionCapacityError("Global active mint session cap reached; retry shortly.")
 
     def upsert_mint_session_state(
         self,
@@ -1493,10 +1508,14 @@ class UploadRateLimiter:
         if not sess_id or len(sess_id) > 128 or not up_l:
             raise ValueError("Valid mint_session_id and uploader are required.")
         valid_cids: list[tuple[str, str]] = []
+        seen_clean_cids: set[str] = set()
         for raw_c in (cids or []):
             clean_c = validate_cid(str(raw_c or "").strip())
+            if clean_c in seen_clean_cids:
+                continue
             mh = _try_canonical_multihash(clean_c) or ""
             if mh:
+                seen_clean_cids.add(clean_c)
                 valid_cids.append((clean_c, mh))
         now_i = int(time.time() if now_ts is None else now_ts)
         eff_hold = max(1, int(hold_sec))
@@ -1520,7 +1539,7 @@ class UploadRateLimiter:
                     }
                 if not valid_cids:
                     raise ValueError("At least one valid CID is required for active mint session hold.")
-                self._enforce_mint_session_capacity_locked(sess_id, up_l, now_i)
+                ProvenanceStore.prune_expired_upload_sessions(self._conn, now_i)
                 min_hold_until: int | None = None
                 pending_writes: list[tuple] = []
                 for clean_c, mh in valid_cids:
@@ -1553,6 +1572,7 @@ class UploadRateLimiter:
                     )
                     if min_hold_until is None or hold_until < min_hold_until:
                         min_hold_until = hold_until
+                self._enforce_mint_session_capacity_locked(sess_id, [c for c, _ in valid_cids], up_l, now_i)
                 for row_params in pending_writes:
                     ProvenanceStore.upsert_upload_session(self._conn, row_params)
                 return {
@@ -1586,10 +1606,14 @@ class UploadRateLimiter:
         if not sess_id or len(sess_id) > 128 or not up_l:
             raise ValueError("Valid mint_session_id and uploader are required.")
         valid_cids: list[tuple[str, str]] = []
+        seen_clean_cids: set[str] = set()
         for raw_c in (cids or []):
             clean_c = validate_cid(str(raw_c or "").strip())
+            if clean_c in seen_clean_cids:
+                continue
             mh = _try_canonical_multihash(clean_c) or ""
             if mh:
+                seen_clean_cids.add(clean_c)
                 valid_cids.append((clean_c, mh))
         if not valid_cids:
             raise ValueError("At least one valid CID is required for resume_check_and_hold.")
@@ -1615,18 +1639,32 @@ class UploadRateLimiter:
                 if adapter is not None:
                     list_fn = getattr(adapter, "list_recursive_pins", None)
                     if callable(list_fn):
-                        raw_pins = list(list_fn() or [])
-                        live_pin_cids = set(raw_pins)
-                        live_pin_mhs = {
-                            m for m in (_try_canonical_multihash(pc) for pc in raw_pins) if m
-                        }
+                        try:
+                            raw_pins = list(list_fn() or [])
+                            if any(not isinstance(pc, str) for pc in raw_pins):
+                                raise TypeError("Non-string pin entry returned by Kubo list_recursive_pins.")
+                            live_pin_cids = set(raw_pins)
+                            live_pin_mhs = {
+                                m for m in (_try_canonical_multihash(pc) for pc in raw_pins) if m
+                            }
+                        except Exception as exc:
+                            _log_gateway_error("Upstream Kubo list_recursive_pins failed during mint-state resume", exc)
+                            raise self._UpstreamStorageError("Upstream storage unavailable.") from exc
                 missing: list[str] = []
                 for clean_c, mh in valid_cids:
                     if live_pin_cids is not None:
                         if clean_c not in live_pin_cids and (live_pin_mhs is None or mh not in live_pin_mhs):
                             missing.append(clean_c)
                     elif adapter is not None and callable(getattr(adapter, "has_pin", None)):
-                        if not bool(adapter.has_pin(clean_c)):
+                        try:
+                            has_p = bool(adapter.has_pin(clean_c))
+                        except Exception as exc:
+                            _log_gateway_error(
+                                f"Upstream Kubo has_pin failed during mint-state resume for CID {clean_c[:32]}",
+                                exc,
+                            )
+                            raise self._UpstreamStorageError("Upstream storage unavailable.") from exc
+                        if not has_p:
                             missing.append(clean_c)
 
                 with self._lock, _sqlite_write_tx(self._conn):
@@ -1640,7 +1678,7 @@ class UploadRateLimiter:
                             "missingCids": missing,
                             "holdUntil": 0,
                         }
-                    self._enforce_mint_session_capacity_locked(sess_id, up_l, now_i)
+                    self._enforce_mint_session_capacity_locked(sess_id, [c for c, _ in valid_cids], up_l, now_i)
                     # Verify none of the session entries have exceeded finite max_commit_hold_sec
                     min_hold_until: int | None = None
                     computed_holds: list[tuple[str, str, int, int]] = []
@@ -1715,12 +1753,15 @@ class UploadRateLimiter:
             return 400, {"error": "Expected JSON object body for mint-state."}
         sess_id = str(payload.get("mintSessionId") or payload.get("mint_session_id") or "").strip()
         action = str(payload.get("action") or "state").strip().lower()
-        cids = payload.get("cids") or []
+        raw_cids = payload.get("cids")
+        cids = [] if raw_cids is None else raw_cids
         if not isinstance(cids, list) or len(cids) > 16:
             return 400, {"error": "Field 'cids' must be a list of 1..16 canonical CIDs."}
         req_hold = payload.get("holdSec")
         eff_hold = default_hold_sec
         if req_hold is not None:
+            if isinstance(req_hold, bool):
+                return 400, {"error": "Invalid holdSec parameter."}
             try:
                 eff_hold = max(1, min(int(req_hold), int(max_commit_hold_sec)))
             except Exception:
@@ -1755,10 +1796,15 @@ class UploadRateLimiter:
             return 200, res
         except PermissionError as perr:
             return 403, {"error": str(perr)}
-        except RuntimeError as rerr:
-            return 429, {"error": str(rerr)}
+        except self._MintSessionCapacityError as cerr:
+            return 429, {"error": str(cerr)}
+        except self._UpstreamStorageError:
+            return 502, {"error": "Upstream storage unavailable."}
         except ValueError as verr:
             return 400, {"error": str(verr)}
+        except Exception as exc:
+            _log_gateway_error("Unexpected mint-state payload error", exc)
+            return 502, {"error": "Upstream storage unavailable."}
 
     def close(self) -> None:
         with self._lock:

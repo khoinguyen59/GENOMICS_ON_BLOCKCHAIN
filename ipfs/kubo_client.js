@@ -1845,6 +1845,12 @@ function buildUploadReceiptKey({ chainId = 31337, registryAddress = "", kuboOrig
   return `${cId}:${regL}:${origL}:${acctL}:${sess}:${cleanCid}`;
 }
 
+function resolveNowMs(nowMs) {
+  if (nowMs === null || nowMs === undefined || nowMs === "") return Date.now();
+  const parsed = Number(nowMs);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : Date.now();
+}
+
 export async function recordMintSessionUploadReceipt({
   account,
   chainId = 31337,
@@ -1863,9 +1869,11 @@ export async function recordMintSessionUploadReceipt({
   if (!acct || !sess || !Array.isArray(cids)) {
     return { recorded: 0, holdUntil: 0 };
   }
-  const cleanCids = cids.map((c) => (typeof c === "string" ? c.trim() : "")).filter((c) => isValidCanonicalIpfsCid(c));
+  const cleanCids = Array.from(
+    new Set(cids.map((c) => (typeof c === "string" ? c.trim() : "")).filter((c) => isValidCanonicalIpfsCid(c)))
+  );
   if (cleanCids.length === 0) return { recorded: 0, holdUntil: 0 };
-  const now = Number.isFinite(Number(nowMs)) ? Number(nowMs) : Date.now();
+  const now = resolveNowMs(nowMs);
   const effHoldMs = Math.max(1000, Number(holdSec) * 1000);
   const effMaxMs = Math.max(effHoldMs, Number(maxCommitHoldSec) * 1000);
   const origin = kuboOrigin || getKuboRpcEndpoint() || "local-kubo";
@@ -1958,7 +1966,7 @@ export function listMintSessionUploadReceipts(account = null) {
 export function hasActiveLocalMintSessionForMultihash(cidOrMh, nowMs = null) {
   const targetMh = canonicalPinMutexKey(cidOrMh);
   if (!targetMh) return false;
-  const now = Number.isFinite(Number(nowMs)) ? Number(nowMs) : Date.now();
+  const now = resolveNowMs(nowMs);
   for (const rec of vaultUploadReceipts.values()) {
     if ((rec.multihash === targetMh || rec.cid === cidOrMh) && rec.holdUntil > now) {
       return true;
@@ -2008,7 +2016,9 @@ export async function checkAndHoldLocalKuboMintSessionPins({
   const acct = normalizeAccountKey(account);
   const sess = String(mintSessionId || "").trim();
   const cleanCids = Array.isArray(cids)
-    ? cids.map((c) => (typeof c === "string" ? c.trim() : "")).filter((c) => isValidCanonicalIpfsCid(c))
+    ? Array.from(
+        new Set(cids.map((c) => (typeof c === "string" ? c.trim() : "")).filter((c) => isValidCanonicalIpfsCid(c)))
+      )
     : [];
   if (!acct || !sess || cleanCids.length === 0) {
     return { pinsAlive: false, missingCids: cleanCids, holdUntil: 0 };
@@ -2018,7 +2028,7 @@ export async function checkAndHoldLocalKuboMintSessionPins({
     return { pinsAlive: false, missingCids: cleanCids, holdUntil: 0 };
   }
   const rpcBase = stripTrailingKuboApiV0(resolvedRpc);
-  const now = Number.isFinite(Number(nowMs)) ? Number(nowMs) : Date.now();
+  const now = resolveNowMs(nowMs);
   const effHoldMs = Math.max(1000, Number(holdSec) * 1000);
   const effMaxMs = Math.max(effHoldMs, Number(maxCommitHoldSec) * 1000);
 
@@ -2037,6 +2047,8 @@ export async function checkAndHoldLocalKuboMintSessionPins({
       if (!alive) missingCids.push(cid);
     }
     if (missingCids.length > 0) {
+      // Re-hydrate concurrent cross-tab localStorage updates for unrelated CIDs before mutating & persisting.
+      syncVaultUploadReceiptsFromStorage();
       for (const cid of cleanCids) {
         const key = buildUploadReceiptKey({
           chainId,
@@ -2055,6 +2067,10 @@ export async function checkAndHoldLocalKuboMintSessionPins({
     if (typeof preExtendHook === "function") {
       await preExtendHook(cleanCids);
     }
+
+    // Re-hydrate concurrent cross-tab localStorage updates added during /api/v0/pin/ls or preExtendHook
+    // right before applying our locked-multihash mutations and persisting back to localStorage.
+    syncVaultUploadReceiptsFromStorage();
 
     let minHoldUntil = Infinity;
     const updates = [];
@@ -2235,7 +2251,6 @@ export async function gcUnreferencedOrphanPins({
     throw new Error("gcUnreferencedOrphanPins requires a valid Local Kubo RPC endpoint.");
   }
   const rpcBase = stripTrailingKuboApiV0(resolvedRpc);
-  const now = Number.isFinite(Number(nowMs)) ? Number(nowMs) : Date.now();
 
   const ownedSet = stagedOrphanUploadsByAccount.get(acct) || new Set();
   const candidates = Array.isArray(candidateCids)
@@ -2301,7 +2316,7 @@ export async function gcUnreferencedOrphanPins({
       if (latestCount > totalCount) {
         await scanOnChainRefsThrough(latestCount);
       }
-      const checkNow = Number.isFinite(Number(nowMs)) ? Number(nowMs) : Date.now();
+      const checkNow = resolveNowMs(nowMs);
       const digestHex = extractSha256MultihashHex(cid);
       const isStillReferenced = referencedCids.has(cid) || (digestHex !== null && referencedDigests.has(digestHex));
       if (isStillReferenced) {
@@ -2322,6 +2337,8 @@ export async function gcUnreferencedOrphanPins({
       if (rmRes.ok) {
         removed.push(cid);
         ownedSet.delete(cid);
+        // Re-hydrate concurrent cross-tab localStorage updates added during /api/v0/pin/rm before persisting.
+        syncVaultUploadReceiptsFromStorage();
         const mhKey = canonicalPinMutexKey(cid);
         for (const [rk, rec] of Array.from(vaultUploadReceipts.entries())) {
           if ((rec.multihash === mhKey || rec.cid === cid) && rec.holdUntil <= checkNow) {

@@ -1100,18 +1100,7 @@ def create_gateway_server(
                     metrics["requestsDenied"] += 1
                 self._send_json(401, {"error": "Nonce already used (replay rejected)."}, early_abort_post=True)
                 return
-            up_cap_pre = nonces.check_capacity(claimed_l, now_ts=now_val, namespace="upload", client_ip=client_ip)
-            if up_cap_pre in ("wallet_saturated", "subnet_saturated", "saturated"):
-                with metrics_lock:
-                    metrics["requestsDenied"] += 1
-                err_up_sat = (
-                    "Per-wallet upload nonce ceiling reached; retry shortly."
-                    if up_cap_pre == "wallet_saturated"
-                    else "Per-subnet upload nonce ceiling reached; retry shortly."
-                    if up_cap_pre == "subnet_saturated"
-                    else "Upload nonce bucket saturated; retry shortly."
-                )
-                self._send_json(429, {"error": err_up_sat}, early_abort_post=True)
+            if not self._check_upload_nonce_cap(claimed_l, now_val, client_ip, early_abort=True):
                 return
 
             claimed_domain = (self.headers.get("X-GenoChain-Domain") or "").strip()
@@ -1185,23 +1174,84 @@ def create_gateway_server(
                 with inflight_nonces_lock:
                     inflight_nonces.discard(nonce_flight_key)
 
-        def _handle_authenticated_mint_state(self, *, client_ip: str, recovered_addr: str, norm_sha: str, nonce: str, now_val: int):
+        def _check_upload_nonce_cap(self, addr_l: str, now_ts: int, client_ip: str, *, early_abort: bool = True) -> bool:
+            up_cap = nonces.check_capacity(addr_l, now_ts=now_ts, namespace="upload", client_ip=client_ip)
+            if up_cap in ("wallet_saturated", "subnet_saturated", "saturated"):
+                with metrics_lock:
+                    metrics["requestsDenied"] += 1
+                err_up = (
+                    "Per-wallet upload nonce ceiling reached; retry shortly."
+                    if up_cap == "wallet_saturated"
+                    else "Per-subnet upload nonce ceiling reached; retry shortly."
+                    if up_cap == "subnet_saturated"
+                    else "Upload nonce bucket saturated; retry shortly."
+                )
+                self._send_json(429, {"error": err_up}, early_abort_post=early_abort)
+                return False
+            return True
+
+        def _precheck_authenticated_upload(self, client_ip: str, recovered_addr: str, now_val: int, label: str) -> bool:
             if not upload_ip_limiter.allow(client_ip):
                 with metrics_lock:
                     metrics["requestsDenied"] += 1
-                self._send_json(429, {"error": "Per-IP upload request rate limit exceeded."}, early_abort_post=True)
-                return
+                self._send_json(429, {"error": "Per-IP upload request rate limit exceeded; retry shortly."}, early_abort_post=True)
+                return False
+            if not self._check_upload_nonce_cap(recovered_addr.lower(), now_val, client_ip, early_abort=True):
+                return False
             try:
                 eligible_ok, eligible_status, eligible_reason = _check_upload_eligibility(recovered_addr, client_ip)
             except TimeoutError:
                 with metrics_lock:
                     metrics["requestsDenied"] += 1
-                self._send_json(502, {"error": "Catalog refresh timed out during mint-state eligibility check."}, early_abort_post=True)
-                return
+                self._send_json(502, {"error": f"Catalog refresh timed out during {label} eligibility check."}, early_abort_post=True)
+                return False
             if not eligible_ok:
                 with metrics_lock:
                     metrics["requestsDenied"] += 1
                 self._send_json(eligible_status, {"error": eligible_reason}, early_abort_post=True)
+                return False
+            return True
+
+        def _run_with_active_upload_slot(self, wallet_key_l: str, client_ip: str, fn) -> None:
+            with active_uploads_lock:
+                cur_w_up = active_uploads_by_wallet.get(wallet_key_l, 0)
+                cur_ip_up = active_uploads_by_ip.get(client_ip, 0)
+                cur_glob_up = active_uploads_state["global"]
+                if cur_w_up >= eff_max_up_per_wallet:
+                    cap_err = "Too many concurrent uploads for this wallet; retry shortly."
+                elif cur_ip_up >= eff_max_up_per_ip:
+                    cap_err = "Too many concurrent uploads from this IP; retry shortly."
+                elif cur_glob_up >= eff_max_up_global:
+                    cap_err = "Server upload concurrency limit reached; retry shortly."
+                else:
+                    cap_err = ""
+                    active_uploads_by_wallet[wallet_key_l] = cur_w_up + 1
+                    active_uploads_by_ip[client_ip] = cur_ip_up + 1
+                    active_uploads_state["global"] = cur_glob_up + 1
+            if cap_err:
+                self._post_eligible_for_active_drain = False
+                with metrics_lock:
+                    metrics["requestsDenied"] += 1
+                self._send_json(429, {"error": cap_err}, early_abort_post=True)
+                return
+            try:
+                fn()
+            finally:
+                with active_uploads_lock:
+                    active_uploads_state["global"] = max(0, active_uploads_state["global"] - 1)
+                    rem_w_up = active_uploads_by_wallet.get(wallet_key_l, 1) - 1
+                    if rem_w_up <= 0:
+                        active_uploads_by_wallet.pop(wallet_key_l, None)
+                    else:
+                        active_uploads_by_wallet[wallet_key_l] = rem_w_up
+                    rem_ip_up = active_uploads_by_ip.get(client_ip, 1) - 1
+                    if rem_ip_up <= 0:
+                        active_uploads_by_ip.pop(client_ip, None)
+                    else:
+                        active_uploads_by_ip[client_ip] = rem_ip_up
+
+        def _handle_authenticated_mint_state(self, *, client_ip: str, recovered_addr: str, norm_sha: str, nonce: str, now_val: int):
+            if not self._precheck_authenticated_upload(client_ip, recovered_addr, now_val, "mint-state"):
                 return
             cl_hdrs = self.headers.get_all("Content-Length") or []
             te_hdrs = self.headers.get_all("Transfer-Encoding") or []
@@ -1216,67 +1266,125 @@ def create_gateway_server(
                     metrics["requestsDenied"] += 1
                 self._send_json(400, {"error": "Mint-state body requires 1..65536 byte Content-Length."}, early_abort_post=True)
                 return
-            body_deadline = time.monotonic() + min(10.0, eff_upload_body_deadline)
-            idle_cap = min(5.0, eff_upload_idle_timeout)
-            sock = getattr(self, "connection", None)
-            has_to = bool(sock is not None and hasattr(sock, "gettimeout") and hasattr(sock, "settimeout"))
-            prev_to = sock.gettimeout() if has_to else None
-            if hasattr(self.rfile, "set_deadline"):
-                self.rfile.set_deadline(body_deadline, max_idle_sec=idle_cap)
-            buf = bytearray()
-            read1_fn = getattr(self.rfile, "read1", self.rfile.read)
-            try:
-                while len(buf) < cl_val:
-                    rem_sec = body_deadline - time.monotonic()
-                    if rem_sec <= 0.0:
-                        raise TimeoutError("mint-state deadline")
-                    if has_to:
-                        sock.settimeout(min(idle_cap, max(0.02, rem_sec)))
-                    chunk = read1_fn(cl_val - len(buf))
-                    if not chunk:
-                        break
-                    buf.extend(chunk)
-            except (TimeoutError, socket.timeout):
-                self._post_unread_cl = None
-                with metrics_lock:
-                    metrics["requestsDenied"] += 1
-                self._send_json(408, {"error": "Mint-state body read deadline exceeded."}, early_abort_post=True)
-                return
-            finally:
-                if hasattr(self.rfile, "set_deadline"):
-                    self.rfile.set_deadline(None)
+
+            def _run_mint_state() -> None:
+                def _burn_nonce_silent() -> None:
+                    try:
+                        nonces.consume_checked(
+                            recovered_addr, nonce, now_ts=max(now_val, int(clock())), namespace="upload", client_ip=client_ip
+                        )
+                    except Exception:
+                        pass
+
+                body_deadline = time.monotonic() + min(10.0, eff_upload_body_deadline)
+                idle_cap = min(5.0, eff_upload_idle_timeout)
+                sock = getattr(self, "connection", None)
+                has_to = bool(sock is not None and hasattr(sock, "gettimeout") and hasattr(sock, "settimeout"))
+                prev_to = None
                 if has_to:
                     try:
-                        sock.settimeout(prev_to)
+                        prev_to = sock.gettimeout()
                     except OSError:
-                        pass
-            raw_body = bytes(buf)
-            self._post_unread_cl = 0
-            if len(raw_body) != cl_val or hashlib.sha256(raw_body).hexdigest().lower() != norm_sha:
-                with metrics_lock:
-                    metrics["requestsDenied"] += 1
-                self._send_json(400, {"error": "Mint-state body SHA-256 mismatch."})
-                return
-            st_n = nonces.consume_checked(recovered_addr, nonce, now_ts=now_val, namespace="upload", client_ip=client_ip)
-            if st_n != "ok":
-                with metrics_lock:
-                    metrics["requestsDenied"] += 1
-                self._send_json(429 if "saturated" in st_n else 401, {"error": f"Mint-state nonce rejected ({st_n})."})
-                return
-            try:
-                payload = json.loads(raw_body.decode("utf-8"))
-            except Exception:
-                with metrics_lock:
-                    metrics["requestsDenied"] += 1
-                self._send_json(400, {"error": "Invalid JSON body for mint-state."})
-                return
-            code, body = upload_limiter.handle_mint_state_payload(
-                recovered_addr, payload, kubo_adapter=kubo_adapter, now_ts=now_val
-            )
-            if code != 200:
-                with metrics_lock:
-                    metrics["requestsDenied"] += 1
-            self._send_json(code, body)
+                        has_to = False
+                if hasattr(self.rfile, "set_deadline"):
+                    self.rfile.set_deadline(body_deadline, max_idle_sec=idle_cap)
+                buf = bytearray()
+                read1_fn = getattr(self.rfile, "read1", self.rfile.read)
+                try:
+                    while len(buf) < cl_val:
+                        rem_sec = body_deadline - time.monotonic()
+                        if rem_sec <= 0.0:
+                            raise TimeoutError("mint-state deadline")
+                        if has_to:
+                            sock.settimeout(min(idle_cap, max(0.02, rem_sec)))
+                        chunk = read1_fn(cl_val - len(buf))
+                        if not chunk:
+                            break
+                        buf.extend(chunk)
+                except (TimeoutError, socket.timeout, OSError) as read_exc:
+                    self._post_unread_cl = None
+                    self._post_eligible_for_active_drain = False
+                    is_to = isinstance(read_exc, (TimeoutError, socket.timeout))
+                    _burn_nonce_silent()
+                    with metrics_lock:
+                        metrics["requestsDenied"] += 1
+                    self._send_json(
+                        408 if is_to else 400,
+                        {"error": "Mint-state body read deadline exceeded." if is_to else "Incomplete mint-state body (client disconnected early)."},
+                        early_abort_post=True,
+                    )
+                    return
+                finally:
+                    if hasattr(self.rfile, "set_deadline"):
+                        self.rfile.set_deadline(None)
+                    if has_to:
+                        try:
+                            sock.settimeout(prev_to)
+                        except OSError:
+                            pass
+                raw_body = bytes(buf)
+                if len(raw_body) != cl_val:
+                    self._post_unread_cl = None
+                    self._post_eligible_for_active_drain = False
+                    _burn_nonce_silent()
+                    bad_auth_ip_limiter.record(client_ip)
+                    with metrics_lock:
+                        metrics["requestsDenied"] += 1
+                    self._send_json(400, {"error": "Incomplete mint-state body (client disconnected early)."}, early_abort_post=True)
+                    return
+                self._post_unread_cl = 0
+                if hashlib.sha256(raw_body).hexdigest().lower() != norm_sha:
+                    _burn_nonce_silent()
+                    bad_auth_ip_limiter.record(client_ip)
+                    with metrics_lock:
+                        metrics["requestsDenied"] += 1
+                    self._send_json(400, {"error": "Mint-state body SHA-256 mismatch."})
+                    return
+                try:
+                    payload = json.loads(raw_body.decode("utf-8"))
+                except Exception:
+                    _burn_nonce_silent()
+                    bad_auth_ip_limiter.record(client_ip)
+                    with metrics_lock:
+                        metrics["requestsDenied"] += 1
+                    self._send_json(400, {"error": "Invalid JSON body for mint-state."})
+                    return
+                eff_now = max(now_val, int(clock()))
+                if not self._check_upload_nonce_cap(recovered_addr.lower(), eff_now, client_ip, early_abort=False):
+                    return
+                try:
+                    code, body = upload_limiter.handle_mint_state_payload(
+                        recovered_addr, payload, kubo_adapter=kubo_adapter, now_ts=eff_now
+                    )
+                except Exception as exc:
+                    _log_gateway_error("Unexpected mint-state dispatch error", exc)
+                    code, body = 502, {"error": "Upstream storage unavailable."}
+                if code == 502:
+                    with metrics_lock:
+                        metrics["requestsDenied"] += 1
+                    self._send_json(502, body)
+                    return
+                try:
+                    st_n = nonces.consume_checked(
+                        recovered_addr, nonce, now_ts=max(eff_now, int(clock())), namespace="upload", client_ip=client_ip
+                    )
+                except Exception as exc:
+                    _log_gateway_error("Unexpected mint-state nonce consume error", exc)
+                    with metrics_lock:
+                        metrics["requestsDenied"] += 1
+                    self._send_json(502, {"error": "Upstream storage unavailable."})
+                    return
+                if code == 200 and st_n != "ok":
+                    with metrics_lock:
+                        metrics["requestsDenied"] += 1
+                    self._send_json(429 if "saturated" in st_n else 401, {"error": f"Mint-state nonce rejected ({st_n})."})
+                    return
+                if code >= 400:
+                    with metrics_lock:
+                        metrics["requestsDenied"] += 1
+                self._send_json(code, body)
+
+            self._run_with_active_upload_slot(recovered_addr.lower(), client_ip, _run_mint_state)
 
         def _handle_authenticated_post_upload(
             self,
@@ -1288,49 +1396,7 @@ def create_gateway_server(
             filename: str,
             now_val: int,
         ):
-
-            # Per-IP POST /api/v0/upload burst cap (applied after local SIWE check so bad-sig/unauth returns 401)
-            if not upload_ip_limiter.allow(client_ip):
-                with metrics_lock:
-                    metrics["requestsDenied"] += 1
-                self._send_json(
-                    429,
-                    {"error": "Per-IP upload request rate limit exceeded; retry shortly."},
-                    early_abort_post=True,
-                )
-                return
-
-            # C-01: Read-only upload nonce capacity check BEFORE eligibility RPCs & body spooling (TOCTOU guard)
-            up_cap_post = nonces.check_capacity(recovered_addr.lower(), now_ts=now_val, namespace="upload", client_ip=client_ip)
-            if up_cap_post in ("wallet_saturated", "subnet_saturated", "saturated"):
-                with metrics_lock:
-                    metrics["requestsDenied"] += 1
-                err_up_sat = (
-                    "Per-wallet upload nonce ceiling reached; retry shortly."
-                    if up_cap_post == "wallet_saturated"
-                    else "Per-subnet upload nonce ceiling reached; retry shortly."
-                    if up_cap_post == "subnet_saturated"
-                    else "Upload nonce bucket saturated; retry shortly."
-                )
-                self._send_json(429, {"error": err_up_sat}, early_abort_post=True)
-                return
-
-            # Anti-Sybil eligibility check BEFORE touching quota, disk spool, or NonceStore
-            try:
-                eligible_ok, eligible_status, eligible_reason = _check_upload_eligibility(recovered_addr, client_ip)
-            except TimeoutError:
-                with metrics_lock:
-                    metrics["requestsDenied"] += 1
-                self._send_json(
-                    502,
-                    {"error": "Catalog refresh timed out during upload eligibility check."},
-                    early_abort_post=True,
-                )
-                return
-            if not eligible_ok:
-                with metrics_lock:
-                    metrics["requestsDenied"] += 1
-                self._send_json(eligible_status, {"error": eligible_reason}, early_abort_post=True)
+            if not self._precheck_authenticated_upload(client_ip, recovered_addr, now_val, "upload"):
                 return
 
             cl_headers = self.headers.get_all("Content-Length") or []
@@ -1395,38 +1461,10 @@ def create_gateway_server(
                     )
                     return
 
-            # R2-H2: Enforce active-upload concurrency caps (per-wallet, per-IP, global) strictly BEFORE
-            # touching SQLite quota reservations or body spooling so 1 wallet / 1 IP can NEVER starve
-            # worker threads or cause global 503 blackouts (always released in finally).
-            wallet_key_l = recovered_addr.lower()
-            with active_uploads_lock:
-                cur_w_up = active_uploads_by_wallet.get(wallet_key_l, 0)
-                cur_ip_up = active_uploads_by_ip.get(client_ip, 0)
-                cur_glob_up = active_uploads_state["global"]
-                if cur_w_up >= eff_max_up_per_wallet:
-                    cap_err = "Too many concurrent uploads for this wallet; retry shortly."
-                elif cur_ip_up >= eff_max_up_per_ip:
-                    cap_err = "Too many concurrent uploads from this IP; retry shortly."
-                elif cur_glob_up >= eff_max_up_global:
-                    cap_err = "Server upload concurrency limit reached; retry shortly."
-                else:
-                    cap_err = ""
-                    active_uploads_by_wallet[wallet_key_l] = cur_w_up + 1
-                    active_uploads_by_ip[client_ip] = cur_ip_up + 1
-                    active_uploads_state["global"] = cur_glob_up + 1
-            if cap_err:
-                # 0ms non-blocking kernel drain on concurrency-cap 429 so stalled attackers cannot burn active/grace drain!
-                self._post_eligible_for_active_drain = False
-                with metrics_lock:
-                    metrics["requestsDenied"] += 1
-                self._send_json(429, {"error": cap_err}, early_abort_post=True)
-                return
-
-            # R1-L1: Eligible caller holds a bounded active_uploads slot; allow tightly bounded (<= 0.5s) active drain
-            # on subsequent quota-cap rejections (e.g. 4 MiB quota 429) without exposing pre-cap paths to active drain.
-            self._post_eligible_for_active_drain = True
-
-            try:
+            def _run_upload() -> None:
+                # R1-L1: Eligible caller holds a bounded active_uploads slot; allow tightly bounded (<= 0.5s) active drain
+                # on subsequent quota-cap rejections (e.g. 4 MiB quota 429) without exposing pre-cap paths to active drain.
+                self._post_eligible_for_active_drain = True
                 self._handle_reserved_post_upload(
                     client_ip=client_ip,
                     recovered_addr=recovered_addr,
@@ -1437,19 +1475,8 @@ def create_gateway_server(
                     is_chunked=is_chunked,
                     content_length=content_length,
                 )
-            finally:
-                with active_uploads_lock:
-                    active_uploads_state["global"] = max(0, active_uploads_state["global"] - 1)
-                    rem_w_up = active_uploads_by_wallet.get(wallet_key_l, 1) - 1
-                    if rem_w_up <= 0:
-                        active_uploads_by_wallet.pop(wallet_key_l, None)
-                    else:
-                        active_uploads_by_wallet[wallet_key_l] = rem_w_up
-                    rem_ip_up = active_uploads_by_ip.get(client_ip, 1) - 1
-                    if rem_ip_up <= 0:
-                        active_uploads_by_ip.pop(client_ip, None)
-                    else:
-                        active_uploads_by_ip[client_ip] = rem_ip_up
+
+            self._run_with_active_upload_slot(recovered_addr.lower(), client_ip, _run_upload)
 
         def _handle_reserved_post_upload(
             self,

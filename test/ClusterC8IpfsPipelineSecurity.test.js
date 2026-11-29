@@ -1009,4 +1009,187 @@ describe("Cluster C8 — IPFS Client Pipeline, Vite Proxy CSRF & Pinata RAM Isol
       await new Promise((r) => localKubo.close(r));
     }
   });
+
+  it("Low #3: checkAndHoldLocalKuboMintSessionPins & gcUnreferencedOrphanPins re-hydrate concurrent cross-tab localStorage receipts before persisting", async function () {
+    const [, donor] = await ethers.getSigners();
+    const cidA = await computeIpfsCidV0(new TextEncoder().encode("LOW3_TAB_A_ALIVE_CID"));
+    const cidMissing = await computeIpfsCidV0(new TextEncoder().encode("LOW3_TAB_A_MISSING_CID"));
+    const cidOtherTab = await computeIpfsCidV0(new TextEncoder().encode("LOW3_TAB_B_UNRELATED_CID"));
+    const cidGc = await computeIpfsCidV0(new TextEncoder().encode("LOW3_TAB_A_GC_CID"));
+    const cidOtherTab2 = await computeIpfsCidV0(new TextEncoder().encode("LOW3_TAB_B_UNRELATED_CID_2"));
+
+    const lsMap = new Map();
+    const fakeLs = {
+      getItem: (k) => (lsMap.has(k) ? lsMap.get(k) : null),
+      setItem: (k, v) => lsMap.set(k, String(v)),
+      removeItem: (k) => lsMap.delete(k),
+    };
+    const prevWindow = globalThis.window;
+    globalThis.window = { ...(prevWindow || {}), localStorage: fakeLs };
+
+    const pinned = new Set([cidA, cidGc]);
+    let injectDuringPinLs = null;
+    let injectDuringPinRm = null;
+    const stubKubo = http.createServer((req, res) => {
+      const u = new URL(req.url, "http://127.0.0.1");
+      if (req.method === "POST" && u.pathname === "/api/v0/pin/ls") {
+        if (typeof injectDuringPinLs === "function") {
+          const fn = injectDuringPinLs;
+          injectDuringPinLs = null;
+          fn();
+        }
+        const Keys = {};
+        for (const c of pinned) Keys[c] = { Type: "recursive" };
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ Keys }));
+        return;
+      }
+      if (req.method === "POST" && u.pathname === "/api/v0/pin/rm") {
+        const arg = u.searchParams.get("arg") || "";
+        if (typeof injectDuringPinRm === "function") {
+          const fn = injectDuringPinRm;
+          injectDuringPinRm = null;
+          fn();
+        }
+        pinned.delete(arg);
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ Pins: [arg] }));
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    await new Promise((r) => stubKubo.listen(0, "127.0.0.1", r));
+    const kuboUrl = `http://127.0.0.1:${stubKubo.address().port}`;
+    const regAddr = "0x5555555555555555555555555555555555555555";
+    const t0 = 1_760_000_000_000;
+
+    try {
+      await recordMintSessionUploadReceipt({
+        account: donor.address,
+        chainId: 31337,
+        registryAddress: regAddr,
+        kuboOrigin: kuboUrl,
+        mintSessionId: "tabA_sess",
+        cids: [cidA, cidMissing, cidGc],
+        stage: "uploaded",
+        holdSec: 300,
+        maxCommitHoldSec: 3600,
+        nowMs: t0,
+      });
+
+      const writeOtherTabReceipt = (otherSess, otherCid) => {
+        const cur = JSON.parse(fakeLs.getItem("GENOCHAIN_VAULT_UPLOAD_RECEIPTS_V1") || "{}");
+        const k = `31337:${regAddr}:${kuboUrl}:${donor.address.toLowerCase()}:${otherSess}:${otherCid}`;
+        cur[k] = {
+          key: k,
+          chainId: "31337",
+          registryAddress: regAddr,
+          kuboOrigin: kuboUrl,
+          account: donor.address.toLowerCase(),
+          mintSessionId: otherSess,
+          cid: otherCid,
+          multihash: otherCid,
+          stage: "uploaded",
+          commitHash: "",
+          createdAt: t0 + 1000,
+          updatedAt: t0 + 1000,
+          holdUntil: t0 + 600_000,
+        };
+        fakeLs.setItem("GENOCHAIN_VAULT_UPLOAD_RECEIPTS_V1", JSON.stringify(cur));
+      };
+
+      // Case 1: Tab B writes cidOtherTab DURING Tab A's /api/v0/pin/ls (alive path) -> cidOtherTab MUST survive!
+      injectDuringPinLs = () => writeOtherTabReceipt("tabB_sess", cidOtherTab);
+      const resAlive = await checkAndHoldLocalKuboMintSessionPins({
+        account: donor.address,
+        chainId: 31337,
+        registryAddress: regAddr,
+        kuboRpc: kuboUrl,
+        mintSessionId: "tabA_sess",
+        cids: [cidA],
+        holdSec: 600,
+        maxCommitHoldSec: 3600,
+        nowMs: t0 + 5000,
+      });
+      expect(resAlive.pinsAlive).to.equal(true);
+      const stored1 = JSON.parse(fakeLs.getItem("GENOCHAIN_VAULT_UPLOAD_RECEIPTS_V1"));
+      expect(Object.values(stored1).some((r) => r.cid === cidOtherTab)).to.equal(true);
+      expect(Object.values(stored1).some((r) => r.cid === cidA && r.stage === "committed")).to.equal(true);
+
+      // Case 2: Tab B writes cidOtherTab2 DURING Tab A's /api/v0/pin/ls (missing CID delete path) -> cidOtherTab2 MUST survive!
+      injectDuringPinLs = () => writeOtherTabReceipt("tabB_sess2", cidOtherTab2);
+      const resMiss = await checkAndHoldLocalKuboMintSessionPins({
+        account: donor.address,
+        chainId: 31337,
+        registryAddress: regAddr,
+        kuboRpc: kuboUrl,
+        mintSessionId: "tabA_sess",
+        cids: [cidMissing],
+        holdSec: 600,
+        maxCommitHoldSec: 3600,
+        nowMs: t0 + 6000,
+      });
+      expect(resMiss.pinsAlive).to.equal(false);
+      const stored2 = JSON.parse(fakeLs.getItem("GENOCHAIN_VAULT_UPLOAD_RECEIPTS_V1"));
+      expect(Object.values(stored2).some((r) => r.cid === cidOtherTab)).to.equal(true);
+      expect(Object.values(stored2).some((r) => r.cid === cidOtherTab2)).to.equal(true);
+      expect(Object.values(stored2).some((r) => r.cid === cidMissing)).to.equal(false);
+
+      // Case 3: Sibling check — Tab B writes another CID DURING gcUnreferencedOrphanPins /api/v0/pin/rm -> MUST survive!
+      const cidOtherTab3 = await computeIpfsCidV0(new TextEncoder().encode("LOW3_TAB_B_DURING_GC_CID"));
+      injectDuringPinRm = () => writeOtherTabReceipt("tabB_sess3", cidOtherTab3);
+      const emptyReg = { async dataCount() { return 0; }, async getGenomicData() { return null; } };
+      const gcRes = await gcUnreferencedOrphanPins({
+        account: donor.address,
+        registry: emptyReg,
+        kuboRpc: kuboUrl,
+        candidateCids: [cidGc],
+        nowMs: t0 + 400_000,
+      });
+      expect(gcRes.removed).to.include(cidGc);
+      const stored3 = JSON.parse(fakeLs.getItem("GENOCHAIN_VAULT_UPLOAD_RECEIPTS_V1"));
+      expect(Object.values(stored3).some((r) => r.cid === cidOtherTab3)).to.equal(true);
+
+      // Case 4: Real browser invocation with nowMs omitted (null) MUST use Date.now(), NOT Number(null) === 0 (1970 epoch), and deduplicate duplicate CIDs!
+      const cidRealClock = await computeIpfsCidV0(new TextEncoder().encode("LOW3_REAL_CLOCK_NOWMS_NULL"));
+      pinned.add(cidRealClock);
+      const beforeNow = Date.now();
+      const recReal = await recordMintSessionUploadReceipt({
+        account: donor.address,
+        chainId: 31337,
+        registryAddress: regAddr,
+        kuboOrigin: kuboUrl,
+        mintSessionId: "real_clock_sess",
+        cids: [cidRealClock, cidRealClock],
+        stage: "uploaded",
+        holdSec: 120,
+        maxCommitHoldSec: 3600,
+      });
+      expect(recReal.recorded).to.equal(1);
+      expect(recReal.holdUntil).to.be.at.least(beforeNow + 119_000);
+      expect(hasActiveLocalMintSessionForMultihash(cidRealClock)).to.equal(true);
+      expect(hasActiveLocalMintSessionForMultihash(cidRealClock, Date.now())).to.equal(true);
+      expect(hasActiveLocalMintSessionForMultihash(cidRealClock, Date.now() + 200_000)).to.equal(false);
+
+      const holdReal = await checkAndHoldLocalKuboMintSessionPins({
+        account: donor.address,
+        chainId: 31337,
+        registryAddress: regAddr,
+        kuboRpc: kuboUrl,
+        mintSessionId: "real_clock_sess",
+        cids: [cidRealClock, cidRealClock],
+        holdSec: 180,
+        maxCommitHoldSec: 3600,
+      });
+      expect(holdReal.pinsAlive).to.equal(true);
+      expect(holdReal.holdUntil).to.be.at.least(beforeNow + 179_000);
+      await clearMintSessionUploadReceipt({ account: donor.address, mintSessionId: "real_clock_sess" });
+    } finally {
+      if (prevWindow === undefined) delete globalThis.window;
+      else globalThis.window = prevWindow;
+      clearStagedOrphanUpload(donor.address);
+      await new Promise((r) => stubKubo.close(r));
+    }
+  });
 });

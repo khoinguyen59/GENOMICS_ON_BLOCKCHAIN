@@ -563,3 +563,22 @@ class ProvenanceStore:
             (mint_session_id, uploader, int(now_ts)),
         ).fetchone()
         return row is not None
+
+    @staticmethod
+    def count_existing_active_upload_session_rows(
+        conn: sqlite3.Connection, mint_session_id: str, uploader: str, cids, now_ts: int
+    ) -> int:
+        cid_list = sorted({str(c).strip() for c in (cids or []) if str(c or "").strip()})
+        if not cid_list:
+            return 0
+        total = 0
+        for off in range(0, len(cid_list), 500):
+            batch = cid_list[off : off + 500]
+            ph = ",".join("?" for _ in batch)
+            row = conn.execute(
+                f"SELECT COUNT(*) FROM pending_upload_sessions "
+                f"WHERE mint_session_id = ? AND uploader = ? AND hold_until > ? AND cid IN ({ph})",
+                [mint_session_id, uploader, int(now_ts), *batch],
+            ).fetchone()
+            total += int(row[0]) if row and row[0] is not None else 0
+        return total

@@ -71,6 +71,20 @@
 		}
 	}
 
+	# SIWE-Authenticated Mint-Session Pin Hold & Commit-Reveal Resume Proxy (64 KiB cap matching server.py)
+	handle /api/v0/upload/mint-state {
+		request_body {
+			max_size 64KiB
+		}
+		reverse_proxy ipfs-access-gateway:8090 {
+			header_up X-Real-IP {remote_host}
+			transport http {
+				read_timeout 60s
+				write_timeout 60s
+			}
+		}
+	}
+
 	# Public Active Phenopacket Metadata + SIWE-Gated Private Ciphertext Proxy (no gzip on AES-GCM blobs)
 	handle /ipfs/* {
 		reverse_proxy ipfs-access-gateway:8090 {

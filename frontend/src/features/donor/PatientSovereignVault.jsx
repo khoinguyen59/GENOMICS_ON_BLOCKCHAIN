@@ -341,6 +341,7 @@ export default function PatientSovereignVault({
   const [showPassphraseInput, setShowPassphraseInput] = useState(true);
   const [useWalletSigVaultKdf, setUseWalletSigVaultKdf] = useState(false);
   const [pendingConfirmFingerprint, setPendingConfirmFingerprint] = useState("");
+  const pendingConfirmAccountRef = useRef("");
   const [vaultBackupConfirmed, setVaultBackupConfirmed] = useState(false);
   const fileInputRef = useRef(null);
 
@@ -468,6 +469,11 @@ export default function PatientSovereignVault({
   };
 
   useEffect(() => {
+    pendingConfirmAccountRef.current = "";
+    setPendingConfirmFingerprint("");
+  }, [account]);
+
+  useEffect(() => {
     let cancelled = false;
     if (!account) {
       setVaultBackupConfirmed(false);
@@ -485,8 +491,8 @@ export default function PatientSovereignVault({
     };
   }, [account, datasets]);
 
-  const prepareVaultExportPayload = async () => {
-    if (!account) {
+  const prepareVaultExportPayload = async (targetAccount = account) => {
+    if (!targetAccount) {
       showToast(t("vaultErrConnectWallet"), "error");
       return null;
     }
@@ -512,7 +518,7 @@ export default function PatientSovereignVault({
     const activeSigner = effectivePass ? null : (signer || (await getProviderAndSigner?.())?.signer);
     const exportResult = await exportSovereignVault({
       signer: activeSigner,
-      account,
+      account: targetAccount,
       password: effectivePass,
       contracts,
       datasets,
@@ -520,16 +526,17 @@ export default function PatientSovereignVault({
     });
     const payloadJson = typeof exportResult === "string" ? exportResult : exportResult.payloadJson;
     const vaultFingerprint = typeof exportResult === "object" && exportResult ? (exportResult.vaultFingerprint || "") : "";
-    const shortAddr = account.slice(0, 8);
+    const shortAddr = targetAccount.slice(0, 8);
     const filename = `genochain-sovereign-vault-${shortAddr}-${Date.now()}.json`;
     return { payloadJson, vaultFingerprint, filename };
   };
 
   const handleExportVaultPicker = async () => {
+    const exportAccount = account;
     setVaultLoading(true);
     setVaultFeedback(null);
     try {
-      const prepared = await prepareVaultExportPayload();
+      const prepared = await prepareVaultExportPayload(exportAccount);
       if (!prepared) return;
       const { payloadJson, vaultFingerprint, filename } = prepared;
       if (typeof window === "undefined" || typeof window.showSaveFilePicker !== "function") {
@@ -552,12 +559,15 @@ export default function PatientSovereignVault({
         throw writeErr;
       }
 
-      // CRY-02: Confirm ONLY after writable.close() succeeds, binding the exact exportedFingerprint
-      if (vaultFingerprint) {
-        markVaultBackupConfirmed(account, vaultFingerprint);
+      // CRY-02: Confirm ONLY after writable.close() succeeds, binding the exact exportedFingerprint to exportAccount
+      if (vaultFingerprint && exportAccount) {
+        markVaultBackupConfirmed(exportAccount, vaultFingerprint);
       }
+      if ((activeAccountRef.current || "").toLowerCase() !== (exportAccount || "").toLowerCase()) return;
+      pendingConfirmAccountRef.current = "";
       setPendingConfirmFingerprint("");
-      const confirmedNow = await hasConfirmedVaultBackupAsync(account);
+      const confirmedNow = await hasConfirmedVaultBackupAsync(exportAccount);
+      if ((activeAccountRef.current || "").toLowerCase() !== (exportAccount || "").toLowerCase()) return;
       setVaultBackupConfirmed(confirmedNow);
 
       const parsed = JSON.parse(payloadJson);
@@ -571,16 +581,22 @@ export default function PatientSovereignVault({
         showToast?.(warnMsg, "warning");
       }
     } catch (err) {
-      if (err?.name === "AbortError") {
-        const cancelMsg = t("vaultExportCancelledNotice");
-        setVaultFeedback({ type: "error", msg: cancelMsg });
-        showToast?.(cancelMsg, "info");
-      } else {
-        console.error("Vault picker export error:", err);
-        setVaultFeedback({ type: "error", msg: err.message || t("vaultExportError") });
+      if ((activeAccountRef.current || "").toLowerCase() === (exportAccount || "").toLowerCase()) {
+        if (err?.name === "AbortError") {
+          const cancelMsg = t("vaultExportCancelledNotice");
+          setVaultFeedback({ type: "error", msg: cancelMsg });
+          showToast?.(cancelMsg, "info");
+        } else {
+          console.error("Vault picker export error:", err);
+          setVaultFeedback({ type: "error", msg: err.message || t("vaultExportError") });
+        }
       }
       try {
-        setVaultBackupConfirmed(account ? await hasConfirmedVaultBackupAsync(account) : false);
+        const curAcct = activeAccountRef.current;
+        const confirmed = curAcct ? await hasConfirmedVaultBackupAsync(curAcct) : false;
+        if ((activeAccountRef.current || "").toLowerCase() === (curAcct || "").toLowerCase()) {
+          setVaultBackupConfirmed(confirmed);
+        }
       } catch {
         setVaultBackupConfirmed(false);
       }
@@ -590,10 +606,11 @@ export default function PatientSovereignVault({
   };
 
   const handleExportVaultDownload = async () => {
+    const exportAccount = account;
     setVaultLoading(true);
     setVaultFeedback(null);
     try {
-      const prepared = await prepareVaultExportPayload();
+      const prepared = await prepareVaultExportPayload(exportAccount);
       if (!prepared) return;
       const { payloadJson, vaultFingerprint, filename } = prepared;
 
@@ -607,27 +624,44 @@ export default function PatientSovereignVault({
       document.body.removeChild(link);
       setTimeout(() => URL.revokeObjectURL(url), 1000);
 
-      // CRY-02: Do NOT auto-confirm on <a download>; store exact exportedFingerprint until user confirms saved
+      // CRY-02: Do NOT auto-confirm on <a download>; guard against mid-export wallet switches before binding pending fingerprint
+      if ((activeAccountRef.current || "").toLowerCase() !== (exportAccount || "").toLowerCase()) return;
+      pendingConfirmAccountRef.current = (exportAccount || "").toLowerCase();
       setPendingConfirmFingerprint(vaultFingerprint || "");
-      setVaultBackupConfirmed(await hasConfirmedVaultBackupAsync(account));
+      const confirmedNow = await hasConfirmedVaultBackupAsync(exportAccount);
+      if ((activeAccountRef.current || "").toLowerCase() !== (exportAccount || "").toLowerCase()) return;
+      setVaultBackupConfirmed(confirmedNow);
 
       const parsed = JSON.parse(payloadJson);
       const promptMsg = `${t("vaultExportSuccessPrefix")} (${parsed.capsuleCount || 0} ${t("vaultExportCapsulesSuffix")}). ${t("vaultConfirmSavedPrompt")}`;
       setVaultFeedback({ type: "success", msg: promptMsg });
       showToast?.(promptMsg, "info");
     } catch (err) {
-      console.error("Vault export error:", err);
-      setVaultFeedback({ type: "error", msg: err.message || t("vaultExportError") });
+      if ((activeAccountRef.current || "").toLowerCase() === (exportAccount || "").toLowerCase()) {
+        console.error("Vault export error:", err);
+        setVaultFeedback({ type: "error", msg: err.message || t("vaultExportError") });
+      }
     } finally {
       setVaultLoading(false);
     }
   };
 
   const handleConfirmVaultBackupSaved = async () => {
-    if (!account || !pendingConfirmFingerprint) return;
-    markVaultBackupConfirmed(account, pendingConfirmFingerprint);
+    const confirmAccount = account;
+    if (!confirmAccount || !pendingConfirmFingerprint) return;
+    if (
+      pendingConfirmAccountRef.current &&
+      pendingConfirmAccountRef.current !== confirmAccount.toLowerCase()
+    ) {
+      pendingConfirmAccountRef.current = "";
+      setPendingConfirmFingerprint("");
+      return;
+    }
+    markVaultBackupConfirmed(confirmAccount, pendingConfirmFingerprint);
+    pendingConfirmAccountRef.current = "";
     setPendingConfirmFingerprint("");
-    const confirmedNow = await hasConfirmedVaultBackupAsync(account);
+    const confirmedNow = await hasConfirmedVaultBackupAsync(confirmAccount);
+    if ((activeAccountRef.current || "").toLowerCase() !== (confirmAccount || "").toLowerCase()) return;
     setVaultBackupConfirmed(confirmedNow);
     if (confirmedNow) {
       const okMsg = t("vaultBackupConfirmedToast");

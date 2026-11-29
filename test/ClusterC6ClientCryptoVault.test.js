@@ -1119,4 +1119,108 @@ describe("Cluster C6 — Client Cryptography, Passphrase Policy, Legacy Recovery
       await new Promise((r) => gwStub.close(r));
     }
   });
+
+  it("Low #4: clears pendingConfirmFingerprint / postMintPendingFingerprint on wallet switch and guards async export against cross-wallet localStorage pollution", async function () {
+    const vaultSrc = fs.readFileSync(
+      path.resolve("frontend/src/features/donor/PatientSovereignVault.jsx"),
+      "utf8"
+    );
+    const studioSrc = fs.readFileSync(
+      path.resolve("frontend/src/features/donor/DragDropMintingStudio.jsx"),
+      "utf8"
+    );
+
+    // 1. Both components MUST clear pending confirmation fingerprints inside a useEffect([account]) hook
+    expect(vaultSrc).to.match(/useEffect\(\(\)\s*=>\s*\{[\s\S]*?setPendingConfirmFingerprint\(""\);[\s\S]*?\},\s*\[account\]\)/);
+    expect(studioSrc).to.match(/useEffect\(\(\)\s*=>\s*\{[\s\S]*?setPostMintPendingFingerprint\(""\);[\s\S]*?\},\s*\[account\]\)/);
+
+    // 2. Both components MUST snapshot exportAccount, bind pendingConfirmAccountRef / postMintConfirmAccountRef, and verify activeAccountRef.current
+    expect(vaultSrc).to.include("const exportAccount = account;");
+    expect(vaultSrc).to.include("pendingConfirmAccountRef");
+    expect(vaultSrc).to.match(/pendingConfirmAccountRef\.current\s*!==\s*confirmAccount\.toLowerCase\(\)/);
+    expect(vaultSrc).to.match(/activeAccountRef\.current[\s\S]*?setPendingConfirmFingerprint\(vaultFingerprint/);
+    expect(studioSrc).to.include("const activeAccountRef = useRef(account);");
+    expect(studioSrc).to.include("const exportAccount = account;");
+    expect(studioSrc).to.include("postMintConfirmAccountRef");
+    expect(studioSrc).to.match(/postMintConfirmAccountRef\.current\s*!==\s*confirmAccount\.toLowerCase\(\)/);
+    expect(studioSrc).to.match(/activeAccountRef\.current[\s\S]*?publishAccount\.toLowerCase\(\)[\s\S]*?setNeedsPostMintBackup\(true\)/);
+    expect(studioSrc).to.match(/activeAccountRef\.current[\s\S]*?setPostMintPendingFingerprint\(vaultFingerprint/);
+
+    // 3. Verify markVaultBackupConfirmed + hasConfirmedVaultBackupAsync isolate Wallet A vs Wallet B fingerprints in localStorage + IndexedDB
+    const { ethers } = await hre.network.create();
+    const [, walletA, walletB] = await ethers.getSigners();
+    const lsMap = new Map();
+    const idbLow4 = { keypairs: new Map(), vault_capsules: new Map() };
+    const mockIdbLow4 = {
+      open: () => {
+        const req = { result: null, error: null, onupgradeneeded: null, onsuccess: null, onerror: null };
+        queueMicrotask(() => {
+          const db = {
+            objectStoreNames: { contains: (n) => Boolean(idbLow4[n]) },
+            createObjectStore: (n) => { idbLow4[n] = new Map(); return {}; },
+            close: () => {},
+            transaction: (storeName) => {
+              const m = idbLow4[storeName] || (idbLow4[storeName] = new Map());
+              const tx = {
+                oncomplete: null, onerror: null, onabort: null,
+                objectStore: () => ({
+                  put: (val, key) => { m.set(key, val); const r = { result: key, onsuccess: null }; queueMicrotask(() => { r.onsuccess?.(); tx.oncomplete?.(); }); return r; },
+                  get: (key) => { const r = { result: m.get(key), onsuccess: null }; queueMicrotask(() => { r.onsuccess?.(); tx.oncomplete?.(); }); return r; },
+                  openCursor: () => {
+                    const entries = Array.from(m.entries()); let idx = 0; const r = { result: null, onsuccess: null };
+                    const step = () => {
+                      if (idx < entries.length) { const [k, v] = entries[idx++]; const c = { key: k, value: v, continue: () => queueMicrotask(step) }; r.result = c; r.onsuccess?.({ target: { result: c } }); }
+                      else { r.result = null; r.onsuccess?.({ target: { result: null } }); tx.oncomplete?.(); }
+                    };
+                    queueMicrotask(step); return r;
+                  },
+                }),
+              };
+              return tx;
+            },
+          };
+          req.result = db; req.onsuccess?.();
+        });
+        return req;
+      },
+    };
+    const prevWindow = globalThis.window;
+    const prevIdb = globalThis.indexedDB;
+    globalThis.window = {
+      ...(prevWindow || {}),
+      indexedDB: mockIdbLow4,
+      localStorage: {
+        getItem: (k) => (lsMap.has(k) ? lsMap.get(k) : null),
+        setItem: (k, v) => lsMap.set(k, String(v)),
+        removeItem: (k) => lsMap.delete(k),
+      },
+    };
+    globalThis.indexedDB = mockIdbLow4;
+    try {
+      const STRONG_PW = "GenoChain-Low4-Vault!2026#";
+      clearVaultMemoryCache();
+      await saveOwnerCapsulePersistent("QmLow4CidWalletA111111111111111111111111111111", JSON.stringify({ version: "GENO-CAPSULE-v2", keyCipher: "aa11" }), walletA.address);
+      await saveOwnerCapsulePersistent("QmLow4CidWalletB222222222222222222222222222222", JSON.stringify({ version: "GENO-CAPSULE-v2", keyCipher: "bb22" }), walletB.address);
+
+      const expA = await exportSovereignKeyVault({ account: walletA.address, password: STRONG_PW, includeMeta: true });
+      const expB = await exportSovereignKeyVault({ account: walletB.address, password: STRONG_PW, includeMeta: true });
+      expect(expA.vaultFingerprint).to.not.equal(expB.vaultFingerprint);
+
+      // Confirming Wallet A's fingerprint MUST NOT mark Wallet B as confirmed (nor pollute Wallet B's localStorage key)
+      markVaultBackupConfirmed(walletA.address, expA.vaultFingerprint);
+      expect(await hasConfirmedVaultBackupAsync(walletA.address)).to.equal(true);
+      expect(await hasConfirmedVaultBackupAsync(walletB.address)).to.equal(false);
+      expect(lsMap.get(`GENOCHAIN_VAULT_BACKUP_CONFIRMED_${walletB.address.toLowerCase()}`)).to.equal(undefined);
+
+      // Even if Wallet A's fingerprint were mistakenly written under Wallet B, fingerprint mismatch MUST return false!
+      markVaultBackupConfirmed(walletB.address, expA.vaultFingerprint);
+      expect(await hasConfirmedVaultBackupAsync(walletB.address)).to.equal(false);
+    } finally {
+      if (prevWindow === undefined) delete globalThis.window;
+      else globalThis.window = prevWindow;
+      if (prevIdb === undefined) delete globalThis.indexedDB;
+      else globalThis.indexedDB = prevIdb;
+      clearVaultMemoryCache();
+    }
+  });
 });

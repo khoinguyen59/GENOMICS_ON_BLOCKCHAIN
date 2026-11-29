@@ -28,7 +28,7 @@
 | **Node.js & Trình Quản Lý Gói** | `Node.js v22.15.0` / `npm v10.9.2` | Quản lý phụ thuộc tại thư mục gốc và `frontend/` (tương thích Hardhat 3 + snarkjs + Vite 8) |
 | **Blockchain RPC Node (Local)** | `http://127.0.0.1:8545` (Hardhat Network) | Chain ID: `31337` (Mặc định 20 tài khoản cấp sẵn 10,000 ETH) |
 | **Cổng Frontend Dev / Preview** | `http://localhost:3000` (dev) / `http://127.0.0.1:4173` (preview) | Vite v8.3.8 / Rollup (`235 modules`, CSP bỏ loopback khi khác `31337`) |
-| **IPFS Storage & Dịch Vụ Phụ Trợ** | Kubo `0.32.1` PNET (`:5001` RPC / `:8080` GW), SIWE Private IPFS Gateway (`:8090`, `deploy/ipfs_access_gateway.py` facade 161 dòng trên gói 15 tệp `deploy/genochain_gateway/` [`__init__.py` + 14 module gồm `download_guard.py`] & `ProvenanceStore` DAO), Capsule Dispatcher (`:8091`, `scripts/demo/capsule_dispatcher.py`) + Pinata Cloud tùy chọn | Cách ly PNET (`LIBP2P_FORCE_PNET=1`, `Peers: 0`), EIP-4361 SIWE (`TTL 420s`), ưu tiên Private Gateway fail-closed trên cả `31337` |
+| **IPFS Storage & Dịch Vụ Phụ Trợ** | Kubo `0.32.1` PNET (`:5001` RPC / `:8080` GW), SIWE Private IPFS Gateway (`:8090`, `deploy/ipfs_access_gateway.py` facade 162 dòng trên gói 15 tệp `deploy/genochain_gateway/` [`__init__.py` + 14 module gồm `download_guard.py`] & `ProvenanceStore` DAO), Capsule Dispatcher (`:8091`, `scripts/demo/capsule_dispatcher.py`) + Pinata Cloud tùy chọn | Cách ly PNET (`LIBP2P_FORCE_PNET=1`, `Peers: 0`), EIP-4361 SIWE (`TTL 420s`), ưu tiên Private Gateway fail-closed trên cả `31337` |
 | **Python Runtime** | `Python 3.12+` (`.venv`: `web3==7.16.0`, `cryptography==46.0.3`, `eth-account==0.14.0`, `slither-analyzer==0.11.6`, `playwright`) | Sử dụng cho Gateway SIWE, Capsule Dispatcher, kiểm toán Slither/Axe/Playwright và demo CLI |
 
 ---

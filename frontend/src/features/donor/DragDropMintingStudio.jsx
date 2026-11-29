@@ -30,8 +30,12 @@ export default function DragDropMintingStudio({ onPublishSuccess }) {
   const [postMintPassphrase, setPostMintPassphrase] = useState("");
   const [postMintExporting, setPostMintExporting] = useState(false);
   const [postMintPendingFingerprint, setPostMintPendingFingerprint] = useState("");
+  const postMintConfirmAccountRef = useRef("");
+  const activeAccountRef = useRef(account);
+  activeAccountRef.current = account;
 
   useEffect(() => {
+    postMintConfirmAccountRef.current = "";
     setPostMintPendingFingerprint("");
     setPostMintPassphrase("");
     setNeedsPostMintBackup(false);
@@ -614,9 +618,13 @@ export default function DragDropMintingStudio({ onPublishSuccess }) {
           });
         }
       });
-      if (mintRes !== false && account) {
+      const publishAccount = account;
+      if (mintRes !== false && publishAccount) {
         try {
-          if (!(await hasConfirmedVaultBackupAsync(account))) {
+          if (
+            !(await hasConfirmedVaultBackupAsync(publishAccount)) &&
+            (activeAccountRef.current || "").toLowerCase() === publishAccount.toLowerCase()
+          ) {
             setNeedsPostMintBackup(true);
           }
         } catch {}
@@ -630,8 +638,8 @@ export default function DragDropMintingStudio({ onPublishSuccess }) {
     }
   };
 
-  const preparePostMintVaultExport = async () => {
-    if (!account) return null;
+  const preparePostMintVaultExport = async (targetAccount = account) => {
+    if (!targetAccount) return null;
     try {
       validateVaultPassphrase(postMintPassphrase.trim());
     } catch (pwErr) {
@@ -641,22 +649,23 @@ export default function DragDropMintingStudio({ onPublishSuccess }) {
     const activeSigner = signer || (await getProviderAndSigner?.())?.signer || null;
     const exportResult = await exportSovereignVault({
       signer: activeSigner,
-      account,
+      account: targetAccount,
       password: postMintPassphrase.trim(),
       contracts,
       includeMeta: true
     });
     const payloadJson = typeof exportResult === "string" ? exportResult : exportResult.payloadJson;
     const vaultFingerprint = typeof exportResult === "object" && exportResult ? (exportResult.vaultFingerprint || "") : "";
-    const filename = `genochain-sovereign-vault-${account.slice(0, 8)}-${Date.now()}.json`;
+    const filename = `genochain-sovereign-vault-${targetAccount.slice(0, 8)}-${Date.now()}.json`;
     return { payloadJson, vaultFingerprint, filename };
   };
 
   const handlePostMintVaultPicker = async () => {
-    if (!account) return;
+    const exportAccount = account;
+    if (!exportAccount) return;
     setPostMintExporting(true);
     try {
-      const prepared = await preparePostMintVaultExport();
+      const prepared = await preparePostMintVaultExport(exportAccount);
       if (!prepared) return;
       const { payloadJson, vaultFingerprint, filename } = prepared;
       if (typeof window === "undefined" || typeof window.showSaveFilePicker !== "function") {
@@ -679,12 +688,15 @@ export default function DragDropMintingStudio({ onPublishSuccess }) {
         throw writeErr;
       }
 
-      // CRY-02: Confirm exact exportedFingerprint ONLY after writable.close() succeeds
+      // CRY-02: Confirm exact exportedFingerprint ONLY after writable.close() succeeds, bound to exportAccount
       if (vaultFingerprint) {
-        markVaultBackupConfirmed(account, vaultFingerprint);
+        markVaultBackupConfirmed(exportAccount, vaultFingerprint);
       }
+      if ((activeAccountRef.current || "").toLowerCase() !== exportAccount.toLowerCase()) return;
+      postMintConfirmAccountRef.current = "";
       setPostMintPendingFingerprint("");
-      const confirmedNow = await hasConfirmedVaultBackupAsync(account);
+      const confirmedNow = await hasConfirmedVaultBackupAsync(exportAccount);
+      if ((activeAccountRef.current || "").toLowerCase() !== exportAccount.toLowerCase()) return;
       if (confirmedNow) {
         setPostMintPassphrase("");
         setNeedsPostMintBackup(false);
@@ -695,10 +707,12 @@ export default function DragDropMintingStudio({ onPublishSuccess }) {
         showToast(t("vaultNewKeyAddedDuringSaveNotice"), "warning");
       }
     } catch (err) {
-      if (err?.name === "AbortError") {
-        showToast(t("vaultExportCancelledNotice"), "info");
-      } else {
-        showToast(err?.message || t("vaultExportError"), "error");
+      if ((activeAccountRef.current || "").toLowerCase() === exportAccount.toLowerCase()) {
+        if (err?.name === "AbortError") {
+          showToast(t("vaultExportCancelledNotice"), "info");
+        } else {
+          showToast(err?.message || t("vaultExportError"), "error");
+        }
       }
     } finally {
       setPostMintExporting(false);
@@ -706,10 +720,11 @@ export default function DragDropMintingStudio({ onPublishSuccess }) {
   };
 
   const handlePostMintVaultBackup = async () => {
-    if (!account) return;
+    const exportAccount = account;
+    if (!exportAccount) return;
     setPostMintExporting(true);
     try {
-      const prepared = await preparePostMintVaultExport();
+      const prepared = await preparePostMintVaultExport(exportAccount);
       if (!prepared) return;
       const { payloadJson, vaultFingerprint, filename } = prepared;
       const blob = new Blob([payloadJson], { type: "application/json" });
@@ -721,21 +736,36 @@ export default function DragDropMintingStudio({ onPublishSuccess }) {
       link.click();
       document.body.removeChild(link);
       setTimeout(() => URL.revokeObjectURL(url), 1000);
-      // CRY-02: Keep banner visible & unconfirmed until user explicitly confirms file was saved
+      // CRY-02: Keep banner visible & unconfirmed until user confirms saved; ignore stale export if wallet switched
+      if ((activeAccountRef.current || "").toLowerCase() !== exportAccount.toLowerCase()) return;
+      postMintConfirmAccountRef.current = exportAccount.toLowerCase();
       setPostMintPendingFingerprint(vaultFingerprint || "");
       showToast(`${t("vaultExportSuccessPrefix")}. ${t("vaultConfirmSavedPrompt")}`, "info");
     } catch (err) {
-      showToast(err?.message || t("vaultExportError"), "error");
+      if ((activeAccountRef.current || "").toLowerCase() === exportAccount.toLowerCase()) {
+        showToast(err?.message || t("vaultExportError"), "error");
+      }
     } finally {
       setPostMintExporting(false);
     }
   };
 
   const handlePostMintConfirmVaultSaved = async () => {
-    if (!account || !postMintPendingFingerprint) return;
-    markVaultBackupConfirmed(account, postMintPendingFingerprint);
+    const confirmAccount = account;
+    if (!confirmAccount || !postMintPendingFingerprint) return;
+    if (
+      postMintConfirmAccountRef.current &&
+      postMintConfirmAccountRef.current !== confirmAccount.toLowerCase()
+    ) {
+      postMintConfirmAccountRef.current = "";
+      setPostMintPendingFingerprint("");
+      return;
+    }
+    markVaultBackupConfirmed(confirmAccount, postMintPendingFingerprint);
+    postMintConfirmAccountRef.current = "";
     setPostMintPendingFingerprint("");
-    const confirmedNow = await hasConfirmedVaultBackupAsync(account);
+    const confirmedNow = await hasConfirmedVaultBackupAsync(confirmAccount);
+    if ((activeAccountRef.current || "").toLowerCase() !== confirmAccount.toLowerCase()) return;
     if (confirmedNow) {
       setPostMintPassphrase("");
       setNeedsPostMintBackup(false);

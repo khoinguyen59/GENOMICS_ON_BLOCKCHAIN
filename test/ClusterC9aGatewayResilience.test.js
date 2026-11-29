@@ -1121,4 +1121,408 @@ print("GW_IPFS06_ALL_4_SCENARIOS_OK")
     expect(run.status, `STDOUT:\n${run.stdout}\nSTDERR:\n${run.stderr}`).to.equal(0);
     expect(run.stdout).to.include("GW_IPFS06_ALL_4_SCENARIOS_OK");
   });
+
+  it("DEF-01A/B, DEF-02, DEF-03, Low #5 & Low #6: hardens /api/v0/upload/mint-state concurrency caps, nonce burn on aborts, Kubo 502 discrimination/nonce-preservation, per-(session,cid) 4096 row cap, Caddyfile route & UTF-8 BOM AST verifier", function () {
+    // 1. DEF-02: Caddyfile.example exposes exact /api/v0/upload/mint-state route with 64KiB body cap & X-Real-IP forwarding
+    const caddySrc = fs.readFileSync(path.resolve("deploy/Caddyfile.example"), "utf8");
+    const mintBlockMatch = caddySrc.match(/handle\s+\/api\/v0\/upload\/mint-state\s*\{([\s\S]*?)\n\t\}/);
+    expect(mintBlockMatch, "deploy/Caddyfile.example must define handle /api/v0/upload/mint-state").to.not.be.null;
+    expect(mintBlockMatch[1]).to.match(/request_body\s*\{[\s\S]*?max_size\s+64KiB/);
+    expect(mintBlockMatch[1]).to.include("reverse_proxy ipfs-access-gateway:8090");
+    expect(mintBlockMatch[1]).to.include("header_up X-Real-IP {remote_host}");
+
+    const runbookSrc = fs.readFileSync(path.resolve("deploy/DEPLOYMENT_RUNBOOK.md"), "utf8");
+    expect(runbookSrc).to.include("162-line facade");
+    expect(runbookSrc).to.include("/api/v0/upload/mint-state");
+    expect(runbookSrc).to.include("eff_blk - 1");
+
+    const masterRptSrc = fs.readFileSync(
+      path.resolve("docs/reports/08_project_master_audit_and_architecture_report.md"),
+      "utf8"
+    );
+    expect(masterRptSrc).to.include("162-line facade");
+    expect(masterRptSrc).to.not.include("161-line facade");
+
+    // 2. DEF-01A, DEF-01B, DEF-03, Low #5 & Low #6 live Python verification
+    const pyScript = `
+import hashlib, http.client, json, os, socket, struct, subprocess, sys, tempfile, threading, time, urllib.error, urllib.request
+sys.path.insert(0, os.path.abspath("deploy"))
+import ipfs_access_gateway as gw
+from eth_account import Account
+from eth_account.messages import encode_defunct
+
+ALICE = Account.create()
+BOB = Account.create()
+CAROL = Account.create()
+DAVE = Account.create()
+REG = "0x" + "ab" * 20
+CID1 = "QmZ4tDuvesekSs4qM5ZBKpXiZGun7S2CYtEZRB3DYXkjGx"
+CID2 = "QmPZ9qBzzyAtRaQQQUZr6xHS6wVfETRR249s63UME18znJ"
+MH1 = gw.extract_canonical_multihash(CID1)
+MH2 = gw.extract_canonical_multihash(CID2)
+
+class EmptyReg:
+    def is_connected(self): return True
+    def get_all_datasets(self): return []
+    def get_block_number(self): return 10
+    def get_status_updated_events(self, a, b): return []
+
+class ControllableKubo:
+    def __init__(self, pins):
+        self.pins = set(pins)
+        self.fail_exc = None
+    def health_check(self): return True
+    def list_recursive_pins(self):
+        if self.fail_exc is not None:
+            raise self.fail_exc
+        return list(self.pins)
+
+class HasPinOnlyKubo:
+    def __init__(self):
+        self.fail_exc = None
+    def health_check(self): return True
+    def has_pin(self, cid):
+        if self.fail_exc is not None:
+            raise self.fail_exc
+        return True
+
+def sign_mint_headers(acct, port, sha_hex, nonce_val, ts_val, xff=None):
+    uri = f"http://127.0.0.1:{port}/api/v0/upload/mint-state"
+    dom = f"127.0.0.1:{port}"
+    msg = gw.build_siwe_upload_message(31337, REG, sha_hex, acct.address, ts_val, nonce_val, domain=dom, uri=uri)
+    sig = Account.sign_message(encode_defunct(text=msg), acct.key).signature.hex()
+    h = {
+        "Content-Type": "application/json",
+        "X-GenoChain-Address": acct.address,
+        "X-GenoChain-Timestamp": str(ts_val),
+        "X-GenoChain-Nonce": nonce_val,
+        "X-GenoChain-Signature": sig,
+        "X-GenoChain-Content-Sha256": sha_hex,
+        "X-GenoChain-Domain": dom,
+        "X-GenoChain-Uri": uri,
+    }
+    if xff:
+        h["X-Forwarded-For"] = xff
+    return h, uri
+
+def post_mint_http(acct, port, body_bytes, nonce_val, ts_val, sha_override=None, xff=None):
+    sh = sha_override or hashlib.sha256(body_bytes).hexdigest()
+    hdrs, uri = sign_mint_headers(acct, port, sh, nonce_val, ts_val, xff=xff)
+    rq = urllib.request.Request(uri, data=body_bytes, method="POST", headers=hdrs)
+    try:
+        with urllib.request.urlopen(rq, timeout=10) as resp:
+            return resp.status, json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as he:
+        raw = he.read().decode("utf-8")
+        assert len(raw) > 0, f"Received 0-byte HTTP {he.code} response!"
+        return he.code, json.loads(raw)
+
+with tempfile.TemporaryDirectory() as td:
+    db_path = os.path.join(td, "def01_03.sqlite3")
+    kubo = ControllableKubo({CID1, CID2})
+    now_t = int(time.time())
+    srv = gw.create_gateway_server(
+        host="127.0.0.1",
+        port=0,
+        chain_id=31337,
+        registry_address=REG,
+        registry_adapter=EmptyReg(),
+        kubo_adapter=kubo,
+        upload_policy="open-dev",
+        state_db_path=db_path,
+        max_workers=12,
+        max_concurrent_uploads_per_wallet=2,
+        max_concurrent_uploads_per_ip=3,
+        max_concurrent_uploads_global=4,
+        trusted_proxy_cidrs="127.0.0.1/32",
+        upload_body_deadline_sec=0.9,
+        upload_idle_timeout_sec=0.45,
+        bad_auth_rate_per_min=8,
+    )
+    port = srv.server_address[1]
+    srv.gateway_upload_limiter.record_pending_upload(CID1, ALICE.address.lower(), 512, now_t - 5)
+    srv.gateway_upload_limiter.record_pending_upload(CID2, ALICE.address.lower(), 512, now_t - 5)
+    t_srv = threading.Thread(target=srv.serve_forever, daemon=True)
+    t_srv.start()
+
+    stalled_socks = []
+    try:
+        def open_stalled(acct, nonce_val, xff):
+            sh = hashlib.sha256(b"s" * 128).hexdigest()
+            hdrs, _ = sign_mint_headers(acct, port, sh, nonce_val, now_t, xff=xff)
+            s = socket.create_connection(("127.0.0.1", port), timeout=5)
+            lines = [f"POST /api/v0/upload/mint-state HTTP/1.1", f"Host: 127.0.0.1:{port}", "Content-Length: 128"]
+            for k, v in hdrs.items():
+                lines.append(f"{k}: {v}")
+            s.sendall(("\\r\\n".join(lines) + "\\r\\n\\r\\n").encode("ascii"))
+            return s
+
+        # --- DEF-01A: Enforce per-wallet (2), per-IP (3), global (4) concurrency caps & keep /healthz 200 OK ---
+        stalled_socks.append(open_stalled(ALICE, "Def01aAliceStall0001", "198.51.100.10"))
+        stalled_socks.append(open_stalled(ALICE, "Def01aAliceStall0002", "198.51.100.10"))
+        time.sleep(0.08)
+        # 3rd concurrent mint-state from ALICE -> immediate 429 per-wallet cap!
+        st_w, body_w = post_mint_http(ALICE, port, json.dumps({"mintSessionId": "capw", "action": "state", "mintStage": "uploaded", "cids": [CID1]}).encode(), "Def01aAliceStall0003", now_t, xff="198.51.100.10")
+        assert st_w == 429 and "wallet" in body_w.get("error", "").lower(), f"Expected per-wallet 429, got {(st_w, body_w)}"
+
+        # 3rd concurrent on SAME IP 198.51.100.10 from BOB fills IP cap (3); 4th on same IP from CAROL -> 429 per-IP cap!
+        stalled_socks.append(open_stalled(BOB, "Def01aBobStall000001", "198.51.100.10"))
+        time.sleep(0.08)
+        st_ip, body_ip = post_mint_http(CAROL, port, json.dumps({"mintSessionId": "capip", "action": "state", "mintStage": "uploaded", "cids": [CID1]}).encode(), "Def01aCarolCapIp0001", now_t, xff="198.51.100.10")
+        assert st_ip == 429 and "ip" in body_ip.get("error", "").lower(), f"Expected per-IP 429, got {(st_ip, body_ip)}"
+
+        # 4th concurrent from CAROL on IP2 fills global cap (4); 5th from DAVE on IP3 -> 429 global cap!
+        stalled_socks.append(open_stalled(CAROL, "Def01aCarolStall0001", "198.51.100.20"))
+        time.sleep(0.08)
+        st_gl, body_gl = post_mint_http(DAVE, port, json.dumps({"mintSessionId": "capgl", "action": "state", "mintStage": "uploaded", "cids": [CID1]}).encode(), "Def01aDaveCapGl00001", now_t, xff="198.51.100.30")
+        assert st_gl == 429 and "concurrency" in body_gl.get("error", "").lower(), f"Expected global 429, got {(st_gl, body_gl)}"
+
+        # While all 4 upload slots are stalled, 10/10 /healthz probes MUST return 200 OK!
+        for hi in range(10):
+            hc = http.client.HTTPConnection("127.0.0.1", port, timeout=3)
+            hc.request("GET", "/healthz")
+            hr = hc.getresponse()
+            hb = json.loads(hr.read().decode("utf-8"))
+            hc.close()
+            assert hr.status == 200 and hb.get("status") == "ok", f"/healthz failed under mint-state stall at {hi}: {(hr.status, hb)}"
+
+        # Wait for the 4 stalled sockets to hit 408 timeout and verify ALL 4 release slots + burn nonces!
+        for idx_s, s_st in enumerate(stalled_socks):
+            s_st.settimeout(4.0)
+            resp_408 = s_st.recv(4096)
+            assert b" 408 " in resp_408.splitlines()[0], f"Stalled socket {idx_s} expected 408, got {resp_408[:80]!r}"
+            s_st.close()
+        stalled_socks.clear()
+
+        # --- DEF-01B: Single (nonce, sig) burned on 408 timeout, truncated-EOF 400, wrong-SHA 400, and OSError abort ---
+        # 1) Replay 408-burned nonce -> 401!
+        st_r408, _ = post_mint_http(ALICE, port, b"s" * 128, "Def01aAliceStall0001", now_t, xff="198.51.100.10")
+        assert st_r408 == 401, f"408-burned nonce replay MUST return 401, got {st_r408}"
+
+        # 2) Truncated-EOF 400 -> nonce burned (replay returns 401)
+        n_eof = "Def01bTruncEof000001"
+        sh_eof = hashlib.sha256(b"e" * 100).hexdigest()
+        hdrs_eof, _ = sign_mint_headers(ALICE, port, sh_eof, n_eof, now_t, xff="198.51.100.40")
+        with socket.create_connection(("127.0.0.1", port), timeout=5) as s_eof:
+            req_eof = [f"POST /api/v0/upload/mint-state HTTP/1.1", f"Host: 127.0.0.1:{port}", "Content-Length: 100"]
+            for k, v in hdrs_eof.items():
+                req_eof.append(f"{k}: {v}")
+            s_eof.sendall(("\\r\\n".join(req_eof) + "\\r\\n\\r\\n" + "e" * 10).encode("ascii"))
+            s_eof.shutdown(socket.SHUT_WR)
+            resp_eof = s_eof.recv(4096)
+            assert b" 400 " in resp_eof.splitlines()[0], f"Expected 400 on truncated EOF, got {resp_eof[:80]!r}"
+        st_reof, _ = post_mint_http(ALICE, port, b"e" * 100, n_eof, now_t, xff="198.51.100.40")
+        assert st_reof == 401, f"Truncated-EOF nonce replay MUST return 401, got {st_reof}"
+
+        # 3) Wrong-SHA full-body 400 -> nonce burned (replay returns 401)
+        n_sha = "Def01bWrongSha000001"
+        good_payload = json.dumps({"mintSessionId": "s_sha", "action": "state", "mintStage": "uploaded", "cids": [CID1]}).encode()
+        bad_payload = b"X" * len(good_payload)
+        sh_signed = hashlib.sha256(good_payload).hexdigest()
+        st_sha, body_sha = post_mint_http(ALICE, port, bad_payload, n_sha, now_t, sha_override=sh_signed, xff="198.51.100.41")
+        assert st_sha == 400 and "sha-256" in body_sha.get("error", "").lower(), f"Expected 400 SHA mismatch, got {(st_sha, body_sha)}"
+        st_rsha, _ = post_mint_http(ALICE, port, good_payload, n_sha, now_t, xff="198.51.100.41")
+        assert st_rsha == 401, f"Wrong-SHA nonce replay MUST return 401, got {st_rsha}"
+
+        # 4) OSError abort mid-body (TCP RST via SO_LINGER) -> nonce burned (replay returns 401) & worker stays healthy
+        n_os = "Def01bOsErrorRst0001"
+        sh_os = hashlib.sha256(b"o" * 120).hexdigest()
+        hdrs_os, _ = sign_mint_headers(ALICE, port, sh_os, n_os, now_t, xff="198.51.100.42")
+        s_os = socket.create_connection(("127.0.0.1", port), timeout=5)
+        s_os.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+        req_os = [f"POST /api/v0/upload/mint-state HTTP/1.1", f"Host: 127.0.0.1:{port}", "Content-Length: 120"]
+        for k, v in hdrs_os.items():
+            req_os.append(f"{k}: {v}")
+        s_os.sendall(("\\r\\n".join(req_os) + "\\r\\n\\r\\n" + "o" * 4).encode("ascii"))
+        time.sleep(0.08)
+        s_os.close()
+        time.sleep(0.15)
+        st_ros, _ = post_mint_http(ALICE, port, b"o" * 120, n_os, now_t, xff="198.51.100.42")
+        assert st_ros == 401, f"OSError-aborted nonce replay MUST return 401, got {st_ros}"
+
+        # 5) Verify bad_auth_ip_limiter records malformed/SHA-mismatch bodies and rate-limits repeat abuse with 429
+        abuse_ip = "198.51.100.49"
+        saw_bad_auth_429 = False
+        for bi in range(10):
+            n_bi = f"Def01bBadAuthAbuse{bi:02d}"
+            st_bi, _ = post_mint_http(ALICE, port, b"Y" * 32, n_bi, now_t, sha_override=hashlib.sha256(b"Z" * 32).hexdigest(), xff=abuse_ip)
+            if st_bi == 429:
+                saw_bad_auth_429 = True
+                break
+        assert saw_bad_auth_429, "Repeated SHA-mismatch bodies on /api/v0/upload/mint-state MUST trip bad_auth_ip_limiter 429!"
+
+        # --- DEF-03: Kubo URLError & Kubo RuntimeError -> HTTP 502 JSON, requestsDenied++, preserve nonce for retry ---
+        def get_requests_denied():
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/metrics", timeout=5) as mr:
+                txt = mr.read().decode("utf-8")
+            for line in txt.splitlines():
+                if line.startswith("genochain_ipfs_gateway_requests_denied_total "):
+                    return int(float(line.split()[-1]))
+            raise AssertionError("requests_denied_total metric missing")
+
+        resume_body = json.dumps({"mintSessionId": "def03_sess", "action": "resume_check_and_hold", "cids": [CID1]}).encode()
+
+        # 3a) URLError -> 502, requestsDenied++, nonce preserved -> retry succeeds 200!
+        kubo.fail_exc = urllib.error.URLError("Kubo daemon unreachable")
+        den_before = get_requests_denied()
+        n_url = "Def03KuboUrlErr00001"
+        st_u502, b_u502 = post_mint_http(ALICE, port, resume_body, n_url, now_t, xff="198.51.100.51")
+        assert st_u502 == 502 and "unavailable" in b_u502.get("error", "").lower(), f"Expected 502 on Kubo URLError, got {(st_u502, b_u502)}"
+        assert get_requests_denied() == den_before + 1, "requestsDenied did not increment on 502 URLError"
+        kubo.fail_exc = None
+        st_u200, b_u200 = post_mint_http(ALICE, port, resume_body, n_url, now_t, xff="198.51.100.51")
+        assert st_u200 == 200 and b_u200.get("pinsAlive") is True, f"Nonce was NOT preserved after 502 URLError: {(st_u200, b_u200)}"
+        # Replaying AFTER the 200 OK MUST now return 401!
+        st_u401, _ = post_mint_http(ALICE, port, resume_body, n_url, now_t, xff="198.51.100.51")
+        assert st_u401 == 401, f"Nonce was NOT burned after successful 200 retry: {st_u401}"
+
+        # 3b) Kubo RuntimeError (kubo_adapter.py:318) -> MUST be 502 (NOT 429!), requestsDenied++, nonce preserved!
+        kubo.fail_exc = RuntimeError("Unexpected non-object JSON payload from Kubo /api/v0/pin/ls.")
+        den_before2 = get_requests_denied()
+        n_rt = "Def03KuboRtErr000001"
+        st_r502, b_r502 = post_mint_http(ALICE, port, resume_body, n_rt, now_t, xff="198.51.100.52")
+        assert st_r502 == 502 and "unavailable" in b_r502.get("error", "").lower(), f"Expected 502 (not 429) on Kubo RuntimeError, got {(st_r502, b_r502)}"
+        assert get_requests_denied() == den_before2 + 1, "requestsDenied did not increment on 502 RuntimeError"
+        kubo.fail_exc = None
+        st_r200, b_r200 = post_mint_http(ALICE, port, resume_body, n_rt, now_t, xff="198.51.100.52")
+        assert st_r200 == 200 and b_r200.get("pinsAlive") is True, f"Nonce was NOT preserved after 502 RuntimeError: {(st_r200, b_r200)}"
+
+        # 3c) Direct has_pin() OSError -> 502 (never crash), and malformed non-string list_recursive_pins() -> _UpstreamStorageError / 502
+        hp_kubo = HasPinOnlyKubo()
+        hp_kubo.fail_exc = OSError("Kubo socket broken")
+        st_hp, b_hp = srv.gateway_upload_limiter.handle_mint_state_payload(
+            ALICE.address, {"mintSessionId": "def03_sess", "action": "resume_check_and_hold", "cids": [CID1]}, kubo_adapter=hp_kubo, now_ts=now_t
+        )
+        assert st_hp == 502 and "unavailable" in b_hp.get("error", "").lower(), f"Expected 502 on has_pin OSError, got {(st_hp, b_hp)}"
+
+        class NonStringPinKubo:
+            def list_recursive_pins(self): return [{"corrupt": 1}]
+        try:
+            srv.gateway_upload_limiter.resume_check_and_hold("def03_sess", [CID1], ALICE.address, kubo_adapter=NonStringPinKubo(), now_ts=now_t)
+            raise AssertionError("Non-string Kubo pin entry MUST raise _UpstreamStorageError")
+        except srv.gateway_upload_limiter._UpstreamStorageError:
+            pass
+        st_ns, _ = srv.gateway_upload_limiter.handle_mint_state_payload(
+            ALICE.address, {"mintSessionId": "def03_sess", "action": "resume_check_and_hold", "cids": [CID1]}, kubo_adapter=NonStringPinKubo(), now_ts=now_t
+        )
+        assert st_ns == 502, f"Expected 502 on malformed Kubo pin entry, got {st_ns}"
+
+        # 3d) Validation & deduplication edge cases: duplicate CIDs -> heldCount=1, boolean holdSec -> 400, falsy non-list cids:"" -> 400 (no delete!)
+        st_dup, b_dup = srv.gateway_upload_limiter.handle_mint_state_payload(
+            ALICE.address, {"mintSessionId": "def03_sess", "action": "state", "mintStage": "uploaded", "cids": [CID1, CID1]}, now_ts=now_t
+        )
+        assert st_dup == 200 and b_dup.get("heldCount") == 1, f"Duplicate CIDs MUST deduplicate heldCount to 1, got {(st_dup, b_dup)}"
+        st_bh, _ = srv.gateway_upload_limiter.handle_mint_state_payload(
+            ALICE.address, {"mintSessionId": "def03_sess", "action": "state", "mintStage": "uploaded", "cids": [CID1], "holdSec": True}, now_ts=now_t
+        )
+        assert st_bh == 400, f"Boolean holdSec MUST return 400, got {st_bh}"
+        st_fc, _ = srv.gateway_upload_limiter.handle_mint_state_payload(
+            ALICE.address, {"mintSessionId": "def03_sess", "action": "state", "mintStage": "cancelled", "cids": ""}, now_ts=now_t
+        )
+        assert st_fc == 400, f"Falsy non-list cids='' MUST return 400 (never delete all rows), got {st_fc}"
+        assert gw.ProvenanceStore.has_active_session_id_for_uploader(srv.gateway_upload_limiter._conn, "def03_sess", ALICE.address.lower(), now_t) is True
+
+        # --- Low #5: Global 4096 row cap enforced when adding a NEW CID to an existing active mint_session_id, while renewing existing (session, cid) remains exempt ---
+        lim = srv.gateway_upload_limiter
+        with lim._lock, gw._sqlite_write_tx(lim._conn):
+            # Ensure def03_sess + CID1 is active; fill remaining rows up to exact 4096 total active rows!
+            cur_rows = gw.ProvenanceStore.count_active_upload_sessions_total(lim._conn, now_t)
+            need = max(0, 4096 - cur_rows)
+            for ri in range(need):
+                gw.ProvenanceStore.upsert_upload_session(
+                    lim._conn,
+                    (f"fill_sess_{ri}", CID1, MH1, BOB.address.lower(), "uploaded", "", "", "", now_t, now_t, now_t + 3600),
+                )
+            assert gw.ProvenanceStore.count_active_upload_sessions_total(lim._conn, now_t) == 4096
+
+        # Unauthorized caller probing ALICE's CID at 4096 rows -> MUST return 403 PermissionError (NOT 429 capacity!)
+        st_u403, _ = lim.handle_mint_state_payload(
+            BOB.address, {"mintSessionId": "bob_probe_4096", "action": "state", "mintStage": "uploaded", "cids": [CID1]}, now_ts=now_t
+        )
+        assert st_u403 == 403, f"Unauthorized caller at 4096 rows MUST receive 403 before 429, got {st_u403}"
+
+        # Reusing active def03_sess with a NEW CID (CID2) or mixed [CID1, CID2] -> MUST return HTTP 429 (NOT bypass 4096 cap!) and burn nonce!
+        add_new_cid_body = json.dumps({"mintSessionId": "def03_sess", "action": "state", "mintStage": "uploaded", "cids": [CID2]}).encode()
+        n_cap = "Low5CapOverflow00001"
+        st_c429, b_c429 = post_mint_http(ALICE, port, add_new_cid_body, n_cap, now_t, xff="198.51.100.53")
+        assert st_c429 == 429 and "global active mint session cap" in b_c429.get("error", "").lower(), f"Expected 429 adding new CID at 4096 rows, got {(st_c429, b_c429)}"
+        st_c429_replay, _ = post_mint_http(ALICE, port, add_new_cid_body, n_cap, now_t, xff="198.51.100.53")
+        assert st_c429_replay == 401, f"429 capacity-overflow abuse nonce MUST be burned, got {st_c429_replay}"
+        st_mix429, _ = lim.handle_mint_state_payload(
+            ALICE.address, {"mintSessionId": "def03_sess", "action": "state", "mintStage": "uploaded", "cids": [CID1, CID2]}, now_ts=now_t
+        )
+        assert st_mix429 == 429, f"Mixed [existing, new] batch at 4096 rows MUST return 429, got {st_mix429}"
+
+        # Renewing the EXISTING (def03_sess, CID1) row (even duplicated [CID1, CID1]) at 4096 rows -> MUST remain exempt and return 200 OK with heldCount=1!
+        renew_body = json.dumps({"mintSessionId": "def03_sess", "action": "state", "mintStage": "committed", "cids": [CID1, CID1]}).encode()
+        st_ren, b_ren = post_mint_http(ALICE, port, renew_body, "Low5RenewExempt00001", now_t, xff="198.51.100.53")
+        assert st_ren == 200 and b_ren.get("heldCount") == 1, f"Renewing existing (session, cid) row MUST succeed at 4096 rows with heldCount=1, got {(st_ren, b_ren)}"
+    finally:
+        for s in stalled_socks:
+            try: s.close()
+            except Exception: pass
+        srv.shutdown()
+        srv.server_close()
+
+    # --- DEF-01A TOCTOU guard: pre-read AND mid-body-read upload nonce saturation rejects /api/v0/upload/mint-state with 429 WITHOUT mutating SQLite ---
+    ns_tiny = gw.NonceStore(upload_max_entries=10, upload_max_entries_per_address=2, db_path=os.path.join(td, "tiny_nonce.sqlite3"))
+    assert ns_tiny.consume_checked(ALICE.address, "TinyNoncePreFilled01", now_ts=now_t, namespace="upload", client_ip="198.51.100.60") == "ok"
+    srv_sat = gw.create_gateway_server(
+        host="127.0.0.1", port=0, chain_id=31337, registry_address=REG,
+        registry_adapter=EmptyReg(), kubo_adapter=kubo, upload_policy="open-dev",
+        state_db_path=os.path.join(td, "tiny_state.sqlite3"),
+        nonce_store=ns_tiny, trusted_proxy_cidrs="127.0.0.1/32",
+    )
+    port_sat = srv_sat.server_address[1]
+    srv_sat.gateway_upload_limiter.record_pending_upload(CID1, ALICE.address.lower(), 512, now_t - 5)
+    srv_sat.gateway_upload_limiter.record_pending_upload(CID2, ALICE.address.lower(), 512, now_t - 5)
+    threading.Thread(target=srv_sat.serve_forever, daemon=True).start()
+    try:
+        # 1) Mid-body-read TOCTOU: slow request passes pre-ecrecover & precheck while 1/2 full; concurrent request fills 2/2; slow request MUST get 429 with ZERO SQLite mutation!
+        slow_body = json.dumps({"mintSessionId": "s_toctou_nomut", "action": "state", "mintStage": "uploaded", "cids": [CID1]}).encode()
+        h_slow, _ = sign_mint_headers(ALICE, port_sat, hashlib.sha256(slow_body).hexdigest(), "TinySlowToctou000001", now_t, xff="198.51.100.60")
+        s_slow = socket.create_connection(("127.0.0.1", port_sat), timeout=5)
+        req_lines = [f"POST /api/v0/upload/mint-state HTTP/1.1", f"Host: 127.0.0.1:{port_sat}", f"Content-Length: {len(slow_body)}"]
+        for k, v in h_slow.items():
+            req_lines.append(f"{k}: {v}")
+        s_slow.sendall(("\\r\\n".join(req_lines) + "\\r\\n\\r\\n").encode("ascii"))
+        time.sleep(0.1)
+        st_fill, _ = post_mint_http(ALICE, port_sat, json.dumps({"mintSessionId": "s_fill_ok", "action": "state", "mintStage": "uploaded", "cids": [CID2]}).encode(), "TinyFillSlot00000002", now_t, xff="198.51.100.60")
+        assert st_fill == 200, f"Expected 200 filling last nonce slot, got {st_fill}"
+        s_slow.sendall(slow_body)
+        resp_slow = s_slow.recv(4096).decode("utf-8", errors="replace")
+        s_slow.close()
+        assert " 429 " in resp_slow.splitlines()[0], f"Mid-body saturated request MUST return 429, got {resp_slow[:120]!r}"
+        assert gw.ProvenanceStore.has_active_session_id_for_uploader(srv_sat.gateway_upload_limiter._conn, "s_toctou_nomut", ALICE.address.lower(), now_t) is False, "Mid-body 429 MUST NOT mutate pending_upload_sessions!"
+
+        # 2) Pre-body-read saturation (bucket already 2/2 full) -> immediate 429
+        st_sat, b_sat = post_mint_http(ALICE, port_sat, json.dumps({"mintSessionId": "s_sat", "action": "state", "mintStage": "uploaded", "cids": [CID1]}).encode(), "TinyNonceOverflow003", now_t, xff="198.51.100.60")
+        assert st_sat == 429 and "ceiling" in b_sat.get("error", "").lower(), f"Expected 429 upload nonce saturation, got {(st_sat, b_sat)}"
+    finally:
+        srv_sat.shutdown()
+        srv_sat.server_close()
+        ns_tiny.close()
+
+    # --- Low #6: verify_gateway_split_ast.py handles UTF-8 BOM snapshots cleanly ---
+    snap_raw = subprocess.check_output(["git", "show", "859d1da:deploy/ipfs_access_gateway.py"])
+    bom_snap = os.path.join(td, "bom_snapshot.py")
+    with open(bom_snap, "wb") as bf:
+        bf.write(b"\\xef\\xbb\\xbf" + snap_raw)
+    ast_res = subprocess.run(
+        [sys.executable, "scripts/audit/verify_gateway_split_ast.py", "--before", bom_snap, "--allow-delta"],
+        capture_output=True, text=True,
+    )
+    assert ast_res.returncode == 0 and "GATEWAY_SPLIT_AST PASS" in ast_res.stdout, f"BOM AST check failed: {ast_res.stdout}\\n{ast_res.stderr}"
+
+print("DEF01_02_03_LOW5_LOW6_ALL_OK")
+`;
+    const run = spawnSync(PYTHON_BIN, ["-c", pyScript], {
+      cwd: path.resolve("."),
+      encoding: "utf8",
+      timeout: 60000,
+      env: { ...process.env, PYTHONDONTWRITEBYTECODE: "1" },
+    });
+    expect(run.status, `STDOUT:\n${run.stdout}\nSTDERR:\n${run.stderr}`).to.equal(0);
+    expect(run.stdout).to.include("DEF01_02_03_LOW5_LOW6_ALL_OK");
+  });
 });

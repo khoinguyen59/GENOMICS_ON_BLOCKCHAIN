@@ -135,7 +135,7 @@ def _package_sql_strings(pkg: Path) -> set[str]:
     """All string constants in the package + the ProvenanceStore class-level composed SQL constants."""
     out: set[str] = set()
     for p in sorted(pkg.glob("*.py")):
-        for node in ast.walk(ast.parse(p.read_text(encoding="utf-8"))):
+        for node in ast.walk(ast.parse(p.read_text(encoding="utf-8-sig"))):
             if isinstance(node, ast.Constant) and isinstance(node.value, str):
                 out.add(_norm_sql(node.value))
             elif isinstance(node, ast.JoinedStr):
@@ -185,7 +185,7 @@ def main(argv=None) -> int:
     failures: list[str] = []
     notes: list[str] = []
 
-    before_src = Path(args.before).read_text(encoding="utf-8")
+    before_src = Path(args.before).read_text(encoding="utf-8-sig")
     b_defs, b_imports, b_other, _ = collect(before_src, "before")
     if b_other:
         failures.append(f"before: unexpected non-definition top-level statements {b_other}")
@@ -214,7 +214,7 @@ def main(argv=None) -> int:
         if not path.is_file():
             failures.append(f"missing module {path}")
             continue
-        src = path.read_text(encoding="utf-8")
+        src = path.read_text(encoding="utf-8-sig")
         defs, imps, other, tree = collect(src, mod)
         if other:
             failures.append(f"{mod}: non-definition top-level statements {other}")
@@ -319,7 +319,7 @@ print(json.dumps(out))
             if v:
                 failures.append(f"{mode} import: {k} -> {v[:20]}")
 
-    facade_src = Path(args.facade).read_text(encoding="utf-8")
+    facade_src = Path(args.facade).read_text(encoding="utf-8-sig")
     ftree = ast.parse(facade_src)
     if not (ftree.body and is_main_guard(ftree.body[-1]) and "main()" in ast.unparse(ftree.body[-1])):
         failures.append("facade must end with `if __name__ == \"__main__\": main()`")

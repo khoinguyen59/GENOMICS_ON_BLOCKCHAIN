@@ -31,6 +31,7 @@ import {
   importSovereignKeyVault,
   validateVaultPassphrase,
   hasConfirmedVaultBackup,
+  hasConfirmedVaultBackupAsync,
   markVaultBackupConfirmed,
   computeOwnerVaultFingerprintSync,
   computeOwnerVaultFingerprint,
@@ -2435,11 +2436,10 @@ export async function searchDatasetsByBlindTag({
   }
 
   const blindTag = computeBlindTagHex(effectiveKey, effectiveValue, effectiveSalt);
-  const targetDatasets =
-    resolvedCohortId && /^\d+$/.test(resolvedCohortId)
-      ? (datasets || []).filter((d) => String(d?.dataId ?? "") === resolvedCohortId)
-      : (datasets || []);
-  const effectiveDatasets = targetDatasets.length > 0 ? targetDatasets : (datasets || []);
+  const isNumericCohortFilter = Boolean(resolvedCohortId && /^\d+$/.test(resolvedCohortId));
+  const effectiveDatasets = isNumericCohortFilter
+    ? (datasets || []).filter((d) => String(d?.dataId ?? "") === resolvedCohortId)
+    : (datasets || []);
   const checks = await runWithConcurrency(
     effectiveDatasets,
     async (d) => {
@@ -3250,6 +3250,7 @@ export {
   decryptGenomicDataChunked,
   validateVaultPassphrase,
   hasConfirmedVaultBackup,
+  hasConfirmedVaultBackupAsync,
   markVaultBackupConfirmed,
   computeOwnerVaultFingerprintSync,
   computeOwnerVaultFingerprint,

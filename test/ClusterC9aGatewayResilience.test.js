@@ -857,6 +857,33 @@ assert (ok3, code3) == (False, 503)
 STATE["disabled"] = True
 ok4, code4, _ = gw.authorize_cid_access(adapter, 1, CID, DISP)
 assert (ok4, code4) == (False, 403), f"Expected 403 when dispatcher revoked between 503 and retry, got {(ok4, code4)}"
+
+# Fail-closed confirm_blk RPC error & lagging block_number guard (GW-04):
+# NEVER fall back to stale pre-scan item(status=0) when getGenomicData fails or RPC lags at confirm_blk!
+STATE["disabled"] = False
+STATE["delivered"].clear()
+STATE["blk"] = BLOCK_B + 5
+orig_gd = FakeContract.functions.getGenomicData
+def _fail_confirm_gd(did):
+    def _f(blk):
+        if blk == BLOCK_B + 6:
+            raise ConnectionError("RPC timeout at confirm_blk")
+        return (1, 1, OWNER, b"\\xaa"*32, CID, CID, CID, 10, 86400, 0, 65, 1)
+    return FakeCall(_f)
+FakeContract.functions.getGenomicData = staticmethod(_fail_confirm_gd)
+def _bump_to_err_blk(d_id, cs_caller, cs_buyer, scan_head_blk):
+    STATE["blk"] = BLOCK_B + 6
+adapter._pre_confirm_hook = _bump_to_err_blk
+ok5, code5, _ = gw.authorize_cid_access(adapter, 1, CID, DISP)
+assert (ok5, code5) == (False, 502), f"Expected 502 fail-closed on confirm_blk RPC error, got {(ok5, code5)}"
+FakeContract.functions.getGenomicData = orig_gd
+STATE["blk"] = BLOCK_B + 10
+def _lag_blk(d_id, cs_caller, cs_buyer, scan_head_blk):
+    STATE["blk"] = BLOCK_B + 8
+adapter._pre_confirm_hook = _lag_blk
+ok6, code6, _ = gw.authorize_cid_access(adapter, 1, CID, DISP)
+assert (ok6, code6) == (False, 502), f"Expected 502 fail-closed on lagging confirm_blk < scan_head_blk, got {(ok6, code6)}"
+adapter._pre_confirm_hook = None
 print("PHASE_E_SAME_BLOCK_BUYER65_OK")
 `);
       expect(phaseE.status, phaseE.stderr).to.equal(0);
@@ -868,13 +895,14 @@ print("PHASE_E_SAME_BLOCK_BUYER65_OK")
 
   it("CP-3 / IPFS-06 (Private Gateway Scenarios A/B/C/D): enforces composite (mint_session_id, cid) table in provenance_store, finite max_commit_hold_sec, /api/v0/upload/mint-state resume, and atomic _MultihashPinLockPool Resume <-> GC synchronization", function () {
     const pyScript = `
-import hashlib, json, os, sqlite3, sys, tempfile, threading, time, urllib.request
+import hashlib, json, os, sqlite3, sys, tempfile, threading, time, urllib.error, urllib.request
 sys.path.insert(0, "deploy")
 import ipfs_access_gateway as gw
 from eth_account import Account
 from eth_account.messages import encode_defunct
 
 ALICE = Account.create()
+BOB = Account.create()
 CID1 = "QmZ4tDuvesekSs4qM5ZBKpXiZGun7S2CYtEZRB3DYXkjGx"
 MH1 = gw.extract_canonical_multihash(CID1)
 CID2 = "QmPZ9qBzzyAtRaQQQUZr6xHS6wVfETRR249s63UME18znJ"
@@ -888,9 +916,11 @@ class ThreadSafeMockKubo:
         self.pins = set(initial_pins)
         self.unpin_hook = None
         self.repin_calls = []
+        self.list_pins_calls = 0
     def health_check(self): return True
     def list_recursive_pins(self):
         with self._lock:
+            self.list_pins_calls += 1
             return list(self.pins)
     def list_dag_refs(self, cid, **kw): return []
     def pin_cid(self, cid):
@@ -932,12 +962,24 @@ with tempfile.TemporaryDirectory() as td:
       unp_a = rec.reconcile_orphan_uploads(now_ts=t0 + 120)
       assert CID1 not in unp_a and CID1 in kubo.pins, f"Scenario A failed: sess1 pin was unpinned! {unp_a}"
 
-      # Scenario B: Committed without reveal is held up to finite max_commit_hold_sec (600s), then cleanly unpinned after expiry!
+      # Scenario B: Committed without reveal is held up to finite max_commit_hold_sec (600s), even after resume_check_and_hold,
+      # and rotating mintSessionId NEVER bypasses max_commit_hold_sec; unauthorized BOB gets 403 with 0 Kubo oracle calls!
       lim.upsert_mint_session_state("sess1", [CID1], ALICE.address, "committed", hold_sec=300, max_commit_hold_sec=600, now_ts=t0 + 400)
-      unp_b1 = rec.reconcile_orphan_uploads(now_ts=t0 + 550)
+      pins_calls_before = kubo.list_pins_calls
+      st_bob_st, _ = lim.handle_mint_state_payload(BOB.address, {"mintSessionId": "bob_s1", "action": "state", "mintStage": "committed", "cids": [CID1]}, kubo_adapter=kubo, now_ts=t0 + 410)
+      st_bob_res, _ = lim.handle_mint_state_payload(BOB.address, {"mintSessionId": "bob_s2", "action": "resume_check_and_hold", "cids": [CID1]}, kubo_adapter=kubo, now_ts=t0 + 415)
+      assert st_bob_st == 403 and st_bob_res == 403, f"Unauthorized BOB must be 403, got {(st_bob_st, st_bob_res)}"
+      assert kubo.list_pins_calls == pins_calls_before, "Unauthorized caller MUST NOT trigger Kubo list_recursive_pins oracle!"
+      # Resume right before ceiling (t0+590 -> hold_until=t0+600) MUST NOT bump pending_uploads.uploaded_at past max_commit_hold_sec!
+      res_pre_exp = lim.resume_check_and_hold("sess1", [CID1], ALICE.address, kubo_adapter=kubo, hold_sec=300, max_commit_hold_sec=600, now_ts=t0 + 590)
+      assert res_pre_exp["pinsAlive"] is True and res_pre_exp["holdUntil"] == t0 + 600, f"Unexpected pre-expiry hold: {res_pre_exp}"
+      unp_b1 = rec.reconcile_orphan_uploads(now_ts=t0 + 595)
       assert CID1 not in unp_b1 and CID1 in kubo.pins, "Scenario B failed: unpinned before max_commit_hold_sec!"
+      # Rotating mintSessionId at t0+601 MUST fail 400 (expired) and NEVER reset orig_created!
+      st_rot, _ = lim.handle_mint_state_payload(ALICE.address, {"mintSessionId": "sess1_rotated", "action": "state", "mintStage": "committed", "cids": [CID1]}, kubo_adapter=kubo, default_hold_sec=300, max_commit_hold_sec=600, now_ts=t0 + 601)
+      assert st_rot == 400, f"mintSessionId rotation after max_commit_hold_sec MUST be rejected 400, got {st_rot}"
       unp_b2 = rec.reconcile_orphan_uploads(now_ts=t0 + 605)
-      assert CID1 in unp_b2 and CID1 not in kubo.pins, f"Scenario B failed: not unpinned after finite ceiling! {unp_b2}"
+      assert CID1 in unp_b2 and CID1 not in kubo.pins, f"Scenario B failed: not unpinned right after finite ceiling! {unp_b2}"
 
       # Scenario C: Resume after GC via POST /api/v0/upload/mint-state returns pinsAlive=False!
       st_c, body_c = lim.handle_mint_state_payload(
@@ -1002,42 +1044,67 @@ with tempfile.TemporaryDirectory() as td:
       other_conn.close()
       assert CID3 not in unp_xp and CID3 in kubo.pins and CID3 in kubo.repin_calls, f"Cross-process TOCTOU recovery failed: {unp_xp}, repins={kubo.repin_calls}"
 
-      # Verify live HTTP POST /api/v0/upload/mint-state route on BoundedThreadingHTTPServer
+      # Verify live HTTP POST /api/v0/upload/mint-state route on BoundedThreadingHTTPServer (owner 200, unauthorized BOB 403, Slowloris 408)
+      now_http = int(time.time())
+      kubo.pins.add(CID3)
+      lim.record_pending_upload(CID3, ALICE.address.lower(), 1024, now_http - 10)
       srv = gw.create_gateway_server(
           host="127.0.0.1", port=0, chain_id=31337, registry_address="0x" + "aa" * 20,
           registry_adapter=EmptyReg(), kubo_adapter=kubo, upload_policy="open-dev",
-          state_db_path=db_path,
+          state_db_path=db_path, upload_body_deadline_sec=1.0, upload_idle_timeout_sec=0.4,
       )
       port = srv.server_address[1]
       t_srv = threading.Thread(target=srv.serve_forever, daemon=True)
       t_srv.start()
       try:
-          body_bytes = json.dumps({"mintSessionId": "httpSess01", "action": "resume_check_and_hold", "cids": [CID3]}).encode("utf-8")
-          sha_hex = hashlib.sha256(body_bytes).hexdigest()
-          now_http = int(time.time())
-          nonce_http = "MintStateHttpNonce0001"
           uri_http = f"http://127.0.0.1:{port}/api/v0/upload/mint-state"
-          msg = gw.build_siwe_upload_message(31337, "0x" + "aa" * 20, sha_hex, ALICE.address, now_http, nonce_http, domain=f"127.0.0.1:{port}", uri=uri_http)
-          sig = Account.sign_message(encode_defunct(text=msg), ALICE.key).signature.hex()
-          req = urllib.request.Request(
-              uri_http,
-              data=body_bytes,
-              method="POST",
-              headers={
-                  "Content-Type": "application/json",
-                  "X-GenoChain-Address": ALICE.address,
-                  "X-GenoChain-Timestamp": str(now_http),
-                  "X-GenoChain-Nonce": nonce_http,
-                  "X-GenoChain-Signature": sig,
-                  "X-GenoChain-Content-Sha256": sha_hex,
-                  "X-GenoChain-Domain": f"127.0.0.1:{port}",
-                  "X-GenoChain-Uri": uri_http,
-              },
-          )
-          with urllib.request.urlopen(req, timeout=10) as resp:
-              assert resp.status == 200
-              http_res = json.loads(resp.read().decode("utf-8"))
-              assert http_res["pinsAlive"] is True
+          def _post_mint_state(acct, body_dict, nonce_val):
+              bb = json.dumps(body_dict).encode("utf-8")
+              sh = hashlib.sha256(bb).hexdigest()
+              msg = gw.build_siwe_upload_message(31337, "0x" + "aa" * 20, sh, acct.address, now_http, nonce_val, domain=f"127.0.0.1:{port}", uri=uri_http)
+              sig = Account.sign_message(encode_defunct(text=msg), acct.key).signature.hex()
+              rq = urllib.request.Request(
+                  uri_http, data=bb, method="POST",
+                  headers={
+                      "Content-Type": "application/json",
+                      "X-GenoChain-Address": acct.address,
+                      "X-GenoChain-Timestamp": str(now_http),
+                      "X-GenoChain-Nonce": nonce_val,
+                      "X-GenoChain-Signature": sig,
+                      "X-GenoChain-Content-Sha256": sh,
+                      "X-GenoChain-Domain": f"127.0.0.1:{port}",
+                      "X-GenoChain-Uri": uri_http,
+                  },
+              )
+              try:
+                  with urllib.request.urlopen(rq, timeout=10) as resp:
+                      return resp.status, json.loads(resp.read().decode("utf-8"))
+              except urllib.error.HTTPError as he:
+                  return he.code, json.loads(he.read().decode("utf-8"))
+
+          st_ok, http_res = _post_mint_state(ALICE, {"mintSessionId": "httpSess01", "action": "resume_check_and_hold", "cids": [CID3]}, "MintStateHttpNonce0001")
+          assert st_ok == 200 and http_res["pinsAlive"] is True, f"Owner HTTP mint-state failed: {(st_ok, http_res)}"
+          st_bob_http, _ = _post_mint_state(BOB, {"mintSessionId": "httpBobEvil01", "action": "resume_check_and_hold", "cids": [CID3]}, "MintStateHttpNonce0002")
+          assert st_bob_http == 403, f"Unauthorized BOB HTTP mint-state MUST be 403, got {st_bob_http}"
+
+          # Slowloris body drip test: send headers with Content-Length=128 and 0 body bytes -> MUST abort with 408!
+          import socket as _sock
+          sh_sl = hashlib.sha256(b"x" * 128).hexdigest()
+          n_sl = "MintStateSlowloris0003"
+          msg_sl = gw.build_siwe_upload_message(31337, "0x" + "aa" * 20, sh_sl, ALICE.address, now_http, n_sl, domain=f"127.0.0.1:{port}", uri=uri_http)
+          sig_sl = Account.sign_message(encode_defunct(text=msg_sl), ALICE.key).signature.hex()
+          with _sock.create_connection(("127.0.0.1", port), timeout=5.0) as s_sl:
+              raw_hdr = (
+                  f"POST /api/v0/upload/mint-state HTTP/1.1\\r\\nHost: 127.0.0.1:{port}\\r\\n"
+                  f"Content-Type: application/json\\r\\nContent-Length: 128\\r\\n"
+                  f"X-GenoChain-Address: {ALICE.address}\\r\\nX-GenoChain-Timestamp: {now_http}\\r\\n"
+                  f"X-GenoChain-Nonce: {n_sl}\\r\\nX-GenoChain-Signature: {sig_sl}\\r\\n"
+                  f"X-GenoChain-Content-Sha256: {sh_sl}\\r\\n"
+                  f"X-GenoChain-Domain: 127.0.0.1:{port}\\r\\nX-GenoChain-Uri: {uri_http}\\r\\n\\r\\n"
+              ).encode("ascii")
+              s_sl.sendall(raw_hdr)
+              resp_raw = s_sl.recv(4096)
+              assert b"408" in resp_raw.splitlines()[0], f"Expected 408 on stalled mint-state body, got {resp_raw[:80]!r}"
       finally:
           srv.shutdown(); srv.server_close()
     finally:

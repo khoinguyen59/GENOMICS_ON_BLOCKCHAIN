@@ -23,7 +23,7 @@ import {
   exportSovereignVault,
   importSovereignVault,
   validateVaultPassphrase,
-  hasConfirmedVaultBackup,
+  hasConfirmedVaultBackupAsync,
   markVaultBackupConfirmed,
   computeBlindTagHex,
   computeDonorWitnessCommitment,
@@ -125,11 +125,7 @@ export default function PatientSovereignVault({
     setShowPassphraseInput(false);
     setVaultFeedback(null);
     setPendingConfirmFingerprint("");
-    try {
-      setVaultBackupConfirmed(account ? hasConfirmedVaultBackup(account) : false);
-    } catch {
-      setVaultBackupConfirmed(false);
-    }
+    setVaultBackupConfirmed(false);
 
     if (account) {
       const targetAcct = account;
@@ -345,13 +341,7 @@ export default function PatientSovereignVault({
   const [showPassphraseInput, setShowPassphraseInput] = useState(true);
   const [useWalletSigVaultKdf, setUseWalletSigVaultKdf] = useState(false);
   const [pendingConfirmFingerprint, setPendingConfirmFingerprint] = useState("");
-  const [vaultBackupConfirmed, setVaultBackupConfirmed] = useState(() => {
-    try {
-      return account ? hasConfirmedVaultBackup(account) : false;
-    } catch {
-      return false;
-    }
-  });
+  const [vaultBackupConfirmed, setVaultBackupConfirmed] = useState(false);
   const fileInputRef = useRef(null);
 
   const grantModalRef = useModalFocusTrap(Boolean(grantModalData), () => setGrantModalData(null));
@@ -478,11 +468,21 @@ export default function PatientSovereignVault({
   };
 
   useEffect(() => {
-    try {
-      setVaultBackupConfirmed(account ? hasConfirmedVaultBackup(account) : false);
-    } catch {
+    let cancelled = false;
+    if (!account) {
       setVaultBackupConfirmed(false);
+      return;
     }
+    void hasConfirmedVaultBackupAsync(account)
+      .then((ok) => {
+        if (!cancelled) setVaultBackupConfirmed(Boolean(ok));
+      })
+      .catch(() => {
+        if (!cancelled) setVaultBackupConfirmed(false);
+      });
+    return () => {
+      cancelled = true;
+    };
   }, [account, datasets]);
 
   const prepareVaultExportPayload = async () => {
@@ -557,7 +557,7 @@ export default function PatientSovereignVault({
         markVaultBackupConfirmed(account, vaultFingerprint);
       }
       setPendingConfirmFingerprint("");
-      const confirmedNow = hasConfirmedVaultBackup(account);
+      const confirmedNow = await hasConfirmedVaultBackupAsync(account);
       setVaultBackupConfirmed(confirmedNow);
 
       const parsed = JSON.parse(payloadJson);
@@ -580,7 +580,7 @@ export default function PatientSovereignVault({
         setVaultFeedback({ type: "error", msg: err.message || t("vaultExportError") });
       }
       try {
-        setVaultBackupConfirmed(account ? hasConfirmedVaultBackup(account) : false);
+        setVaultBackupConfirmed(account ? await hasConfirmedVaultBackupAsync(account) : false);
       } catch {
         setVaultBackupConfirmed(false);
       }
@@ -609,7 +609,7 @@ export default function PatientSovereignVault({
 
       // CRY-02: Do NOT auto-confirm on <a download>; store exact exportedFingerprint until user confirms saved
       setPendingConfirmFingerprint(vaultFingerprint || "");
-      setVaultBackupConfirmed(hasConfirmedVaultBackup(account));
+      setVaultBackupConfirmed(await hasConfirmedVaultBackupAsync(account));
 
       const parsed = JSON.parse(payloadJson);
       const promptMsg = `${t("vaultExportSuccessPrefix")} (${parsed.capsuleCount || 0} ${t("vaultExportCapsulesSuffix")}). ${t("vaultConfirmSavedPrompt")}`;
@@ -623,11 +623,11 @@ export default function PatientSovereignVault({
     }
   };
 
-  const handleConfirmVaultBackupSaved = () => {
+  const handleConfirmVaultBackupSaved = async () => {
     if (!account || !pendingConfirmFingerprint) return;
     markVaultBackupConfirmed(account, pendingConfirmFingerprint);
     setPendingConfirmFingerprint("");
-    const confirmedNow = hasConfirmedVaultBackup(account);
+    const confirmedNow = await hasConfirmedVaultBackupAsync(account);
     setVaultBackupConfirmed(confirmedNow);
     if (confirmedNow) {
       const okMsg = t("vaultBackupConfirmedToast");

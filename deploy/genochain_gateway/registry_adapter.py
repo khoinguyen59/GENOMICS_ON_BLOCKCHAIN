@@ -446,8 +446,12 @@ class Web3RegistryAdapter:
                 delivered_key_hash = bytes(Web3.keccak(text=deliv_key_str))
 
         if delivered_key_hash is None:
+            # Zero ResearcherKeyRegistered events in [min_blk, eff_pos] means the key active AT eff_pos
+            # was set prior to eff_blk; query eff_blk - 1 (when > 0) so a post-delivery same-block key
+            # rotation (eff_blk, tx > eff_tx) never masks the delivered key!
+            hist_blk = (eff_blk - 1) if eff_blk > 0 else 0
             try:
-                hist_key = str(self._call_fn(reg_i.functions.researcherPublicKeys(cs_buyer), eff_blk) or "")
+                hist_key = str(self._call_fn(reg_i.functions.researcherPublicKeys(cs_buyer), hist_blk) or "")
                 delivered_key_hash = bytes(Web3.keccak(text=hist_key))
             except Exception:
                 return False
@@ -549,14 +553,12 @@ class Web3RegistryAdapter:
             def _verify_role_and_active(at_blk: int) -> tuple[bool, int]:
                 live_acc_cnt = int((item or {}).get("accessCount", 0) or 0)
                 if hasattr(reg_i.functions, "getGenomicData"):
-                    try:
-                        gd = _unpack_genomic_data_tuple(self._call_fn(reg_i.functions.getGenomicData(d_id), at_blk))
-                        if int(gd.get("status", -1)) != 0:
-                            return False, 0
-                        live_acc_cnt = int(gd.get("accessCount", 0) or 0)
-                    except Exception:
-                        if item is not None and "status" in item and int(item.get("status", -1)) != 0:
-                            return False, 0
+                    # GW-04: NEVER fail open on getGenomicData RPC errors (propagate so fallback RPC
+                    # is tried or gateway fails closed with 502 instead of trusting stale pre-scan `item`).
+                    gd = _unpack_genomic_data_tuple(self._call_fn(reg_i.functions.getGenomicData(d_id), at_blk))
+                    if int(gd.get("status", -1)) != 0:
+                        return False, 0
+                    live_acc_cnt = int(gd.get("accessCount", 0) or 0)
                 elif item is not None and "status" in item and int(item.get("status", -1)) != 0:
                     return False, 0
 
@@ -606,6 +608,10 @@ class Web3RegistryAdapter:
                     if callable(self._pre_confirm_hook):
                         self._pre_confirm_hook(d_id, cs_caller, "", scan_head_blk)
                     confirm_blk = scan_head_blk if explicit_int_tag else int(w3_i.eth.block_number)
+                    if not explicit_int_tag and confirm_blk < scan_head_blk:
+                        raise ConnectionError(
+                            f"Stale lagging RPC block_number during confirm_blk check ({confirm_blk} < {scan_head_blk})."
+                        )
                     c_ok, _ = _verify_role_and_active(confirm_blk)
                     if not c_ok or _read_active_escrow_count(confirm_blk) <= 0:
                         self._clear_dispatcher_cursor(cursor_key)
@@ -672,6 +678,10 @@ class Web3RegistryAdapter:
                                 self._pre_confirm_hook(d_id, cs_caller, cs_buyer, scan_head_blk)
                             # GW-04: Re-verify at FRESH latest confirm_blk right before returning 200 OK!
                             confirm_blk = scan_head_blk if explicit_int_tag else int(w3_i.eth.block_number)
+                            if not explicit_int_tag and confirm_blk < scan_head_blk:
+                                raise ConnectionError(
+                                    f"Stale lagging RPC block_number during confirm_blk check ({confirm_blk} < {scan_head_blk})."
+                                )
                             c_role_ok, _ = _verify_role_and_active(confirm_blk)
                             if not c_role_ok:
                                 self._clear_dispatcher_cursor(cursor_key)

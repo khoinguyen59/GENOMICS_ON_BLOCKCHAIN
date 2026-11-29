@@ -21,6 +21,7 @@ import {
   generateAsymmetricKeyPair,
   getAllCohortBlindSaltsPersistent,
   hasConfirmedVaultBackup,
+  hasConfirmedVaultBackupAsync,
   importSovereignKeyVault,
   loadOwnerCapsulePersistent,
   loadOwnerClinicalMetaSnapshotPersistent,
@@ -713,6 +714,78 @@ describe("Cluster C6 — Client Cryptography, Passphrase Policy, Legacy Recovery
     markVaultBackupConfirmed(donor.address, finalExport.vaultFingerprint);
     expect(hasConfirmedVaultBackup(donor.address)).to.equal(true);
 
+    // 5. Reload-resilience (IndexedDB vs RAM): reloading page (empty RAM) + minting a new capsule -> export + confirm MUST succeed without false alert,
+    //    AND reloading with an unbacked-up IndexedDB capsule MUST return false via hasConfirmedVaultBackupAsync (zero false positive!)
+    const prevIdbC2 = globalThis.indexedDB;
+    const prevWinC2 = globalThis.window;
+    const idbC2 = { keypairs: new Map(), vault_capsules: new Map() };
+    const lsC2 = new Map();
+    const mockIdbC2 = {
+      open: () => {
+        const req = { result: null, error: null, onupgradeneeded: null, onsuccess: null, onerror: null };
+        queueMicrotask(() => {
+          const db = {
+            objectStoreNames: { contains: (n) => Boolean(idbC2[n]) },
+            createObjectStore: (n) => { idbC2[n] = new Map(); return {}; },
+            close: () => {},
+            transaction: (storeName) => {
+              const m = idbC2[storeName] || (idbC2[storeName] = new Map());
+              const tx = {
+                oncomplete: null, onerror: null, onabort: null,
+                objectStore: () => ({
+                  put: (val, key) => { m.set(key, val); const r = { result: key, onsuccess: null }; queueMicrotask(() => { r.onsuccess?.(); tx.oncomplete?.(); }); return r; },
+                  get: (key) => { const r = { result: m.get(key), onsuccess: null }; queueMicrotask(() => { r.onsuccess?.(); tx.oncomplete?.(); }); return r; },
+                  openCursor: () => {
+                    const entries = Array.from(m.entries()); let idx = 0; const r = { result: null, onsuccess: null };
+                    const step = () => {
+                      if (idx < entries.length) { const [k, v] = entries[idx++]; const c = { key: k, value: v, continue: () => queueMicrotask(step) }; r.result = c; r.onsuccess?.({ target: { result: c } }); }
+                      else { r.result = null; r.onsuccess?.({ target: { result: null } }); tx.oncomplete?.(); }
+                    };
+                    queueMicrotask(step); return r;
+                  },
+                }),
+              };
+              return tx;
+            },
+          };
+          req.result = db; req.onsuccess?.();
+        });
+        return req;
+      },
+    };
+    globalThis.window = {
+      indexedDB: mockIdbC2,
+      localStorage: {
+        getItem: (k) => (lsC2.has(k) ? lsC2.get(k) : null),
+        setItem: (k, v) => lsC2.set(k, String(v)),
+        removeItem: (k) => lsC2.delete(k),
+      },
+    };
+    globalThis.indexedDB = mockIdbC2;
+    try {
+      clearVaultMemoryCache();
+      await saveOwnerCapsulePersistent("QmReloadCidOne1111111111111111111111111111111", JSON.stringify({ version: "GENO-CAPSULE-v2", keyCipher: "11" }), donor.address);
+      const expOne = await exportSovereignKeyVault({ account: donor.address, password: STRONG_PW, includeMeta: true });
+      markVaultBackupConfirmed(donor.address, expOne.vaultFingerprint);
+      expect(await hasConfirmedVaultBackupAsync(donor.address)).to.equal(true);
+      // Simulate another tab/session adding CidTwo directly into IndexedDB + browser reload wiping RAM
+      idbC2.vault_capsules.set(`${donor.address.toLowerCase()}:QmReloadCidTwo2222222222222222222222222222222`, JSON.stringify({ version: "GENO-CAPSULE-v2", keyCipher: "22" }));
+      clearVaultMemoryCache();
+      // Authoritative async check MUST return false (no false positive on empty RAM!)
+      expect(await hasConfirmedVaultBackupAsync(donor.address)).to.equal(false);
+      // Reload again, mint CidThree into RAM + IDB, export full backup and confirm -> BOTH sync & async MUST return true!
+      clearVaultMemoryCache();
+      await saveOwnerCapsulePersistent("QmReloadCidThr3333333333333333333333333333333", JSON.stringify({ version: "GENO-CAPSULE-v2", keyCipher: "33" }), donor.address);
+      const expAll = await exportSovereignKeyVault({ account: donor.address, password: STRONG_PW, includeMeta: true });
+      markVaultBackupConfirmed(donor.address, expAll.vaultFingerprint);
+      expect(hasConfirmedVaultBackup(donor.address)).to.equal(true);
+      expect(await hasConfirmedVaultBackupAsync(donor.address)).to.equal(true);
+    } finally {
+      globalThis.indexedDB = prevIdbC2;
+      globalThis.window = prevWinC2;
+      clearVaultMemoryCache();
+    }
+
     // Verify UI wiring in PatientSovereignVault.jsx and DragDropMintingStudio.jsx
     const vaultUi = fs.readFileSync(path.resolve("frontend/src/features/donor/PatientSovereignVault.jsx"), "utf8");
     const studioUi = fs.readFileSync(path.resolve("frontend/src/features/donor/DragDropMintingStudio.jsx"), "utf8");
@@ -720,11 +793,13 @@ describe("Cluster C6 — Client Cryptography, Passphrase Policy, Legacy Recovery
     expect(vaultUi).to.include('id="btn-export-vault-download"');
     expect(vaultUi).to.include('id="btn-confirm-vault-saved"');
     expect(vaultUi).to.include("includeMeta: true");
+    expect(vaultUi).to.include("hasConfirmedVaultBackupAsync");
     expect(vaultUi).to.include("await writable.close()");
     expect(studioUi).to.include('id="btn-post-mint-vault-picker"');
     expect(studioUi).to.include('id="btn-post-mint-vault-download"');
     expect(studioUi).to.include('id="btn-post-mint-confirm-vault-saved"');
     expect(studioUi).to.include("includeMeta: true");
+    expect(studioUi).to.include("hasConfirmedVaultBackupAsync");
     expect(computeVaultFingerprintFromCapsules(null)).to.equal("vf1:empty");
   });
 

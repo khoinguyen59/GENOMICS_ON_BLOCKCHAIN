@@ -1726,8 +1726,45 @@ export async function verifyKuboPrivateNetworkConfig(customRpc = null, options =
 const stagedOrphanUploadsByAccount = new Map();
 const vaultUploadReceipts = new Map();
 const multihashPinLockChains = new Map();
+const LOCAL_KUBO_RECEIPTS_STORAGE_KEY = "GENOCHAIN_VAULT_UPLOAD_RECEIPTS_V1";
 const DEFAULT_LOCAL_KUBO_HOLD_SEC = 3600;
 const DEFAULT_LOCAL_KUBO_MAX_COMMIT_HOLD_SEC = 7200;
+
+function getBrowserLocalStorageSafe() {
+  try {
+    if (typeof window !== "undefined" && window.localStorage) {
+      return window.localStorage;
+    }
+  } catch {}
+  return null;
+}
+
+function syncVaultUploadReceiptsFromStorage() {
+  const ls = getBrowserLocalStorageSafe();
+  if (!ls) return;
+  try {
+    const raw = ls.getItem(LOCAL_KUBO_RECEIPTS_STORAGE_KEY);
+    if (!raw) return;
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return;
+    vaultUploadReceipts.clear();
+    for (const [k, rec] of Object.entries(parsed)) {
+      if (rec && typeof rec === "object" && typeof rec.cid === "string" && typeof rec.holdUntil === "number") {
+        vaultUploadReceipts.set(k, rec);
+      }
+    }
+  } catch {}
+}
+
+function persistVaultUploadReceiptsToStorage() {
+  const ls = getBrowserLocalStorageSafe();
+  if (!ls) return;
+  try {
+    const entries = Array.from(vaultUploadReceipts.entries());
+    const bounded = entries.length > 256 ? entries.slice(entries.length - 256) : entries;
+    ls.setItem(LOCAL_KUBO_RECEIPTS_STORAGE_KEY, JSON.stringify(Object.fromEntries(bounded)));
+  } catch {}
+}
 
 function normalizeAccountKey(account) {
   return typeof account === "string" && /^0x[0-9a-fA-F]{40}$/.test(account.trim())
@@ -1834,6 +1871,7 @@ export async function recordMintSessionUploadReceipt({
   const origin = kuboOrigin || getKuboRpcEndpoint() || "local-kubo";
 
   return await withMultihashPinMutex(cleanCids, async () => {
+    syncVaultUploadReceiptsFromStorage();
     recordStagedOrphanUpload(acct, cleanCids);
     let minHoldUntil = Infinity;
     for (const cid of cleanCids) {
@@ -1865,6 +1903,7 @@ export async function recordMintSessionUploadReceipt({
       });
       if (holdUntil < minHoldUntil) minHoldUntil = holdUntil;
     }
+    persistVaultUploadReceiptsToStorage();
     return { recorded: cleanCids.length, holdUntil: Number.isFinite(minHoldUntil) ? minHoldUntil : 0 };
   });
 }
@@ -1880,6 +1919,7 @@ export async function clearMintSessionUploadReceipt({
   const acct = normalizeAccountKey(account);
   const sess = String(mintSessionId || "").trim();
   if (!acct || !sess) return 0;
+  syncVaultUploadReceiptsFromStorage();
   const cidFilter = Array.isArray(cids)
     ? new Set(cids.map((c) => (typeof c === "string" ? c.trim() : "")).filter(Boolean))
     : null;
@@ -1896,10 +1936,12 @@ export async function clearMintSessionUploadReceipt({
   }
   if (toDeleteKeys.length === 0) return 0;
   return await withMultihashPinMutex(lockTargets, async () => {
+    syncVaultUploadReceiptsFromStorage();
     let removed = 0;
     for (const k of toDeleteKeys) {
       if (vaultUploadReceipts.delete(k)) removed += 1;
     }
+    persistVaultUploadReceiptsToStorage();
     return removed;
   });
 }
@@ -1981,6 +2023,7 @@ export async function checkAndHoldLocalKuboMintSessionPins({
   const effMaxMs = Math.max(effHoldMs, Number(maxCommitHoldSec) * 1000);
 
   return await withMultihashPinMutex(cleanCids, async () => {
+    syncVaultUploadReceiptsFromStorage();
     let pinSet;
     try {
       pinSet = await queryLocalKuboRecursivePinSet(rpcBase);
@@ -2005,6 +2048,7 @@ export async function checkAndHoldLocalKuboMintSessionPins({
         });
         vaultUploadReceipts.delete(key);
       }
+      persistVaultUploadReceiptsToStorage();
       return { pinsAlive: false, missingCids, holdUntil: 0 };
     }
 
@@ -2034,6 +2078,7 @@ export async function checkAndHoldLocalKuboMintSessionPins({
     }
     if (missingCids.length > 0) {
       for (const u of updates) vaultUploadReceipts.delete(u.key);
+      persistVaultUploadReceiptsToStorage();
       return { pinsAlive: false, missingCids, holdUntil: 0, reason: "max_commit_hold_expired" };
     }
     recordStagedOrphanUpload(acct, cleanCids);
@@ -2054,6 +2099,7 @@ export async function checkAndHoldLocalKuboMintSessionPins({
         holdUntil: u.holdUntil,
       });
     }
+    persistVaultUploadReceiptsToStorage();
     return {
       pinsAlive: true,
       missingCids: [],
@@ -2210,21 +2256,25 @@ export async function gcUnreferencedOrphanPins({
     for (const extra of additionalReferencedCids) markReferenced(extra);
   }
 
-  const totalCount = Number(await registry.dataCount());
-  for (let id = 1; id <= totalCount; id += 1) {
-    const d = await registry.getGenomicData(id);
-    // GenomicData struct layout: [0]=dataId, [1]=tokenId, [2]=currentOwner, [3]=rawDataHash,
-    // [4]=rawCiphertextCid, [5]=summaryCiphertextCid, [6]=metadataCid
-    markReferenced(d?.rawCiphertextCid ?? d?.[4]);
-    markReferenced(d?.summaryCiphertextCid ?? d?.[5]);
-    markReferenced(d?.metadataCid ?? d?.[6]);
-    if (nft && typeof nft.tokenURI === "function") {
-      try {
-        const uri = await nft.tokenURI(d?.tokenId ?? d?.[1] ?? id);
-        markReferenced(uri);
-      } catch (_) {}
+  let totalCount = 0;
+  const scanOnChainRefsThrough = async (targetCount) => {
+    for (let id = totalCount + 1; id <= targetCount; id += 1) {
+      const d = await registry.getGenomicData(id);
+      // GenomicData struct layout: [0]=dataId, [1]=tokenId, [2]=currentOwner, [3]=rawDataHash,
+      // [4]=rawCiphertextCid, [5]=summaryCiphertextCid, [6]=metadataCid
+      markReferenced(d?.rawCiphertextCid ?? d?.[4]);
+      markReferenced(d?.summaryCiphertextCid ?? d?.[5]);
+      markReferenced(d?.metadataCid ?? d?.[6]);
+      if (nft && typeof nft.tokenURI === "function") {
+        try {
+          const uri = await nft.tokenURI(d?.tokenId ?? d?.[1] ?? id);
+          markReferenced(uri);
+        } catch (_) {}
+      }
     }
-  }
+    totalCount = targetCount;
+  };
+  await scanOnChainRefsThrough(Number(await registry.dataCount()));
 
   const removed = [];
   const skippedReferenced = [];
@@ -2244,15 +2294,21 @@ export async function gcUnreferencedOrphanPins({
       continue;
     }
 
-    // IPFS-06: Wrap active-session re-check + /api/v0/pin/rm strictly inside per-multihash mutex!
+    // IPFS-06: Wrap fresh on-chain re-check + cross-tab session re-check + /api/v0/pin/rm strictly inside per-multihash mutex!
     await withMultihashPinMutex([cid], async () => {
+      syncVaultUploadReceiptsFromStorage();
+      const latestCount = Number(await registry.dataCount());
+      if (latestCount > totalCount) {
+        await scanOnChainRefsThrough(latestCount);
+      }
+      const checkNow = Number.isFinite(Number(nowMs)) ? Number(nowMs) : Date.now();
       const digestHex = extractSha256MultihashHex(cid);
       const isStillReferenced = referencedCids.has(cid) || (digestHex !== null && referencedDigests.has(digestHex));
       if (isStillReferenced) {
         skippedReferenced.push(cid);
         return;
       }
-      if (hasActiveLocalMintSessionForMultihash(cid, now)) {
+      if (hasActiveLocalMintSessionForMultihash(cid, checkNow)) {
         skippedActiveSession.push(cid);
         return;
       }
@@ -2268,10 +2324,11 @@ export async function gcUnreferencedOrphanPins({
         ownedSet.delete(cid);
         const mhKey = canonicalPinMutexKey(cid);
         for (const [rk, rec] of Array.from(vaultUploadReceipts.entries())) {
-          if ((rec.multihash === mhKey || rec.cid === cid) && rec.holdUntil <= now) {
+          if ((rec.multihash === mhKey || rec.cid === cid) && rec.holdUntil <= checkNow) {
             vaultUploadReceipts.delete(rk);
           }
         }
+        persistVaultUploadReceiptsToStorage();
       }
     });
   }

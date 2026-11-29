@@ -1187,29 +1187,95 @@ def create_gateway_server(
 
         def _handle_authenticated_mint_state(self, *, client_ip: str, recovered_addr: str, norm_sha: str, nonce: str, now_val: int):
             if not upload_ip_limiter.allow(client_ip):
+                with metrics_lock:
+                    metrics["requestsDenied"] += 1
                 self._send_json(429, {"error": "Per-IP upload request rate limit exceeded."}, early_abort_post=True)
+                return
+            try:
+                eligible_ok, eligible_status, eligible_reason = _check_upload_eligibility(recovered_addr, client_ip)
+            except TimeoutError:
+                with metrics_lock:
+                    metrics["requestsDenied"] += 1
+                self._send_json(502, {"error": "Catalog refresh timed out during mint-state eligibility check."}, early_abort_post=True)
+                return
+            if not eligible_ok:
+                with metrics_lock:
+                    metrics["requestsDenied"] += 1
+                self._send_json(eligible_status, {"error": eligible_reason}, early_abort_post=True)
+                return
+            cl_hdrs = self.headers.get_all("Content-Length") or []
+            te_hdrs = self.headers.get_all("Transfer-Encoding") or []
+            if len(cl_hdrs) > 1 or te_hdrs:
+                with metrics_lock:
+                    metrics["requestsDenied"] += 1
+                self._send_json(400, {"error": "Mint-state requires a single fixed Content-Length without Transfer-Encoding."}, early_abort_post=True)
                 return
             cl_val = self._post_unread_cl
             if cl_val is None or cl_val <= 0 or cl_val > 65_536:
+                with metrics_lock:
+                    metrics["requestsDenied"] += 1
                 self._send_json(400, {"error": "Mint-state body requires 1..65536 byte Content-Length."}, early_abort_post=True)
                 return
-            raw_body = self.rfile.read(cl_val)
+            body_deadline = time.monotonic() + min(10.0, eff_upload_body_deadline)
+            idle_cap = min(5.0, eff_upload_idle_timeout)
+            sock = getattr(self, "connection", None)
+            has_to = bool(sock is not None and hasattr(sock, "gettimeout") and hasattr(sock, "settimeout"))
+            prev_to = sock.gettimeout() if has_to else None
+            if hasattr(self.rfile, "set_deadline"):
+                self.rfile.set_deadline(body_deadline, max_idle_sec=idle_cap)
+            buf = bytearray()
+            read1_fn = getattr(self.rfile, "read1", self.rfile.read)
+            try:
+                while len(buf) < cl_val:
+                    rem_sec = body_deadline - time.monotonic()
+                    if rem_sec <= 0.0:
+                        raise TimeoutError("mint-state deadline")
+                    if has_to:
+                        sock.settimeout(min(idle_cap, max(0.02, rem_sec)))
+                    chunk = read1_fn(cl_val - len(buf))
+                    if not chunk:
+                        break
+                    buf.extend(chunk)
+            except (TimeoutError, socket.timeout):
+                self._post_unread_cl = None
+                with metrics_lock:
+                    metrics["requestsDenied"] += 1
+                self._send_json(408, {"error": "Mint-state body read deadline exceeded."}, early_abort_post=True)
+                return
+            finally:
+                if hasattr(self.rfile, "set_deadline"):
+                    self.rfile.set_deadline(None)
+                if has_to:
+                    try:
+                        sock.settimeout(prev_to)
+                    except OSError:
+                        pass
+            raw_body = bytes(buf)
             self._post_unread_cl = 0
             if len(raw_body) != cl_val or hashlib.sha256(raw_body).hexdigest().lower() != norm_sha:
+                with metrics_lock:
+                    metrics["requestsDenied"] += 1
                 self._send_json(400, {"error": "Mint-state body SHA-256 mismatch."})
                 return
             st_n = nonces.consume_checked(recovered_addr, nonce, now_ts=now_val, namespace="upload", client_ip=client_ip)
             if st_n != "ok":
+                with metrics_lock:
+                    metrics["requestsDenied"] += 1
                 self._send_json(429 if "saturated" in st_n else 401, {"error": f"Mint-state nonce rejected ({st_n})."})
                 return
             try:
                 payload = json.loads(raw_body.decode("utf-8"))
             except Exception:
+                with metrics_lock:
+                    metrics["requestsDenied"] += 1
                 self._send_json(400, {"error": "Invalid JSON body for mint-state."})
                 return
             code, body = upload_limiter.handle_mint_state_payload(
                 recovered_addr, payload, kubo_adapter=kubo_adapter, now_ts=now_val
             )
+            if code != 200:
+                with metrics_lock:
+                    metrics["requestsDenied"] += 1
             self._send_json(code, body)
 
         def _handle_authenticated_post_upload(

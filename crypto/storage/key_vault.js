@@ -445,7 +445,9 @@ async function getAllOwnerClinicalMetaSnapshotsPersistent(normAccount) {
               try {
                 const parsed = JSON.parse(c.value);
                 if (isValidClinicalMetaEnvelope(parsed)) {
-                  result.set(c.key.slice(prefix.length), parsed);
+                  const cid = c.key.slice(prefix.length);
+                  result.set(cid, parsed);
+                  memClinicalMetaStore.set(c.key, parsed);
                 }
               } catch { /* ignore corrupt */ }
             }
@@ -809,13 +811,14 @@ export function hasConfirmedVaultBackup(account, expectedFingerprint = null) {
     throw new Error("Valid non-empty account string is required for hasConfirmedVaultBackup.");
   }
   const norm = account.trim().toLowerCase();
-  let storedMarker = memConfirmedBackupAccounts.get(norm) || "";
+  let storedMarker = "";
+  try {
+    if (typeof window !== "undefined" && window.localStorage) {
+      storedMarker = String(window.localStorage.getItem(`${VAULT_BACKUP_CONFIRMED_PREFIX}${norm}`) || "").trim();
+    }
+  } catch { /* ignore storage restrictions */ }
   if (!storedMarker) {
-    try {
-      if (typeof window !== "undefined" && window.localStorage) {
-        storedMarker = String(window.localStorage.getItem(`${VAULT_BACKUP_CONFIRMED_PREFIX}${norm}`) || "").trim();
-      }
-    } catch { /* ignore storage restrictions */ }
+    storedMarker = memConfirmedBackupAccounts.get(norm) || "";
   }
   if (!storedMarker) return false;
   const targetFp =
@@ -826,6 +829,24 @@ export function hasConfirmedVaultBackup(account, expectedFingerprint = null) {
     return storedMarker === targetFp;
   }
   return storedMarker.length > 0;
+}
+
+/**
+ * CRY-02: Authoritative async backup confirmation check that reads IndexedDB + RAM
+ * via `computeOwnerVaultFingerprint(account)` so page reloads and multi-tab mints never
+ * suffer RAM-vs-IndexedDB fingerprint desync (zero false positives or false alerts).
+ * Never mutates module-global `activeVaultAccount`.
+ */
+export async function hasConfirmedVaultBackupAsync(account, expectedFingerprint = null) {
+  if (typeof account !== "string" || account.trim().length === 0) {
+    throw new Error("Valid non-empty account string is required for hasConfirmedVaultBackupAsync.");
+  }
+  const norm = account.trim().toLowerCase();
+  const targetFp =
+    typeof expectedFingerprint === "string" && expectedFingerprint.trim().length > 0
+      ? expectedFingerprint.trim()
+      : await computeOwnerVaultFingerprint(norm);
+  return hasConfirmedVaultBackup(norm, targetFp);
 }
 
 /**
@@ -1342,6 +1363,13 @@ export async function getAllOwnerCapsulesPersistent(account = null) {
     } catch (e) { console.warn("IndexedDB scan warning:", e); }
     finally {
       try { if (typeof db.close === "function") db.close(); } catch { /* ignore */ }
+    }
+    // Hydrate exact IndexedDB owner capsules into memCapsuleStore (read-only cache sync; never mutates activeVaultAccount)
+    for (const [bareCid, val] of exactMap.entries()) {
+      const exactKey = `${scopePrefix}${bareCid}`;
+      if (!memCapsuleStore.has(exactKey)) {
+        memCapsuleStore.set(exactKey, val);
+      }
     }
   }
   for (const [k, v] of memCapsuleStore.entries()) {

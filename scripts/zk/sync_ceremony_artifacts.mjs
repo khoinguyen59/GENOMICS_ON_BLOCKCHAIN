@@ -105,12 +105,25 @@ export async function syncCeremonyArtifacts({
   if (Number(exportedVk.nPublic) !== 3 || !Array.isArray(exportedVk.IC) || exportedVk.IC.length !== 4) {
     throw new Error(`Expected 3-public-input Groth16 VK (IC.length === 4), got nPublic=${exportedVk.nPublic}, IC=${exportedVk.IC?.length}`);
   }
-  if (JSON.stringify(exportedVk) !== JSON.stringify(diskVk)) {
+  const exportedVkHash = computeVerificationKeyHash(exportedVk).toLowerCase();
+  const diskVkHash = computeVerificationKeyHash(diskVk).toLowerCase();
+  const sameCoordShape =
+    diskVk?.protocol === exportedVk.protocol &&
+    diskVk?.curve === exportedVk.curve &&
+    Number(diskVk?.nPublic) === Number(exportedVk.nPublic) &&
+    Array.isArray(diskVk?.IC) &&
+    diskVk.IC.length === exportedVk.IC.length &&
+    JSON.stringify(diskVk.vk_alpha_1) === JSON.stringify(exportedVk.vk_alpha_1) &&
+    JSON.stringify(diskVk.vk_beta_2) === JSON.stringify(exportedVk.vk_beta_2) &&
+    JSON.stringify(diskVk.vk_gamma_2) === JSON.stringify(exportedVk.vk_gamma_2) &&
+    JSON.stringify(diskVk.vk_delta_2) === JSON.stringify(exportedVk.vk_delta_2) &&
+    JSON.stringify(diskVk.IC) === JSON.stringify(exportedVk.IC);
+  if (!sameCoordShape || exportedVkHash !== diskVkHash) {
     throw new Error("Source verification_key.json does NOT match snarkjs.zKey.exportVerificationKey(source .zkey).");
   }
 
   const zkeySha256 = ethers.sha256(zkeyBytes).toLowerCase();
-  const vkHash = computeVerificationKeyHash(exportedVk).toLowerCase();
+  const vkHash = exportedVkHash;
 
   // 2. Prove + verify + tamper-reject against source artifacts BEFORE touching destination files
   try {

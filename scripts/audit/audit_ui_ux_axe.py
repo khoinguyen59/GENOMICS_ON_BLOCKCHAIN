@@ -1257,6 +1257,12 @@ async def run_audit():
             "http://localhost:8092/**",
         ]
         env_ipfs_keys = (
+            "VITE_KUBO_GATEWAY",
+            "VITE_KUBO_RPC",
+            "KUBO_GATEWAY",
+            "KUBO_RPC",
+            "IPFS_GATEWAY",
+            "IPFS_RPC",
             "VITE_IPFS_PRIVATE_GATEWAY",
             "VITE_IPFS_GATEWAY",
             "VITE_IPFS_GATEWAY_URL",

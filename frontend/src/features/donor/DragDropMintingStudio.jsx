@@ -8,7 +8,7 @@ import { measureCiphertextWireTelemetry } from "../../utils/web3ChainHelpers";
 import {
   encryptGenomicData,
   encryptGenomicDataChunked,
-  hasConfirmedVaultBackup,
+  hasConfirmedVaultBackupAsync,
   markVaultBackupConfirmed,
   validateVaultPassphrase
 } from "../../../../crypto/client_crypto.js";
@@ -616,7 +616,7 @@ export default function DragDropMintingStudio({ onPublishSuccess }) {
       });
       if (mintRes !== false && account) {
         try {
-          if (!hasConfirmedVaultBackup(account)) {
+          if (!(await hasConfirmedVaultBackupAsync(account))) {
             setNeedsPostMintBackup(true);
           }
         } catch {}
@@ -684,7 +684,7 @@ export default function DragDropMintingStudio({ onPublishSuccess }) {
         markVaultBackupConfirmed(account, vaultFingerprint);
       }
       setPostMintPendingFingerprint("");
-      const confirmedNow = hasConfirmedVaultBackup(account);
+      const confirmedNow = await hasConfirmedVaultBackupAsync(account);
       if (confirmedNow) {
         setPostMintPassphrase("");
         setNeedsPostMintBackup(false);
@@ -731,11 +731,11 @@ export default function DragDropMintingStudio({ onPublishSuccess }) {
     }
   };
 
-  const handlePostMintConfirmVaultSaved = () => {
+  const handlePostMintConfirmVaultSaved = async () => {
     if (!account || !postMintPendingFingerprint) return;
     markVaultBackupConfirmed(account, postMintPendingFingerprint);
     setPostMintPendingFingerprint("");
-    const confirmedNow = hasConfirmedVaultBackup(account);
+    const confirmedNow = await hasConfirmedVaultBackupAsync(account);
     if (confirmedNow) {
       setPostMintPassphrase("");
       setNeedsPostMintBackup(false);

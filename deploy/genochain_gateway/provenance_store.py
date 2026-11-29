@@ -539,3 +539,27 @@ class ProvenanceStore:
             "FROM pending_upload_sessions WHERE multihash = ? ORDER BY created_at ASC",
             (multihash,),
         )
+
+    @staticmethod
+    def count_active_upload_sessions_for_uploader(conn: sqlite3.Connection, uploader: str, now_ts: int) -> int:
+        row = conn.execute(
+            "SELECT COUNT(DISTINCT mint_session_id) FROM pending_upload_sessions WHERE uploader = ? AND hold_until > ?",
+            (uploader, int(now_ts)),
+        ).fetchone()
+        return int(row[0]) if row and row[0] is not None else 0
+
+    @staticmethod
+    def count_active_upload_sessions_total(conn: sqlite3.Connection, now_ts: int) -> int:
+        row = conn.execute(
+            "SELECT COUNT(*) FROM pending_upload_sessions WHERE hold_until > ?",
+            (int(now_ts),),
+        ).fetchone()
+        return int(row[0]) if row and row[0] is not None else 0
+
+    @staticmethod
+    def has_active_session_id_for_uploader(conn: sqlite3.Connection, mint_session_id: str, uploader: str, now_ts: int) -> bool:
+        row = conn.execute(
+            "SELECT 1 FROM pending_upload_sessions WHERE mint_session_id = ? AND uploader = ? AND hold_until > ? LIMIT 1",
+            (mint_session_id, uploader, int(now_ts)),
+        ).fetchone()
+        return row is not None

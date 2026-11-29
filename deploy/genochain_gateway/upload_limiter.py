@@ -1401,6 +1401,73 @@ class UploadRateLimiter:
             for r in rows
         ]
 
+    def _verify_mint_state_cid_ownership_locked(self, mh: str, up_l: str) -> int:
+        """
+        IPFS-06: Verify caller `up_l` owns `mh` on this gateway (via authoritative upload_provenance
+        or pending_uploads), reject GDPR-erased SHAs, and return the immutable upload origin timestamp
+        so rotating `mintSessionId` can never bypass finite `max_commit_hold_sec` and unauthorized
+        callers can never hijack another uploader's pin or use `resume_check_and_hold` as a Kubo oracle.
+        """
+        prov_row = ProvenanceStore.select_details(self._conn, mh).fetchone()
+        auth_prov = None
+        prov_sha = ""
+        if prov_row and prov_row[0]:
+            prov_owner = str(prov_row[0]).strip().lower()
+            prov_sha = _normalize_sha256_hex(prov_row[1])
+            if int(prov_row[2] or 0) > ProvenanceStore.UNVERIFIED:
+                auth_prov = prov_owner
+                if auth_prov != up_l:
+                    raise PermissionError("CID multihash upload provenance belongs to another uploader.")
+
+        pend_rows = self._conn.execute(
+            "SELECT uploader, uploaded_at, sha256 FROM pending_uploads WHERE multihash = ?",
+            (mh,),
+        ).fetchall()
+        my_pend_ts: list[int] = []
+        shas_to_check: set[str] = {prov_sha} if prov_sha else set()
+        if pend_rows:
+            for r_up, r_ts, r_sha in pend_rows:
+                ru = str(r_up or "").strip().lower()
+                if ru == up_l:
+                    my_pend_ts.append(int(r_ts))
+                if r_sha:
+                    ns = _normalize_sha256_hex(r_sha)
+                    if ns:
+                        shas_to_check.add(ns)
+            if not my_pend_ts and auth_prov != up_l:
+                raise PermissionError("CID pending upload belongs to another uploader.")
+        elif auth_prov != up_l:
+            raise PermissionError("CID was not uploaded to this gateway by this account.")
+
+        for sha_c in shas_to_check:
+            er = self._conn.execute(
+                "SELECT 1 FROM gdpr_erased_shas WHERE sha256 = ? LIMIT 1",
+                (sha_c,),
+            ).fetchone()
+            if er is not None:
+                raise PermissionError("CID content was permanently erased under GDPR Art. 17.")
+
+        if my_pend_ts:
+            return max(my_pend_ts)
+        tr_row = self._conn.execute(
+            "SELECT MAX(pinned_at) FROM tracked_pins WHERE multihash = ?",
+            (mh,),
+        ).fetchone()
+        if tr_row and tr_row[0] is not None:
+            return int(tr_row[0])
+        cr_row = ProvenanceStore.select_created_at(self._conn, mh).fetchone()
+        if cr_row and cr_row[0] is not None:
+            return int(float(cr_row[0]))
+        return 0
+
+    def _enforce_mint_session_capacity_locked(self, sess_id: str, up_l: str, now_i: int) -> None:
+        ProvenanceStore.prune_expired_upload_sessions(self._conn, now_i)
+        if not ProvenanceStore.has_active_session_id_for_uploader(self._conn, sess_id, up_l, now_i):
+            if ProvenanceStore.count_active_upload_sessions_for_uploader(self._conn, up_l, now_i) >= 64:
+                raise RuntimeError("Per-uploader active mint session cap reached; retry shortly.")
+            if ProvenanceStore.count_active_upload_sessions_total(self._conn, now_i) >= 4096:
+                raise RuntimeError("Global active mint session cap reached; retry shortly.")
+
     def upsert_mint_session_state(
         self,
         mint_session_id: str,
@@ -1416,9 +1483,9 @@ class UploadRateLimiter:
         now_ts: int | None = None,
     ) -> dict:
         """
-        IPFS-06: Track per-(mint_session_id, cid) pin holds with finite `max_commit_hold_sec`.
-        Cancelling or completing session #2 deletes ONLY `(session_2, cid)` rows, leaving any
-        concurrent session #1 sharing the same CID/multihash completely intact.
+        IPFS-06: Track per-(mint_session_id, cid) pin holds with strict caller ownership enforcement,
+        bounded session counts, and finite `max_commit_hold_sec` anchored to the immutable upload origin
+        timestamp (so rotating `mintSessionId` can never extend holds infinitely).
         """
         sess_id = str(mint_session_id or "").strip()
         up_l = str(uploader or "").strip().lower()
@@ -1453,15 +1520,23 @@ class UploadRateLimiter:
                     }
                 if not valid_cids:
                     raise ValueError("At least one valid CID is required for active mint session hold.")
+                self._enforce_mint_session_capacity_locked(sess_id, up_l, now_i)
                 min_hold_until: int | None = None
+                pending_writes: list[tuple] = []
                 for clean_c, mh in valid_cids:
+                    origin_ts = self._verify_mint_state_cid_ownership_locked(mh, up_l)
                     prev = ProvenanceStore.select_upload_session_created_at(self._conn, sess_id, clean_c).fetchone()
                     if prev is not None and str(prev[1] or "").strip().lower() != up_l:
                         raise PermissionError("Mint session ID is owned by another uploader.")
-                    orig_created = int(prev[0]) if prev is not None else now_i
+                    prev_created = int(prev[0]) if prev is not None else now_i
+                    orig_created = min(prev_created, origin_ts) if origin_ts > 0 else prev_created
                     hold_until = min(now_i + eff_hold, orig_created + eff_max_hold)
-                    ProvenanceStore.upsert_upload_session(
-                        self._conn,
+                    if hold_until <= now_i:
+                        ProvenanceStore.delete_upload_session_rows(
+                            self._conn, sess_id, up_l, [c for c, _ in valid_cids]
+                        )
+                        raise ValueError("Maximum commit hold window expired for CID.")
+                    pending_writes.append(
                         (
                             sess_id,
                             clean_c,
@@ -1474,10 +1549,12 @@ class UploadRateLimiter:
                             orig_created,
                             now_i,
                             hold_until,
-                        ),
+                        )
                     )
                     if min_hold_until is None or hold_until < min_hold_until:
                         min_hold_until = hold_until
+                for row_params in pending_writes:
+                    ProvenanceStore.upsert_upload_session(self._conn, row_params)
                 return {
                     "mintSessionId": sess_id,
                     "mintStage": stage,
@@ -1500,11 +1577,9 @@ class UploadRateLimiter:
     ) -> dict:
         """
         IPFS-06: Atomically synchronize resume-mint pin check & lease extension with GdprErasureReconciler
-        under `_MultihashPinLockPool` (sorted multihash order). Either:
-          - Resume wins first -> verifies all CIDs are live-pinned in Kubo, extends `pending_upload_sessions`
-            & `pending_uploads.uploaded_at` inside BEGIN IMMEDIATE, and commits BEFORE releasing locks; OR
-          - GC won first -> detects missing pin(s), deletes stale session rows, and returns `pinsAlive: False`
-            so caller never submits `reveal` for GC'd CIDs.
+        under `_MultihashPinLockPool` (sorted multihash order). Verifies strict CID ownership BEFORE
+        querying Kubo (zero pin-existence oracle) and keeps `pending_uploads.uploaded_at` immutable so
+        finite `max_commit_hold_sec` is enforced to the exact second.
         """
         sess_id = str(mint_session_id or "").strip()
         up_l = str(uploader or "").strip().lower()
@@ -1525,7 +1600,13 @@ class UploadRateLimiter:
         sorted_mhs = sorted({mh for _, mh in valid_cids})
 
         with self.pin_lock_pool.acquire_multihashes(sorted_mhs):
+            # Verify caller ownership & session bounds STRICTLY BEFORE touching Kubo (closes pin-existence oracle!)
             with self._lock:
+                for clean_c, mh in valid_cids:
+                    self._verify_mint_state_cid_ownership_locked(mh, up_l)
+                    prev_chk = ProvenanceStore.select_upload_session_created_at(self._conn, sess_id, clean_c).fetchone()
+                    if prev_chk is not None and str(prev_chk[1] or "").strip().lower() != up_l:
+                        raise PermissionError("Mint session ID is owned by another uploader.")
                 for mh in sorted_mhs:
                     self._session_inflight_mhs[mh] = int(self._session_inflight_mhs.get(mh, 0)) + 1
             try:
@@ -1559,14 +1640,17 @@ class UploadRateLimiter:
                             "missingCids": missing,
                             "holdUntil": 0,
                         }
+                    self._enforce_mint_session_capacity_locked(sess_id, up_l, now_i)
                     # Verify none of the session entries have exceeded finite max_commit_hold_sec
                     min_hold_until: int | None = None
                     computed_holds: list[tuple[str, str, int, int]] = []
                     for clean_c, mh in valid_cids:
+                        origin_ts = self._verify_mint_state_cid_ownership_locked(mh, up_l)
                         prev = ProvenanceStore.select_upload_session_created_at(self._conn, sess_id, clean_c).fetchone()
                         if prev is not None and str(prev[1] or "").strip().lower() != up_l:
                             raise PermissionError("Mint session ID is owned by another uploader.")
-                        orig_created = int(prev[0]) if prev is not None else now_i
+                        prev_created = int(prev[0]) if prev is not None else now_i
+                        orig_created = min(prev_created, origin_ts) if origin_ts > 0 else prev_created
                         hold_until = min(now_i + eff_hold, orig_created + eff_max_hold)
                         if hold_until <= now_i:
                             missing.append(clean_c)
@@ -1600,10 +1684,6 @@ class UploadRateLimiter:
                                 now_i,
                                 hold_until,
                             ),
-                        )
-                        self._conn.execute(
-                            "UPDATE pending_uploads SET uploaded_at = MAX(uploaded_at, ?) WHERE multihash = ?",
-                            (now_i, mh),
                         )
                     return {
                         "mintSessionId": sess_id,
@@ -1675,6 +1755,8 @@ class UploadRateLimiter:
             return 200, res
         except PermissionError as perr:
             return 403, {"error": str(perr)}
+        except RuntimeError as rerr:
+            return 429, {"error": str(rerr)}
         except ValueError as verr:
             return 400, {"error": str(verr)}
 

@@ -31,7 +31,7 @@ import {
   checkAndHoldLocalKuboMintSessionPins,
   hasActiveLocalMintSessionForMultihash,
 } from "../ipfs/pinata_uploader.js";
-import { clearKuboLocalRefsCache } from "../ipfs/kubo_client.js";
+import { clearKuboLocalRefsCache, withMultihashPinMutex } from "../ipfs/kubo_client.js";
 import {
   clearVaultMemoryCache,
   computeDataHash,
@@ -864,6 +864,44 @@ describe("Cluster C8 — IPFS Client Pipeline, Vite Proxy CSRF & Pinata RAM Isol
       expect(resumeD2.pinsAlive).to.equal(false);
       expect(resumeD2.missingCids).to.include(raceCid2);
 
+      // D3: On-chain reveal completes WHILE GC is waiting on withMultihashPinMutex -> GC MUST refresh registry.dataCount() inside mutex and NEVER unpin the newly anchored CID!
+      const raceCid3 = await computeIpfsCidV0(new TextEncoder().encode("IPFS06_LOCAL_RACE_D3_ANCHORED"));
+      pinnedSet.add(raceCid3);
+      await recordMintSessionUploadReceipt({
+        account: donor1.address,
+        chainId: 31337,
+        registryAddress: registry.target,
+        kuboOrigin: kuboUrl,
+        mintSessionId: "sess_race_d3",
+        cids: [raceCid3],
+        stage: "committed",
+        holdSec: 60,
+        maxCommitHoldSec: 120,
+        nowMs: t0,
+      });
+      const dynItems = [];
+      const dynRegistry = {
+        async dataCount() { return dynItems.length; },
+        async getGenomicData(id) { return dynItems[id - 1]; },
+      };
+      let gcD3Promise = null;
+      await withMultihashPinMutex([raceCid3], async () => {
+        gcD3Promise = gcUnreferencedOrphanPins({
+          account: donor1.address,
+          registry: dynRegistry,
+          kuboRpc: kuboUrl,
+          candidateCids: [raceCid3],
+          nowMs: t0 + 61_000,
+        });
+        await new Promise((r) => setTimeout(r, 30));
+        // Dataset mint confirms on-chain while GC is queued on the mutex
+        dynItems.push({ rawCiphertextCid: raceCid3, summaryCiphertextCid: "", metadataCid: "" });
+      });
+      const gcD3 = await gcD3Promise;
+      expect(gcD3.removed).to.deep.equal([]);
+      expect(gcD3.skippedReferenced).to.include(raceCid3);
+      expect(pinnedSet.has(raceCid3)).to.equal(true);
+
       // Scenario C: Commit-reveal resume after GC unpinned one of the 3 CIDs -> MUST NOT reveal dead CID, clears stale sessionStorage, re-pins 3 fresh CIDs & mints!
       const RegF2 = await ethers.getContractFactory("GenomicsRegistry");
       const crRegistry = await RegF2.deploy(token.target, nft.target, owner.address);
@@ -959,7 +997,7 @@ describe("Cluster C8 — IPFS Client Pipeline, Vite Proxy CSRF & Pinata RAM Isol
       expect(memSession.size).to.equal(0);
     } finally {
       clearStagedOrphanUpload(donor1.address);
-      for (const sid of ["sess_shared_1", "sess_shared_2", "sess_race_d1", "sess_race_d2"]) {
+      for (const sid of ["sess_shared_1", "sess_shared_2", "sess_race_d1", "sess_race_d2", "sess_race_d3"]) {
         await clearMintSessionUploadReceipt({ account: donor1.address, mintSessionId: sid }).catch(() => {});
       }
       if (prevKuboRpc === undefined) delete process.env.KUBO_RPC;

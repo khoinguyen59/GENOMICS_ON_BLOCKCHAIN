@@ -7,14 +7,23 @@
 .terminal-modal-backdrop {
   position: fixed;
   inset: 0;
-  background: rgba(3, 7, 18, 0.85);
-  backdrop-filter: blur(18px);
-  -webkit-backdrop-filter: blur(18px);
+  isolation: isolate;
   z-index: 2000;
   display: flex;
   align-items: center;
   justify-content: center;
   padding: 24px;
+}
+
+.terminal-modal-backdrop::before {
+  content: "";
+  position: fixed;
+  inset: 0;
+  background: rgba(3, 7, 18, 0.85);
+  -webkit-backdrop-filter: blur(18px);
+  backdrop-filter: blur(18px);
+  z-index: -1;
+  pointer-events: none;
   animation: modalFadeIn 0.25s cubic-bezier(0.16, 1, 0.3, 1);
 }
 
@@ -47,11 +56,9 @@
 
 @keyframes modalSlideUp {
   from {
-    opacity: 0;
     transform: translateY(16px) scale(0.98);
   }
   to {
-    opacity: 1;
     transform: translateY(0) scale(1);
   }
 }
@@ -669,7 +676,7 @@
 }
 
 /* ─── Light Mode Theme (OpenSea OS2 / Lovable Clean White) ─── */
-[data-theme="light"] .terminal-modal-backdrop {
+[data-theme="light"] .terminal-modal-backdrop::before {
   background: rgba(15, 23, 42, 0.45);
 }
 

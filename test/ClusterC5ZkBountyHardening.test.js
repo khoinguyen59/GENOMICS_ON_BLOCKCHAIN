@@ -469,4 +469,146 @@ describe("Cluster C5 — ZK Groth16 Verification Key Pinning, Dataset Attestatio
       fs.rmSync(tmpSync, { recursive: true, force: true });
     }
   });
+
+  it("ZK-04 Lock & Journal: acquires sync.lock before dynamic groth16_prover import, verifies zkey SHA-256 + VK hash, enforces journal recovery outside frontend/public, and locks Vite buildStart..closeBundle/buildEnd", async function () {
+    const os = await import("node:os");
+    const paritySrc = fs.readFileSync(path.resolve("scripts/zk/verify_circom_r1cs_parity.mjs"), "utf8");
+    const syncSrc = fs.readFileSync(path.resolve("scripts/zk/sync_ceremony_artifacts.mjs"), "utf8");
+    const viteSrc = fs.readFileSync(path.resolve("frontend/vite.config.js"), "utf8");
+
+    // 1. Zero static top-level imports of groth16_prover.js across parity, sync, and vite.config.js
+    const staticGrothImportRe = /(?:^|\n)\s*import\s+(?:type\s+)?(?:[\w*{},\s]+from\s+)?["'][^"']*groth16_prover\.js["']/;
+    expect(staticGrothImportRe.test(paritySrc), "verify_circom_r1cs_parity.mjs must not statically import groth16_prover.js").to.equal(false);
+    expect(staticGrothImportRe.test(syncSrc), "sync_ceremony_artifacts.mjs must not statically import groth16_prover.js").to.equal(false);
+    expect(staticGrothImportRe.test(viteSrc), "frontend/vite.config.js must not statically import groth16_prover.js").to.equal(false);
+
+    const { verifyCircomR1csParity } = await import("../scripts/zk/verify_circom_r1cs_parity.mjs");
+    const { syncCeremonyArtifacts } = await import("../scripts/zk/sync_ceremony_artifacts.mjs");
+    const { createCeremonyArtifactLockPlugin } = await import("../frontend/vite.config.js");
+
+    const tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), "genochain-zk04-lock-"));
+    try {
+      const stateDir = path.join(tmpBase, "ceremony_sync_state");
+      const lockPath = path.join(stateDir, "sync.lock");
+      const journalPath = path.join(stateDir, "journal.json");
+      const publicDir = path.join(tmpBase, "public");
+      const zkDir = path.join(publicDir, "zk");
+      fs.mkdirSync(stateDir, { recursive: true });
+      fs.mkdirSync(zkDir, { recursive: true });
+      fs.copyFileSync(path.resolve("frontend/public/zk/genomic_variant.zkey"), path.join(zkDir, "genomic_variant.zkey"));
+      fs.copyFileSync(path.resolve("frontend/public/zk/verification_key.json"), path.join(zkDir, "verification_key.json"));
+
+      // 2. Active sync.lock held externally blocks parity & Vite buildStart fail-closed
+      fs.writeFileSync(lockPath, JSON.stringify({ pid: process.pid, role: "external-holder" }));
+      let parityBlocked = false;
+      try {
+        await verifyCircomR1csParity({ stateDir, lockTimeoutMs: 120, quiet: true });
+      } catch (err) {
+        parityBlocked = /Timed out waiting for ceremony sync lock/i.test(err.message);
+      }
+      expect(parityBlocked).to.equal(true);
+      fs.unlinkSync(lockPath);
+
+      // 3. Unbacked unfinished journal.json causes parity & Vite buildStart to fail closed AND release sync.lock in finally
+      fs.writeFileSync(journalPath, JSON.stringify({ status: "in_progress", step: "interrupted" }));
+      let journalRejectedParity = false;
+      try {
+        await verifyCircomR1csParity({ stateDir, lockTimeoutMs: 500, quiet: true });
+      } catch (err) {
+        journalRejectedParity = /Unfinished ceremony sync journal/i.test(err.message);
+      }
+      expect(journalRejectedParity).to.equal(true);
+      expect(fs.existsSync(lockPath), "sync.lock must be released in finally after journal failure").to.equal(false);
+
+      // 4. Recoverable journal.json with backup inside stateDir is restored automatically by parity check
+      const corruptedZkey = path.join(zkDir, "genomic_variant.zkey");
+      const backupFile = path.join(stateDir, "backups", "rec1", "0_genomic_variant.zkey.bak");
+      fs.mkdirSync(path.dirname(backupFile), { recursive: true });
+      fs.copyFileSync(path.resolve("frontend/public/zk/genomic_variant.zkey"), backupFile);
+      fs.writeFileSync(corruptedZkey, Buffer.from("CORRUPT_PARTIAL_ZKEY"));
+      fs.writeFileSync(
+        journalPath,
+        JSON.stringify({
+          status: "in_progress",
+          backupDir: path.join(stateDir, "backups", "rec1"),
+          entries: [{ targetPath: corruptedZkey, backupPath: backupFile, existedBefore: true }],
+        })
+      );
+      const parityOk = await verifyCircomR1csParity({
+        stateDir,
+        zkeyPath: corruptedZkey,
+        vkPath: path.join(zkDir, "verification_key.json"),
+        quiet: true,
+      });
+      expect(parityOk.zkeySha256).to.equal(EXPECTED_ZKEY_SHA256.toLowerCase());
+      expect(parityOk.vkHash.toLowerCase()).to.equal(EXPECTED_VK_HASH.toLowerCase());
+      expect(fs.existsSync(journalPath)).to.equal(false);
+      expect(fs.existsSync(lockPath)).to.equal(false);
+
+      // 5. Tampered .zkey SHA-256 fails parity check and releases sync.lock in finally
+      const badZkeyPath = path.join(tmpBase, "bad.zkey");
+      const badZkeyBytes = Buffer.from(fs.readFileSync(path.resolve("frontend/public/zk/genomic_variant.zkey")));
+      badZkeyBytes[badZkeyBytes.length - 1] ^= 0xff;
+      fs.writeFileSync(badZkeyPath, badZkeyBytes);
+      let badZkeyRejected = false;
+      try {
+        await verifyCircomR1csParity({
+          stateDir,
+          zkeyPath: badZkeyPath,
+          vkPath: path.join(zkDir, "verification_key.json"),
+          quiet: true,
+        });
+      } catch (err) {
+        badZkeyRejected = /ZKEY SHA-256 mismatch/i.test(err.message);
+      }
+      expect(badZkeyRejected).to.equal(true);
+      expect(fs.existsSync(lockPath)).to.equal(false);
+
+      // 6. syncCeremonyArtifacts writes & clears journal strictly inside stateDir (never inside publicDir/zk)
+      const syncOut = await syncCeremonyArtifacts({
+        zkeyPath: path.resolve("frontend/public/zk/genomic_variant.zkey"),
+        vkPath: path.resolve("frontend/public/zk/verification_key.json"),
+        targetDir: zkDir,
+        proverFile: "",
+        updateProver: false,
+        stateDir,
+      });
+      expect(syncOut.zkeySha256).to.equal(EXPECTED_ZKEY_SHA256.toLowerCase());
+      expect(fs.existsSync(path.join(zkDir, "journal.json"))).to.equal(false);
+      expect(fs.existsSync(path.join(publicDir, "journal.json"))).to.equal(false);
+      expect(fs.existsSync(journalPath)).to.equal(false);
+      expect(fs.existsSync(lockPath)).to.equal(false);
+
+      // 7. Vite plugin holds sync.lock continuously from buildStart through closeBundle, and releases on buildEnd(err)
+      const plugin = createCeremonyArtifactLockPlugin({ stateDir, publicDir, lockTimeoutMs: 500 });
+      plugin.configResolved({ publicDir, command: "build" });
+      await plugin.buildStart();
+      expect(fs.existsSync(lockPath), "Vite plugin must hold sync.lock after buildStart").to.equal(true);
+      plugin.buildEnd(undefined);
+      expect(fs.existsSync(lockPath), "Vite plugin must keep holding sync.lock until closeBundle when no error").to.equal(true);
+      plugin.closeBundle();
+      expect(fs.existsSync(lockPath), "Vite plugin must release sync.lock in closeBundle").to.equal(false);
+
+      await plugin.buildStart();
+      expect(fs.existsSync(lockPath)).to.equal(true);
+      plugin.buildEnd(new Error("Simulated Rollup error"));
+      expect(fs.existsSync(lockPath), "Vite plugin must release sync.lock in buildEnd(err)").to.equal(false);
+
+      // 8. Vite plugin fails closed on tampered VK in publicDir/zk and releases sync.lock
+      const vkBak = fs.readFileSync(path.join(zkDir, "verification_key.json"), "utf8");
+      const badVk = JSON.parse(vkBak);
+      badVk.vk_alpha_1[0] = String(BigInt(badVk.vk_alpha_1[0]) + 1n);
+      fs.writeFileSync(path.join(zkDir, "verification_key.json"), JSON.stringify(badVk));
+      let viteTamperRejected = false;
+      try {
+        await plugin.buildStart();
+      } catch (err) {
+        viteTamperRejected = /ZK-04 build parity mismatch/i.test(err.message);
+      }
+      expect(viteTamperRejected).to.equal(true);
+      expect(fs.existsSync(lockPath)).to.equal(false);
+    } finally {
+      fs.rmSync(tmpBase, { recursive: true, force: true });
+    }
+  });
 });

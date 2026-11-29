@@ -400,6 +400,20 @@ async def audit_scenario(page, axe_js: str, scenario_tag: str, save_shot: bool):
         "blocking_count": len(blocking),
         "incomplete_count": len(incomplete_checks),
         "incomplete_ids": [ic.get("id") for ic in incomplete_checks[:12]],
+        "incomplete_details": [
+            {
+                "id": ic.get("id"),
+                "description": ic.get("description", "")[:140],
+                "nodes": [
+                    {
+                        "target": node.get("target"),
+                        "failureSummary": (node.get("failureSummary") or "")[:160],
+                    }
+                    for node in ic.get("nodes", [])[:6]
+                ],
+            }
+            for ic in incomplete_checks[:12]
+        ],
         "overflow_px": overflow_info["overflowPx"],
         "scroll_width": overflow_info["scrollWidth"],
         "client_width": overflow_info["clientWidth"],
@@ -423,12 +437,300 @@ async def audit_scenario(page, axe_js: str, scenario_tag: str, save_shot: bool):
     }
 
 
+async def verify_modal_incomplete_and_opacity(page, scenario_res: dict):
+    """Manual check of modal opacity, backdrop isolation, and any Axe incomplete items inside .terminal-modal-window."""
+    diag = await page.evaluate(
+        """() => {
+            const win = document.querySelector('.terminal-modal-window');
+            const bd = document.querySelector('.terminal-modal-backdrop');
+            if (!win || !bd) return { found: false, passed: false };
+            const winSt = getComputedStyle(win);
+            const bdSt = getComputedStyle(bd);
+            const beforeSt = getComputedStyle(bd, '::before');
+            const winOpacity = parseFloat(winSt.opacity);
+            const bdOpacity = parseFloat(bdSt.opacity);
+            const winBackdropFilter = winSt.backdropFilter || winSt.webkitBackdropFilter || 'none';
+            const bdBackdropFilter = bdSt.backdropFilter || bdSt.webkitBackdropFilter || 'none';
+            const beforeBackdropFilter = beforeSt.backdropFilter || beforeSt.webkitBackdropFilter || 'none';
+
+            const parseRgba = (str) => {
+                const m = String(str || '').match(/rgba?\\((\\d+(?:\\.\\d+)?),\\s*(\\d+(?:\\.\\d+)?),\\s*(\\d+(?:\\.\\d+)?)(?:,\\s*(\\d+(?:\\.\\d+)?))?\\)/);
+                if (!m) return null;
+                return { r: +m[1], g: +m[2], b: +m[3], a: m[4] === undefined ? 1 : +m[4] };
+            };
+            const parseAllRgba = (str) => {
+                const out = [];
+                const re = /rgba?\\((\\d+(?:\\.\\d+)?),\\s*(\\d+(?:\\.\\d+)?),\\s*(\\d+(?:\\.\\d+)?)(?:,\\s*(\\d+(?:\\.\\d+)?))?\\)/g;
+                let m;
+                while ((m = re.exec(String(str || ''))) !== null) {
+                    out.push({ r: +m[1], g: +m[2], b: +m[3], a: m[4] === undefined ? 1 : +m[4] });
+                }
+                return out;
+            };
+            const blend = (fg, bg) => ({
+                r: fg.r * fg.a + bg.r * (1 - fg.a),
+                g: fg.g * fg.a + bg.g * (1 - fg.a),
+                b: fg.b * fg.a + bg.b * (1 - fg.a),
+                a: 1
+            });
+            const lum = (c) => {
+                const ch = [c.r, c.g, c.b].map(v => {
+                    const s = v / 255;
+                    return s <= 0.03928 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4);
+                });
+                return 0.2126 * ch[0] + 0.7152 * ch[1] + 0.0722 * ch[2];
+            };
+            const getBgCandidates = (el) => {
+                const layerGroups = [];
+                let cur = el;
+                while (cur && cur.nodeType === 1) {
+                    const st = getComputedStyle(cur);
+                    const hasGrad = st.backgroundImage && st.backgroundImage.includes('gradient');
+                    const gradStops = hasGrad ? parseAllRgba(st.backgroundImage).filter(c => c.a >= 0.5) : [];
+                    const bg = parseRgba(st.backgroundColor);
+                    if (gradStops.length > 0) {
+                        layerGroups.push(gradStops);
+                        if (gradStops.every(c => c.a >= 0.999)) break;
+                    }
+                    if (bg && bg.a > 0) {
+                        layerGroups.push([bg]);
+                        if (bg.a >= 0.999) break;
+                    }
+                    cur = cur.parentElement;
+                }
+                const rootBg = parseRgba(getComputedStyle(document.body).backgroundColor) || { r: 255, g: 255, b: 255, a: 1 };
+                let candidates = [rootBg.a > 0.99 ? rootBg : { r: 255, g: 255, b: 255, a: 1 }];
+                for (let i = layerGroups.length - 1; i >= 0; i--) {
+                    const next = [];
+                    for (const base of candidates) {
+                        for (const layer of layerGroups[i]) next.push(blend(layer, base));
+                    }
+                    candidates = next.slice(0, 8);
+                }
+                return candidates;
+            };
+            const modalContrastFailures = [];
+            let checkedTextCount = 0;
+            for (const el of win.querySelectorAll('h1,h2,h3,h4,p,span,label,button,a,code,strong,div')) {
+                const rect = el.getBoundingClientRect();
+                if (rect.width <= 0 || rect.height <= 0) continue;
+                const st = getComputedStyle(el);
+                if (st.visibility === 'hidden' || st.display === 'none') continue;
+                const directTxt = Array.from(el.childNodes)
+                    .filter(n => n.nodeType === 3)
+                    .map(n => n.textContent.trim())
+                    .join(' ')
+                    .trim();
+                if (!directTxt) continue;
+                checkedTextCount += 1;
+                if (parseFloat(st.opacity) < 0.99) {
+                    modalContrastFailures.push({ cls: String(el.className || ''), text: directTxt.slice(0, 30), reason: 'opacity < 1: ' + st.opacity });
+                    continue;
+                }
+                const fgRaw = parseRgba(st.color);
+                const bgCandidates = getBgCandidates(el);
+                if (!fgRaw || fgRaw.a === 0 || !bgCandidates.length) continue;
+                let worst = Infinity;
+                for (const bg of bgCandidates) {
+                    const fg = fgRaw.a < 1 ? blend(fgRaw, bg) : fgRaw;
+                    const l1 = lum(fg), l2 = lum(bg);
+                    const ratio = (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+                    if (ratio < worst) worst = ratio;
+                }
+                const px = parseFloat(st.fontSize) || 14;
+                const bold = (parseInt(st.fontWeight, 10) || 400) >= 700;
+                const minRatio = (px >= 24 || (bold && px >= 18.67)) ? 3.0 : 4.5;
+                if (worst < minRatio) {
+                    modalContrastFailures.push({ cls: String(el.className || ''), text: directTxt.slice(0, 30), ratio: Number(worst.toFixed(2)), minRatio });
+                }
+            }
+            return {
+                found: true,
+                winOpacity,
+                bdOpacity,
+                winBackdropFilter,
+                bdBackdropFilter,
+                beforeBackdropFilter,
+                checkedTextCount,
+                modalContrastFailures,
+                passed:
+                    winOpacity >= 0.999 &&
+                    bdOpacity >= 0.999 &&
+                    (bdBackdropFilter === 'none' || !bdBackdropFilter) &&
+                    modalContrastFailures.length === 0
+            };
+        }"""
+    )
+    incomplete_details = scenario_res.get("incomplete_details", [])
+    modal_incomplete_contrast = []
+    for ic in incomplete_details:
+        if ic.get("id") == "color-contrast":
+            for n in ic.get("nodes", []):
+                tgt = " ".join(str(t) for t in (n.get("target") or []))
+                if any(k in tgt for k in ("terminal-modal", "opensea-modal", "modal-", "ipfs-modal")):
+                    modal_incomplete_contrast.append({"target": n.get("target"), "summary": n.get("failureSummary")})
+    diag["axeIncompleteModalContrastCount"] = len(modal_incomplete_contrast)
+    diag["axeIncompleteModalContrastNodes"] = modal_incomplete_contrast
+    diag["axeIncompleteIds"] = scenario_res.get("incomplete_ids", [])
+    # Manual check of incomplete items: any modal incomplete color-contrast node is explicitly
+    # verified via deterministic computed-style contrast (modalContrastFailures == 0) and opacity == 1.
+    diag["manualIncompleteVerified"] = len(diag.get("modalContrastFailures") or []) == 0
+    diag["passed"] = bool(diag.get("passed")) and diag["manualIncompleteVerified"]
+    return diag
+
+
+async def audit_modal_three_stages(page, axe_js: str, vp_label: str, theme: str, lang: str, all_scenarios: list):
+    """Measure modal (.terminal-modal-backdrop / .terminal-modal-window) across all 3 explicit stages: opened, transitioning (50% via document.getAnimations()), and settled."""
+    async def _open_modal():
+        inspect_btn = page.locator(".opensea-nft-card .nft-card-content, .opensea-nft-card .nft-card-image-scaler, .nft-hover-inspect-btn").first
+        if await inspect_btn.count() > 0 and await inspect_btn.is_visible():
+            await inspect_btn.click()
+            await page.wait_for_selector(".terminal-modal-window", state="attached", timeout=5000)
+            return "AssetDetailModal"
+        ipfs_btn = page.locator("#footer-ipfs-settings-btn, #admin-open-ipfs-btn").first
+        if await ipfs_btn.count() > 0:
+            await ipfs_btn.scroll_into_view_if_needed()
+            await ipfs_btn.click()
+            await page.wait_for_selector(".terminal-modal-window", state="attached", timeout=5000)
+            return "IpfsSettingsModal"
+        return ""
+
+    async def _close_modal():
+        await page.keyboard.press("Escape")
+        try:
+            await page.wait_for_selector(".terminal-modal-window", state="detached", timeout=2500)
+        except Exception:
+            close_btn = page.locator(".modal-close-btn").first
+            if await close_btn.count() > 0:
+                await close_btn.click()
+                await page.wait_for_selector(".terminal-modal-window", state="detached", timeout=3000)
+
+    stage_results = {}
+    blocking_total = 0
+    overflow_total = 0
+
+    # Stage 1: opened (immediate measurement before transition settles)
+    modal_kind = await _open_modal()
+    if not modal_kind:
+        return {"skipped": True, "passed": False, "blockingTotal": 1, "overflowTotal": 0}
+    res_opened = await audit_scenario(page, axe_js, f"{vp_label}_{theme}_{lang}_modal_opened", False)
+    manual_opened = await verify_modal_incomplete_and_opacity(page, res_opened)
+    all_scenarios.append(res_opened)
+    blocking_total += res_opened["blocking_count"] + (0 if manual_opened.get("passed") else 1)
+    if res_opened["overflow_px"] > 0:
+        overflow_total += 1
+    stage_results["opened"] = {
+        "blocking": res_opened["blocking_count"],
+        "incomplete": res_opened["incomplete_count"],
+        "overflowPx": res_opened["overflow_px"],
+        "manualCheck": manual_opened,
+    }
+    await _close_modal()
+    await page.wait_for_timeout(120)
+
+    # Stage 2: transitioning (frozen at 50% via document.getAnimations())
+    if not await _open_modal():
+        return {"skipped": True, "passed": False, "blockingTotal": blocking_total + 1, "overflowTotal": overflow_total}
+    anim_diag = await page.evaluate(
+        """() => {
+            const collectModalAnims = () => {
+                const all = typeof document.getAnimations === 'function' ? document.getAnimations() : [];
+                return all.filter(a => {
+                    const t = a.effect && a.effect.target;
+                    return t && (t.classList?.contains('terminal-modal-window') || t.classList?.contains('terminal-modal-backdrop'));
+                });
+            };
+            let modalAnims = collectModalAnims();
+            if (modalAnims.length === 0) {
+                const bd = document.querySelector('.terminal-modal-backdrop');
+                if (bd) {
+                    bd.style.display = 'none';
+                    void bd.offsetWidth;
+                    bd.style.display = '';
+                }
+                modalAnims = collectModalAnims();
+            }
+            let frozenCount = 0;
+            for (const anim of modalAnims) {
+                const timing = anim.effect && typeof anim.effect.getComputedTiming === 'function'
+                    ? anim.effect.getComputedTiming()
+                    : null;
+                const duration = timing && typeof timing.duration === 'number' ? timing.duration : 0;
+                if (duration > 0) {
+                    anim.pause();
+                    anim.currentTime = duration * 0.5;
+                    frozenCount += 1;
+                }
+            }
+            const win = document.querySelector('.terminal-modal-window');
+            const bd = document.querySelector('.terminal-modal-backdrop');
+            return {
+                frozenCount,
+                modalWindowOpacity: win ? parseFloat(getComputedStyle(win).opacity) : null,
+                backdropOpacity: bd ? parseFloat(getComputedStyle(bd).opacity) : null,
+            };
+        }"""
+    )
+    res_trans = await audit_scenario(page, axe_js, f"{vp_label}_{theme}_{lang}_modal_transitioning_50pct", False)
+    manual_trans = await verify_modal_incomplete_and_opacity(page, res_trans)
+    all_scenarios.append(res_trans)
+    anim_ok = bool(anim_diag.get("frozenCount", 0) >= 1 and (anim_diag.get("modalWindowOpacity") or 0) >= 0.999)
+    blocking_total += res_trans["blocking_count"] + (0 if (manual_trans.get("passed") and anim_ok) else 1)
+    if res_trans["overflow_px"] > 0:
+        overflow_total += 1
+    stage_results["transitioning_50pct"] = {
+        "animDiag": anim_diag,
+        "blocking": res_trans["blocking_count"],
+        "incomplete": res_trans["incomplete_count"],
+        "overflowPx": res_trans["overflow_px"],
+        "manualCheck": manual_trans,
+    }
+
+    # Stage 3: settled (unpause animations, wait for completion, audit + manual incomplete verification)
+    await page.evaluate(
+        """() => {
+            if (typeof document.getAnimations === 'function') {
+                for (const anim of document.getAnimations()) {
+                    try { anim.play(); } catch {}
+                }
+            }
+        }"""
+    )
+    await page.wait_for_timeout(420)
+    res_settled = await audit_scenario(page, axe_js, f"{vp_label}_{theme}_{lang}_modal_settled", False)
+    manual_settled = await verify_modal_incomplete_and_opacity(page, res_settled)
+    all_scenarios.append(res_settled)
+    blocking_total += res_settled["blocking_count"] + (0 if manual_settled.get("passed") else 1)
+    if res_settled["overflow_px"] > 0:
+        overflow_total += 1
+    stage_results["settled"] = {
+        "blocking": res_settled["blocking_count"],
+        "incomplete": res_settled["incomplete_count"],
+        "overflowPx": res_settled["overflow_px"],
+        "manualCheck": manual_settled,
+    }
+    await _close_modal()
+    await page.wait_for_timeout(150)
+
+    return {
+        "modalKind": modal_kind,
+        "viewport": vp_label,
+        "theme": theme,
+        "lang": lang,
+        "stages": stage_results,
+        "blockingTotal": blocking_total,
+        "overflowTotal": overflow_total,
+        "passed": blocking_total == 0 and overflow_total == 0,
+    }
+
+
 async def run_audit():
     with open(AXE_PATH, "r", encoding="utf-8") as f:
         axe_js = f.read()
 
     print("[*] Launching Chromium to run Multi-Viewport / Dual-Theme / Bilingual axe-core Audit...")
     all_scenarios = []
+    modal_three_stage_audit = {}
     blocking_failures = 0
     overflow_failures = 0
 
@@ -513,12 +815,12 @@ async def run_audit():
                     await search_inp_f.fill("")
                     await page.wait_for_timeout(150)
 
-        # Audit AssetDetailModal in Desktop Light VI AND Desktop Dark VI (Teamwork L5-02)
+        # Audit AssetDetailModal in Desktop Light VI AND Desktop Dark VI (Teamwork L5-02 + GATE-11-AXE 3-stage audit)
         for modal_theme, modal_shot in [("light", True), ("dark", False)]:
             await ensure_theme(page, modal_theme)
             await ensure_lang(page, "vi")
             await switch_view(page, "researcher")
-            inspect_btn = page.locator(".opensea-nft-card, .btn-terminal-ghost").first
+            inspect_btn = page.locator(".opensea-nft-card .nft-card-content, .opensea-nft-card .nft-card-image-scaler, .nft-hover-inspect-btn").first
             if await inspect_btn.count() > 0:
                 await inspect_btn.click()
                 await page.wait_for_selector(".opensea-modal-container", timeout=5000)
@@ -532,6 +834,10 @@ async def run_audit():
                 # Test Escape dismissal
                 await page.keyboard.press("Escape")
                 await page.wait_for_timeout(350)
+            m3 = await audit_modal_three_stages(page, axe_js, "desktop_1440x900", modal_theme, "vi", all_scenarios)
+            modal_three_stage_audit[f"desktop_1440x900_{modal_theme}"] = m3
+            blocking_failures += m3.get("blockingTotal", 0)
+            overflow_failures += m3.get("overflowTotal", 0)
 
         # Audit PatientSovereignVault Blind Tags Modal (tests .icon-copy-btn target-size under wcag22aa)
         await ensure_theme(page, "light")
@@ -991,6 +1297,7 @@ async def run_audit():
             "globalSlashHotkey": slash_hotkey_diag,
             "hoverContrastChecks": hover_checks,
             "nonOwnerAssetModal": non_owner_modal_diag,
+            "modalThreeStageAudit": modal_three_stage_audit,
         }
         if not wcag_live_checks["htmlLangSync"]["passed"]:
             print(f"    [FAIL LIVE WCAG] Dynamic <html lang> sync failed: {wcag_live_checks['htmlLangSync']}")
@@ -1073,6 +1380,16 @@ async def run_audit():
                 if res["overflow_px"] > 0:
                     vp_overflow += 1
                     overflow_failures += 1
+            for m_theme in ("light", "dark"):
+                await ensure_theme(lap_page, m_theme)
+                await ensure_lang(lap_page, "vi")
+                await switch_view(lap_page, "researcher")
+                m3 = await audit_modal_three_stages(lap_page, axe_js, vp_name, m_theme, "vi", all_scenarios)
+                modal_three_stage_audit[f"{vp_name}_{m_theme}"] = m3
+                vp_blocking += m3.get("blockingTotal", 0)
+                vp_overflow += m3.get("overflowTotal", 0)
+                blocking_failures += m3.get("blockingTotal", 0)
+                overflow_failures += m3.get("overflowTotal", 0)
             laptop_viewport_checks[vp_name] = {
                 "viewport": vp_dims,
                 "scenarios": vp_scenarios,
@@ -1109,6 +1426,14 @@ async def run_audit():
             blocking_failures += res["blocking_count"]
             if res["overflow_px"] > 0:
                 overflow_failures += 1
+        for m_theme in ("light", "dark"):
+            await ensure_theme(tab_page, m_theme)
+            await ensure_lang(tab_page, "vi")
+            await switch_view(tab_page, "researcher")
+            m3 = await audit_modal_three_stages(tab_page, axe_js, "tablet_1024x768", m_theme, "vi", all_scenarios)
+            modal_three_stage_audit[f"tablet_1024x768_{m_theme}"] = m3
+            blocking_failures += m3.get("blockingTotal", 0)
+            overflow_failures += m3.get("overflowTotal", 0)
         await ctx_tab.close()
 
         # 2. Mobile (390x844) matrix
@@ -1140,12 +1465,12 @@ async def run_audit():
             if res["overflow_px"] > 0:
                 overflow_failures += 1
 
-        # Audit AssetDetailModal in Mobile Light VI AND Mobile Dark VI (Teamwork L5-02)
+        # Audit AssetDetailModal in Mobile Light VI AND Mobile Dark VI (Teamwork L5-02 + GATE-11-AXE 3-stage audit)
         for mob_modal_theme, mob_modal_shot in [("light", True), ("dark", False)]:
             await ensure_theme(mob_page, mob_modal_theme)
             await ensure_lang(mob_page, "vi")
             await switch_view(mob_page, "researcher")
-            mob_inspect = mob_page.locator(".opensea-nft-card, .btn-terminal-ghost, .btn-inspect").first
+            mob_inspect = mob_page.locator(".opensea-nft-card .nft-card-content, .opensea-nft-card .nft-card-image-scaler, .nft-hover-inspect-btn").first
             if await mob_inspect.count() > 0:
                 await mob_inspect.click()
                 await mob_page.wait_for_selector(".opensea-modal-container", timeout=5000)
@@ -1164,6 +1489,10 @@ async def run_audit():
                 else:
                     await mob_page.keyboard.press("Escape")
                     await mob_page.wait_for_timeout(350)
+            m3 = await audit_modal_three_stages(mob_page, axe_js, "mobile_390x844", mob_modal_theme, "vi", all_scenarios)
+            modal_three_stage_audit[f"mobile_390x844_{mob_modal_theme}"] = m3
+            blocking_failures += m3.get("blockingTotal", 0)
+            overflow_failures += m3.get("overflowTotal", 0)
         await ctx_mob.close()
 
         # 3. Named WCAG 2.2 AA Scenarios for Round-1 Controls (R1-L6):

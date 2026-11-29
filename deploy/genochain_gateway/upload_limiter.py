@@ -1738,12 +1738,153 @@ class UploadRateLimiter:
                         else:
                             self._session_inflight_mhs[mh] = rem
 
+    def check_registered_pins(
+        self,
+        data_id: int | str,
+        cids: list[str] | tuple[str, ...],
+        uploader: str,
+        *,
+        kubo_adapter=None,
+        registry_adapter=None,
+    ) -> dict:
+        """
+        IPFS-06: Read-only 3-CID pin verification for an already-registered on-chain dataset.
+        Queries on-chain ownership & anchored CIDs via `registry_adapter` (never requiring
+        upload_provenance or upload_sessions), then inspects Kubo recursive pins under short-lived
+        _MultihashPinLockPool lock without mutating SQLite or checking hold_until.
+        """
+        up_l = str(uploader or "").strip().lower()
+        if not up_l:
+            raise ValueError("Valid uploader is required.")
+        if isinstance(data_id, bool) or data_id is None or isinstance(data_id, float):
+            raise ValueError("Positive integer dataId is required for check_registered_pins.")
+        if isinstance(data_id, str) and not data_id.strip().isdigit():
+            raise ValueError("Positive integer dataId is required for check_registered_pins.")
+        try:
+            did = int(data_id)
+        except Exception as exc:
+            raise ValueError("Positive integer dataId is required for check_registered_pins.") from exc
+        if did <= 0 or did >= (1 << 256):
+            raise ValueError("Positive integer dataId is required for check_registered_pins.")
+
+        valid_cids: list[tuple[str, str]] = []
+        seen_clean_cids: set[str] = set()
+        for raw_c in (cids or []):
+            clean_c = validate_cid(str(raw_c or "").strip())
+            if clean_c in seen_clean_cids:
+                continue
+            mh = _try_canonical_multihash(clean_c) or ""
+            if mh:
+                seen_clean_cids.add(clean_c)
+                valid_cids.append((clean_c, mh))
+        if not valid_cids or len(valid_cids) > 16:
+            raise ValueError("Field 'cids' must contain 1..16 valid canonical CIDs.")
+
+        if registry_adapter is None:
+            raise self._UpstreamStorageError("Registry adapter unavailable.")
+
+        get_dataset_fn = getattr(registry_adapter, "get_dataset", None)
+        get_genomic_fn = getattr(registry_adapter, "get_genomic_data", None)
+        query_fn = get_dataset_fn if callable(get_dataset_fn) else get_genomic_fn if callable(get_genomic_fn) else None
+        if query_fn is None:
+            raise self._UpstreamStorageError("Registry adapter unavailable.")
+
+        try:
+            ds = query_fn(did)
+        except Exception as exc:
+            err_l = str(exc).lower()
+            if "datanotfound" in err_l or "execution reverted" in err_l:
+                raise PermissionError("Dataset is not registered on-chain.") from exc
+            _log_gateway_error(f"Upstream RPC dataset lookup failed for dataId={did}", exc)
+            raise self._UpstreamStorageError("Upstream RPC unavailable.") from exc
+
+        if not isinstance(ds, dict) or int(ds.get("dataId") or 0) <= 0:
+            raise PermissionError("Dataset is not registered on-chain.")
+
+        current_owner = str(ds.get("currentOwner") or "").strip().lower()
+        original_creator = str(ds.get("originalCreator") or "").strip().lower()
+        if not original_creator and up_l != current_owner:
+            token_id = int(ds.get("tokenId") or 0)
+            get_creator_fn = getattr(registry_adapter, "get_original_creator", None)
+            if token_id > 0 and callable(get_creator_fn):
+                try:
+                    original_creator = str(get_creator_fn(token_id) or "").strip().lower()
+                except Exception as exc:
+                    _log_gateway_error(f"Upstream RPC creator lookup failed for tokenId={token_id}", exc)
+                    raise self._UpstreamStorageError("Upstream RPC unavailable.") from exc
+
+        allowed_owners = {a for a in (current_owner, original_creator) if a}
+        if not allowed_owners or up_l not in allowed_owners:
+            raise PermissionError("Caller is not authorized for this registered dataset.")
+
+        ds_cids = [
+            str(ds.get("rawCid") or ds.get("rawCiphertextCid") or "").strip(),
+            str(ds.get("summaryCid") or ds.get("summaryCiphertextCid") or "").strip(),
+            str(ds.get("metadataCid") or "").strip(),
+        ]
+        allowed_cids = {c for c in ds_cids if c}
+        allowed_mhs = {m for m in (_try_canonical_multihash(c) for c in allowed_cids) if m}
+        for clean_c, mh in valid_cids:
+            if (mh not in allowed_mhs) and (clean_c not in allowed_cids):
+                raise PermissionError("Requested CID does not belong to this registered dataset.")
+
+        adapter = kubo_adapter if kubo_adapter is not None else self._kubo_adapter
+        if adapter is None:
+            raise self._UpstreamStorageError("Upstream storage unavailable.")
+
+        sorted_mhs = sorted({mh for _, mh in valid_cids})
+        with self.pin_lock_pool.acquire_multihashes(sorted_mhs):
+            live_pin_cids: set[str] | None = None
+            live_pin_mhs: set[str] | None = None
+            list_fn = getattr(adapter, "list_recursive_pins", None)
+            has_pin_fn = getattr(adapter, "has_pin", None)
+            if callable(list_fn):
+                try:
+                    raw_pins = list(list_fn() or [])
+                    if any(not isinstance(pc, str) for pc in raw_pins):
+                        raise TypeError("Non-string pin entry returned by Kubo list_recursive_pins.")
+                    live_pin_cids = set(raw_pins)
+                    live_pin_mhs = {
+                        m for m in (_try_canonical_multihash(pc) for pc in raw_pins) if m
+                    }
+                except Exception as exc:
+                    _log_gateway_error("Upstream Kubo list_recursive_pins failed during check_registered_pins", exc)
+                    raise self._UpstreamStorageError("Upstream storage unavailable.") from exc
+            elif not callable(has_pin_fn):
+                raise self._UpstreamStorageError("Upstream storage unavailable.")
+
+            missing: list[str] = []
+            for clean_c, mh in valid_cids:
+                if live_pin_cids is not None:
+                    if clean_c not in live_pin_cids and (live_pin_mhs is None or mh not in live_pin_mhs):
+                        missing.append(clean_c)
+                else:
+                    try:
+                        has_p = bool(has_pin_fn(clean_c))
+                    except Exception as exc:
+                        _log_gateway_error(
+                            f"Upstream Kubo has_pin failed during check_registered_pins for CID {clean_c[:32]}",
+                            exc,
+                        )
+                        raise self._UpstreamStorageError("Upstream storage unavailable.") from exc
+                    if not has_p:
+                        missing.append(clean_c)
+
+        pins_alive = len(missing) == 0
+        return {
+            "dataId": did,
+            "ipfsStatus": "available" if pins_alive else "missing",
+            "pinsAlive": pins_alive,
+            "missingCids": missing,
+        }
+
     def handle_mint_state_payload(
         self,
         uploader: str,
         payload: dict,
         *,
         kubo_adapter=None,
+        registry_adapter=None,
         default_hold_sec: int = DEFAULT_ORPHAN_PIN_TTL_SEC,
         max_commit_hold_sec: int = DEFAULT_MAX_COMMIT_HOLD_SEC,
         now_ts: int | None = None,
@@ -1767,6 +1908,16 @@ class UploadRateLimiter:
             except Exception:
                 return 400, {"error": "Invalid holdSec parameter."}
         try:
+            if action == "check_registered_pins":
+                raw_did = payload.get("dataId") if "dataId" in payload else payload.get("data_id")
+                res = self.check_registered_pins(
+                    raw_did,
+                    cids,
+                    uploader,
+                    kubo_adapter=kubo_adapter,
+                    registry_adapter=registry_adapter,
+                )
+                return 200, res
             if action == "resume_check_and_hold":
                 res = self.resume_check_and_hold(
                     sess_id,

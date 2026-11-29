@@ -29,6 +29,8 @@ import {
   recordMintSessionUploadReceipt,
   clearMintSessionUploadReceipt,
   checkAndHoldLocalKuboMintSessionPins,
+  checkLocalKuboPinsReadOnly,
+  isExplicitNonexistentTokenRevert,
   hasActiveLocalMintSessionForMultihash,
 } from "../ipfs/pinata_uploader.js";
 import { clearKuboLocalRefsCache, withMultihashPinMutex } from "../ipfs/kubo_client.js";
@@ -40,7 +42,16 @@ import {
   generateAsymmetricKeyPair,
   savePersistentKeyPair,
 } from "../crypto/client_crypto.js";
-import { publishGenomicDataset } from "../frontend/src/services/datasetService.js";
+import {
+  publishGenomicDataset,
+  buildInflightMintScopeKey,
+  readInflightMintTxRecord,
+  writeInflightMintTxRecord,
+  withInflightMintTxLock,
+  reconcileInflightMintTx,
+  verifyRegisteredBundleAvailabilityReadOnly,
+  computePlaintextFingerprint,
+} from "../frontend/src/services/datasetService.js";
 
 describe("Cluster C8 — IPFS Client Pipeline, Vite Proxy CSRF & Pinata RAM Isolation (IPFS-01..06)", function () {
   this.timeout(120000);
@@ -1190,6 +1201,529 @@ describe("Cluster C8 — IPFS Client Pipeline, Vite Proxy CSRF & Pinata RAM Isol
       else globalThis.window = prevWindow;
       clearStagedOrphanUpload(donor.address);
       await new Promise((r) => stubKubo.close(r));
+    }
+  });
+
+  it("IPFS-06 (Plan v7 CAS & Short-Circuit): withInflightMintTxLock releases before waitForTransaction, CAS prevents cross-tab clobber, rx.status===0 short-circuits Step1/2/3, and confirmed reconcile skips duplicate mint", async function () {
+    const lsMap = new Map();
+    const fakePersistStore = {
+      getItem: (k) => (lsMap.has(k) ? lsMap.get(k) : null),
+      setItem: (k, v) => lsMap.set(k, String(v)),
+      removeItem: (k) => lsMap.delete(k),
+    };
+    const scopeKey = buildInflightMintScopeKey({
+      chainId: 31337,
+      registryAddress: registry.target,
+      account: donor1.address,
+      plaintextFingerprint: "0x" + "ab".repeat(32),
+    });
+
+    // 1. CAS conflict: Tab A waits on waitForTransaction (lock MUST be released!) while Tab B replaces record with txHashB.
+    const txHashA = "0x" + "aa".repeat(32);
+    const txHashB = "0x" + "bb".repeat(32);
+    writeInflightMintTxRecord(fakePersistStore, scopeKey, {
+      mintSessionId: "sess_tab_a",
+      registerTxHash: txHashA,
+      status: "pending",
+    });
+    let tabBAcquiredWhileWaiting = false;
+    const casProvider = {
+      getTransactionReceipt: async () => null,
+      waitForTransaction: async () => {
+        await withInflightMintTxLock(scopeKey, async () => {
+          tabBAcquiredWhileWaiting = true;
+          writeInflightMintTxRecord(fakePersistStore, scopeKey, {
+            mintSessionId: "sess_tab_b",
+            registerTxHash: txHashB,
+            status: "pending",
+          });
+        });
+        return { status: 1, hash: txHashA };
+      },
+      getTransaction: async () => null,
+    };
+    const casRes = await reconcileInflightMintTx({
+      provider: casProvider,
+      persistStore: fakePersistStore,
+      scopeKey,
+      pendingWaitTimeoutMs: 500,
+    });
+    expect(tabBAcquiredWhileWaiting).to.equal(true);
+    expect(casRes.status).to.equal("superseded");
+    expect(casRes.sameTx).to.equal(false);
+    // Tab B's newer txHashB record MUST remain intact!
+    const afterCas = readInflightMintTxRecord(fakePersistStore, scopeKey);
+    expect(afterCas?.registerTxHash).to.equal(txHashB);
+    expect(afterCas?.mintSessionId).to.equal("sess_tab_b");
+
+    // 2. rx.status === 0 short-circuit in Step 1 (no waitForTransaction, no getTransaction)
+    let step2Calls = 0;
+    let step3Calls = 0;
+    writeInflightMintTxRecord(fakePersistStore, scopeKey, {
+      mintSessionId: "sess_rev_1",
+      registerTxHash: txHashA,
+      status: "pending",
+    });
+    const revStep1 = await reconcileInflightMintTx({
+      provider: {
+        getTransactionReceipt: async () => ({ status: 0, hash: txHashA }),
+        waitForTransaction: async () => {
+          step2Calls += 1;
+          return null;
+        },
+        getTransaction: async () => {
+          step3Calls += 1;
+          return null;
+        },
+      },
+      persistStore: fakePersistStore,
+      scopeKey,
+      pendingWaitTimeoutMs: 200,
+    });
+    expect(revStep1.status).to.equal("reverted");
+    expect(step2Calls).to.equal(0);
+    expect(step3Calls).to.equal(0);
+    expect(readInflightMintTxRecord(fakePersistStore, scopeKey)).to.equal(null);
+
+    // 3. rx.status === 0 short-circuit in Step 2 (waitForTransaction returns status 0 or throws CALL_EXCEPTION with receipt) -> 0 getTransaction calls
+    step3Calls = 0;
+    writeInflightMintTxRecord(fakePersistStore, scopeKey, {
+      mintSessionId: "sess_rev_2",
+      registerTxHash: txHashA,
+      status: "pending",
+    });
+    const revStep2 = await reconcileInflightMintTx({
+      provider: {
+        getTransactionReceipt: async () => null,
+        waitForTransaction: async () => {
+          const err = new Error("execution reverted");
+          err.receipt = { status: 0, hash: txHashA };
+          throw err;
+        },
+        getTransaction: async () => {
+          step3Calls += 1;
+          return { hash: txHashA };
+        },
+      },
+      persistStore: fakePersistStore,
+      scopeKey,
+      pendingWaitTimeoutMs: 200,
+    });
+    expect(revStep2.status).to.equal("reverted");
+    expect(step3Calls).to.equal(0);
+    expect(readInflightMintTxRecord(fakePersistStore, scopeKey)).to.equal(null);
+
+    // 4. rxRetry.status === 0 in Step 3 after waitForTransaction timeout -> clears inFlight & returns reverted
+    let receiptCallIdx = 0;
+    writeInflightMintTxRecord(fakePersistStore, scopeKey, {
+      mintSessionId: "sess_rev_3",
+      registerTxHash: txHashA,
+      status: "pending",
+    });
+    const revStep3 = await reconcileInflightMintTx({
+      provider: {
+        getTransactionReceipt: async () => {
+          receiptCallIdx += 1;
+          // Call 1 (Step 1) -> null; Call 2 (wait timeout fallback) -> null; Call 3 (Step 3 rxRetry) -> status 0
+          return receiptCallIdx >= 3 ? { status: 0, hash: txHashA } : null;
+        },
+        waitForTransaction: async () => {
+          await new Promise((r) => setTimeout(r, 150));
+          return null;
+        },
+        getTransaction: async () => ({ hash: txHashA }),
+      },
+      persistStore: fakePersistStore,
+      scopeKey,
+      pendingWaitTimeoutMs: 80,
+    });
+    expect(revStep3.status).to.equal("reverted");
+    expect(readInflightMintTxRecord(fakePersistStore, scopeKey)).to.equal(null);
+
+    // 5. Pending mempool tx keeps record intact; dropped tx clears record cleanly
+    writeInflightMintTxRecord(fakePersistStore, scopeKey, {
+      mintSessionId: "sess_pend",
+      registerTxHash: txHashA,
+      status: "pending",
+    });
+    const pendRes = await reconcileInflightMintTx({
+      provider: {
+        getTransactionReceipt: async () => null,
+        waitForTransaction: async () => null,
+        getTransaction: async () => ({ hash: txHashA }),
+      },
+      persistStore: fakePersistStore,
+      scopeKey,
+      pendingWaitTimeoutMs: 60,
+    });
+    expect(pendRes.status).to.equal("pending");
+    expect(readInflightMintTxRecord(fakePersistStore, scopeKey)?.registerTxHash).to.equal(txHashA);
+
+    const dropRes = await reconcileInflightMintTx({
+      provider: {
+        getTransactionReceipt: async () => null,
+        waitForTransaction: async () => null,
+        getTransaction: async () => null,
+      },
+      persistStore: fakePersistStore,
+      scopeKey,
+      pendingWaitTimeoutMs: 60,
+    });
+    expect(dropRes.status).to.equal("dropped");
+    expect(readInflightMintTxRecord(fakePersistStore, scopeKey)).to.equal(null);
+
+    // 6. publishGenomicDataset reconciles a pre-confirmed GENO_INFLIGHT_MINT_TX_V1 tx with 0 uploads and 0 new txs!
+    const vcfText = "##fileformat=VCFv4.2\n#CHROM\tPOS\tID\tREF\tALT\nchr12\t111803962\trs671\tG\tA\n";
+    const cidA = await computeIpfsCidV0(new TextEncoder().encode("RECONCILE_RAW"));
+    const cidB = await computeIpfsCidV0(new TextEncoder().encode("RECONCILE_SUM"));
+    const cidC = await computeIpfsCidV0(new TextEncoder().encode("RECONCILE_META"));
+    const pinStub = http.createServer((req, res) => {
+      if (req.url?.startsWith("/api/v0/pin/ls")) {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ Keys: { [cidA]: { Type: "recursive" }, [cidB]: { Type: "recursive" }, [cidC]: { Type: "recursive" } } }));
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    await new Promise((r) => pinStub.listen(0, "127.0.0.1", r));
+    const pinRpc = `http://127.0.0.1:${pinStub.address().port}`;
+    const prevKuboRpcReconcile = process.env.KUBO_RPC;
+    const prevIpfsRpcReconcile = process.env.IPFS_RPC;
+    const prevKuboGwReconcile = process.env.KUBO_GATEWAY;
+    const prevIpfsGwReconcile = process.env.IPFS_GATEWAY;
+    process.env.KUBO_RPC = pinRpc;
+    delete process.env.IPFS_RPC;
+    delete process.env.KUBO_GATEWAY;
+    delete process.env.IPFS_GATEWAY;
+    setKuboGatewayEndpoint("");
+    setKuboRpcEndpoint(pinRpc);
+    clearVaultMemoryCache();
+    const kp = await generateAsymmetricKeyPair(false);
+    await savePersistentKeyPair(donor1.address, kp);
+    try {
+      const regLog = registry.interface.encodeEventLog(
+        "GenomicDataRegistered",
+        [77n, 77n, donor1.address, "0x" + "11".repeat(32), ethers.parseEther("25"), cidC]
+      );
+      const fp = await computePlaintextFingerprint(null, vcfText);
+      const realScope = buildInflightMintScopeKey({
+        chainId: 31337,
+        registryAddress: registry.target,
+        account: donor1.address,
+        plaintextFingerprint: fp,
+      });
+      writeInflightMintTxRecord(fakePersistStore, realScope, {
+        mintSessionId: "ms_reconcile_done",
+        registerTxHash: txHashB,
+        rawDataHash: "0x" + "11".repeat(32),
+        summaryHash: "0x" + "22".repeat(32),
+        metadataHash: "0x" + "33".repeat(32),
+        rawCid: cidA,
+        summaryCid: cidB,
+        metadataCid: cidC,
+        blindTagsCount: 4,
+      });
+      let sentNewTx = 0;
+      const mockSigner = {
+        provider: {
+          getNetwork: async () => ({ chainId: 31337n }),
+          getTransactionReceipt: async (h) => (h === txHashB ? { status: 1, hash: txHashB, logs: [regLog] } : null),
+          call: async () => "0x" + "00".repeat(32),
+        },
+        sendTransaction: async () => {
+          sentNewTx += 1;
+          throw new Error("Should NOT broadcast a new tx when GENO_INFLIGHT_MINT_TX_V1 is already confirmed");
+        },
+      };
+      const reconciledPub = await publishGenomicDataset({
+        rawFileText: vcfText,
+        subjectId: "DONOR_RECONCILE_OK",
+        disease: "ALDH2 Trait",
+        geneSymbol: "ALDH2",
+        hpoCode: "HP:0001939",
+        ancestryRegion: "East Asian",
+        priceGeno: "25",
+        durationDays: "30",
+        account: donor1.address,
+        signer: mockSigner,
+        registryAddress: registry.target,
+        persistStore: fakePersistStore,
+      });
+      expect(sentNewTx).to.equal(0);
+      expect(reconciledPub.resumed).to.equal(true);
+      expect(reconciledPub.dataId).to.equal(77);
+      expect(reconciledPub.ipfsAvailable).to.equal(true);
+      expect(reconciledPub.ipfsStatus).to.equal("available");
+      expect(readInflightMintTxRecord(fakePersistStore, realScope)).to.equal(null);
+
+      // 7. retrieveFromIpfs & fetchFromKuboGateway cleanly honor options.signal abort (#12 compatibility)
+      const ac = new AbortController();
+      ac.abort(new Error("aborted_by_caller"));
+      let sigAborted = false;
+      try {
+        await retrieveFromIpfs(cidA, undefined, { bypassCache: true, signal: ac.signal });
+      } catch (err) {
+        sigAborted = err?.message === "aborted_by_caller" || err?.name === "AbortError";
+      }
+      expect(sigAborted).to.equal(true);
+    } finally {
+      if (prevKuboRpcReconcile === undefined) delete process.env.KUBO_RPC;
+      else process.env.KUBO_RPC = prevKuboRpcReconcile;
+      if (prevIpfsRpcReconcile === undefined) delete process.env.IPFS_RPC;
+      else process.env.IPFS_RPC = prevIpfsRpcReconcile;
+      if (prevKuboGwReconcile === undefined) delete process.env.KUBO_GATEWAY;
+      else process.env.KUBO_GATEWAY = prevKuboGwReconcile;
+      if (prevIpfsGwReconcile === undefined) delete process.env.IPFS_GATEWAY;
+      else process.env.IPFS_GATEWAY = prevIpfsGwReconcile;
+      await new Promise((r) => pinStub.close(r));
+    }
+  });
+
+  it("IPFS-06 (Plan v7 Read-Only Pin Check & Strict tokenURI GC): expired hold returns available read-only, 429/502/timeout/SIWE-reject return unverified, and tokenURI non-revert or mismatched tokenId fails closed", async function () {
+    const cid1 = await computeIpfsCidV0(new TextEncoder().encode("READONLY_PIN_1"));
+    const cid2 = await computeIpfsCidV0(new TextEncoder().encode("READONLY_PIN_2"));
+    const cid3 = await computeIpfsCidV0(new TextEncoder().encode("READONLY_PIN_3"));
+
+    let kuboMode = "all_present";
+    const kuboRo = http.createServer((req, res) => {
+      if (req.url?.startsWith("/api/v0/pin/ls")) {
+        if (kuboMode === "502") {
+          res.writeHead(502, { "Content-Type": "text/plain" });
+          res.end("Bad Gateway");
+          return;
+        }
+        if (kuboMode === "malformed") {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ unexpected: true }));
+          return;
+        }
+        const Keys =
+          kuboMode === "missing_one"
+            ? { [cid1]: { Type: "recursive" }, [cid2]: { Type: "recursive" } }
+            : { [cid1]: { Type: "recursive" }, [cid2]: { Type: "recursive" }, [cid3]: { Type: "recursive" } };
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ Keys }));
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    await new Promise((r) => kuboRo.listen(0, "127.0.0.1", r));
+    const kuboUrl = `http://127.0.0.1:${kuboRo.address().port}`;
+
+    // Also test Private Gateway 429 / 502 / SIWE reject -> "unverified"
+    let gwHttpStatus = 200;
+    const gwStub = http.createServer((req, res) => {
+      if (req.url === "/api/v0/upload/mint-state") {
+        res.writeHead(gwHttpStatus, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify(
+            gwHttpStatus === 200
+              ? { ipfsStatus: "available", pinsAlive: true, missingCids: [] }
+              : { error: `HTTP ${gwHttpStatus}` }
+          )
+        );
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    await new Promise((r) => gwStub.listen(0, "127.0.0.1", r));
+    const gwUrl = `http://127.0.0.1:${gwStub.address().port}`;
+
+    try {
+      setKuboGatewayEndpoint("");
+      setKuboRpcEndpoint(kuboUrl);
+
+      // Expired local hold receipt (t0 - 10s) MUST make checkAndHold fail, yet read-only check MUST succeed ("available")!
+      const pastT0 = Date.now() - 10_000_000;
+      await recordMintSessionUploadReceipt({
+        account: donor1.address,
+        chainId: 31337,
+        registryAddress: registry.target,
+        kuboOrigin: kuboUrl,
+        mintSessionId: "expired_hold_ro",
+        cids: [cid1, cid2, cid3],
+        stage: "committed",
+        holdSec: 1,
+        maxCommitHoldSec: 2,
+        nowMs: pastT0,
+      });
+      const holdExpired = await checkAndHoldLocalKuboMintSessionPins({
+        account: donor1.address,
+        chainId: 31337,
+        registryAddress: registry.target,
+        kuboRpc: kuboUrl,
+        mintSessionId: "expired_hold_ro",
+        cids: [cid1, cid2, cid3],
+        holdSec: 60,
+        maxCommitHoldSec: 120,
+      });
+      expect(holdExpired.pinsAlive).to.equal(false);
+      expect(holdExpired.reason).to.equal("max_commit_hold_expired");
+
+      const roAvail = await checkLocalKuboPinsReadOnly({ cids: [cid1, cid2, cid3], kuboRpc: kuboUrl });
+      expect(roAvail).to.deep.equal({ ipfsStatus: "available", missingCids: [] });
+
+      const vAvail = await verifyRegisteredBundleAvailabilityReadOnly({
+        kuboRpc: kuboUrl,
+        cids: [cid1, cid2, cid3],
+      });
+      expect(vAvail).to.deep.equal({ ipfsAvailable: true, ipfsStatus: "available", missingCids: [] });
+
+      kuboMode = "missing_one";
+      const vMissing = await verifyRegisteredBundleAvailabilityReadOnly({
+        kuboRpc: kuboUrl,
+        cids: [cid1, cid2, cid3],
+      });
+      expect(vMissing.ipfsAvailable).to.equal(false);
+      expect(vMissing.ipfsStatus).to.equal("missing");
+      expect(vMissing.warningCode).to.equal("REGISTERED_ONCHAIN_IPFS_UNAVAILABLE");
+      expect(vMissing.missingCids).to.deep.equal([cid3]);
+
+      for (const errMode of ["502", "malformed"]) {
+        kuboMode = errMode;
+        const vUnver = await verifyRegisteredBundleAvailabilityReadOnly({
+          kuboRpc: kuboUrl,
+          cids: [cid1, cid2, cid3],
+        });
+        expect(vUnver.ipfsAvailable).to.equal(null);
+        expect(vUnver.ipfsStatus).to.equal("unverified");
+        expect(vUnver.warningCode).to.equal("REGISTERED_ONCHAIN_IPFS_UNVERIFIED");
+      }
+
+      // Private Gateway 429, 502, and SIWE reject -> ALL return "unverified" (never "missing"!)
+      for (const code of [429, 502]) {
+        gwHttpStatus = code;
+        const gwUnver = await verifyRegisteredBundleAvailabilityReadOnly({
+          gatewayUrl: gwUrl,
+          signer: donor1,
+          account: donor1.address,
+          chainId: 31337,
+          registryAddress: registry.target,
+          dataId: 1,
+          cids: [cid1, cid2, cid3],
+        });
+        expect(gwUnver.ipfsAvailable).to.equal(null);
+        expect(gwUnver.ipfsStatus).to.equal("unverified");
+        expect(gwUnver.warningCode).to.equal("REGISTERED_ONCHAIN_IPFS_UNVERIFIED");
+      }
+      const siweRejectSigner = {
+        getAddress: async () => donor1.address,
+        signMessage: async () => {
+          const e = new Error("User rejected SIWE signature");
+          e.code = 4001;
+          throw e;
+        },
+      };
+      const gwReject = await verifyRegisteredBundleAvailabilityReadOnly({
+        gatewayUrl: gwUrl,
+        signer: siweRejectSigner,
+        account: donor1.address,
+        chainId: 31337,
+        registryAddress: registry.target,
+        dataId: 1,
+        cids: [cid1, cid2, cid3],
+      });
+      expect(gwReject.ipfsAvailable).to.equal(null);
+      expect(gwReject.ipfsStatus).to.equal("unverified");
+      expect(gwReject.warningCode).to.equal("REGISTERED_ONCHAIN_IPFS_UNVERIFIED");
+
+      // Strict tokenURI catch in gcUnreferencedOrphanPins
+      const encodedTid99 = ethers.zeroPadValue(ethers.toBeHex(99n), 32).slice(2);
+      const encodedTid100 = ethers.zeroPadValue(ethers.toBeHex(100n), 32).slice(2);
+      expect(isExplicitNonexistentTokenRevert({ data: `0x7e273289${encodedTid99}` }, 99n)).to.equal(true);
+      expect(isExplicitNonexistentTokenRevert({ data: `0x7e273289${encodedTid100}` }, 99n)).to.equal(false);
+      expect(isExplicitNonexistentTokenRevert(new Error("ERC721: invalid token ID"), 99n)).to.equal(true);
+      expect(isExplicitNonexistentTokenRevert(new Error("URI query for nonexistent token"), 99n)).to.equal(true);
+      expect(isExplicitNonexistentTokenRevert(new Error("RPC connection timeout"), 99n)).to.equal(false);
+
+      const gcStubReg = {
+        dataCount: async () => 1n,
+        getGenomicData: async (id) => ({
+          dataId: id,
+          tokenId: 99n,
+          rawCiphertextCid: cid1,
+          summaryCiphertextCid: cid2,
+          metadataCid: cid3,
+        }),
+      };
+      const orphanCid = await computeIpfsCidV0(new TextEncoder().encode("TOKEN_URI_FAIL_CLOSED_ORPHAN"));
+      recordStagedOrphanUpload(donor1.address, [orphanCid]);
+
+      // 1) Non-revert RPC error MUST re-throw fail-closed
+      let rpcThrew = false;
+      try {
+        await gcUnreferencedOrphanPins({
+          account: donor1.address,
+          registry: gcStubReg,
+          nft: { tokenURI: async () => { throw new Error("RPC node 503 unavailable"); } },
+          kuboRpc: kuboUrl,
+          candidateCids: [orphanCid],
+        });
+      } catch (err) {
+        rpcThrew = /503/.test(err.message);
+      }
+      expect(rpcThrew).to.equal(true);
+
+      // 2) Mismatched ERC721NonexistentToken(100) when expectedTokenId === 99 MUST re-throw fail-closed
+      let mismatchThrew = false;
+      try {
+        await gcUnreferencedOrphanPins({
+          account: donor1.address,
+          registry: gcStubReg,
+          nft: {
+            tokenURI: async () => {
+              const e = new Error("execution reverted");
+              e.data = `0x7e273289${encodedTid100}`;
+              throw e;
+            },
+          },
+          kuboRpc: kuboUrl,
+          candidateCids: [orphanCid],
+        });
+      } catch {
+        mismatchThrew = true;
+      }
+      expect(mismatchThrew).to.equal(true);
+
+      // 3) Exact ERC721NonexistentToken(99) is cleanly ignored so orphan GC proceeds
+      kuboMode = "all_present";
+      const kuboRmServer = http.createServer((req, res) => {
+        if (req.url?.startsWith("/api/v0/pin/rm")) {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ Pins: [orphanCid] }));
+          return;
+        }
+        res.writeHead(404);
+        res.end();
+      });
+      await new Promise((r) => kuboRmServer.listen(0, "127.0.0.1", r));
+      try {
+        const rmUrl = `http://127.0.0.1:${kuboRmServer.address().port}`;
+        const exactOk = await gcUnreferencedOrphanPins({
+          account: donor1.address,
+          registry: gcStubReg,
+          nft: {
+            tokenURI: async () => {
+              const e = new Error("execution reverted");
+              e.data = `0x7e273289${encodedTid99}`;
+              throw e;
+            },
+          },
+          kuboRpc: rmUrl,
+          candidateCids: [orphanCid],
+        });
+        expect(exactOk.removed).to.deep.equal([orphanCid]);
+      } finally {
+        await new Promise((r) => kuboRmServer.close(r));
+      }
+    } finally {
+      clearStagedOrphanUpload(donor1.address);
+      await clearMintSessionUploadReceipt({ account: donor1.address, mintSessionId: "expired_hold_ro" }).catch(() => {});
+      await new Promise((r) => kuboRo.close(r));
+      await new Promise((r) => gwStub.close(r));
     }
   });
 });

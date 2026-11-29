@@ -442,7 +442,7 @@ export const en = {
   auditLeakDetectedVal: "Plaintext Signature Leak Detected!", auditStagePayloadPreparedVal: "Payload Prepared in RAM (0B Transmitted)", auditStagePreviewRamVal: "Local RAM Preview (Not Transmitted)",
   vaultExportPickerBtn: "Save Vault to Disk...", btnConfirmVaultSaved: "I Have Safely Saved the Backup File", vaultExportCancelledNotice: "Vault file save was cancelled; backup remains unconfirmed.",
   vaultBackupUnconfirmedBanner: "Unconfirmed Vault Backup: Save and confirm your latest encrypted Sovereign Key Vault V2 backup so newly minted DEKs are protected.", vaultConfirmSavedPrompt: "After verifying the downloaded .json file is stored safely, click 'I Have Safely Saved the Backup File'.",
-  vaultBackupConfirmedToast: "Encrypted Sovereign Key Vault V2 backup confirmed for your current vault fingerprint.", vaultNewKeyAddedDuringSaveNotice: "A new dataset key was added while saving — your previous backup was confirmed, but please export a fresh backup to cover the newly added DEK.",
+  vaultBackupConfirmedToast: "Encrypted Sovereign Key Vault V2 backup confirmed for your current vault fingerprint.", vaultNewKeyAddedDuringSaveNotice: "A new dataset key was added while saving — your previous backup was confirmed, but please export a fresh backup to cover the newly added DEK.", appPublishIpfsMissing: "Registered on-chain, IPFS data unavailable", appPublishIpfsUnverified: "Registered on-chain, IPFS status could not be verified", txAuditNotYetInspected: "Not Yet Inspected",
 };
 
 export default en;

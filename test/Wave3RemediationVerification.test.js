@@ -1254,11 +1254,65 @@ print("W3_F62_F63_OK")
       env: { ...process.env, RPC_URL: "http://127.0.0.1:1" },
     });
     expect(offlineOut).to.include("registerGenomicDataBundle");
+    expect(offlineOut).to.include("Phenopacket v2");
     const web3DemoSrc = fs.readFileSync(path.resolve("scripts/demo/web3_demo.py"), "utf8");
     expect(web3DemoSrc).to.include("urllib.parse.urlencode");
     expect(web3DemoSrc).to.include("Web3.to_checksum_address");
     expect(web3DemoSrc).to.include("registerGenomicDataBundle");
+    expect(web3DemoSrc).to.include("build_demo_phenopacket_pair");
+    expect(web3DemoSrc).to.include("validate_ga4gh_phenopacket_v2_schema");
+    expect(web3DemoSrc).to.include("validate_genochain_demo_policy");
     expect(web3DemoSrc).to.not.include('"summaryIv":');
+
+    // DEMO-06: Unit-verify shared build_demo_phenopacket_pair & split GA4GH v2 vs GenoChain policy validators
+    const demo06Py = String.raw`
+import copy, hashlib, json, os, sys
+sys.path.insert(0, os.path.abspath("scripts/demo"))
+import web3_demo as wd
+
+raw_hash = hashlib.sha256(b"demo06-raw").digest()
+sum_hash = hashlib.sha256(b"demo06-sum").digest()
+sum_key = os.urandom(32)
+clin, pub = wd.build_demo_phenopacket_pair(
+    pseudonym_subj="ANON_" + "a" * 32,
+    now_iso="2026-11-29T20:00:00Z",
+    pinned_raw_cid="QmZ4tDuvesekSs4qM5ZBKpXiZGun7S2CYtEZRB3DYXkjGx",
+    pinned_summary_cid="QmPZ9qBzzyAtRaQQQUZr6xHS6wVfETRR249s63UME18znJ",
+    raw_data_hash=raw_hash,
+    summary_artifact_hash=sum_hash,
+    summary_key=sum_key,
+)
+assert wd.validate_ga4gh_phenopacket_v2_schema(clin)[0] is True
+assert wd.validate_ga4gh_phenopacket_v2_schema(pub)[0] is True
+assert wd.validate_genochain_demo_policy(clin, layer="clinical")[0] is True
+assert wd.validate_genochain_demo_policy(pub, layer="public")[0] is True
+
+# Pure GA4GH v2 schema allows omitting optional subject & taxonomy and accepts "2.0" / "2.0.0"
+for ver in ("2.0", "2.0.0"):
+    minimal = {"id": "ga4gh-min", "phenotypicFeatures": [], "metaData": {"phenopacketSchemaVersion": ver, "resources": []}}
+    assert wd.validate_ga4gh_phenopacket_v2_schema(minimal)[0] is True
+
+# Negative 1: Layer-1 PII / trait leak rejected by GenoChain policy (while pure GA4GH schema may allow fileAttributes)
+bad_pub = copy.deepcopy(pub)
+bad_pub["files"][0]["fileAttributes"]["geneSymbol"] = "ALDH2"
+assert wd.validate_genochain_demo_policy(bad_pub, layer="public")[0] is False
+
+# Negative 2: Clinical missing HANCESTRO:0755 or having diagnosis/PATHOGENIC rejected by GenoChain policy
+bad_clin_anc = copy.deepcopy(clin)
+bad_clin_anc["phenotypicFeatures"] = [f for f in bad_clin_anc["phenotypicFeatures"] if f["type"]["id"] != "HANCESTRO:0755"]
+assert wd.validate_genochain_demo_policy(bad_clin_anc, layer="clinical")[0] is False
+
+bad_clin_diag = copy.deepcopy(clin)
+bad_clin_diag["interpretations"] = [{"id": "i1", "progressStatus": "COMPLETED", "diagnosis": {"disease": {"id": "MONDO:0000001", "label": "X"}}}]
+assert wd.validate_genochain_demo_policy(bad_clin_diag, layer="clinical")[0] is False
+
+# Negative 3: Undeclared CURIE prefix rejected by pure GA4GH v2 schema validator
+bad_curie = copy.deepcopy(clin)
+bad_curie["metaData"]["resources"] = [r for r in bad_curie["metaData"]["resources"] if r["namespacePrefix"] != "HP"]
+assert wd.validate_ga4gh_phenopacket_v2_schema(bad_curie)[0] is False
+print("DEMO06_VALIDATORS_OK")
+`;
+    expect(runPy(demo06Py)).to.include("DEMO06_VALIDATORS_OK");
 
     const auditPySrc = fs.readFileSync(path.resolve("scripts/audit/live_chain_audit.py"), "utf8");
     expect(auditPySrc).to.include('os.getenv("RPC_URL"');

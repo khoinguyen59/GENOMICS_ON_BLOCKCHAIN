@@ -341,27 +341,34 @@ assert(
     : `Unsafe DOM injection sink detected in: ${unsafeSinkHits.join(', ')}`
 );
 
-// Test 12: Memory Leak Cleanup: every component registering addEventListener/setInterval implements symmetric teardown
+// Test 12: Memory Leak Cleanup: every React component/hook and JS service registering addEventListener/setInterval implements symmetric teardown
 let listenerFiles = 0;
 let listenerFilesWithCleanup = 0;
+const missingCleanupFiles = [];
 for (const file of jsxFiles) {
   const content = fs.readFileSync(file, 'utf8');
   const registersListener = /\baddEventListener\s*\(/.test(content);
   const registersInterval = /\bsetInterval\s*\(/.test(content);
   if (registersListener || registersInterval) {
     listenerFiles++;
+    const isReactLifecycleModule = file.endsWith('.jsx') || /\buse(?:Layout)?Effect\s*\(/.test(content);
     const hasListenerTeardown = !registersListener || /\bremoveEventListener\s*\(/.test(content);
     const hasIntervalTeardown = !registersInterval || /\bclearInterval\s*\(/.test(content);
-    if (content.includes('return () =>') && hasListenerTeardown && hasIntervalTeardown) {
+    const hasLifecycleCleanup = !isReactLifecycleModule || content.includes('return () =>');
+    if (hasLifecycleCleanup && hasListenerTeardown && hasIntervalTeardown) {
       listenerFilesWithCleanup++;
+    } else {
+      missingCleanupFiles.push(path.relative(rootDir, file));
     }
   }
 }
 assert(
   listenerFiles > 0 && listenerFilesWithCleanup === listenerFiles,
   'MEM-01',
-  'Every React component/hook registering addEventListener or setInterval implements unmount cleanup symmetry',
-  `Verified unmount cleanup in ${listenerFilesWithCleanup}/${listenerFiles} listener/timer modules.`
+  'Every React component/hook and JS service registering addEventListener or setInterval implements symmetric cleanup',
+  missingCleanupFiles.length === 0
+    ? `Verified cleanup symmetry in ${listenerFilesWithCleanup}/${listenerFiles} listener/timer modules.`
+    : `Missing cleanup symmetry in ${missingCleanupFiles.length}/${listenerFiles} module(s): ${missingCleanupFiles.join(', ')}`
 );
 
 console.log('\n' + '-'.repeat(80));

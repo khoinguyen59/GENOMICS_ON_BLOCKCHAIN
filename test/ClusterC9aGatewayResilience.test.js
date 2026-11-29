@@ -1525,4 +1525,208 @@ print("DEF01_02_03_LOW5_LOW6_ALL_OK")
     expect(run.status, `STDOUT:\n${run.stdout}\nSTDERR:\n${run.stderr}`).to.equal(0);
     expect(run.stdout).to.include("DEF01_02_03_LOW5_LOW6_ALL_OK");
   });
+
+  it("IPFS-06 (Plan v7): check_registered_pins verifies on-chain owner/originalCreator + CID membership read-only (0 session mutations, 403/400/502 guards, live HTTP route)", function () {
+    const pyScript = `
+import hashlib, json, os, sys, tempfile, threading, time, urllib.error, urllib.request
+sys.path.insert(0, os.path.abspath("deploy"))
+import ipfs_access_gateway as gw
+from eth_account import Account
+from eth_account.messages import encode_defunct
+
+ALICE = Account.create()
+BOB = Account.create()
+CAROL = Account.create()
+REG = "0x" + "cd" * 20
+CID1 = "QmZ4tDuvesekSs4qM5ZBKpXiZGun7S2CYtEZRB3DYXkjGx"
+CID2 = "QmPZ9qBzzyAtRaQQQUZr6xHS6wVfETRR249s63UME18znJ"
+CID3 = "QmYwAPJzv5CZsnA625s3Xf2nemtYgPpHdWEz79ojWnPbdG"
+CID_FOREIGN = "QmbFMke1KXqnYyBBWxB74N4c5SBnJMVAiMNRcGu6x1AwQH"
+
+class MockReg:
+    def __init__(self):
+        self.fail_rpc = False
+        self.dataset_owner = BOB.address   # Secondary owner after ERC-721 transfer
+        self.original_creator = ALICE.address
+    def is_connected(self): return True
+    def get_all_datasets(self): return []
+    def get_block_number(self): return 10
+    def get_status_updated_events(self, a, b): return []
+    def get_genomic_data(self, data_id):
+        if self.fail_rpc:
+            raise ConnectionError("RPC offline")
+        if int(data_id) != 1:
+            raise RuntimeError("execution reverted: DataNotFound")
+        return {
+            "dataId": 1,
+            "tokenId": 101,
+            "currentOwner": self.dataset_owner,
+            "rawCid": CID1,
+            "summaryCid": CID2,
+            "metadataCid": CID3,
+        }
+    def get_original_creator(self, token_id):
+        if self.fail_rpc:
+            raise ConnectionError("RPC offline")
+        return self.original_creator if int(token_id) == 101 else None
+
+class MockKubo:
+    def __init__(self, pins):
+        self.pins = set(pins)
+        self.list_calls = 0
+        self.fail_kubo = False
+    def health_check(self): return True
+    def list_recursive_pins(self):
+        self.list_calls += 1
+        if self.fail_kubo:
+            raise RuntimeError("Kubo pin/ls down")
+        return list(self.pins)
+
+with tempfile.TemporaryDirectory() as td:
+    db_path = os.path.join(td, "chk_reg.sqlite3")
+    reg = MockReg()
+    kubo = MockKubo({CID1, CID2, CID3})
+    now_t = int(time.time())
+    srv = gw.create_gateway_server(
+        host="127.0.0.1", port=0, chain_id=31337, registry_address=REG,
+        registry_adapter=reg, kubo_adapter=kubo, upload_policy="open-dev",
+        state_db_path=db_path, trusted_proxy_cidrs="127.0.0.1/32",
+    )
+    port = srv.server_address[1]
+    lim = srv.gateway_upload_limiter
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        # Note: ZERO pending_uploads or pending_upload_sessions seeded (proves no provenance/hold dependency!)
+        # 1. Both currentOwner (BOB) and originalCreator (ALICE) succeed read-only -> "available", 0 upload_sessions created!
+        st_b, b_b = lim.handle_mint_state_payload(
+            BOB.address,
+            {"action": "check_registered_pins", "dataId": 1, "cids": [CID1, CID2, CID3]},
+            kubo_adapter=kubo,
+            registry_adapter=reg,
+        )
+        assert st_b == 200 and b_b == {"dataId": 1, "ipfsStatus": "available", "pinsAlive": True, "missingCids": []}, f"BOB failed: {(st_b, b_b)}"
+        st_a, b_a = lim.handle_mint_state_payload(
+            ALICE.address,
+            {"action": "check_registered_pins", "dataId": 1, "cids": [CID1, CID2, CID3]},
+            kubo_adapter=kubo,
+            registry_adapter=reg,
+        )
+        assert st_a == 200 and b_a["ipfsStatus"] == "available" and b_a["pinsAlive"] is True, f"ALICE failed: {(st_a, b_a)}"
+        sess_cnt = lim._conn.execute("SELECT COUNT(*) FROM pending_upload_sessions").fetchone()[0]
+        assert sess_cnt == 0, f"check_registered_pins MUST NOT mutate pending_upload_sessions, got {sess_cnt}"
+
+        # 2. Missing pin on Kubo -> 200 {"ipfsStatus": "missing", "pinsAlive": False, "missingCids": [CID3]}
+        kubo.pins.remove(CID3)
+        st_m, b_m = lim.handle_mint_state_payload(
+            ALICE.address,
+            {"action": "check_registered_pins", "dataId": 1, "cids": [CID1, CID2, CID3]},
+            kubo_adapter=kubo,
+            registry_adapter=reg,
+        )
+        assert st_m == 200 and b_m["ipfsStatus"] == "missing" and b_m["pinsAlive"] is False and b_m["missingCids"] == [CID3], f"Missing failed: {(st_m, b_m)}"
+        kubo.pins.add(CID3)
+
+        # 3. Unauthorized CAROL & foreign CID MUST fail 403 BEFORE touching Kubo (0 Kubo oracle calls!)
+        calls_before = kubo.list_calls
+        st_u, _ = lim.handle_mint_state_payload(
+            CAROL.address,
+            {"action": "check_registered_pins", "dataId": 1, "cids": [CID1]},
+            kubo_adapter=kubo,
+            registry_adapter=reg,
+        )
+        st_f, _ = lim.handle_mint_state_payload(
+            ALICE.address,
+            {"action": "check_registered_pins", "dataId": 1, "cids": [CID_FOREIGN]},
+            kubo_adapter=kubo,
+            registry_adapter=reg,
+        )
+        st_nf, _ = lim.handle_mint_state_payload(
+            ALICE.address,
+            {"action": "check_registered_pins", "dataId": 999, "cids": [CID1]},
+            kubo_adapter=kubo,
+            registry_adapter=reg,
+        )
+        assert st_u == 403 and st_f == 403 and st_nf == 403, f"Expected 403 for unauth/foreign/notfound, got {(st_u, st_f, st_nf)}"
+        assert kubo.list_calls == calls_before, "403 rejection MUST NOT query Kubo!"
+
+        # 4. Invalid dataId (bool/0/negative/non-int) or empty cids -> 400
+        for bad_payload in (
+            {"action": "check_registered_pins", "dataId": True, "cids": [CID1]},
+            {"action": "check_registered_pins", "dataId": 0, "cids": [CID1]},
+            {"action": "check_registered_pins", "dataId": "abc", "cids": [CID1]},
+            {"action": "check_registered_pins", "dataId": 1, "cids": []},
+        ):
+            st_bad, _ = lim.handle_mint_state_payload(ALICE.address, bad_payload, kubo_adapter=kubo, registry_adapter=reg)
+            assert st_bad == 400, f"Expected 400 for {bad_payload}, got {st_bad}"
+
+        # 5. Duck-typed get_dataset(data_id) support
+        class DuckDatasetReg:
+            def get_dataset(self, did):
+                return {"dataId": did, "currentOwner": ALICE.address, "rawCiphertextCid": CID1, "summaryCiphertextCid": CID2, "metadataCid": CID3}
+        st_duck, b_duck = lim.handle_mint_state_payload(
+            ALICE.address,
+            {"action": "check_registered_pins", "dataId": 5, "cids": [CID1, CID2, CID3]},
+            kubo_adapter=kubo,
+            registry_adapter=DuckDatasetReg(),
+        )
+        assert st_duck == 200 and b_duck["ipfsStatus"] == "available", f"Duck get_dataset failed: {(st_duck, b_duck)}"
+
+        # 6. RPC failure -> 502; Kubo failure -> 502 (and HTTP nonce preserved for retry!)
+        reg.fail_rpc = True
+        st_rpc502, _ = lim.handle_mint_state_payload(
+            ALICE.address,
+            {"action": "check_registered_pins", "dataId": 1, "cids": [CID1]},
+            kubo_adapter=kubo,
+            registry_adapter=reg,
+        )
+        reg.fail_rpc = False
+        assert st_rpc502 == 502, f"Expected 502 on RPC outage, got {st_rpc502}"
+
+        def post_http(acct, body_obj, nonce_val):
+            bb = json.dumps(body_obj).encode("utf-8")
+            sh = hashlib.sha256(bb).hexdigest()
+            uri = f"http://127.0.0.1:{port}/api/v0/upload/mint-state"
+            dom = f"127.0.0.1:{port}"
+            msg = gw.build_siwe_upload_message(31337, REG, sh, acct.address, now_t, nonce_val, domain=dom, uri=uri)
+            sig = Account.sign_message(encode_defunct(text=msg), acct.key).signature.hex()
+            rq = urllib.request.Request(
+                uri, data=bb, method="POST",
+                headers={
+                    "Content-Type": "application/json",
+                    "X-GenoChain-Address": acct.address,
+                    "X-GenoChain-Timestamp": str(now_t),
+                    "X-GenoChain-Nonce": nonce_val,
+                    "X-GenoChain-Signature": sig,
+                    "X-GenoChain-Content-Sha256": sh,
+                    "X-GenoChain-Domain": dom,
+                    "X-GenoChain-Uri": uri,
+                },
+            )
+            try:
+                with urllib.request.urlopen(rq, timeout=10) as resp:
+                    return resp.status, json.loads(resp.read().decode("utf-8"))
+            except urllib.error.HTTPError as he:
+                return he.code, json.loads(he.read().decode("utf-8"))
+
+        kubo.fail_kubo = True
+        st_k502, _ = post_http(ALICE, {"action": "check_registered_pins", "dataId": 1, "cids": [CID1, CID2, CID3]}, "ChkRegPinsNonce0001")
+        assert st_k502 == 502, f"Expected HTTP 502 on Kubo failure, got {st_k502}"
+        kubo.fail_kubo = False
+        st_k200, b_k200 = post_http(ALICE, {"action": "check_registered_pins", "dataId": 1, "cids": [CID1, CID2, CID3]}, "ChkRegPinsNonce0001")
+        assert st_k200 == 200 and b_k200["ipfsStatus"] == "available" and b_k200["pinsAlive"] is True, f"Retry after 502 failed: {(st_k200, b_k200)}"
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+print("GW_CHECK_REGISTERED_PINS_OK")
+`;
+    const run = spawnSync(PYTHON_BIN, ["-c", pyScript], {
+      cwd: path.resolve("."),
+      encoding: "utf8",
+      timeout: 60000,
+      env: { ...process.env, PYTHONDONTWRITEBYTECODE: "1" },
+    });
+    expect(run.status, `STDOUT:\n${run.stdout}\nSTDERR:\n${run.stderr}`).to.equal(0);
+    expect(run.stdout).to.include("GW_CHECK_REGISTERED_PINS_OK");
+  });
 });

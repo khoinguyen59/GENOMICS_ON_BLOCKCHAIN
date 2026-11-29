@@ -152,6 +152,8 @@ export function measureCiphertextWireTelemetry({
         : null;
 
   let leakedPlaintextBytes = 0;
+  let executedWindowProbes = 0;
+  let executedMarkerProbes = 0;
   if (wireBytes.length >= 16) {
     // 1. Sliding window scan across plaintext buffer (head, tail, and distributed interior windows)
     if (plainBuf && plainBuf.length >= 16) {
@@ -172,20 +174,25 @@ export function measureCiphertextWireTelemetry({
         seenOffsets.add(off);
         const len = off === 0 || off === plainBuf.length - probeLen ? probeLen : windowLen;
         const probe = plainBuf.subarray(off, Math.min(plainBuf.length, off + len));
-        if (probe.length >= 16 && findSubsequenceBytes(wireBytes, probe)) {
-          leakedPlaintextBytes += probe.length;
+        if (probe.length >= 16) {
+          executedWindowProbes += 1;
+          if (findSubsequenceBytes(wireBytes, probe)) {
+            leakedPlaintextBytes += probe.length;
+          }
         }
       }
     }
     // 2. Explicit VCF header & schema markers even if plaintextBytes was truncated/sampled
     if (leakedPlaintextBytes === 0) {
       for (const marker of VCF_HEADER_MARKERS) {
+        executedMarkerProbes += 1;
         if (findSubsequenceBytes(wireBytes, marker)) {
           leakedPlaintextBytes += marker.length;
         }
       }
     }
   }
+  const executedProbeCount = executedWindowProbes + executedMarkerProbes;
 
   const resolvedPlainSize =
     Number.isFinite(Number(plaintextSize)) && Number(plaintextSize) > 0
@@ -201,6 +208,9 @@ export function measureCiphertextWireTelemetry({
     plaintextSizeInRam: resolvedPlainSize,
     plaintextBytesOverWire: leakedPlaintextBytes,
     ciphertextSize: wireBytes.byteLength,
+    executedWindowProbes,
+    executedMarkerProbes,
+    executedProbeCount,
     ivHex: String(ivHex || ""),
     tagHex: String(tagHex || ""),
     dataHash: String(dataHash || ""),
@@ -208,8 +218,10 @@ export function measureCiphertextWireTelemetry({
     encryptionFormat: String(encryptionFormat || "AES-256-GCM"),
     sessionStage: normalizedStage,
     status:
-      leakedPlaintextBytes === 0
-        ? `${normalizedStage}: ${encryptionFormat} (${wireBytes.byteLength.toLocaleString()} bytes, 0 leaked plaintext bytes${cidSuffix})`
-        : `SECURITY_ALERT: Detected ${leakedPlaintextBytes} unencrypted bytes in wire payload`
+      leakedPlaintextBytes > 0
+        ? `SECURITY_ALERT: Detected ${leakedPlaintextBytes} unencrypted bytes in wire payload`
+        : executedProbeCount === 0
+          ? `${normalizedStage}: ${encryptionFormat} (${wireBytes.byteLength.toLocaleString()} bytes, Not Yet Inspected${cidSuffix})`
+          : `${normalizedStage}: ${encryptionFormat} (${wireBytes.byteLength.toLocaleString()} bytes, 0 leaked plaintext bytes${cidSuffix})`
   };
 }

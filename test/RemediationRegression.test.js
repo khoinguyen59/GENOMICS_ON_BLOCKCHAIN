@@ -2542,6 +2542,8 @@ print("PHASE5_GATEWAY_REMEDIATION_OK")
     expect(tokensCss).to.include("--focus-ring-color: #005fcc;");
     expect(tokensCss).to.include("--focus-ring-color: #38bdf8;");
     expect(tokensCss).to.include("--bg-elevated: var(--bg-surface-elevated);");
+    expect(tokensCss).to.include("--accent-emerald-text: #065f46;");
+    expect(tokensCss).to.not.include("--accent-emerald-text: #047857;");
     const baseCss = fs.readFileSync(path.resolve("frontend/src/styles/base.css"), "utf8");
     expect(baseCss).to.include("var(--focus-ring-color");
     const navbarSrc = fs.readFileSync(path.resolve("frontend/src/components/common/Navbar.jsx"), "utf8");
@@ -2554,6 +2556,28 @@ print("PHASE5_GATEWAY_REMEDIATION_OK")
     expect(toastSrc).to.include("toast-warning");
     const modalsCss = fs.readFileSync(path.resolve("frontend/src/styles/components/modals.css"), "utf8");
     expect(modalsCss).to.include(".toast-warning");
+    // GATE-11-AXE: Backdrop blur & translucency isolated to ::before, modalSlideUp never sets opacity: 0
+    const backdropRuleMatch = modalsCss.match(/\.terminal-modal-backdrop\s*\{([^}]*)\}/);
+    expect(backdropRuleMatch).to.not.equal(null);
+    expect(backdropRuleMatch[1]).to.not.include("backdrop-filter");
+    expect(backdropRuleMatch[1]).to.not.include("background:");
+    const backdropBeforeMatch = modalsCss.match(/\.terminal-modal-backdrop::before\s*\{([^}]*)\}/);
+    expect(backdropBeforeMatch).to.not.equal(null);
+    expect(backdropBeforeMatch[1]).to.include("backdrop-filter: blur(18px);");
+    expect(backdropBeforeMatch[1]).to.include("pointer-events: none;");
+    expect(modalsCss).to.include('[data-theme="light"] .terminal-modal-backdrop::before');
+    const slideUpMatch = modalsCss.match(/@keyframes modalSlideUp\s*\{([\s\S]*?)\n\}/);
+    expect(slideUpMatch).to.not.equal(null);
+    expect(slideUpMatch[1]).to.not.include("opacity: 0");
+    const axeScriptSrc = fs.readFileSync(path.resolve("scripts/audit/audit_ui_ux_axe.py"), "utf8");
+    expect(axeScriptSrc).to.include("audit_modal_three_stages");
+    expect(axeScriptSrc).to.include("document.getAnimations");
+    expect(axeScriptSrc).to.include("transitioning_50pct");
+    expect(axeScriptSrc).to.include("1280");
+    expect(axeScriptSrc).to.include("1366");
+    expect(axeScriptSrc).to.include("1440");
+    expect(axeScriptSrc).to.include("1024");
+    expect(axeScriptSrc).to.include("390");
     const decHookSrc = fs.readFileSync(path.resolve("frontend/src/hooks/useDatasetDecryption.js"), "utf8");
     expect(decHookSrc).to.not.include("p.decryptedPdfBytes.fill(0)");
     expect(decHookSrc).to.include("useEffect(() =>");

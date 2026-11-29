@@ -37,7 +37,9 @@ import {
 } from "../crypto/client_crypto.js";
 import { computeIpfsCidV0, setKuboGatewayEndpoint, setKuboRpcEndpoint } from "../ipfs/pinata_uploader.js";
 import {
+  captureClinicalMetaSnapshotBeforeRevoke,
   decryptDatasetPayload,
+  fetchPhenopacketMetadata,
   publishGenomicDataset,
   rotateRevokedDatasetEncryption,
   updateDatasetStatus,
@@ -1220,6 +1222,885 @@ describe("Cluster C6 — Client Cryptography, Passphrase Policy, Legacy Recovery
       else globalThis.window = prevWindow;
       if (prevIdb === undefined) delete globalThis.indexedDB;
       else globalThis.indexedDB = prevIdb;
+      clearVaultMemoryCache();
+    }
+  });
+
+  it("PRIV-04 / PRIV-02: W3C IDBTransaction.abort() rolls back pending snapshot writes without polluting RAM and swallows committing InvalidStateError cleanly", async function () {
+    const { ethers } = await hre.network.create();
+    const [, donor] = await ethers.getSigners();
+    const account = donor.address;
+    const makeEnv = (cid) =>
+      encryptClinicalMetaSnapshot({
+        clinicalMeta: { geneSymbol: "ALDH2", disease: "Acetaldehyde Metabolism" },
+        summaryKeyHex: "11".repeat(32),
+        rawCid: cid,
+        account,
+        dataId: 42,
+      });
+
+    const prevIdb = globalThis.indexedDB;
+    const prevIdbTx = globalThis.IDBTransaction;
+
+    class MockIDBTransaction {
+      constructor() {
+        this.oncomplete = null;
+        this.onerror = null;
+        this.onabort = null;
+        this.error = null;
+      }
+    }
+    globalThis.IDBTransaction = MockIDBTransaction;
+
+    const idbStores = { keypairs: new Map(), vault_capsules: new Map() };
+    let openTxCount = 0;
+    let txModeBehavior = "abortable"; // "abortable" | "committing"
+    let abortThrownInvalidStateCount = 0;
+    let unhandledRejectionCount = 0;
+    const onUnhandled = () => {
+      unhandledRejectionCount += 1;
+    };
+    process.on("unhandledRejection", onUnhandled);
+
+    globalThis.indexedDB = {
+      open: () => {
+        const openReq = { result: null, error: null, onupgradeneeded: null, onsuccess: null, onerror: null };
+        queueMicrotask(() => {
+          const db = {
+            objectStoreNames: { contains: (n) => Boolean(idbStores[n]) },
+            createObjectStore: (n) => {
+              idbStores[n] = new Map();
+              return {};
+            },
+            close: () => {},
+            transaction: (storeName) => {
+              openTxCount += 1;
+              const storeMap = idbStores[storeName] || (idbStores[storeName] = new Map());
+              const tx = new MockIDBTransaction();
+              let pendingWrite = null;
+              let aborted = false;
+              let committing = false;
+              let finished = false;
+              tx.abort = () => {
+                if (committing || finished) {
+                  abortThrownInvalidStateCount += 1;
+                  const err = new Error("Failed to execute 'abort' on 'IDBTransaction': The transaction has already started committing.");
+                  err.name = "InvalidStateError";
+                  throw err;
+                }
+                aborted = true;
+                pendingWrite = null;
+                const abortErr = new Error("Transaction aborted");
+                abortErr.name = "AbortError";
+                tx.error = abortErr;
+                queueMicrotask(() => tx.onabort?.());
+              };
+              tx.objectStore = () => ({
+                put: (val, key) => {
+                  pendingWrite = { key, val };
+                  const r = { result: key, error: null, onsuccess: null, onerror: null };
+                  if (txModeBehavior === "committing") {
+                    setTimeout(() => {
+                      r.onsuccess?.();
+                      committing = true;
+                      setTimeout(() => {
+                        if (!aborted) {
+                          storeMap.set(pendingWrite.key, pendingWrite.val);
+                          finished = true;
+                          tx.oncomplete?.();
+                        }
+                      }, 35);
+                    }, 5);
+                  } else {
+                    setTimeout(() => {
+                      if (aborted) return;
+                      storeMap.set(pendingWrite.key, pendingWrite.val);
+                      finished = true;
+                      r.onsuccess?.();
+                      tx.oncomplete?.();
+                    }, 45);
+                  }
+                  return r;
+                },
+                get: (key) => {
+                  const r = { result: storeMap.get(key), error: null, onsuccess: null, onerror: null };
+                  queueMicrotask(() => {
+                    r.onsuccess?.();
+                    tx.oncomplete?.();
+                  });
+                  return r;
+                },
+              });
+              return tx;
+            },
+          };
+          openReq.result = db;
+          openReq.onsuccess?.();
+        });
+        return openReq;
+      },
+    };
+
+    try {
+      clearVaultMemoryCache();
+
+      // 1. Already-aborted signal rejects immediately with AbortError before opening any IDB transaction and leaves RAM empty
+      const cidPre = "QmPreAbortedSnapshot1111111111111111111111111";
+      const envPre = await makeEnv(cidPre);
+      const preCtrl = new AbortController();
+      preCtrl.abort();
+      let preErr = null;
+      try {
+        await saveOwnerClinicalMetaSnapshotPersistent(cidPre, envPre, account, { signal: preCtrl.signal });
+      } catch (err) {
+        preErr = err;
+      }
+      expect(preErr?.name).to.equal("AbortError");
+      expect(openTxCount).to.equal(0);
+      expect(await loadOwnerClinicalMetaSnapshotPersistent(cidPre, account)).to.equal(null);
+
+      // 2. Active abortable tx aborted mid-flight: tx.abort() rolls back IDB AND memClinicalMetaStore stays empty
+      const cidAbort = "QmMidFlightAbortSnapshot222222222222222222222";
+      const envAbort = await makeEnv(cidAbort);
+      txModeBehavior = "abortable";
+      const midCtrl = new AbortController();
+      let listenerRemoved = false;
+      const origRemove = midCtrl.signal.removeEventListener.bind(midCtrl.signal);
+      midCtrl.signal.removeEventListener = (...a) => {
+        listenerRemoved = true;
+        return origRemove(...a);
+      };
+      const pMid = saveOwnerClinicalMetaSnapshotPersistent(cidAbort, envAbort, account, { signal: midCtrl.signal });
+      setTimeout(() => midCtrl.abort(), 12);
+      let midErr = null;
+      try {
+        await pMid;
+      } catch (err) {
+        midErr = err;
+      }
+      expect(midErr?.name).to.equal("AbortError");
+      expect(listenerRemoved).to.equal(true);
+      expect(idbStores.vault_capsules.has(`clinical_meta:${account.toLowerCase()}:${cidAbort}`)).to.equal(false);
+      expect(await loadOwnerClinicalMetaSnapshotPersistent(cidAbort, account)).to.equal(null);
+
+      // 3. Transaction already in `committing` state when signal aborts: tx.abort() throws InvalidStateError -> swallowed cleanly,
+      //    tx.oncomplete commits IDB AND updates memClinicalMetaStore consistently with 0 unhandled rejections!
+      const cidCommit = "QmCommittingInvalidStateSnapshot3333333333333";
+      const envCommit = await makeEnv(cidCommit);
+      txModeBehavior = "committing";
+      const commitCtrl = new AbortController();
+      const pCommit = saveOwnerClinicalMetaSnapshotPersistent(cidCommit, envCommit, account, { signal: commitCtrl.signal });
+      setTimeout(() => commitCtrl.abort(), 18); // fires after req.onsuccess (committing=true) and before tx.oncomplete (40ms)
+      const commitRes = await pCommit;
+      expect(commitRes).to.equal(true);
+      expect(abortThrownInvalidStateCount).to.equal(1);
+      expect(idbStores.vault_capsules.has(`clinical_meta:${account.toLowerCase()}:${cidCommit}`)).to.equal(true);
+      const loadedCommitted = await loadOwnerClinicalMetaSnapshotPersistent(cidCommit, account);
+      expect(loadedCommitted).to.deep.equal(envCommit);
+      expect(unhandledRejectionCount).to.equal(0);
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
+      if (prevIdb === undefined) delete globalThis.indexedDB;
+      else globalThis.indexedDB = prevIdb;
+      if (prevIdbTx === undefined) delete globalThis.IDBTransaction;
+      else globalThis.IDBTransaction = prevIdbTx;
+      clearVaultMemoryCache();
+    }
+  });
+
+  it("#12 PRIV-04 / PRIV-02: fetchPhenopacketMetadata & captureClinicalMetaSnapshotBeforeRevoke enforce allowInteractiveSiwe=false, singleAttempt=true, and AbortSignal cancellation", async function () {
+    const { ethers } = await hre.network.create();
+    const [, donor] = await ethers.getSigners();
+    const phenoObj = {
+      id: "pheno-12-unit",
+      subject: { id: "DONOR_UNIT1234" },
+      phenotypicFeatures: [{ type: { id: "HP:0001939", label: "Metabolism" } }],
+      metaData: { created: "2026-01-01T00:00:00Z", createdBy: "GenoChain", resources: [], phenopacketSchemaVersion: "2.0.0" },
+    };
+    const phenoBytes = new TextEncoder().encode(JSON.stringify(phenoObj));
+    const phenoCid = await computeIpfsCidV0(phenoBytes);
+    const phenoHash = await computeDataHash(phenoBytes);
+
+    let gatewayMode = "ok"; // "ok" | "503" | "slow"
+    let gatewayFetchCount = 0;
+    const gwServer = http.createServer((req, res) => {
+      const url = new URL(req.url, "http://127.0.0.1");
+      if (req.method === "GET" && url.pathname.startsWith("/ipfs/")) {
+        gatewayFetchCount += 1;
+        if (gatewayMode === "503") {
+          res.writeHead(503, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: "unavailable" }));
+          return;
+        }
+        if (gatewayMode === "slow") {
+          const t = setTimeout(() => {
+            if (!res.writableEnded) {
+              res.writeHead(200, { "Content-Type": "application/json" });
+              res.end(Buffer.from(phenoBytes));
+            }
+          }, 4000);
+          res.on("close", () => clearTimeout(t));
+          return;
+        }
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(Buffer.from(phenoBytes));
+        return;
+      }
+      res.writeHead(404);
+      res.end("not found");
+    });
+    await new Promise((r) => gwServer.listen(0, "127.0.0.1", r));
+    const gwUrl = `http://127.0.0.1:${gwServer.address().port}`;
+    const prevIpfsGw = process.env.IPFS_GATEWAY;
+    const prevIpfsRpc = process.env.IPFS_RPC;
+    process.env.IPFS_GATEWAY = gwUrl;
+    delete process.env.IPFS_RPC;
+    setKuboGatewayEndpoint(gwUrl);
+
+    let signMessageCount = 0;
+    const spiedSigner = new Proxy(donor, {
+      get(target, prop, receiver) {
+        if (prop === "signMessage") {
+          return async (...args) => {
+            signMessageCount += 1;
+            return target.signMessage(...args);
+          };
+        }
+        const val = Reflect.get(target, prop, receiver);
+        return typeof val === "function" ? val.bind(target) : val;
+      },
+    });
+    const fakeContracts = { registry: { target: "0x0000000000000000000000000000000000001234" }, signer: spiedSigner };
+
+    const prevIdb = globalThis.indexedDB;
+    let idbPutCalls = 0;
+    const idbStores = { keypairs: new Map(), vault_capsules: new Map() };
+    globalThis.indexedDB = {
+      open: () => {
+        const req = { result: null, error: null, onupgradeneeded: null, onsuccess: null, onerror: null };
+        queueMicrotask(() => {
+          const db = {
+            objectStoreNames: { contains: (n) => Boolean(idbStores[n]) },
+            createObjectStore: (n) => { idbStores[n] = new Map(); return {}; },
+            close: () => {},
+            transaction: (storeName) => {
+              const m = idbStores[storeName] || (idbStores[storeName] = new Map());
+              return {
+                oncomplete: null, onerror: null, onabort: null,
+                objectStore: () => ({
+                  put: (val, key) => {
+                    idbPutCalls += 1;
+                    m.set(key, val);
+                    const r = { result: key, onsuccess: null };
+                    queueMicrotask(() => { r.onsuccess?.(); });
+                    return r;
+                  },
+                  get: (key) => {
+                    const r = { result: m.get(key), onsuccess: null };
+                    queueMicrotask(() => { r.onsuccess?.(); });
+                    return r;
+                  },
+                }),
+              };
+            },
+          };
+          req.result = db;
+          req.onsuccess?.();
+        });
+        return req;
+      },
+    };
+
+    try {
+      // 1. allowInteractiveSiwe: false guarantees 0 signer.signMessage calls even with Private Gateway configured
+      gatewayMode = "ok";
+      gatewayFetchCount = 0;
+      signMessageCount = 0;
+      const metaNoSiwe = await fetchPhenopacketMetadata({
+        metadataCid: phenoCid,
+        expectedMetadataHash: phenoHash,
+        signer: spiedSigner,
+        account: donor.address,
+        contracts: fakeContracts,
+        dataId: 7,
+        allowInteractiveSiwe: false,
+        singleAttempt: true,
+      });
+      expect(metaNoSiwe.id).to.equal("pheno-12-unit");
+      expect(signMessageCount).to.equal(0);
+      expect(gatewayFetchCount).to.equal(1);
+
+      // Control: allowInteractiveSiwe: true DOES sign SIWE on the same Private Gateway
+      signMessageCount = 0;
+      await fetchPhenopacketMetadata({
+        metadataCid: phenoCid,
+        expectedMetadataHash: phenoHash,
+        signer: spiedSigner,
+        account: donor.address,
+        contracts: fakeContracts,
+        dataId: 7,
+        allowInteractiveSiwe: true,
+        singleAttempt: true,
+      });
+      expect(signMessageCount).to.equal(1);
+
+      // 2. singleAttempt: true bypasses multi-retry backoff on 503 (strictly 1 HTTP request)
+      gatewayMode = "503";
+      gatewayFetchCount = 0;
+      let err503 = null;
+      try {
+        await fetchPhenopacketMetadata({
+          metadataCid: phenoCid,
+          expectedMetadataHash: phenoHash,
+          signer: spiedSigner,
+          account: donor.address,
+          contracts: fakeContracts,
+          dataId: 7,
+          allowInteractiveSiwe: false,
+          singleAttempt: true,
+        });
+      } catch (e) {
+        err503 = e;
+      }
+      expect(err503).to.exist;
+      expect(gatewayFetchCount).to.equal(1);
+
+      // 3. Pre-aborted and mid-flight fetchSignal abort immediately with AbortError
+      gatewayMode = "slow";
+      gatewayFetchCount = 0;
+      const preAbort = new AbortController();
+      preAbort.abort();
+      let preAbortErr = null;
+      try {
+        await fetchPhenopacketMetadata({
+          metadataCid: phenoCid,
+          expectedMetadataHash: phenoHash,
+          signer: spiedSigner,
+          account: donor.address,
+          contracts: fakeContracts,
+          dataId: 7,
+          allowInteractiveSiwe: false,
+          singleAttempt: true,
+          fetchSignal: preAbort.signal,
+        });
+      } catch (e) {
+        preAbortErr = e;
+      }
+      expect(preAbortErr?.name).to.equal("AbortError");
+      expect(gatewayFetchCount).to.equal(0);
+
+      const midAbort = new AbortController();
+      const tStart = Date.now();
+      setTimeout(() => midAbort.abort(), 50);
+      let midAbortErr = null;
+      try {
+        await fetchPhenopacketMetadata({
+          metadataCid: phenoCid,
+          expectedMetadataHash: phenoHash,
+          signer: spiedSigner,
+          account: donor.address,
+          contracts: fakeContracts,
+          dataId: 7,
+          allowInteractiveSiwe: false,
+          singleAttempt: true,
+          fetchSignal: midAbort.signal,
+        });
+      } catch (e) {
+        midAbortErr = e;
+      }
+      expect(midAbortErr?.name).to.equal("AbortError");
+      expect(Date.now() - tStart).to.be.lessThan(1000);
+
+      // 4. captureClinicalMetaSnapshotBeforeRevoke respects signal?.aborted before saving to IDB
+      const donorKp = await generateAsymmetricKeyPair(false);
+      await savePersistentKeyPair(donor.address, donorKp);
+      idbPutCalls = 0;
+      const capPreCtrl = new AbortController();
+      capPreCtrl.abort();
+      const capPreRes = await captureClinicalMetaSnapshotBeforeRevoke({
+        dataset: { dataId: 7, rawCid: "QmRawPreAbort1111111111111111111111111111111111", metadataCid: phenoCid },
+        dataId: 7,
+        account: donor.address,
+        signer: spiedSigner,
+        contracts: fakeContracts,
+        researcherKeyPair: donorKp,
+        signal: capPreCtrl.signal,
+      });
+      expect(capPreRes.captured).to.equal(false);
+      expect(idbPutCalls).to.equal(0);
+    } finally {
+      if (prevIdb === undefined) delete globalThis.indexedDB;
+      else globalThis.indexedDB = prevIdb;
+      if (prevIpfsGw === undefined) delete process.env.IPFS_GATEWAY;
+      else process.env.IPFS_GATEWAY = prevIpfsGw;
+      if (prevIpfsRpc === undefined) delete process.env.IPFS_RPC;
+      else process.env.IPFS_RPC = prevIpfsRpc;
+      setKuboGatewayEndpoint("http://127.0.0.1:8080");
+      setKuboRpcEndpoint("http://127.0.0.1:5001");
+      await new Promise((r) => gwServer.close(r));
+      clearVaultMemoryCache();
+    }
+  });
+
+  it("#12 PRIV-04 / PRIV-02: updateDatasetStatus & rotateRevokedDatasetEncryption enforce 2,500ms deadline, 0 SIWE signMessage, 0 post-deadline IDB puts, and safe abortable/committing tx settlement", async function () {
+    const { ethers } = await hre.network.create();
+    const [admin, donor] = await ethers.getSigners();
+
+    const TokenF = await ethers.getContractFactory("GenomicToken");
+    const token = await TokenF.deploy(admin.address);
+    await token.waitForDeployment();
+    const NftF = await ethers.getContractFactory("GenomicNFT");
+    const nft = await NftF.deploy(admin.address, 1000);
+    await nft.waitForDeployment();
+    const RegF = await ethers.getContractFactory("GenomicsRegistry");
+    const registry = await RegF.deploy(token.target, nft.target, admin.address);
+    await registry.waitForDeployment();
+    await (await nft.connect(admin).setRegistryContract(registry.target)).wait();
+
+    const phenoObj = {
+      id: "pheno-12-deadline",
+      subject: { id: "DONOR_DEADLINE12" },
+      phenotypicFeatures: [{ type: { id: "HP:0001939", label: "ALDH2 Ethanol Metabolism" } }],
+      metaData: { created: "2026-01-01T00:00:00Z", createdBy: "GenoChain", resources: [], phenopacketSchemaVersion: "2.0.0" },
+    };
+    const phenoBytes = new TextEncoder().encode(JSON.stringify(phenoObj));
+    const phenoCid = await computeIpfsCidV0(phenoBytes);
+    const phenoHash = await computeDataHash(phenoBytes);
+
+    let gwBehavior = "stalled"; // "stalled" | "fast"
+    let activeTrackDataId = null;
+    const gwBlobs = new Map([[phenoCid, phenoBytes]]);
+    const gwStub = http.createServer(async (req, res) => {
+      const url = new URL(req.url, "http://127.0.0.1");
+      if (req.method === "POST" && url.pathname === "/api/v0/upload") {
+        const chunks = [];
+        for await (const c of req) chunks.push(c);
+        const body = new Uint8Array(Buffer.concat(chunks));
+        const cid = await computeIpfsCidV0(body);
+        gwBlobs.set(cid, body);
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ cid, size: body.byteLength }));
+        return;
+      }
+      if (req.method === "POST" && url.pathname === "/api/v0/mint-state") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ ok: true, ipfsStatus: "available", pinsAlive: true, missingCids: [] }));
+        return;
+      }
+      if (req.method === "GET" && url.pathname.startsWith("/ipfs/")) {
+        const cid = url.pathname.replace(/^\/ipfs\//, "").split("/")[0];
+        if (activeTrackDataId !== null) {
+          try {
+            const onChainRec = await registry.getGenomicData(activeTrackDataId);
+            if (Number(onChainRec.status) === 2) {
+              res.writeHead(403, { "Content-Type": "application/json" });
+              res.end(JSON.stringify({ error: "dataset_revoked_forbidden" }));
+              return;
+            }
+          } catch {}
+        }
+        const blob = gwBlobs.get(cid);
+        if (gwBehavior === "stalled") {
+          const t = setTimeout(() => {
+            if (!res.writableEnded) {
+              res.writeHead(200, { "Content-Type": "application/json" });
+              res.end(blob ? Buffer.from(blob) : Buffer.from(phenoBytes));
+            }
+          }, 6000);
+          res.on("close", () => clearTimeout(t));
+          return;
+        }
+        if (!blob) {
+          res.writeHead(404);
+          res.end("not found");
+          return;
+        }
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(Buffer.from(blob));
+        return;
+      }
+      res.writeHead(404);
+      res.end("not found");
+    });
+    await new Promise((r) => gwStub.listen(0, "127.0.0.1", r));
+    const gwUrl = `http://127.0.0.1:${gwStub.address().port}`;
+    const prevIpfsGw = process.env.IPFS_GATEWAY;
+    const prevIpfsRpc = process.env.IPFS_RPC;
+    process.env.IPFS_GATEWAY = gwUrl;
+    delete process.env.IPFS_RPC;
+    setKuboGatewayEndpoint(gwUrl);
+
+    const prevIdb = globalThis.indexedDB;
+    const prevIdbTx = globalThis.IDBTransaction;
+    class MockIDBTransaction {
+      constructor() {
+        this.oncomplete = null;
+        this.onerror = null;
+        this.onabort = null;
+        this.error = null;
+      }
+    }
+    globalThis.IDBTransaction = MockIDBTransaction;
+
+    const idbStores = { keypairs: new Map(), vault_capsules: new Map() };
+    let idbPutMode = "instant"; // "instant" | "slow_abortable" | "slow_committing"
+    let snapshotPutTimestamps = [];
+    let abortCalledCount = 0;
+    let invalidStateThrownCount = 0;
+    let unhandledRejectionCount = 0;
+    const onUnhandled = () => {
+      unhandledRejectionCount += 1;
+    };
+    process.on("unhandledRejection", onUnhandled);
+
+    globalThis.indexedDB = {
+      open: () => {
+        const openReq = { result: null, error: null, onupgradeneeded: null, onsuccess: null, onerror: null };
+        queueMicrotask(() => {
+          const db = {
+            objectStoreNames: { contains: (n) => Boolean(idbStores[n]) },
+            createObjectStore: (n) => { idbStores[n] = new Map(); return {}; },
+            close: () => {},
+            transaction: (storeName) => {
+              const storeMap = idbStores[storeName] || (idbStores[storeName] = new Map());
+              const tx = new MockIDBTransaction();
+              let pendingWrite = null;
+              let aborted = false;
+              let committing = false;
+              let finished = false;
+              tx.abort = () => {
+                abortCalledCount += 1;
+                if (committing || finished) {
+                  invalidStateThrownCount += 1;
+                  const err = new Error("Transaction already committing.");
+                  err.name = "InvalidStateError";
+                  throw err;
+                }
+                aborted = true;
+                pendingWrite = null;
+                const abortErr = new Error("Transaction aborted");
+                abortErr.name = "AbortError";
+                tx.error = abortErr;
+                queueMicrotask(() => tx.onabort?.());
+              };
+              tx.objectStore = () => ({
+                put: (val, key) => {
+                  const isClinicalSnap = typeof key === "string" && key.startsWith("clinical_meta:");
+                  if (isClinicalSnap) {
+                    snapshotPutTimestamps.push(Date.now());
+                  }
+                  const r = { result: key, error: null, onsuccess: null, onerror: null };
+                  if (isClinicalSnap && idbPutMode === "slow_abortable") {
+                    pendingWrite = { key, val };
+                    setTimeout(() => {
+                      if (aborted) return;
+                      storeMap.set(pendingWrite.key, pendingWrite.val);
+                      finished = true;
+                      r.onsuccess?.();
+                      tx.oncomplete?.();
+                    }, 3500);
+                    return r;
+                  }
+                  if (isClinicalSnap && idbPutMode === "slow_committing") {
+                    pendingWrite = { key, val };
+                    // Enter `committing` at ~2400ms (just before the 2500ms deadline) and complete at ~2750ms
+                    setTimeout(() => {
+                      if (aborted) return;
+                      r.onsuccess?.();
+                      committing = true;
+                      setTimeout(() => {
+                        if (!aborted) {
+                          storeMap.set(pendingWrite.key, pendingWrite.val);
+                          finished = true;
+                          tx.oncomplete?.();
+                        }
+                      }, 350);
+                    }, 2350);
+                    return r;
+                  }
+                  storeMap.set(key, val);
+                  queueMicrotask(() => {
+                    r.onsuccess?.();
+                    tx.oncomplete?.();
+                  });
+                  return r;
+                },
+                get: (key) => {
+                  const r = { result: storeMap.get(key), error: null, onsuccess: null, onerror: null };
+                  queueMicrotask(() => {
+                    r.onsuccess?.();
+                    tx.oncomplete?.();
+                  });
+                  return r;
+                },
+              });
+              return tx;
+            },
+          };
+          openReq.result = db;
+          openReq.onsuccess?.();
+        });
+        return openReq;
+      },
+    };
+
+    try {
+      const donorKp = await generateAsymmetricKeyPair(false);
+      await savePersistentKeyPair(donor.address, donorKp);
+      await (await registry.connect(donor).registerResearcherPublicKey(await exportPublicKey(donorKp.publicKey))).wait();
+
+      const rawKey = cryptoObj.getRandomValues(new Uint8Array(32));
+      const rawKeyHex = Array.from(rawKey).map((b) => b.toString(16).padStart(2, "0")).join("");
+      const pubJwk = await exportPublicKey(donorKp.publicKey);
+      const vcf = "##fileformat=VCFv4.2\n#CHROM\tPOS\tID\tREF\tALT\nchr12\t111803962\trs671\tG\tA\n";
+
+      const registerLegacyDataset = async (idxLabel) => {
+        const enc = await encryptGenomicDataChunked(`${vcf}#${idxLabel}\n`);
+        const rawCid = await computeIpfsCidV0(enc.payload);
+        const summaryCid = await computeIpfsCidV0(new TextEncoder().encode(`summary-${idxLabel}`));
+        const cap = await packageKeyCapsule(rawKeyHex, pubJwk, donor.address, donor.address, { summaryKeyHex: rawKeyHex });
+        await saveOwnerCapsulePersistent(rawCid, cap, donor.address);
+        await (
+          await registry
+            .connect(donor)
+            .registerGenomicData(enc.rawDataHash, rawCid, summaryCid, phenoCid, `ipfs://${phenoCid}`, ethers.parseEther("50"), 86400, 1000)
+        ).wait();
+        const dataId = Number(await registry.dataCount());
+        return { dataId, rawCid, summaryCid, metadataCid: phenoCid, metadataHash: phenoHash };
+      };
+
+      const fetchSignMessagesBeforeRevoke = [];
+      let trackingRevokeDataId = null;
+      let firstTxSentAt = null;
+      const spiedSigner = new Proxy(donor, {
+        get(target, prop, receiver) {
+          if (prop === "sendTransaction") {
+            return async (...args) => {
+              if (firstTxSentAt === null) firstTxSentAt = Date.now();
+              return target.sendTransaction(...args);
+            };
+          }
+          if (prop === "signMessage") {
+            return async (msg, ...rest) => {
+              if (typeof msg === "string" && (msg.includes("action:fetch") || msg.includes("download of dataset"))) {
+                let isStillActive = true;
+                if (trackingRevokeDataId !== null) {
+                  try {
+                    isStillActive = Number((await registry.getGenomicData(trackingRevokeDataId)).status) !== 2;
+                  } catch {}
+                }
+                if (isStillActive) {
+                  fetchSignMessagesBeforeRevoke.push(msg);
+                }
+              }
+              return target.signMessage(msg, ...rest);
+            };
+          }
+          const val = Reflect.get(target, prop, receiver);
+          return typeof val === "function" ? val.bind(target) : val;
+        },
+      });
+
+      // --- Scenario 1: updateDatasetStatus with stalled Gateway (>2,500ms) ---
+      const ds1 = await registerLegacyDataset("stalled-gw");
+      activeTrackDataId = ds1.dataId;
+      trackingRevokeDataId = ds1.dataId;
+      gwBehavior = "stalled";
+      idbPutMode = "instant";
+      snapshotPutTimestamps = [];
+      fetchSignMessagesBeforeRevoke.length = 0;
+
+      const t1 = Date.now();
+      const rev1 = await updateDatasetStatus({
+        dataId: ds1.dataId,
+        newStatusNum: 2,
+        signer: spiedSigner,
+        account: donor.address,
+        contracts: { registry },
+        dataset: ds1,
+        researcherKeyPair: donorKp,
+        registryAddress: registry.target,
+      });
+      const elapsed1 = Date.now() - t1;
+      expect(elapsed1).to.be.at.least(2400);
+      expect(elapsed1).to.be.lessThan(4200);
+      expect(rev1.snapshotCapture?.captured).to.equal(false);
+      expect(rev1.snapshotCapture?.timedOut).to.equal(true);
+      expect(fetchSignMessagesBeforeRevoke.length).to.equal(0);
+      expect(snapshotPutTimestamps.length).to.equal(0);
+      expect(Number((await registry.getGenomicData(ds1.dataId)).status)).to.equal(2);
+      // Wait briefly to confirm 0 post-deadline saveOwnerClinicalMetaSnapshotPersistent calls ever initiate
+      await new Promise((r) => setTimeout(r, 100));
+      expect(snapshotPutTimestamps.length).to.equal(0);
+
+      // --- Scenario 2: updateDatasetStatus with fast Gateway + slow abortable IDB put ---
+      const ds2 = await registerLegacyDataset("abortable-idb");
+      activeTrackDataId = ds2.dataId;
+      trackingRevokeDataId = ds2.dataId;
+      gwBehavior = "fast";
+      idbPutMode = "slow_abortable";
+      snapshotPutTimestamps = [];
+      abortCalledCount = 0;
+      invalidStateThrownCount = 0;
+      fetchSignMessagesBeforeRevoke.length = 0;
+
+      const t2 = Date.now();
+      const rev2 = await updateDatasetStatus({
+        dataId: ds2.dataId,
+        newStatusNum: 2,
+        signer: spiedSigner,
+        account: donor.address,
+        contracts: { registry },
+        dataset: ds2,
+        researcherKeyPair: donorKp,
+        registryAddress: registry.target,
+      });
+      const elapsed2 = Date.now() - t2;
+      expect(elapsed2).to.be.at.least(2400);
+      expect(elapsed2).to.be.lessThan(4200);
+      expect(abortCalledCount).to.be.at.least(1);
+      expect(invalidStateThrownCount).to.equal(0);
+      expect(fetchSignMessagesBeforeRevoke.length).to.equal(0);
+      expect(rev2.snapshotCapture?.captured).to.equal(false);
+      expect(Number((await registry.getGenomicData(ds2.dataId)).status)).to.equal(2);
+      // Wait past original 3500ms put timer: aborted IDB tx stayed rolled back in both IDB & RAM
+      await new Promise((r) => setTimeout(r, 1200));
+      expect(idbStores.vault_capsules.has(`clinical_meta:${donor.address.toLowerCase()}:${ds2.rawCid}`)).to.equal(false);
+      expect(await loadOwnerClinicalMetaSnapshotPersistent(ds2.rawCid, donor.address)).to.equal(null);
+
+      // --- Scenario 3: updateDatasetStatus with fast Gateway + IDB tx already in `committing` state at 2,500ms (InvalidStateError) ---
+      const ds3 = await registerLegacyDataset("committing-idb");
+      activeTrackDataId = ds3.dataId;
+      trackingRevokeDataId = ds3.dataId;
+      gwBehavior = "fast";
+      idbPutMode = "slow_committing";
+      snapshotPutTimestamps = [];
+      abortCalledCount = 0;
+      invalidStateThrownCount = 0;
+      fetchSignMessagesBeforeRevoke.length = 0;
+
+      const t3 = Date.now();
+      const rev3 = await updateDatasetStatus({
+        dataId: ds3.dataId,
+        newStatusNum: 2,
+        signer: spiedSigner,
+        account: donor.address,
+        contracts: { registry },
+        dataset: ds3,
+        researcherKeyPair: donorKp,
+        registryAddress: registry.target,
+      });
+      const elapsed3 = Date.now() - t3;
+      expect(elapsed3).to.be.at.least(2400);
+      expect(elapsed3).to.be.lessThan(4200);
+      expect(abortCalledCount).to.be.at.least(1);
+      expect(invalidStateThrownCount).to.be.at.least(1);
+      expect(fetchSignMessagesBeforeRevoke.length).to.equal(0);
+      expect(Number((await registry.getGenomicData(ds3.dataId)).status)).to.equal(2);
+      // Wait for committing tx.oncomplete to finish cleanly -> IDB & RAM stay synchronized with 0 unhandled rejections
+      await new Promise((r) => setTimeout(r, 550));
+      expect(idbStores.vault_capsules.has(`clinical_meta:${donor.address.toLowerCase()}:${ds3.rawCid}`)).to.equal(true);
+      expect(await loadOwnerClinicalMetaSnapshotPersistent(ds3.rawCid, donor.address)).to.exist;
+
+      // --- Scenario 4: rotateRevokedDatasetEncryption (autoRevokeIfNeeded=true) with stalled Gateway -> 2,500ms deadline, 0 pre-revoke fetch SIWE, 0 pre-revoke IDB puts, revoke+rotate proceed ---
+      const ds4 = await registerLegacyDataset("rotate-stalled-gw");
+      activeTrackDataId = ds4.dataId;
+      trackingRevokeDataId = ds4.dataId;
+      gwBehavior = "stalled";
+      idbPutMode = "instant";
+      snapshotPutTimestamps = [];
+      fetchSignMessagesBeforeRevoke.length = 0;
+      firstTxSentAt = null;
+
+      const t4 = Date.now();
+      const rot4 = await rotateRevokedDatasetEncryption({
+        revokedDataId: ds4.dataId,
+        autoRevokeIfNeeded: true,
+        rawFileText: `${vcf}#rotated-4\n`,
+        subjectId: "DONOR_ROT12_OK",
+        disease: "ALDH2 Ethanol Metabolism",
+        geneSymbol: "ALDH2",
+        hpoCode: "HP:0001939",
+        format: "VCF v4.2",
+        ancestryRegion: "Vietnamese Kinh",
+        priceGeno: "55",
+        durationDays: "30",
+        royaltyBps: 1000,
+        account: donor.address,
+        signer: spiedSigner,
+        contracts: { registry },
+        dataset: ds4,
+        researcherKeyPair: donorKp,
+        registryAddress: registry.target,
+      });
+      const elapsed4 = Date.now() - t4;
+      expect(firstTxSentAt).to.be.a("number");
+      expect(firstTxSentAt - t4).to.be.at.least(2400);
+      expect(firstTxSentAt - t4).to.be.lessThan(4200);
+      expect(elapsed4).to.be.lessThan(15000);
+      expect(fetchSignMessagesBeforeRevoke.length).to.equal(0);
+      expect(idbStores.vault_capsules.has(`clinical_meta:${donor.address.toLowerCase()}:${ds4.rawCid}`)).to.equal(false);
+      expect(Number((await registry.getGenomicData(ds4.dataId)).status)).to.equal(2);
+      expect(rot4.rotatedDataId).to.be.greaterThan(ds4.dataId);
+
+      // --- Scenario 5: rotateRevokedDatasetEncryption (autoRevokeIfNeeded=true) with fast Gateway + abortable IDB put ---
+      const ds5 = await registerLegacyDataset("rotate-abortable-idb");
+      activeTrackDataId = ds5.dataId;
+      trackingRevokeDataId = ds5.dataId;
+      gwBehavior = "fast";
+      idbPutMode = "slow_abortable";
+      snapshotPutTimestamps = [];
+      abortCalledCount = 0;
+      invalidStateThrownCount = 0;
+      fetchSignMessagesBeforeRevoke.length = 0;
+      firstTxSentAt = null;
+
+      const t5 = Date.now();
+      const rot5 = await rotateRevokedDatasetEncryption({
+        revokedDataId: ds5.dataId,
+        autoRevokeIfNeeded: true,
+        rawFileText: `${vcf}#rotated-5\n`,
+        subjectId: "DONOR_ROT12_ABORT",
+        disease: "ACTN3 Athletic Sprint",
+        geneSymbol: "ACTN3",
+        hpoCode: "HP:0003700",
+        format: "VCF v4.2",
+        ancestryRegion: "Vietnamese Kinh",
+        priceGeno: "55",
+        durationDays: "30",
+        royaltyBps: 1000,
+        account: donor.address,
+        signer: spiedSigner,
+        contracts: { registry },
+        dataset: ds5,
+        researcherKeyPair: donorKp,
+        registryAddress: registry.target,
+      });
+      const elapsed5 = Date.now() - t5;
+      expect(firstTxSentAt).to.be.a("number");
+      expect(firstTxSentAt - t5).to.be.at.least(2400);
+      expect(firstTxSentAt - t5).to.be.lessThan(4200);
+      expect(elapsed5).to.be.lessThan(15000);
+      expect(abortCalledCount).to.be.at.least(1);
+      expect(fetchSignMessagesBeforeRevoke.length).to.equal(0);
+      await new Promise((r) => setTimeout(r, 1200));
+      expect(idbStores.vault_capsules.has(`clinical_meta:${donor.address.toLowerCase()}:${ds5.rawCid}`)).to.equal(false);
+      expect(Number((await registry.getGenomicData(ds5.dataId)).status)).to.equal(2);
+      expect(rot5.rotatedDataId).to.be.greaterThan(ds5.dataId);
+      expect(unhandledRejectionCount).to.equal(0);
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
+      if (prevIdb === undefined) delete globalThis.indexedDB;
+      else globalThis.indexedDB = prevIdb;
+      if (prevIdbTx === undefined) delete globalThis.IDBTransaction;
+      else globalThis.IDBTransaction = prevIdbTx;
+      if (prevIpfsGw === undefined) delete process.env.IPFS_GATEWAY;
+      else process.env.IPFS_GATEWAY = prevIpfsGw;
+      if (prevIpfsRpc === undefined) delete process.env.IPFS_RPC;
+      else process.env.IPFS_RPC = prevIpfsRpc;
+      setKuboGatewayEndpoint("http://127.0.0.1:8080");
+      setKuboRpcEndpoint("http://127.0.0.1:5001");
+      await new Promise((r) => gwStub.close(r));
       clearVaultMemoryCache();
     }
   });

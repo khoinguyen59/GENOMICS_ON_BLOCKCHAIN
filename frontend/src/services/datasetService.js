@@ -87,6 +87,7 @@ import {
   recordMintSessionUploadReceipt,
   clearMintSessionUploadReceipt,
   checkAndHoldLocalKuboMintSessionPins,
+  checkLocalKuboPinsReadOnly,
   syncPrivateGatewayMintState,
   isPrivateIpfsGatewayConfigured,
   getExplicitKuboGatewayEndpoint,
@@ -443,6 +444,490 @@ export async function waitForCommitRevealNextBlock(
   return curBlock;
 }
 
+export const GENO_INFLIGHT_MINT_TX_V1 = "GENO_INFLIGHT_MINT_TX_V1";
+const inflightMintTxMutexChains = new Map();
+const DEFAULT_PENDING_WAIT_TIMEOUT_MS = 15000;
+
+export function buildInflightMintScopeKey({
+  chainId = 31337,
+  registryAddress = "",
+  account = "",
+  plaintextFingerprint = "",
+} = {}) {
+  const cId = String(chainId ?? 31337).trim();
+  const regL = String(registryAddress || "").trim().toLowerCase();
+  const acctL = String(account || "").trim().toLowerCase();
+  const fpL = String(plaintextFingerprint || "").trim().toLowerCase();
+  return `${cId}:${regL}:${acctL}:${fpL}`;
+}
+
+function resolveInflightMintStorageKey(scopeKey) {
+  const s = String(scopeKey || "").trim();
+  if (!s) return "";
+  return s.startsWith(`${GENO_INFLIGHT_MINT_TX_V1}:`) ? s : `${GENO_INFLIGHT_MINT_TX_V1}:${s}`;
+}
+
+export function readInflightMintTxRecord(persistStore, scopeKey) {
+  if (!persistStore || typeof persistStore.getItem !== "function") return null;
+  const key = resolveInflightMintStorageKey(scopeKey);
+  if (!key) return null;
+  try {
+    const raw = persistStore.getItem(key);
+    if (!raw || typeof raw !== "string") return null;
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+    if (typeof parsed.registerTxHash !== "string" || !parsed.registerTxHash.trim()) return null;
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+export function writeInflightMintTxRecord(persistStore, scopeKey, record) {
+  if (!persistStore || typeof persistStore.setItem !== "function") return false;
+  const key = resolveInflightMintStorageKey(scopeKey);
+  if (!key || !record || typeof record !== "object" || Array.isArray(record)) return false;
+  try {
+    persistStore.setItem(key, JSON.stringify(record));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function clearInflightMintTxRecord(persistStore, scopeKey) {
+  if (!persistStore || typeof persistStore.removeItem !== "function") return false;
+  const key = resolveInflightMintStorageKey(scopeKey);
+  if (!key) return false;
+  try {
+    persistStore.removeItem(key);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * IPFS-06: Cross-tab + intra-process mutual exclusion lock per `scopeKey` using
+ * `navigator.locks.request("genochain-mint-tx:" + scopeKey, ...)` with an in-process
+ * promise-chain mutex fallback. Held ONLY during synchronous/storage read-write &
+ * tx broadcast, NEVER while awaiting `waitForTransaction`.
+ */
+export async function withInflightMintTxLock(scopeKey, fn) {
+  if (typeof fn !== "function") {
+    throw new Error("withInflightMintTxLock requires a callback function.");
+  }
+  const cleanScope = String(scopeKey || "default").trim() || "default";
+  const prev = inflightMintTxMutexChains.get(cleanScope) || Promise.resolve();
+  let releaseSelf;
+  const selfDone = new Promise((resolve) => {
+    releaseSelf = resolve;
+  });
+  const tail = prev.catch(() => {}).then(() => selfDone);
+  inflightMintTxMutexChains.set(cleanScope, tail);
+  await prev.catch(() => {});
+  try {
+    const hasWebLocks =
+      typeof navigator !== "undefined" &&
+      navigator &&
+      navigator.locks &&
+      typeof navigator.locks.request === "function";
+    if (hasWebLocks) {
+      return await navigator.locks.request(`genochain-mint-tx:${cleanScope}`, async () => await fn());
+    }
+    return await fn();
+  } finally {
+    releaseSelf();
+    if (inflightMintTxMutexChains.get(cleanScope) === tail) {
+      inflightMintTxMutexChains.delete(cleanScope);
+    }
+  }
+}
+
+function isSameInflightMintRecord(latestRec, waitedTxHash, waitedMintSessionId = "") {
+  return Boolean(
+    latestRec &&
+      typeof latestRec.registerTxHash === "string" &&
+      typeof waitedTxHash === "string" &&
+      waitedTxHash.trim() !== "" &&
+      latestRec.registerTxHash.toLowerCase() === waitedTxHash.toLowerCase() &&
+      (!waitedMintSessionId || !latestRec.mintSessionId || latestRec.mintSessionId === waitedMintSessionId)
+  );
+}
+
+async function safeGetTransactionReceipt(provider, txHash) {
+  if (!provider || typeof provider.getTransactionReceipt !== "function" || !txHash) return null;
+  try {
+    const rx = await provider.getTransactionReceipt(txHash);
+    return rx && typeof rx === "object" ? rx : null;
+  } catch {
+    return null;
+  }
+}
+
+async function waitForTxReceiptWithTimeout(provider, txOrHash, timeoutMs = DEFAULT_PENDING_WAIT_TIMEOUT_MS) {
+  const effectiveTimeout = Math.max(50, Number(timeoutMs) || DEFAULT_PENDING_WAIT_TIMEOUT_MS);
+  const txObj = txOrHash && typeof txOrHash === "object" ? txOrHash : null;
+  const txHash = txObj ? String(txObj.hash || "").trim() : String(txOrHash || "").trim();
+
+  const waitPromise = (async () => {
+    if (txObj && typeof txObj.wait === "function") {
+      return await txObj.wait();
+    }
+    if (provider && typeof provider.waitForTransaction === "function" && txHash) {
+      return await provider.waitForTransaction(txHash, 1, effectiveTimeout);
+    }
+    if (provider && typeof provider.getTransactionReceipt === "function" && txHash) {
+      const deadline = Date.now() + effectiveTimeout;
+      while (Date.now() < deadline) {
+        const rx = await safeGetTransactionReceipt(provider, txHash);
+        if (rx !== null) return rx;
+        await new Promise((r) => setTimeout(r, Math.min(250, Math.max(20, deadline - Date.now()))));
+      }
+    }
+    return null;
+  })();
+
+  let timerId = null;
+  const timeoutPromise = new Promise((resolve) => {
+    timerId = setTimeout(() => resolve("__TIMED_OUT__"), effectiveTimeout);
+    if (typeof timerId.unref === "function") timerId.unref();
+  });
+
+  try {
+    const res = await Promise.race([waitPromise, timeoutPromise]);
+    if (res === "__TIMED_OUT__") {
+      return txHash ? await safeGetTransactionReceipt(provider, txHash) : null;
+    }
+    return res && typeof res === "object" ? res : null;
+  } catch (err) {
+    if (err?.receipt && typeof err.receipt === "object") {
+      return err.receipt;
+    }
+    if (txHash) {
+      const fallbackRx = await safeGetTransactionReceipt(provider, txHash);
+      if (fallbackRx !== null) return fallbackRx;
+    }
+    throw err;
+  } finally {
+    if (timerId !== null) clearTimeout(timerId);
+  }
+}
+
+async function casClearInflightIfSameTx(persistStore, scopeKey, waitedTxHash, waitedMintSessionId = "") {
+  return await withInflightMintTxLock(scopeKey, async () => {
+    const latestRec = readInflightMintTxRecord(persistStore, scopeKey);
+    const sameTx = isSameInflightMintRecord(latestRec, waitedTxHash, waitedMintSessionId);
+    if (sameTx) {
+      clearInflightMintTxRecord(persistStore, scopeKey);
+    }
+    return { sameTx, latestRec };
+  });
+}
+
+/**
+ * IPFS-06: Reconcile any persisted `GENO_INFLIGHT_MINT_TX_V1` record BEFORE encrypting/uploading
+ * or broadcasting a new registration tx. Releases `withInflightMintTxLock` before awaiting network
+ * calls and enforces Compare-And-Swap (`sameTx` check) upon lock re-acquire, plus immediate
+ * short-circuit cleanup on `rx.status === 0` (Step 1 `rx`, Step 2 `rx2`, or Step 3 `rxRetry`).
+ */
+export async function reconcileInflightMintTx({
+  provider,
+  persistStore = typeof window !== "undefined" ? window.localStorage : null,
+  scopeKey,
+  pendingWaitTimeoutMs = DEFAULT_PENDING_WAIT_TIMEOUT_MS,
+} = {}) {
+  const initialRec = await withInflightMintTxLock(scopeKey, async () => {
+    return readInflightMintTxRecord(persistStore, scopeKey);
+  });
+  if (!initialRec || !initialRec.registerTxHash) {
+    return { status: "none", receipt: null, record: null, sameTx: false };
+  }
+  const waitedTxHash = initialRec.registerTxHash;
+  const waitedMintSessionId = initialRec.mintSessionId || "";
+
+  // Step 1 (outside lock): check immediate receipt
+  const rx = await safeGetTransactionReceipt(provider, waitedTxHash);
+  if (rx !== null) {
+    const cas = await casClearInflightIfSameTx(persistStore, scopeKey, waitedTxHash, waitedMintSessionId);
+    if (!cas.sameTx) {
+      return { status: "superseded", receipt: null, record: cas.latestRec, sameTx: false };
+    }
+    if (Number(rx.status) === 0) {
+      return { status: "reverted", receipt: rx, record: cas.latestRec || initialRec, sameTx: true };
+    }
+    return { status: "confirmed", receipt: rx, record: cas.latestRec || initialRec, sameTx: true };
+  }
+
+  // Step 2 (outside lock): wait up to pendingWaitTimeoutMs
+  let rx2 = null;
+  try {
+    rx2 = await waitForTxReceiptWithTimeout(provider, waitedTxHash, pendingWaitTimeoutMs);
+  } catch (waitErr) {
+    if (waitErr?.receipt && typeof waitErr.receipt === "object") {
+      rx2 = waitErr.receipt;
+    } else {
+      rx2 = null;
+    }
+  }
+  if (rx2 !== null) {
+    const cas = await casClearInflightIfSameTx(persistStore, scopeKey, waitedTxHash, waitedMintSessionId);
+    if (!cas.sameTx) {
+      return { status: "superseded", receipt: null, record: cas.latestRec, sameTx: false };
+    }
+    if (Number(rx2.status) === 0) {
+      return { status: "reverted", receipt: rx2, record: cas.latestRec || initialRec, sameTx: true };
+    }
+    return { status: "confirmed", receipt: rx2, record: cas.latestRec || initialRec, sameTx: true };
+  }
+
+  // Step 3 (outside lock): check mempool + final receipt retry
+  let txInMempool = null;
+  let mempoolQueryFailed = false;
+  if (provider && typeof provider.getTransaction === "function") {
+    try {
+      txInMempool = await provider.getTransaction(waitedTxHash);
+    } catch {
+      mempoolQueryFailed = true;
+    }
+  } else {
+    mempoolQueryFailed = true;
+  }
+  const rxRetry = await safeGetTransactionReceipt(provider, waitedTxHash);
+  if (rxRetry !== null) {
+    const cas = await casClearInflightIfSameTx(persistStore, scopeKey, waitedTxHash, waitedMintSessionId);
+    if (!cas.sameTx) {
+      return { status: "superseded", receipt: null, record: cas.latestRec, sameTx: false };
+    }
+    if (Number(rxRetry.status) === 0) {
+      return { status: "reverted", receipt: rxRetry, record: cas.latestRec || initialRec, sameTx: true };
+    }
+    return { status: "confirmed", receipt: rxRetry, record: cas.latestRec || initialRec, sameTx: true };
+  }
+
+  if (mempoolQueryFailed || txInMempool !== null) {
+    return { status: "pending", receipt: null, record: initialRec, sameTx: true };
+  }
+
+  // Explicitly dropped (getTransaction === null && getTransactionReceipt === null): CAS-clear
+  const cas = await casClearInflightIfSameTx(persistStore, scopeKey, waitedTxHash, waitedMintSessionId);
+  if (!cas.sameTx) {
+    return { status: "superseded", receipt: null, record: cas.latestRec, sameTx: false };
+  }
+  return { status: "dropped", receipt: null, record: cas.latestRec || initialRec, sameTx: true };
+}
+
+async function broadcastAndAwaitMintTx({
+  scopeKey,
+  persistStore,
+  provider,
+  account,
+  mintSessionId,
+  bundleMeta,
+  broadcastTxFn,
+  pendingWaitTimeoutMs = DEFAULT_PENDING_WAIT_TIMEOUT_MS,
+}) {
+  let tx = null;
+  let waitedTxHash = "";
+  await executeSerializedTx(account, async () => {
+    await withInflightMintTxLock(scopeKey, async () => {
+      const existing = readInflightMintTxRecord(persistStore, scopeKey);
+      if (existing && existing.registerTxHash) {
+        throw new Error(
+          `In-flight registration transaction (${existing.registerTxHash}) is already pending for this dataset.`
+        );
+      }
+      tx = await broadcastTxFn();
+      waitedTxHash = String(tx?.hash || "").trim();
+      if (waitedTxHash) {
+        writeInflightMintTxRecord(persistStore, scopeKey, {
+          mintSessionId,
+          registerTxHash: waitedTxHash,
+          status: "pending",
+          updatedAt: Date.now(),
+          ...bundleMeta,
+        });
+      }
+    });
+  });
+
+  // Lock is strictly released BEFORE awaiting waitForTransaction!
+  let rx = null;
+  try {
+    rx = await waitForTxReceiptWithTimeout(provider, tx, pendingWaitTimeoutMs);
+  } catch (waitErr) {
+    if (waitErr?.receipt && typeof waitErr.receipt === "object") {
+      rx = waitErr.receipt;
+    } else if (!waitedTxHash) {
+      throw waitErr;
+    }
+  }
+
+  if (rx !== null) {
+    if (waitedTxHash) {
+      await casClearInflightIfSameTx(persistStore, scopeKey, waitedTxHash, mintSessionId);
+    }
+    if (Number(rx.status) === 0) {
+      throw new Error(`Registration transaction reverted on-chain (${waitedTxHash || "tx"}).`);
+    }
+    return rx;
+  }
+
+  // Timed out waiting for receipt: verify final receipt / mempool without clearing still-pending tx
+  if (waitedTxHash) {
+    const rxRetry = await safeGetTransactionReceipt(provider, waitedTxHash);
+    if (rxRetry !== null) {
+      await casClearInflightIfSameTx(persistStore, scopeKey, waitedTxHash, mintSessionId);
+      if (Number(rxRetry.status) === 0) {
+        throw new Error(`Registration transaction reverted on-chain (${waitedTxHash}).`);
+      }
+      return rxRetry;
+    }
+    let txObj = null;
+    let mempoolErr = false;
+    if (provider && typeof provider.getTransaction === "function") {
+      try {
+        txObj = await provider.getTransaction(waitedTxHash);
+      } catch {
+        mempoolErr = true;
+      }
+    } else {
+      mempoolErr = true;
+    }
+    if (!mempoolErr && txObj === null) {
+      await casClearInflightIfSameTx(persistStore, scopeKey, waitedTxHash, mintSessionId);
+      throw new Error(`Registration transaction (${waitedTxHash}) was dropped from mempool before confirmation.`);
+    }
+    throw new Error(
+      `Registration transaction (${waitedTxHash}) is still pending on-chain after ${pendingWaitTimeoutMs}ms. Retry publish to reconcile without re-uploading.`
+    );
+  }
+  throw new Error("Registration transaction did not return a receipt.");
+}
+
+/**
+ * IPFS-06: Read-only 3-CID pin verification AFTER receipt `status === 1`.
+ * NEVER calls `resume_check_and_hold` or `checkAndHoldLocalKuboMintSessionPins`.
+ * Distinguishes:
+ *  - Available: `{ ipfsAvailable: true, ipfsStatus: "available", missingCids: [] }`
+ *  - Missing: `{ ipfsAvailable: false, ipfsStatus: "missing", warningCode: "REGISTERED_ONCHAIN_IPFS_UNAVAILABLE", missingCids }`
+ *  - Unverified (429/502/timeout/network/SIWE reject): `{ ipfsAvailable: null, ipfsStatus: "unverified", warningCode: "REGISTERED_ONCHAIN_IPFS_UNVERIFIED", missingCids: [] }`
+ */
+export async function verifyRegisteredBundleAvailabilityReadOnly({
+  gatewayUrl = "",
+  kuboRpc = null,
+  signer = null,
+  account = "",
+  chainId = 31337,
+  registryAddress = "",
+  dataId = null,
+  mintSessionId = "",
+  cids = [],
+} = {}) {
+  const cleanCids = Array.isArray(cids)
+    ? cids.map((c) => (typeof c === "string" ? c.trim() : "")).filter(Boolean)
+    : [];
+  if (cleanCids.length === 0) {
+    return {
+      ipfsAvailable: null,
+      ipfsStatus: "unverified",
+      warningCode: "REGISTERED_ONCHAIN_IPFS_UNVERIFIED",
+      missingCids: [],
+    };
+  }
+  const hasPrivateGw = isPrivateIpfsGatewayConfigured(gatewayUrl || null);
+  if (hasPrivateGw) {
+    const parsedDataId = Number(dataId);
+    if (!signer || typeof signer.signMessage !== "function" || !Number.isInteger(parsedDataId) || parsedDataId <= 0) {
+      return {
+        ipfsAvailable: null,
+        ipfsStatus: "unverified",
+        warningCode: "REGISTERED_ONCHAIN_IPFS_UNVERIFIED",
+        missingCids: [],
+      };
+    }
+    try {
+      const gwRes = await syncPrivateGatewayMintState({
+        gatewayUrl: gatewayUrl || getExplicitKuboGatewayEndpoint(),
+        signer,
+        account,
+        chainId,
+        registryAddress,
+        mintSessionId: mintSessionId || `verify_${parsedDataId}`,
+        action: "check_registered_pins",
+        dataId: parsedDataId,
+        cids: cleanCids,
+      });
+      if (gwRes && gwRes.ipfsStatus === "available") {
+        return {
+          ipfsAvailable: true,
+          ipfsStatus: "available",
+          missingCids: [],
+        };
+      }
+      if (gwRes && gwRes.ipfsStatus === "missing") {
+        return {
+          ipfsAvailable: false,
+          ipfsStatus: "missing",
+          warningCode: "REGISTERED_ONCHAIN_IPFS_UNAVAILABLE",
+          missingCids: Array.isArray(gwRes.missingCids) ? gwRes.missingCids : [],
+        };
+      }
+      return {
+        ipfsAvailable: null,
+        ipfsStatus: "unverified",
+        warningCode: "REGISTERED_ONCHAIN_IPFS_UNVERIFIED",
+        missingCids: [],
+      };
+    } catch (err) {
+      return {
+        ipfsAvailable: null,
+        ipfsStatus: "unverified",
+        warningCode: "REGISTERED_ONCHAIN_IPFS_UNVERIFIED",
+        missingCids: [],
+        error: err?.message || String(err),
+      };
+    }
+  }
+
+  try {
+    const localRes = await checkLocalKuboPinsReadOnly({
+      cids: cleanCids,
+      kuboRpc: kuboRpc !== null && kuboRpc !== undefined ? kuboRpc : getKuboRpcEndpoint(),
+    });
+    if (localRes?.ipfsStatus === "available") {
+      return {
+        ipfsAvailable: true,
+        ipfsStatus: "available",
+        missingCids: [],
+      };
+    }
+    if (localRes?.ipfsStatus === "missing") {
+      return {
+        ipfsAvailable: false,
+        ipfsStatus: "missing",
+        warningCode: "REGISTERED_ONCHAIN_IPFS_UNAVAILABLE",
+        missingCids: Array.isArray(localRes.missingCids) ? localRes.missingCids : [],
+      };
+    }
+    return {
+      ipfsAvailable: null,
+      ipfsStatus: "unverified",
+      warningCode: "REGISTERED_ONCHAIN_IPFS_UNVERIFIED",
+      missingCids: [],
+      ...(localRes?.error ? { error: localRes.error } : {}),
+    };
+  } catch (err) {
+    return {
+      ipfsAvailable: null,
+      ipfsStatus: "unverified",
+      warningCode: "REGISTERED_ONCHAIN_IPFS_UNVERIFIED",
+      missingCids: [],
+      error: err?.message || String(err),
+    };
+  }
+}
+
 /**
  * 3-Step Client-Side Encryption, IPFS Storage, and Smart Contract Registration Pipeline
  */
@@ -470,6 +955,8 @@ export async function publishGenomicDataset({
   signer,
   registryAddress = null,
   sessionStore = typeof window !== "undefined" ? window.sessionStorage : null,
+  persistStore = typeof window !== "undefined" ? window.localStorage : null,
+  pendingWaitTimeoutMs = DEFAULT_PENDING_WAIT_TIMEOUT_MS,
   onStepProgress,
   onChunkProgress,
   onEncryptionTelemetry
@@ -628,6 +1115,111 @@ export async function publishGenomicDataset({
     GenomicsRegistryABI,
     signer
   );
+  const resolvedChainIdForScope = Number(
+    (await signer.provider?.getNetwork?.().catch(() => null))?.chainId || contractAddresses.chainId || 31337
+  );
+  const inflightScopeKey = buildInflightMintScopeKey({
+    chainId: resolvedChainIdForScope,
+    registryAddress: targetRegistryAddress,
+    account,
+    plaintextFingerprint,
+  });
+
+  if (persistStore) {
+    const reconcileRes = await reconcileInflightMintTx({
+      provider: signer.provider,
+      persistStore,
+      scopeKey: inflightScopeKey,
+      pendingWaitTimeoutMs,
+    });
+    if (reconcileRes.status === "pending") {
+      throw new Error(
+        `Registration transaction (${reconcileRes.record?.registerTxHash || "pending"}) is already pending on-chain. Please wait for confirmation before retrying.`
+      );
+    }
+    if (reconcileRes.status === "superseded") {
+      throw new Error(
+        "Another tab updated or completed this dataset registration transaction. Refresh your vault before retrying."
+      );
+    }
+    if (reconcileRes.status === "confirmed") {
+      const rec = reconcileRes.record || {};
+      const recCids = [rec.rawCid, rec.summaryCid, rec.metadataCid].filter(Boolean);
+      if (sessionStore) {
+        try {
+          sessionStore.removeItem(commitStorageKey);
+        } catch {}
+      }
+      if (recCids.length > 0) {
+        clearStagedOrphanUpload(account, recCids);
+        if (rec.mintSessionId) {
+          await clearMintSessionUploadReceipt({
+            account,
+            mintSessionId: rec.mintSessionId,
+            cids: recCids,
+          }).catch(() => {});
+          if (isPrivateIpfsGatewayConfigured()) {
+            await syncPrivateGatewayMintState({
+              gatewayUrl: getExplicitKuboGatewayEndpoint(),
+              signer,
+              account,
+              chainId: resolvedChainIdForScope,
+              registryAddress: targetRegistryAddress,
+              mintSessionId: rec.mintSessionId,
+              action: "state",
+              mintStage: "registered",
+              cids: recCids,
+              registerTxHash: reconcileRes.receipt?.hash || rec.registerTxHash || "",
+            }).catch(() => {});
+          }
+        }
+      }
+      const mintedDataId = persistMintedBlindTagsToSession(reconcileRes.receipt);
+      if (account && rec.rawCid) {
+        let recSalt = userProvidedSalt;
+        if (!recSalt) {
+          const memRec = loadCohortBlindSaltPersistent(account, rec.rawCid);
+          if (memRec?.salt) recSalt = memRec.salt;
+        }
+        const scopeKey =
+          mintedDataId !== null && mintedDataId !== undefined ? String(mintedDataId) : rec.rawCid;
+        try {
+          await persistCohortBlindSaltAsync(account, scopeKey, recSalt || effectiveBlindTagSalt, blindTagEntries);
+        } catch (idbWarn) {
+          console.warn("Post-reconcile IndexedDB cohort salt re-key warning:", idbWarn);
+        }
+      }
+      const availability = await verifyRegisteredBundleAvailabilityReadOnly({
+        gatewayUrl: getExplicitKuboGatewayEndpoint(),
+        kuboRpc: getKuboRpcEndpoint(),
+        signer,
+        account,
+        chainId: resolvedChainIdForScope,
+        registryAddress: targetRegistryAddress,
+        dataId: mintedDataId,
+        mintSessionId: rec.mintSessionId || "",
+        cids: recCids,
+      });
+      return {
+        dataId: mintedDataId,
+        rawDataHash: rec.rawDataHash || null,
+        summaryDataHash: rec.summaryHash || null,
+        metadataHash: rec.metadataHash || null,
+        rawCid: rec.rawCid || null,
+        summaryCid: rec.summaryCid || null,
+        metadataCid: rec.metadataCid || null,
+        blindTagsCount: Number(rec.blindTagsCount ?? blindTags.length),
+        resumed: true,
+        ipfsAvailable: availability.ipfsAvailable,
+        ipfsStatus: availability.ipfsStatus,
+        ...(availability.warningCode ? { warningCode: availability.warningCode } : {}),
+        ...(Array.isArray(availability.missingCids) && availability.missingCids.length > 0
+          ? { missingCids: availability.missingCids }
+          : {}),
+      };
+    }
+  }
+
   let useCommitReveal = false;
   try {
     if (typeof registryWithSigner.commitRevealRequired === "function") {
@@ -653,9 +1245,7 @@ export async function publishGenomicDataset({
       const persistedOwnerCapsule = await loadOwnerCapsulePersistent(resumed.rawCid, account);
       const resumedCids = [resumed.rawCid, resumed.summaryCid, resumed.metadataCid];
       const resumedSessionId = resumed.mintSessionId || `resume_${String(resumed.commitHash || "").slice(2, 18)}`;
-      const resolvedChainId = Number(
-        (await signer.provider?.getNetwork?.().catch(() => null))?.chainId || contractAddresses.chainId || 31337
-      );
+      const resolvedChainId = resolvedChainIdForScope;
 
       // IPFS-06: Atomically verify & extend all 3 pins under per-multihash lock BEFORE submitting `reveal`!
       // If GC already removed any of the 3 CIDs, NEVER reveal dead CIDs: clear stale sessionStorage & fall through to fresh upload+commit+reveal.
@@ -714,23 +1304,37 @@ export async function publishGenomicDataset({
           }
         }
         const finalResumedSalt = recoveredCohortSalt || effectiveBlindTagSalt;
-        let resumedReceipt = null;
-        await executeSerializedTx(account, async () => {
-          await waitForCommitRevealNextBlock(signer.provider, resumed.commitBlock);
-          const revealTx = await registryWithSigner.revealAndRegisterGenomicDataBundle(
-            resumedHashesBundle,
-            resumed.secretSalt,
-            resumedCidsBundle,
-            priceWei,
-            durationSeconds,
-            resolvedRoyaltyBps,
-            resumedBlindTags
-          );
-          resumedReceipt = await revealTx.wait();
-          try {
-            sessionStore.removeItem(resumed.commitStorageKey);
-          } catch {}
+        await waitForCommitRevealNextBlock(signer.provider, resumed.commitBlock);
+        const resumedReceipt = await broadcastAndAwaitMintTx({
+          scopeKey: inflightScopeKey,
+          persistStore,
+          provider: signer.provider,
+          account,
+          mintSessionId: resumedSessionId,
+          bundleMeta: {
+            rawDataHash: resumed.rawDataHash,
+            summaryHash: resumed.summaryHash,
+            metadataHash: resumed.metadataHash,
+            rawCid: resumed.rawCid,
+            summaryCid: resumed.summaryCid,
+            metadataCid: resumed.metadataCid,
+            blindTagsCount: resumedBlindTags.length,
+          },
+          broadcastTxFn: async () =>
+            await registryWithSigner.revealAndRegisterGenomicDataBundle(
+              resumedHashesBundle,
+              resumed.secretSalt,
+              resumedCidsBundle,
+              priceWei,
+              durationSeconds,
+              resolvedRoyaltyBps,
+              resumedBlindTags
+            ),
+          pendingWaitTimeoutMs,
         });
+        try {
+          sessionStore.removeItem(resumed.commitStorageKey);
+        } catch {}
         clearStagedOrphanUpload(account, resumedCids);
         await clearMintSessionUploadReceipt({ account, mintSessionId: resumedSessionId, cids: resumedCids }).catch(() => {});
         if (isPrivateIpfsGatewayConfigured()) {
@@ -757,6 +1361,17 @@ export async function publishGenomicDataset({
             console.warn("Post-resume IndexedDB cohort salt re-key warning:", idbWarn);
           }
         }
+        const availability = await verifyRegisteredBundleAvailabilityReadOnly({
+          gatewayUrl: getExplicitKuboGatewayEndpoint(),
+          kuboRpc: getKuboRpcEndpoint(),
+          signer,
+          account,
+          chainId: resolvedChainId,
+          registryAddress: targetRegistryAddress,
+          dataId: mintedDataId,
+          mintSessionId: resumedSessionId,
+          cids: resumedCids,
+        });
         return {
           dataId: mintedDataId,
           rawDataHash: resumed.rawDataHash,
@@ -767,6 +1382,12 @@ export async function publishGenomicDataset({
           metadataCid: resumed.metadataCid,
           blindTagsCount: resumedBlindTags.length,
           resumed: true,
+          ipfsAvailable: availability.ipfsAvailable,
+          ipfsStatus: availability.ipfsStatus,
+          ...(availability.warningCode ? { warningCode: availability.warningCode } : {}),
+          ...(Array.isArray(availability.missingCids) && availability.missingCids.length > 0
+            ? { missingCids: availability.missingCids }
+            : {}),
         };
       }
       // IndexedDB owner capsule missing OR one/more resumed CIDs were GC'd: clear stale sessionStorage & mint-session receipts and fall through cleanly to fresh upload+commit+reveal!
@@ -1042,40 +1663,49 @@ export async function publishGenomicDataset({
 
   let mintReceipt = null;
   let committedOnChain = false;
+  const freshBundleMeta = {
+    rawDataHash: encryptedRaw.rawDataHash,
+    summaryHash: encryptedSummary.rawDataHash,
+    metadataHash,
+    rawCid,
+    summaryCid,
+    metadataCid,
+    blindTagsCount: blindTags.length,
+  };
   try {
-    await executeSerializedTx(account, async () => {
-      let tx;
-      if (useCommitReveal && typeof registryWithSigner.revealAndRegisterGenomicDataBundle === "function") {
-        // R2-M2 / L-FE-04: Persist ONLY public/on-chain commit-reveal metadata (ZERO plaintext DNA, ZERO AES keys!)
-        // keyed by (account, plaintextFingerprint) so retries resume directly at reveal with 0 duplicate uploads/commits.
-        const secretSalt = ethers.hexlify(ethers.randomBytes(32));
-        const commitHash = ethers.solidityPackedKeccak256(
-          ["bytes32", "bytes32", "address"],
-          [encryptedRaw.rawDataHash, secretSalt, account]
-        );
-        const pendingCommitPayload = {
-          mintSessionId,
-          rawDataHash: encryptedRaw.rawDataHash,
-          summaryHash: encryptedSummary.rawDataHash,
-          metadataHash,
-          rawCid,
-          summaryCid,
-          metadataCid,
-          tokenURI,
-          secretSalt,
-          commitHash,
-          commitBlock: 0,
-          blindTags,
-          metadataFingerprint,
-        };
-        if (sessionStore) {
-          try {
-            sessionStore.setItem(commitStorageKey, JSON.stringify(pendingCommitPayload));
-          } catch {}
-        }
+    if (useCommitReveal && typeof registryWithSigner.revealAndRegisterGenomicDataBundle === "function") {
+      // R2-M2 / L-FE-04: Persist ONLY public/on-chain commit-reveal metadata (ZERO plaintext DNA, ZERO AES keys!)
+      // keyed by (account, plaintextFingerprint) so retries resume directly at reveal with 0 duplicate uploads/commits.
+      const secretSalt = ethers.hexlify(ethers.randomBytes(32));
+      const commitHash = ethers.solidityPackedKeccak256(
+        ["bytes32", "bytes32", "address"],
+        [encryptedRaw.rawDataHash, secretSalt, account]
+      );
+      const pendingCommitPayload = {
+        mintSessionId,
+        rawDataHash: encryptedRaw.rawDataHash,
+        summaryHash: encryptedSummary.rawDataHash,
+        metadataHash,
+        rawCid,
+        summaryCid,
+        metadataCid,
+        tokenURI,
+        secretSalt,
+        commitHash,
+        commitBlock: 0,
+        blindTags,
+        metadataFingerprint,
+      };
+      if (sessionStore) {
+        try {
+          sessionStore.setItem(commitStorageKey, JSON.stringify(pendingCommitPayload));
+        } catch {}
+      }
+      let commitBlock = 0;
+      await executeSerializedTx(account, async () => {
         const commitTx = await registryWithSigner.commitGenomicData(commitHash);
         const commitRec = await commitTx.wait();
-        const commitBlock = Number(commitRec?.blockNumber || 0);
+        commitBlock = Number(commitRec?.blockNumber || 0);
         if (commitBlock > 0) {
           committedOnChain = true;
           await recordMintSessionUploadReceipt({
@@ -1112,47 +1742,74 @@ export async function publishGenomicDataset({
             );
           } catch {}
         }
-
         await waitForCommitRevealNextBlock(signer.provider, commitBlock);
-        tx = await registryWithSigner.revealAndRegisterGenomicDataBundle(
-          hashesBundle,
-          secretSalt,
-          cidsBundle,
-          priceWei,
-          durationSeconds,
-          resolvedRoyaltyBps,
-          blindTags
-        );
-        mintReceipt = await tx.wait();
-        if (sessionStore) {
-          try {
-            sessionStore.removeItem(commitStorageKey);
-          } catch {}
-        }
-        return;
-      } else if (typeof registryWithSigner.registerGenomicDataBundle === "function") {
-        tx = await registryWithSigner.registerGenomicDataBundle(
-          hashesBundle,
-          cidsBundle,
-          priceWei,
-          durationSeconds,
-          resolvedRoyaltyBps,
-          blindTags
-        );
-      } else {
-        tx = await registryWithSigner.registerGenomicData(
-          encryptedRaw.rawDataHash,
-          rawCid,
-          summaryCid,
-          metadataCid,
-          tokenURI,
-          priceWei,
-          durationSeconds,
-          resolvedRoyaltyBps
-        );
+      });
+
+      mintReceipt = await broadcastAndAwaitMintTx({
+        scopeKey: inflightScopeKey,
+        persistStore,
+        provider: signer.provider,
+        account,
+        mintSessionId,
+        bundleMeta: freshBundleMeta,
+        broadcastTxFn: async () =>
+          await registryWithSigner.revealAndRegisterGenomicDataBundle(
+            hashesBundle,
+            secretSalt,
+            cidsBundle,
+            priceWei,
+            durationSeconds,
+            resolvedRoyaltyBps,
+            blindTags
+          ),
+        pendingWaitTimeoutMs,
+      });
+      if (sessionStore) {
+        try {
+          sessionStore.removeItem(commitStorageKey);
+        } catch {}
       }
-      mintReceipt = await tx.wait();
-    });
+    } else if (typeof registryWithSigner.registerGenomicDataBundle === "function") {
+      mintReceipt = await broadcastAndAwaitMintTx({
+        scopeKey: inflightScopeKey,
+        persistStore,
+        provider: signer.provider,
+        account,
+        mintSessionId,
+        bundleMeta: freshBundleMeta,
+        broadcastTxFn: async () =>
+          await registryWithSigner.registerGenomicDataBundle(
+            hashesBundle,
+            cidsBundle,
+            priceWei,
+            durationSeconds,
+            resolvedRoyaltyBps,
+            blindTags
+          ),
+        pendingWaitTimeoutMs,
+      });
+    } else {
+      mintReceipt = await broadcastAndAwaitMintTx({
+        scopeKey: inflightScopeKey,
+        persistStore,
+        provider: signer.provider,
+        account,
+        mintSessionId,
+        bundleMeta: freshBundleMeta,
+        broadcastTxFn: async () =>
+          await registryWithSigner.registerGenomicData(
+            encryptedRaw.rawDataHash,
+            rawCid,
+            summaryCid,
+            metadataCid,
+            tokenURI,
+            priceWei,
+            durationSeconds,
+            resolvedRoyaltyBps
+          ),
+        pendingWaitTimeoutMs,
+      });
+    }
   } catch (txErr) {
     // IPFS-06: If aborted BEFORE commit, release ONLY this mintSessionId's hold (never touching concurrent sessions!);
     // if commit succeeded and reveal failed, keep committed hold active (bounded by maxCommitHoldSec) for clean resume!
@@ -1206,6 +1863,17 @@ export async function publishGenomicDataset({
       console.warn("Post-mint IndexedDB cohort salt re-key warning:", idbWarn);
     }
   }
+  const availability = await verifyRegisteredBundleAvailabilityReadOnly({
+    gatewayUrl: getExplicitKuboGatewayEndpoint(),
+    kuboRpc: getKuboRpcEndpoint(),
+    signer,
+    account,
+    chainId: activeChainId,
+    registryAddress: targetRegistryAddress,
+    dataId: mintedDataId,
+    mintSessionId,
+    cids: uploadedThreeCids,
+  });
   return {
     dataId: mintedDataId,
     rawDataHash: encryptedRaw.rawDataHash,
@@ -1216,15 +1884,117 @@ export async function publishGenomicDataset({
     metadataCid,
     blindTagsCount: blindTags.length,
     resumed: false,
+    ipfsAvailable: availability.ipfsAvailable,
+    ipfsStatus: availability.ipfsStatus,
+    ...(availability.warningCode ? { warningCode: availability.warningCode } : {}),
+    ...(Array.isArray(availability.missingCids) && availability.missingCids.length > 0
+      ? { missingCids: availability.missingCids }
+      : {}),
   };
+}
+
+const PRE_REVOKE_SNAPSHOT_DEADLINE_MS = 2500;
+
+function createPreRevokeAbortError(reason) {
+  if (reason instanceof Error && reason.name === "AbortError") return reason;
+  const msg =
+    reason instanceof Error
+      ? reason.message
+      : typeof reason === "string" && reason
+        ? reason
+        : "The operation was aborted.";
+  const err = new Error(msg);
+  err.name = "AbortError";
+  err.code = "ABORT_ERR";
+  return err;
+}
+
+function raceWithAbortSignal(promise, signal) {
+  if (!signal) return promise;
+  if (signal.aborted) {
+    return Promise.reject(createPreRevokeAbortError(signal.reason));
+  }
+  return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      reject(createPreRevokeAbortError(signal.reason));
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+    Promise.resolve(promise).then(
+      (val) => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(val);
+      },
+      (err) => {
+        signal.removeEventListener("abort", onAbort);
+        reject(err);
+      }
+    );
+  });
+}
+
+async function runPreRevokeSnapshotCaptureWithDeadline({
+  dataset = null,
+  dataId = null,
+  account = "",
+  signer = null,
+  contracts = null,
+  researcherKeyPair = null,
+  deadlineMs = PRE_REVOKE_SNAPSHOT_DEADLINE_MS,
+} = {}) {
+  const effectiveDeadlineMs =
+    Number.isFinite(Number(deadlineMs)) && Number(deadlineMs) > 0
+      ? Number(deadlineMs)
+      : PRE_REVOKE_SNAPSHOT_DEADLINE_MS;
+  const controller = new AbortController();
+  let timerId = null;
+  const timeoutPromise = new Promise((resolve) => {
+    timerId = setTimeout(() => {
+      controller.abort(
+        createPreRevokeAbortError(
+          `Pre-revoke clinical metadata snapshot timed out after ${effectiveDeadlineMs}ms.`
+        )
+      );
+      resolve({
+        captured: false,
+        timedOut: true,
+        warning: `Pre-revoke metadata snapshot timed out after ${effectiveDeadlineMs}ms (non-blocking).`,
+      });
+    }, effectiveDeadlineMs);
+  });
+
+  try {
+    const capturePromise = captureClinicalMetaSnapshotBeforeRevoke({
+      dataset,
+      dataId,
+      account,
+      signer,
+      contracts,
+      researcherKeyPair,
+      allowInteractiveSiwe: false,
+      singleAttempt: true,
+      signal: controller.signal,
+    }).catch((err) => ({
+      captured: false,
+      warning: `Pre-revoke metadata snapshot skipped (non-blocking): ${err?.message || err}`,
+    }));
+    capturePromise.catch(() => {});
+
+    return await Promise.race([capturePromise, timeoutPromise]);
+  } finally {
+    if (timerId !== null) {
+      clearTimeout(timerId);
+      timerId = null;
+    }
+  }
 }
 
 /**
  * PRIV-04: Best-effort non-blocking clinical metadata snapshot backfill for legacy Active records
  * before calling `revokeDataset` (`updateDataStatus(dataId, 2)`).
  * - If a local `GENO-CLINICAL-META-SNAPSHOT-v1` already exists -> returns `{ captured: true, existed: true }`.
- * - If Gateway is online -> fetches & decrypts clinical Phenopacket while still Active, encrypts & persists locally.
- * - If Gateway/IPFS fails -> returns `{ captured: false, warning }` and NEVER throws/blocks `revokeDataset`!
+ * - If Gateway is online -> fetches & decrypts clinical Phenopacket while still Active, encrypts & persists locally
+ *   without triggering interactive SIWE signing (`allowInteractiveSiwe = false`) or retry loops (`singleAttempt = true`).
+ * - If Gateway/IPFS fails or deadline `signal` aborts -> returns `{ captured: false, warning }` and NEVER throws/blocks `revokeDataset`!
  */
 export async function captureClinicalMetaSnapshotBeforeRevoke({
   dataset = null,
@@ -1233,11 +2003,20 @@ export async function captureClinicalMetaSnapshotBeforeRevoke({
   signer = null,
   contracts = null,
   researcherKeyPair = null,
+  allowInteractiveSiwe = false,
+  singleAttempt = true,
+  signal = null,
 } = {}) {
+  if (signal?.aborted) {
+    return { captured: false, warning: "Pre-revoke metadata snapshot aborted before capture." };
+  }
   const effectiveDataId = dataId ?? dataset?.dataId ?? null;
   const rawCid = String(dataset?.rawCid || dataset?.rawCiphertextCid || "").trim();
   const metadataCid = String(dataset?.metadataCid || "").trim();
   const activeAccount = String(account || (signer ? await signer.getAddress().catch(() => "") : "") || "").trim();
+  if (signal?.aborted) {
+    return { captured: false, warning: "Pre-revoke metadata snapshot aborted before capture." };
+  }
   if (!activeAccount || !rawCid) {
     return { captured: false, warning: "Missing account or rawCid for pre-revoke snapshot capture." };
   }
@@ -1247,6 +2026,9 @@ export async function captureClinicalMetaSnapshotBeforeRevoke({
       return { captured: true, existed: true };
     }
   } catch { /* proceed to capture attempt */ }
+  if (signal?.aborted) {
+    return { captured: false, warning: "Pre-revoke metadata snapshot aborted before key recovery." };
+  }
 
   try {
     const ownerKeys = await recoverOwnerDatasetKeys({
@@ -1257,6 +2039,9 @@ export async function captureClinicalMetaSnapshotBeforeRevoke({
       registry: contracts?.registry || null,
       includeKeyHex: true,
     });
+    if (signal?.aborted) {
+      return { captured: false, warning: "Pre-revoke metadata snapshot aborted before metadata fetch." };
+    }
     if (!ownerKeys?.summaryKeyHex && !ownerKeys?.keyHex) {
       return { captured: false, warning: "Owner DEK unavailable locally; skipped pre-revoke metadata snapshot." };
     }
@@ -1279,11 +2064,20 @@ export async function captureClinicalMetaSnapshotBeforeRevoke({
         currentOwner: dataset?.currentOwner || dataset?.owner || activeAccount,
       },
       researcherKeyPair,
+      allowInteractiveSiwe,
+      singleAttempt,
+      fetchSignal: signal,
     });
+    if (signal?.aborted) {
+      return { captured: false, warning: "Pre-revoke metadata snapshot aborted after metadata fetch." };
+    }
     if (!fetchedPheno || typeof fetchedPheno !== "object") {
       return { captured: false, warning: "Empty clinical Phenopacket returned before revoke." };
     }
     const { extractSafePhenopacketFields } = await import("../utils/phenopacketSafeParser.js");
+    if (signal?.aborted) {
+      return { captured: false, warning: "Pre-revoke metadata snapshot aborted before encryption." };
+    }
     const ext = extractSafePhenopacketFields({
       ipfsMeta: fetchedPheno,
       raw: { rawCiphertextCid: rawCid, summaryCiphertextCid: dataset?.summaryCid || "" },
@@ -1309,7 +2103,13 @@ export async function captureClinicalMetaSnapshotBeforeRevoke({
       account: activeAccount,
       dataId: effectiveDataId,
     });
-    await saveOwnerClinicalMetaSnapshotPersistent(rawCid, env, activeAccount);
+    if (signal?.aborted) {
+      return {
+        captured: false,
+        warning: "Pre-revoke metadata snapshot aborted before IndexedDB persistence.",
+      };
+    }
+    await saveOwnerClinicalMetaSnapshotPersistent(rawCid, env, activeAccount, { signal });
     return { captured: true, existed: false };
   } catch (err) {
     return {
@@ -1335,10 +2135,10 @@ export async function updateDatasetStatus({
   if (!signer) throw new Error("Wallet not connected.");
   const activeAccount = account || (await signer.getAddress());
   let snapshotCapture = null;
-  // PRIV-04: Non-blocking pre-revoke snapshot backfill for legacy Active records (NEVER blocks revoke tx!)
-  if (Number(newStatusNum) === 2 && dataset?.rawCid) {
+  // PRIV-04: Non-blocking pre-revoke snapshot backfill for legacy Active records (bounded by 2,500ms budget; NEVER blocks revoke tx!)
+  if (Number(newStatusNum) === 2 && (dataset?.rawCid || dataset?.rawCiphertextCid)) {
     try {
-      snapshotCapture = await captureClinicalMetaSnapshotBeforeRevoke({
+      snapshotCapture = await runPreRevokeSnapshotCaptureWithDeadline({
         dataset,
         dataId,
         account: activeAccount,
@@ -2522,14 +3322,44 @@ export async function fetchPhenopacketMetadata({
   contracts = null,
   dataId = null,
   dataset = null,
-  researcherKeyPair = null
+  researcherKeyPair = null,
+  allowInteractiveSiwe = true,
+  singleAttempt = false,
+  fetchSignal = null,
 } = {}) {
   if (!metadataCid) throw new Error("Metadata CID is missing.");
-  const hasAuthContext = Boolean(signer || contracts?.signer || (dataId !== null && dataId !== undefined));
+  if (fetchSignal?.aborted) {
+    throw createPreRevokeAbortError(fetchSignal.reason);
+  }
+  const hasAuthContext =
+    allowInteractiveSiwe !== false &&
+    Boolean(signer || contracts?.signer || (dataId !== null && dataId !== undefined));
   const gatewayAuth = hasAuthContext
     ? await resolveGatewayAuthContext({ signer, account, contracts, dataId })
     : {};
-  const bytes = await smartReadWithRetry(() => retrieveFromIpfs(metadataCid, undefined, gatewayAuth));
+  if (fetchSignal?.aborted) {
+    throw createPreRevokeAbortError(fetchSignal.reason);
+  }
+  const fetchOpts = fetchSignal ? { ...gatewayAuth, signal: fetchSignal } : gatewayAuth;
+  const bytes = await raceWithAbortSignal(
+    singleAttempt
+      ? retrieveFromIpfs(metadataCid, undefined, fetchOpts)
+      : smartReadWithRetry(
+          async () => {
+            if (fetchSignal?.aborted) {
+              const abortErr = createPreRevokeAbortError(fetchSignal.reason);
+              abortErr.nonRetryable = true;
+              throw abortErr;
+            }
+            return retrieveFromIpfs(metadataCid, undefined, fetchOpts);
+          },
+          fetchSignal ? { signal: fetchSignal } : {}
+        ),
+    fetchSignal
+  );
+  if (fetchSignal?.aborted) {
+    throw createPreRevokeAbortError(fetchSignal.reason);
+  }
   if (expectedMetadataHash && /^0x[0-9a-fA-F]{64}$/.test(expectedMetadataHash) && expectedMetadataHash !== ethers.ZeroHash) {
     const computedHash = await computeDataHash(bytes);
     if (computedHash.toLowerCase() !== expectedMetadataHash.toLowerCase()) {
@@ -2537,6 +3367,9 @@ export async function fetchPhenopacketMetadata({
     }
   } else {
     await verifySummaryCidIntegrity(metadataCid, bytes);
+  }
+  if (fetchSignal?.aborted) {
+    throw createPreRevokeAbortError(fetchSignal.reason);
   }
   const jsonText = new TextDecoder().decode(bytes);
   const sanitizedPublic = sanitizeMetadataTree(JSON.parse(jsonText));
@@ -2550,16 +3383,25 @@ export async function fetchPhenopacketMetadata({
       summaryKeyHex,
       activeKey,
       keyHex
-    } = await resolveDatasetKeys({
-      dataset: targetDs,
-      account,
-      contracts,
-      researcherKeyPair,
-      includeKeyHex: false
-    });
+    } = await raceWithAbortSignal(
+      resolveDatasetKeys({
+        dataset: targetDs,
+        account,
+        contracts,
+        researcherKeyPair,
+        includeKeyHex: false
+      }),
+      fetchSignal
+    );
+    if (fetchSignal?.aborted) {
+      throw createPreRevokeAbortError(fetchSignal.reason);
+    }
     const envBytes = new Uint8Array(encHex.match(/.{1,2}/g).map((b) => parseInt(b, 16)));
     const candidateKeys = [summaryActiveKey, summaryKeyHex, activeKey, keyHex].filter(Boolean);
     for (const k of candidateKeys) {
+      if (fetchSignal?.aborted) {
+        throw createPreRevokeAbortError(fetchSignal.reason);
+      }
       try {
         const decBytes = await decryptGenomicPayload(envBytes, k, false);
         try {
@@ -3053,7 +3895,7 @@ export async function rotateRevokedDatasetEncryption({
     if (!autoRevokeIfNeeded) {
       throw new Error(`Prior dataset #${revokedDataId} must be Revoked (status=2) before rotating encryption keys.`);
     }
-    await captureClinicalMetaSnapshotBeforeRevoke({
+    await runPreRevokeSnapshotCaptureWithDeadline({
       dataset: dataset || {
         dataId: Number(revokedDataId),
         rawCid: priorRawCid,

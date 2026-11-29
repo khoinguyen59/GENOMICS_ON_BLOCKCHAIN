@@ -442,7 +442,7 @@ export const vi = {
   auditLeakDetectedVal: "Phát Hiện Rò Rỉ Chữ Ký Bản Rõ!", auditStagePayloadPreparedVal: "Đã Đóng Gói Bản Mã Trong RAM (Chưa Truyền)", auditStagePreviewRamVal: "Mô Phỏng Cục Bộ Trong RAM (Chưa Truyền)",
   vaultExportPickerBtn: "Lưu Két Ra Đĩa...", btnConfirmVaultSaved: "Tôi đã lưu tệp sao lưu an toàn", vaultExportCancelledNotice: "Đã hủy lưu tệp két khóa; trạng thái sao lưu vẫn chưa được xác nhận.",
   vaultBackupUnconfirmedBanner: "Chưa xác nhận sao lưu Két Khóa: Hãy lưu và xác nhận bản sao lưu Két Khóa V2 mới nhất để bảo vệ mọi khóa DEK vừa tạo.", vaultConfirmSavedPrompt: "Sau khi kiểm tra tệp .json đã tải về an toàn, hãy bấm 'Tôi đã lưu tệp sao lưu an toàn'.",
-  vaultBackupConfirmedToast: "Đã xác nhận sao lưu Két Khóa V2 khớp dấu vân tay két hiện tại.", vaultNewKeyAddedDuringSaveNotice: "Két khóa vừa phát sinh thêm khóa DEK mới trong lúc lưu — bản vừa tải đã được xác nhận nhưng vui lòng sao lưu bản mới để bao gồm khóa vừa thêm.",
+  vaultBackupConfirmedToast: "Đã xác nhận sao lưu Két Khóa V2 khớp dấu vân tay két hiện tại.", vaultNewKeyAddedDuringSaveNotice: "Két khóa vừa phát sinh thêm khóa DEK mới trong lúc lưu — bản vừa tải đã được xác nhận nhưng vui lòng sao lưu bản mới để bao gồm khóa vừa thêm.", appPublishIpfsMissing: "Đã đăng ký on-chain, dữ liệu IPFS chưa khả dụng", appPublishIpfsUnverified: "Đã đăng ký on-chain, chưa xác minh được trạng thái IPFS", txAuditNotYetInspected: "Chưa kiểm tra",
 };
 
 export default vi;

@@ -173,6 +173,26 @@ describe("Cluster C10 — Frontend Behavioral Unit Suite (FE-01..06, ADD-03a..e,
     expect(uploadTel.plaintextBytesOverWire).to.equal(0);
     expect(uploadTel.ciphertextSize).to.equal(uploadEnc.payload.byteLength);
     expect(uploadTel.sessionStage).to.equal("UPLOAD_SESSION_VERIFIED");
+    expect(previewTel.executedWindowProbes).to.be.greaterThan(0);
+    expect(previewTel.executedMarkerProbes).to.be.greaterThan(0);
+    expect(previewTel.executedProbeCount).to.equal(previewTel.executedWindowProbes + previewTel.executedMarkerProbes);
+    expect(uploadTel.executedWindowProbes).to.be.greaterThan(0);
+    expect(uploadTel.executedMarkerProbes).to.be.greaterThan(0);
+    expect(uploadTel.executedProbeCount).to.equal(uploadTel.executedWindowProbes + uploadTel.executedMarkerProbes);
+
+    // Zero-probe check: empty/unencrypted short wire payload MUST report executedProbeCount === 0 (never verified clean)
+    const uninspectedTel = measureCiphertextWireTelemetry({
+      plaintextBytes: sampleVcf,
+      encryptedBytes: null,
+      encryptionFormat: "AES-256-GCM",
+      sessionStage: "PREVIEW_RAM",
+    });
+    expect(uninspectedTel.executedWindowProbes).to.equal(0);
+    expect(uninspectedTel.executedMarkerProbes).to.equal(0);
+    expect(uninspectedTel.executedProbeCount).to.equal(0);
+    expect(uninspectedTel.plaintextBytesOverWire).to.equal(0);
+    expect(uninspectedTel.status).to.include("Not Yet Inspected");
+    expect(uninspectedTel.status).to.not.include("0 leaked plaintext bytes");
 
     // Negative check: if raw plaintext bytes leak into the wire buffer, plaintextBytesOverWire MUST be > 0!
     const leakyWire = new TextEncoder().encode(sampleVcf);
@@ -182,6 +202,9 @@ describe("Cluster C10 — Frontend Behavioral Unit Suite (FE-01..06, ADD-03a..e,
       encryptionFormat: "BROKEN",
     });
     expect(leakyTel.plaintextBytesOverWire).to.be.greaterThan(0);
+    expect(leakyTel.executedWindowProbes).to.be.greaterThan(0);
+    expect(leakyTel.executedMarkerProbes).to.equal(0);
+    expect(leakyTel.executedProbeCount).to.equal(leakyTel.executedWindowProbes);
 
     // Chunked GNC2 session check
     const gnc2Enc = await encryptGenomicDataChunked(sampleVcf, { includeKeyHex: false });
@@ -195,6 +218,9 @@ describe("Cluster C10 — Frontend Behavioral Unit Suite (FE-01..06, ADD-03a..e,
     });
     expect(gnc2Tel.plaintextBytesOverWire).to.equal(0);
     expect(gnc2Tel.encryptionFormat).to.include("GNC2");
+    expect(gnc2Tel.executedWindowProbes).to.be.greaterThan(0);
+    expect(gnc2Tel.executedMarkerProbes).to.be.greaterThan(0);
+    expect(gnc2Tel.executedProbeCount).to.equal(gnc2Tel.executedWindowProbes + gnc2Tel.executedMarkerProbes);
   });
 
   it("FE-03: enforces exact 31337 chainId (rejects 1337), re-verifies eth_chainId after wallet_addEthereumChain, selects per-contract Timelock delay, and keeps blind tags out of sessionStorage", async function () {
@@ -510,13 +536,26 @@ describe("Cluster C10 — Frontend Behavioral Unit Suite (FE-01..06, ADD-03a..e,
       sessionStage: "WIRE_TRANSMITTED",
     });
     expect(telHdrLeak.plaintextBytesOverWire).to.be.greaterThan(0);
+    expect(telHdrLeak.executedMarkerProbes).to.be.greaterThan(0);
+    expect(telHdrLeak.executedProbeCount).to.equal(telHdrLeak.executedWindowProbes + telHdrLeak.executedMarkerProbes);
 
-    // Verify LiveTransmissionAudit.jsx no longer hardcodes statZeroLeakage unconditionally and handles all 3 stages
+    // Verify LiveTransmissionAudit.jsx, PipelineProgressMonitor.jsx, and DragDropMintingStudio.jsx enforce executedProbeCount === 0 ("Not Yet Inspected" / "Chưa kiểm tra") and separate raw payload probes from 1/3..3/3 publishStep
     const auditUiSrc = fs.readFileSync(path.resolve("frontend/src/features/donor/LiveTransmissionAudit.jsx"), "utf8");
+    const monitorUiSrc = fs.readFileSync(path.resolve("frontend/src/features/donor/PipelineProgressMonitor.jsx"), "utf8");
+    const studioUiSrc = fs.readFileSync(path.resolve("frontend/src/features/donor/DragDropMintingStudio.jsx"), "utf8");
     expect(auditUiSrc).to.include("WIRE_TRANSMITTED");
     expect(auditUiSrc).to.include("PAYLOAD_PREPARED");
     expect(auditUiSrc).to.include("PREVIEW_RAM");
     expect(auditUiSrc).to.include("auditLeakDetectedVal");
+    expect(auditUiSrc).to.include("executedProbeCount");
+    expect(auditUiSrc).to.include("txAuditNotYetInspected");
+    expect(auditUiSrc).to.include('data-telemetry-scope="raw-payload-probe"');
     expect(auditUiSrc).to.not.match(/<div className="summary-val zero-leakage">\s*\{t\("statZeroLeakage"\)\}\s*<\/div>/);
+    expect(monitorUiSrc).to.include("executedProbeCount");
+    expect(monitorUiSrc).to.include("txAuditNotYetInspected");
+    expect(monitorUiSrc).to.include('data-progress-scope="publish-step-pipeline"');
+    expect(monitorUiSrc).to.include("{normalizedPublishStep}/3");
+    expect(studioUiSrc).to.include("executedProbeCount: 0");
+    expect(studioUiSrc).to.include("txAuditNotYetInspected");
   });
 });

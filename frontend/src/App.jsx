@@ -76,15 +76,67 @@ function AppContent() {
   const handlePublishDataset = async (formData) => {
     try {
       showToast(t("appPublishEncrypting"), "info");
-      await publishGenomicDataset({
+      const publishRes = await publishGenomicDataset({
         ...formData,
         account,
         signer
       });
-      showToast(t("appPublishSuccess"));
+      if (
+        publishRes?.ipfsStatus === "missing" ||
+        publishRes?.warningCode === "REGISTERED_ONCHAIN_IPFS_UNAVAILABLE"
+      ) {
+        const rawMissing = t("appPublishIpfsMissing");
+        const missingMsg =
+          rawMissing && rawMissing !== "appPublishIpfsMissing"
+            ? rawMissing
+            : lang === "vi"
+              ? "Đã đăng ký on-chain, dữ liệu IPFS chưa khả dụng"
+              : "Registered on-chain, IPFS data unavailable";
+        showToast(missingMsg, "warning");
+        try {
+          window.sessionStorage?.setItem(
+            "GENO_POST_MINT_IPFS_STATUS",
+            JSON.stringify({
+              account: String(account || "").toLowerCase(),
+              dataId: publishRes?.dataId ?? null,
+              ipfsStatus: "missing",
+              warningCode: publishRes?.warningCode || "REGISTERED_ONCHAIN_IPFS_UNAVAILABLE",
+            })
+          );
+        } catch {}
+      } else if (
+        publishRes?.ipfsStatus === "unverified" ||
+        publishRes?.warningCode === "REGISTERED_ONCHAIN_IPFS_UNVERIFIED"
+      ) {
+        const rawUnverified = t("appPublishIpfsUnverified");
+        const unverifiedMsg =
+          rawUnverified && rawUnverified !== "appPublishIpfsUnverified"
+            ? rawUnverified
+            : lang === "vi"
+              ? "Đã đăng ký on-chain, chưa xác minh được trạng thái IPFS"
+              : "Registered on-chain, IPFS status could not be verified";
+        showToast(unverifiedMsg, "warning");
+        try {
+          window.sessionStorage?.setItem(
+            "GENO_POST_MINT_IPFS_STATUS",
+            JSON.stringify({
+              account: String(account || "").toLowerCase(),
+              dataId: publishRes?.dataId ?? null,
+              ipfsStatus: "unverified",
+              warningCode: publishRes?.warningCode || "REGISTERED_ONCHAIN_IPFS_UNVERIFIED",
+            })
+          );
+        } catch {}
+      } else {
+        try {
+          window.sessionStorage?.removeItem("GENO_POST_MINT_IPFS_STATUS");
+        } catch {}
+        showToast(t("appPublishSuccess"));
+      }
       await fetchOnChainDatasets(account);
       await refreshBalance(account);
       setDonorTab("vault");
+      return publishRes;
     } catch (err) {
       showToast(`${t("appPublishFailedPrefix")}${err.shortMessage || err.message}`, "error");
       throw err;

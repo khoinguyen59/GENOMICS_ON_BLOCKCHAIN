@@ -393,7 +393,7 @@ export async function decryptClinicalMetaSnapshot(params) {
   throw new Error(`Failed to decrypt GENO-CLINICAL-META-SNAPSHOT-v1 (AAD or key mismatch): ${lastErr?.message || lastErr}`);
 }
 
-export async function saveOwnerClinicalMetaSnapshotPersistent(rawCid, envelope, account) {
+export async function saveOwnerClinicalMetaSnapshotPersistent(rawCid, envelope, account, options = {}) {
   const norm = normalizeRequiredAccount(account, "saveOwnerClinicalMetaSnapshotPersistent");
   if (typeof rawCid !== "string" || !rawCid.trim()) {
     throw new Error("Valid non-empty rawCid is required for saveOwnerClinicalMetaSnapshotPersistent.");
@@ -401,10 +401,11 @@ export async function saveOwnerClinicalMetaSnapshotPersistent(rawCid, envelope, 
   if (!isValidClinicalMetaEnvelope(envelope)) {
     throw new Error("Valid GENO-CLINICAL-META-SNAPSHOT-v1 envelope is required.");
   }
+  const signal = options && typeof options === "object" ? (options.signal ?? null) : null;
   const cleanCid = rawCid.trim();
   const scopedKey = `${CLINICAL_META_SCOPE_PREFIX}${norm}:${cleanCid}`;
   const serialized = JSON.stringify(envelope);
-  await withStore("vault_capsules", "readwrite", (s) => s.put(serialized, scopedKey));
+  await withStore("vault_capsules", "readwrite", (s) => s.put(serialized, scopedKey), { signal });
   memClinicalMetaStore.set(scopedKey, envelope);
   return true;
 }
@@ -1038,8 +1039,25 @@ function openKeyDatabase() {
 
 const IDB_UNAVAILABLE = Symbol("IDB_UNAVAILABLE");
 
+function makeIdbAbortError(reason) {
+  if (reason instanceof Error && reason.name === "AbortError") return reason;
+  const err = new Error(typeof reason === "string" && reason ? reason : "IndexedDB transaction aborted.");
+  err.name = "AbortError";
+  return err;
+}
+
 async function withStore(name, mode, fn, options = {}) {
+  const signal = options && typeof options === "object" ? (options.signal ?? null) : null;
+  if (signal?.aborted) {
+    throw makeIdbAbortError(signal.reason);
+  }
   const db = await openKeyDatabase();
+  if (signal?.aborted) {
+    try {
+      if (db && typeof db.close === "function") db.close();
+    } catch { /* ignore */ }
+    throw makeIdbAbortError(signal.reason);
+  }
   if (!db) return options.unavailableSentinel !== undefined ? options.unavailableSentinel : null;
   const closeDb = () => {
     try {
@@ -1047,6 +1065,11 @@ async function withStore(name, mode, fn, options = {}) {
     } catch { /* ignore */ }
   };
   return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      closeDb();
+      reject(makeIdbAbortError(signal.reason));
+      return;
+    }
     let tx;
     try {
       tx = db.transaction(name, mode);
@@ -1055,11 +1078,28 @@ async function withStore(name, mode, fn, options = {}) {
       reject(txErr);
       return;
     }
+    if (signal?.aborted) {
+      try {
+        if (typeof tx.abort === "function") tx.abort();
+      } catch { /* ignore */ }
+      closeDb();
+      reject(makeIdbAbortError(signal.reason));
+      return;
+    }
     let settled = false;
     let reqResult;
+    let abortRequested = false;
+    let onAbort = null;
+    const cleanupSignal = () => {
+      if (signal && onAbort && typeof signal.removeEventListener === "function") {
+        signal.removeEventListener("abort", onAbort);
+      }
+      onAbort = null;
+    };
     const finishResolve = (val) => {
       if (!settled) {
         settled = true;
+        cleanupSignal();
         closeDb();
         resolve(val);
       }
@@ -1067,12 +1107,39 @@ async function withStore(name, mode, fn, options = {}) {
     const fail = (err) => {
       if (!settled) {
         settled = true;
+        cleanupSignal();
         closeDb();
         reject(err || new Error("IndexedDB transaction failed."));
       }
     };
+    onAbort = () => {
+      if (settled) return;
+      abortRequested = true;
+      if (typeof tx.abort === "function") {
+        try {
+          tx.abort();
+        } catch (abortErr) {
+          // W3C IndexedDB: abort() throws InvalidStateError once the transaction has already entered
+          // the committing/finished state; allow it to settle cleanly without crashing the caller.
+          if (abortErr?.name !== "InvalidStateError") {
+            fail(abortErr);
+          }
+        }
+      } else {
+        fail(makeIdbAbortError(signal?.reason));
+      }
+    };
+    if (signal && typeof signal.addEventListener === "function") {
+      signal.addEventListener("abort", onAbort, { once: true });
+    }
     tx.onerror = () => fail(tx.error);
-    tx.onabort = () => fail(tx.error || new Error("IndexedDB transaction aborted."));
+    tx.onabort = () => {
+      if (abortRequested) {
+        fail(tx.error && tx.error.name === "AbortError" ? tx.error : makeIdbAbortError(signal?.reason));
+      } else {
+        fail(tx.error || new Error("IndexedDB transaction aborted."));
+      }
+    };
     let req;
     try {
       req = fn(tx.objectStore(name));
@@ -1084,7 +1151,13 @@ async function withStore(name, mode, fn, options = {}) {
       fail(new Error("IndexedDB operation returned no request."));
       return;
     }
-    req.onerror = () => fail(req.error);
+    req.onerror = () => {
+      if (abortRequested && (!req.error || req.error.name !== "AbortError")) {
+        fail(makeIdbAbortError(signal?.reason));
+      } else {
+        fail(req.error);
+      }
+    };
     if (mode === "readwrite") {
       req.onsuccess = () => {
         reqResult = req.result;

@@ -100,11 +100,33 @@ export default function PatientSovereignVault({
   const [savedTagsByDataId, setSavedTagsByDataId] = useState(() => loadBlindTagsFromSession(account));
   const [shareResearcherAddr, setShareResearcherAddr] = useState("");
   const [sharedSearchEnvelope, setSharedSearchEnvelope] = useState("");
+  const [postMintIpfsNotice, setPostMintIpfsNotice] = useState(() => {
+    try {
+      const raw = typeof window !== "undefined" ? window.sessionStorage?.getItem("GENO_POST_MINT_IPFS_STATUS") : null;
+      if (!raw) return null;
+      const parsed = JSON.parse(raw);
+      if (parsed && parsed.account && account && parsed.account.toLowerCase() === account.toLowerCase()) {
+        return parsed;
+      }
+    } catch {}
+    return null;
+  });
   useEffect(() => {
     const initialMem = loadBlindTagsFromSession(account);
     setSavedTagsByDataId(initialMem);
     setShareResearcherAddr("");
     setSharedSearchEnvelope("");
+    try {
+      const rawNotice = typeof window !== "undefined" ? window.sessionStorage?.getItem("GENO_POST_MINT_IPFS_STATUS") : null;
+      const parsedNotice = rawNotice ? JSON.parse(rawNotice) : null;
+      if (parsedNotice && parsedNotice.account && account && parsedNotice.account.toLowerCase() === account.toLowerCase()) {
+        setPostMintIpfsNotice(parsedNotice);
+      } else {
+        setPostMintIpfsNotice(null);
+      }
+    } catch {
+      setPostMintIpfsNotice(null);
+    }
     setTagsModalData(null);
     setGrantModalData(null);
     setDispatchModalData(null);
@@ -1195,6 +1217,62 @@ export default function PatientSovereignVault({
           </div>
         )}
       </div>
+
+      {postMintIpfsNotice && (postMintIpfsNotice.ipfsStatus === "missing" || postMintIpfsNotice.ipfsStatus === "unverified") && (
+        <div
+          id="vault-post-mint-ipfs-warning-banner"
+          role="status"
+          style={{
+            marginBottom: "14px",
+            padding: "10px 14px",
+            borderRadius: "var(--radius-sm)",
+            border: "1px solid rgba(245, 158, 11, 0.45)",
+            background: "rgba(245, 158, 11, 0.1)",
+            color: "var(--accent-amber-text)",
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: "12px",
+            fontSize: "12px",
+            fontWeight: 600
+          }}
+        >
+          <span>
+            {postMintIpfsNotice.dataId !== null && postMintIpfsNotice.dataId !== undefined ? `#${postMintIpfsNotice.dataId}: ` : ""}
+            {postMintIpfsNotice.ipfsStatus === "missing"
+              ? (() => {
+                  const s = t("appPublishIpfsMissing");
+                  return s && s !== "appPublishIpfsMissing"
+                    ? s
+                    : language === "vi"
+                      ? "Đã đăng ký on-chain, dữ liệu IPFS chưa khả dụng"
+                      : "Registered on-chain, IPFS data unavailable";
+                })()
+              : (() => {
+                  const s = t("appPublishIpfsUnverified");
+                  return s && s !== "appPublishIpfsUnverified"
+                    ? s
+                    : language === "vi"
+                      ? "Đã đăng ký on-chain, chưa xác minh được trạng thái IPFS"
+                      : "Registered on-chain, IPFS status could not be verified";
+                })()}
+          </span>
+          <button
+            type="button"
+            className="btn-terminal btn-terminal-ghost"
+            style={{ height: "24px", minHeight: "24px", padding: "0 8px", fontSize: "11px" }}
+            aria-label={t("toastCloseLabel")}
+            onClick={() => {
+              setPostMintIpfsNotice(null);
+              try {
+                window.sessionStorage?.removeItem("GENO_POST_MINT_IPFS_STATUS");
+              } catch {}
+            }}
+          >
+            <CloseCrossIcon size={11} />
+          </button>
+        </div>
+      )}
 
       <div className="vault-section-title">
         <DataOwnerShieldIcon size={18} color="#38bdf8" />

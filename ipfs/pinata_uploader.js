@@ -57,6 +57,8 @@ import {
   listMintSessionUploadReceipts,
   hasActiveLocalMintSessionForMultihash,
   checkAndHoldLocalKuboMintSessionPins,
+  checkLocalKuboPinsReadOnly,
+  isExplicitNonexistentTokenRevert,
   syncPrivateGatewayMintState,
   fetchFromKuboGateway,
   isPrivateIpfsGatewayConfigured,
@@ -98,7 +100,7 @@ export {
   recordStagedOrphanUpload, clearStagedOrphanUpload, getStagedOrphanUploads, gcUnreferencedOrphanPins,
   withMultihashPinMutex, recordMintSessionUploadReceipt, clearMintSessionUploadReceipt,
   listMintSessionUploadReceipts, hasActiveLocalMintSessionForMultihash,
-  checkAndHoldLocalKuboMintSessionPins, syncPrivateGatewayMintState,
+  checkAndHoldLocalKuboMintSessionPins, checkLocalKuboPinsReadOnly, isExplicitNonexistentTokenRevert, syncPrivateGatewayMintState,
   fetchFromKuboGateway, isPrivateIpfsGatewayConfigured, isNonLocalConfiguredChain,
   isLocalRawKuboGateway, isLocalRawKuboRpc,
   MAX_IPFS_CATALOG_BYTES, MAX_IPFS_PAYLOAD_BYTES,
@@ -289,6 +291,13 @@ function isHtmlGatewayResponse(res, bytes = null) {
 }
 
 export async function retrieveFromIpfs(cid, gatewayUrl = "https://gateway.pinata.cloud/ipfs", options = {}) {
+  const externalSignal = options?.signal || null;
+  if (externalSignal?.aborted) {
+    const abortErr = new Error("The operation was aborted.");
+    abortErr.name = "AbortError";
+    abortErr.code = "ABORT_ERR";
+    throw externalSignal.reason || abortErr;
+  }
   const fastCatalog = Boolean(options?.fastCatalog);
   const bypassCache = Boolean(options?.bypassCache);
   const fastTimeoutMs = Number(options?.timeoutMs) > 0 ? Number(options.timeoutMs) : 3500;
@@ -345,6 +354,7 @@ export async function retrieveFromIpfs(cid, gatewayUrl = "https://gateway.pinata
     chainId: options?.chainId,
     registryAddress: options?.registryAddress,
     headers: options?.headers,
+    signal: externalSignal,
   });
   if (kuboBytes) {
     await verifyFetchedBeforeCache(kuboBytes);
@@ -393,9 +403,20 @@ export async function retrieveFromIpfs(cid, gatewayUrl = "https://gateway.pinata
   }
 
   if (typeof fetch !== "undefined") {
+    if (externalSignal?.aborted) {
+      const abortErr = new Error("The operation was aborted.");
+      abortErr.name = "AbortError";
+      abortErr.code = "ABORT_ERR";
+      throw externalSignal.reason || abortErr;
+    }
     try {
       const gwTimeout = fastCatalog ? fastTimeoutMs : payloadTimeoutMs;
-      const res = await fetch(`${safePublicGw}/${encodedCid}`, { signal: AbortSignal.timeout(gwTimeout) });
+      const timeoutSig = AbortSignal.timeout(gwTimeout);
+      const combinedSig =
+        externalSignal && typeof AbortSignal.any === "function"
+          ? AbortSignal.any([timeoutSig, externalSignal])
+          : externalSignal || timeoutSig;
+      const res = await fetch(`${safePublicGw}/${encodedCid}`, { signal: combinedSig });
       if (res.ok && !isHtmlGatewayResponse(res)) {
         const bytes = await readResponseBytesBounded(res, maxReadBytes);
         if (!isHtmlGatewayResponse(res, bytes)) {
@@ -407,6 +428,9 @@ export async function retrieveFromIpfs(cid, gatewayUrl = "https://gateway.pinata
         }
       }
     } catch (err) {
+      if (externalSignal?.aborted || err?.name === "AbortError") {
+        throw externalSignal?.reason || err;
+      }
       if (err?.tampered || String(err?.message || "").includes("Cryptographic tamper detected")) {
         err.tampered = true;
         throw err;

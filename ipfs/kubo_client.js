@@ -1975,16 +1975,77 @@ export function hasActiveLocalMintSessionForMultihash(cidOrMh, nowMs = null) {
   return false;
 }
 
-async function queryLocalKuboRecursivePinSet(rpcBase) {
-  const res = await fetch(`${rpcBase}/api/v0/pin/ls?type=recursive`, {
-    method: "POST",
-    signal: AbortSignal.timeout(8000),
-  });
+function createAbortError(message = "The operation was aborted.") {
+  const err = new Error(message);
+  err.name = "AbortError";
+  err.code = "ABORT_ERR";
+  return err;
+}
+
+function createCombinedAbortSignal(timeoutMs, externalSignal = null) {
+  const controller = new AbortController();
+  let timerId = null;
+  let onExternalAbort = null;
+  const cleanup = () => {
+    if (timerId !== null) {
+      clearTimeout(timerId);
+      timerId = null;
+    }
+    if (externalSignal && onExternalAbort && typeof externalSignal.removeEventListener === "function") {
+      externalSignal.removeEventListener("abort", onExternalAbort);
+      onExternalAbort = null;
+    }
+  };
+  if (externalSignal) {
+    if (externalSignal.aborted) {
+      controller.abort(externalSignal.reason || createAbortError());
+      return { signal: controller.signal, cleanup };
+    }
+    if (typeof externalSignal.addEventListener === "function") {
+      onExternalAbort = () => {
+        controller.abort(externalSignal.reason || createAbortError());
+        cleanup();
+      };
+      externalSignal.addEventListener("abort", onExternalAbort, { once: true });
+    }
+  }
+  if (Number(timeoutMs) > 0 && Number.isFinite(Number(timeoutMs))) {
+    timerId = setTimeout(() => {
+      controller.abort(new DOMException("The operation timed out.", "TimeoutError"));
+      cleanup();
+    }, Number(timeoutMs));
+    if (typeof timerId.unref === "function") {
+      timerId.unref();
+    }
+  }
+  return { signal: controller.signal, cleanup };
+}
+
+async function queryLocalKuboRecursivePinSet(rpcBase, options = {}) {
+  const { signal, cleanup } = createCombinedAbortSignal(8000, options?.signal || null);
+  let res;
+  try {
+    res = await fetch(`${rpcBase}/api/v0/pin/ls?type=recursive`, {
+      method: "POST",
+      signal,
+    });
+  } finally {
+    cleanup();
+  }
   if (!res.ok) {
     throw new Error(`Kubo /api/v0/pin/ls returned HTTP ${res.status}`);
   }
   const payload = await readResponseJsonBounded(res, MAX_IPFS_CONTROL_JSON_BYTES);
-  const keysObj = payload?.Keys && typeof payload.Keys === "object" ? payload.Keys : {};
+  if (
+    !payload ||
+    typeof payload !== "object" ||
+    Array.isArray(payload) ||
+    !Object.prototype.hasOwnProperty.call(payload, "Keys") ||
+    (payload.Keys !== null && (typeof payload.Keys !== "object" || Array.isArray(payload.Keys)))
+  ) {
+    throw new Error("Malformed JSON payload from Kubo /api/v0/pin/ls (missing Keys object).");
+  }
+  const keysObj = payload.Keys && typeof payload.Keys === "object" ? payload.Keys : {};
   const pinCids = new Set(Object.keys(keysObj));
   const pinMhs = new Set();
   for (const c of pinCids) {
@@ -1992,6 +2053,51 @@ async function queryLocalKuboRecursivePinSet(rpcBase) {
     if (mh) pinMhs.add(mh.toLowerCase());
   }
   return { pinCids, pinMhs };
+}
+
+/**
+ * IPFS-06: Read-only 3-CID pin availability check on Local Kubo (/api/v0/pin/ls?type=recursive).
+ * NEVER mutates `vaultUploadReceipts` or checks `holdUntil`.
+ * Returns:
+ * - { ipfsStatus: "available", missingCids: [] }
+ * - { ipfsStatus: "missing", missingCids: [...] }
+ * - { ipfsStatus: "unverified", missingCids: [], error }
+ */
+export async function checkLocalKuboPinsReadOnly({ cids = [], kuboRpc = null, signal = null } = {}) {
+  const cleanCids = Array.isArray(cids)
+    ? Array.from(
+        new Set(cids.map((c) => (typeof c === "string" ? c.trim() : "")).filter((c) => isValidCanonicalIpfsCid(c)))
+      )
+    : [];
+  if (cleanCids.length === 0) {
+    return { ipfsStatus: "unverified", missingCids: [], error: "No valid canonical CIDs provided." };
+  }
+  const resolvedRpc = normalizeKuboEndpoint(
+    kuboRpc !== null && kuboRpc !== undefined ? kuboRpc : getKuboRpcEndpoint(),
+    null
+  );
+  if (!resolvedRpc) {
+    return { ipfsStatus: "unverified", missingCids: [], error: "No valid Kubo RPC endpoint configured." };
+  }
+  const rpcBase = stripTrailingKuboApiV0(resolvedRpc);
+  try {
+    const pinSet = await queryLocalKuboRecursivePinSet(rpcBase, { signal });
+    const missingCids = [];
+    for (const cid of cleanCids) {
+      const mh = canonicalPinMutexKey(cid);
+      const alive = pinSet.pinCids.has(cid) || (mh && pinSet.pinMhs.has(mh));
+      if (!alive) missingCids.push(cid);
+    }
+    return missingCids.length === 0
+      ? { ipfsStatus: "available", missingCids: [] }
+      : { ipfsStatus: "missing", missingCids };
+  } catch (err) {
+    return {
+      ipfsStatus: "unverified",
+      missingCids: [],
+      error: err?.message || String(err || "Kubo /api/v0/pin/ls query failed"),
+    };
+  }
 }
 
 /**
@@ -2138,19 +2244,27 @@ export async function syncPrivateGatewayMintState({
   action = "state",
   mintStage = "uploaded",
   cids = [],
+  dataId = null,
   commitHash = "",
   commitTxHash = "",
   registerTxHash = "",
   holdSec = null,
+  signal = null,
 } = {}) {
   const gwBase = stripTrailingIpfsGatewaySuffix(gatewayUrl || getExplicitKuboGatewayEndpoint() || "");
   if (!gwBase || !signer) return null;
+  if (signal?.aborted) {
+    throw signal.reason || createAbortError();
+  }
   const targetUrl = `${gwBase}/api/v0/upload/mint-state`;
   const bodyObj = {
     mintSessionId: String(mintSessionId || "").trim(),
     action: String(action || "state").trim(),
     mintStage: String(mintStage || "uploaded").trim(),
     cids: Array.isArray(cids) ? cids : [],
+    ...(dataId !== null && dataId !== undefined && Number.isFinite(Number(dataId))
+      ? { dataId: Number(dataId) }
+      : {}),
     ...(commitHash ? { commitHash: String(commitHash) } : {}),
     ...(commitTxHash ? { commitTxHash: String(commitTxHash) } : {}),
     ...(registerTxHash ? { registerTxHash: String(registerTxHash) } : {}),
@@ -2170,15 +2284,23 @@ export async function syncPrivateGatewayMintState({
     gatewayUrl: gwBase,
     uri: targetUrl,
   });
-  const res = await fetch(targetUrl, {
-    method: "POST",
-    headers: { ...siweHeaders, "Content-Type": "application/json" },
-    body: bodyBytes,
-    signal: AbortSignal.timeout(15_000),
-  });
+  const { signal: combinedSignal, cleanup } = createCombinedAbortSignal(15_000, signal);
+  let res;
+  try {
+    res = await fetch(targetUrl, {
+      method: "POST",
+      headers: { ...siweHeaders, "Content-Type": "application/json" },
+      body: bodyBytes,
+      signal: combinedSignal,
+    });
+  } finally {
+    cleanup();
+  }
   const json = await readResponseJsonBounded(res, MAX_IPFS_CONTROL_JSON_BYTES).catch(() => ({}));
   if (!res.ok) {
-    throw new Error(json?.error || `Private Gateway /api/v0/upload/mint-state returned HTTP ${res.status}`);
+    const err = new Error(json?.error || `Private Gateway /api/v0/upload/mint-state returned HTTP ${res.status}`);
+    err.status = res.status;
+    throw err;
   }
   return json;
 }
@@ -2219,6 +2341,72 @@ export function getStagedOrphanUploads(account) {
   const acct = normalizeAccountKey(account);
   if (!acct) return [];
   return Array.from(stagedOrphanUploadsByAccount.get(acct) || []);
+}
+
+/**
+ * IPFS-06: Strictly match ONLY explicit ERC-721 nonexistent-token reverts for `expectedTokenId`:
+ *  - OZ v5 custom error `ERC721NonexistentToken(uint256)` (`0x7e273289` + exact 32-byte ABI uint256 `expectedTokenId`)
+ *  - OZ v4 standard revert messages (`"ERC721: invalid token ID"` / `"nonexistent token"`)
+ * All other errors (RPC outages, gas errors, or mismatched tokenId reverts) MUST fail closed.
+ */
+export function isExplicitNonexistentTokenRevert(err, expectedTokenId) {
+  if (!err || typeof err !== "object") return false;
+  let expectedTid = null;
+  try {
+    if (expectedTokenId !== null && expectedTokenId !== undefined && expectedTokenId !== "") {
+      const parsed = BigInt(expectedTokenId);
+      if (parsed >= 0n) expectedTid = parsed;
+    }
+  } catch {
+    expectedTid = null;
+  }
+
+  const rawDataCandidates = [
+    err.data,
+    err.info?.error?.data,
+    err.error?.data,
+    err.cause?.data,
+    err.revert?.data,
+    err.info?.data,
+  ].filter((v) => typeof v === "string" && v.trim().startsWith("0x"));
+
+  for (const rawHex of rawDataCandidates) {
+    const cleanHex = rawHex.trim().toLowerCase();
+    if (cleanHex.startsWith("0x7e273289")) {
+      if (cleanHex.length !== 74 || expectedTid === null) {
+        return false;
+      }
+      const revertedTid = BigInt(`0x${cleanHex.slice(10)}`);
+      return revertedTid === expectedTid;
+    }
+  }
+
+  if (err.revert && err.revert.name === "ERC721NonexistentToken") {
+    const revArg = err.revert.args?.[0];
+    if (revArg === undefined || revArg === null || expectedTid === null) return false;
+    try {
+      return BigInt(revArg) === expectedTid;
+    } catch {
+      return false;
+    }
+  }
+
+  const msgText = [err.reason, err.shortMessage, err.message, err.info?.error?.message]
+    .filter((s) => typeof s === "string" && s.length > 0)
+    .join(" ");
+  const inlineHexMatch = msgText.match(/0x7e273289([0-9a-fA-F]{64})/);
+  if (inlineHexMatch) {
+    if (expectedTid === null) return false;
+    return BigInt(`0x${inlineHexMatch[1]}`) === expectedTid;
+  }
+  if (/0x7e273289/i.test(msgText)) {
+    return false;
+  }
+
+  if (/ERC721:\s*invalid token ID/i.test(msgText) || /nonexistent token/i.test(msgText)) {
+    return true;
+  }
+  return false;
 }
 
 /**
@@ -2281,10 +2469,15 @@ export async function gcUnreferencedOrphanPins({
       markReferenced(d?.summaryCiphertextCid ?? d?.[5]);
       markReferenced(d?.metadataCid ?? d?.[6]);
       if (nft && typeof nft.tokenURI === "function") {
+        const expectedTokenId = d?.tokenId ?? d?.[1] ?? id;
         try {
-          const uri = await nft.tokenURI(d?.tokenId ?? d?.[1] ?? id);
+          const uri = await nft.tokenURI(expectedTokenId);
           markReferenced(uri);
-        } catch (_) {}
+        } catch (uriErr) {
+          if (!isExplicitNonexistentTokenRevert(uriErr, expectedTokenId)) {
+            throw uriErr;
+          }
+        }
       }
     }
     totalCount = targetCount;
@@ -2370,6 +2563,10 @@ export async function gcUnreferencedOrphanPins({
 export async function fetchFromKuboGateway(cid, customGateway = null, options = {}) {
   const cleanCid = typeof cid === "string" ? cid.trim() : "";
   if (typeof fetch === "undefined" || !cleanCid) return null;
+  const externalSignal = options?.signal || null;
+  if (externalSignal?.aborted) {
+    throw externalSignal.reason || createAbortError();
+  }
   const fastOffline = Boolean(options?.fastOffline);
   const payloadTimeoutMs =
     Number(options?.timeoutMs) > 0 ? Number(options.timeoutMs) : 60_000;
@@ -2391,6 +2588,9 @@ export async function fetchFromKuboGateway(cid, customGateway = null, options = 
     let skipRpcCat = false;
     if (fastOffline) {
       const refsState = await queryKuboLocalRefs(kuboRpc, isBrowser, isLocalRpc);
+      if (externalSignal?.aborted) {
+        throw externalSignal.reason || createAbortError();
+      }
       if (!refsState.online) {
         if (!isPrivateGatewayConfigured) return null;
         skipRpcCat = true;
@@ -2418,10 +2618,17 @@ export async function fetchFromKuboGateway(cid, customGateway = null, options = 
           : [`${rpcBase}/api/v0/cat?arg=${encodeURIComponent(cleanCid)}&offline=true`];
 
       for (const rpcUrl of rpcCandidates) {
+        if (externalSignal?.aborted) {
+          throw externalSignal.reason || createAbortError();
+        }
+        const { signal: rpcSignal, cleanup: cleanupRpcSig } = createCombinedAbortSignal(
+          fastOffline ? 1500 : payloadTimeoutMs,
+          externalSignal
+        );
         try {
           const rpcRes = await fetch(rpcUrl, {
             method: "POST",
-            signal: AbortSignal.timeout(fastOffline ? 1500 : payloadTimeoutMs),
+            signal: rpcSignal,
           });
           if (rpcRes.ok) {
             const ct = (rpcRes.headers?.get?.("content-type") || "").toLowerCase();
@@ -2445,7 +2652,13 @@ export async function fetchFromKuboGateway(cid, customGateway = null, options = 
           if (rpcRes.status === 500 && fastOffline && !isPrivateGatewayConfigured) {
             return null;
           }
-        } catch (_) {}
+        } catch (rpcErr) {
+          if (externalSignal?.aborted || rpcErr?.name === "AbortError") {
+            throw externalSignal?.reason || rpcErr;
+          }
+        } finally {
+          cleanupRpcSig();
+        }
       }
     }
   }
@@ -2476,6 +2689,9 @@ export async function fetchFromKuboGateway(cid, customGateway = null, options = 
     Number(options?.dataId) > 0 &&
     Boolean(options?.registryAddress);
   if (canSignSiwe) {
+    if (externalSignal?.aborted) {
+      throw externalSignal.reason || createAbortError();
+    }
     const siweHdrs = await buildSiweGatewayHeaders({
       signer: options.signer,
       address: options.account || options.address,
@@ -2497,16 +2713,23 @@ export async function fetchFromKuboGateway(cid, customGateway = null, options = 
       : (fastOffline ? MAX_IPFS_CATALOG_BYTES : MAX_IPFS_PAYLOAD_BYTES);
 
   for (const url of candidateUrls) {
+    if (externalSignal?.aborted) {
+      throw externalSignal.reason || createAbortError();
+    }
+    const { signal: gwSignal, cleanup: cleanupGwSig } = createCombinedAbortSignal(payloadTimeoutMs, externalSignal);
     let res = null;
     try {
       const fetchInit = {
-        signal: AbortSignal.timeout(payloadTimeoutMs),
+        signal: gwSignal,
       };
       if (Object.keys(reqHeaders).length > 0) {
         fetchInit.headers = reqHeaders;
       }
       res = await fetch(url, fetchInit);
     } catch (fetchErr) {
+      if (externalSignal?.aborted || fetchErr?.name === "AbortError") {
+        throw externalSignal?.reason || fetchErr;
+      }
       if (!isLocalDefault) {
         const netErr = new Error(
           `Private IPFS Gateway fetch failed (${fetchErr?.message || "network or timeout error"}).`
@@ -2516,6 +2739,8 @@ export async function fetchFromKuboGateway(cid, customGateway = null, options = 
         throw netErr;
       }
       continue;
+    } finally {
+      cleanupGwSig();
     }
     if (res.ok) {
       const contentType = (res.headers?.get?.("content-type") || "").toLowerCase();

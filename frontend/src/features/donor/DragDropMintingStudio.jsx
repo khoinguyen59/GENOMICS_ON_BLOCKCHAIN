@@ -118,12 +118,31 @@ export default function DragDropMintingStudio({ onPublishSuccess }) {
   const [liveTransmissionAudit, setLiveTransmissionAudit] = useState({
     plaintextSizeInRam: INITIAL_VCF_BYTES,
     plaintextBytesOverWire: 0,
-    ciphertextSize: INITIAL_VCF_BYTES + 28,
-    ivHex: "000000000000000000000000",
-    tagHex: "00000000000000000000000000000000",
+    ciphertextSize: 0,
+    executedWindowProbes: 0,
+    executedMarkerProbes: 0,
+    executedProbeCount: 0,
+    ivHex: "",
+    tagHex: "",
     dataHash: "Computing on-chain ciphertext package hash...",
+    sessionStage: "PREVIEW_RAM",
     status: "INITIALIZING: Live WebCrypto AES-GCM engine in RAM..."
   });
+  const _translatedNotYet = t("txAuditNotYetInspected", "Not Yet Inspected");
+  const notYetInspectedLabel =
+    _translatedNotYet && _translatedNotYet !== "txAuditNotYetInspected"
+      ? _translatedNotYet
+      : lang === "vi"
+        ? "Chưa kiểm tra"
+        : "Not Yet Inspected";
+  const auditToggleExecutedProbes = Number(liveTransmissionAudit?.executedProbeCount ?? 0);
+  const auditToggleLeakedBytes = Number(liveTransmissionAudit?.plaintextBytesOverWire ?? 0);
+  const auditToggleBadgeLabel =
+    auditToggleLeakedBytes > 0
+      ? t("auditLeakDetectedVal")
+      : auditToggleExecutedProbes === 0
+        ? notYetInspectedLabel
+        : t("auditPassedBadge");
 
   useEffect(() => {
     let isMounted = true;
@@ -1298,7 +1317,7 @@ export default function DragDropMintingStudio({ onPublishSuccess }) {
               {isPublishing ? (
                 <>
                   <RefreshSpinIcon size={16} className="spin" />
-                  <span>{t("mintingInProgress")}</span>
+                  <span>{publishStep > 0 ? `${t("mintingInProgress")} (${publishStep}/3)` : t("mintingInProgress")}</span>
                 </>
               ) : (
                 <>
@@ -1335,7 +1354,7 @@ export default function DragDropMintingStudio({ onPublishSuccess }) {
                 <span style={{ color: "var(--text-primary)", fontWeight: 700, fontSize: "13px" }}>
                   {t("privacyAuditTitle")}
                 </span>
-                <span className="audit-pass-badge">{t("auditPassedBadge")}</span>
+                <span className="audit-pass-badge">{auditToggleBadgeLabel}</span>
               </div>
               <span style={{ fontSize: "12px", color: "var(--accent-cyan)", fontWeight: 600 }}>
                 {showTelemetry ? `▲ ${t("filterHideAdvanced")}` : `▼ ${t("filterToggleAdvanced")}`}

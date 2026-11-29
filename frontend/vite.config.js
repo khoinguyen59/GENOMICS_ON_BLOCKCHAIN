@@ -1,10 +1,229 @@
 import fs from "node:fs";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
+import crypto from "node:crypto";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { defineConfig, loadEnv } from "vite";
 import react from "@vitejs/plugin-react";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const REPO_ROOT = path.resolve(__dirname, "..");
+
+function isPidAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return err?.code === "EPERM";
+  }
+}
+
+async function acquireViteCeremonySyncLock(
+  stateDir,
+  { role = "vite-build", timeoutMs = 30000, pollMs = 40, staleMs = 120000 } = {}
+) {
+  const absStateDir = path.resolve(stateDir);
+  fs.mkdirSync(absStateDir, { recursive: true });
+  const lockPath = path.join(absStateDir, "sync.lock");
+  const token = crypto.randomBytes(12).toString("hex");
+  const deadline = Date.now() + Math.max(0, Number(timeoutMs) || 0);
+
+  while (true) {
+    try {
+      const fd = fs.openSync(lockPath, "wx");
+      try {
+        fs.writeFileSync(
+          fd,
+          JSON.stringify({ pid: process.pid, role, token, acquiredAt: new Date().toISOString() }),
+          "utf8"
+        );
+      } finally {
+        fs.closeSync(fd);
+      }
+      let released = false;
+      const release = () => {
+        if (released) return;
+        released = true;
+        try {
+          if (fs.existsSync(lockPath)) {
+            const raw = fs.readFileSync(lockPath, "utf8");
+            let own = true;
+            try {
+              const parsed = JSON.parse(raw);
+              if (parsed && parsed.token && parsed.token !== token) own = false;
+            } catch {}
+            if (own) fs.unlinkSync(lockPath);
+          }
+        } catch {}
+      };
+      return { lockPath, stateDir: absStateDir, token, release };
+    } catch (err) {
+      if (err?.code !== "EEXIST") throw err;
+      try {
+        const stat = fs.statSync(lockPath);
+        const ageMs = Date.now() - stat.mtimeMs;
+        let stale = ageMs > staleMs;
+        try {
+          const parsed = JSON.parse(fs.readFileSync(lockPath, "utf8"));
+          if (Number.isInteger(parsed?.pid) && parsed.pid > 0 && parsed.pid !== process.pid && !isPidAlive(parsed.pid) && ageMs > 1000) {
+            stale = true;
+          }
+        } catch {}
+        if (stale) {
+          try {
+            fs.unlinkSync(lockPath);
+            continue;
+          } catch {}
+        }
+      } catch {}
+      if (Date.now() >= deadline) {
+        throw new Error(`Timed out waiting for ceremony sync lock: ${lockPath}`);
+      }
+      await new Promise((r) => setTimeout(r, pollMs));
+    }
+  }
+}
+
+function checkAndRecoverViteCeremonyJournal(stateDir) {
+  const absStateDir = path.resolve(stateDir);
+  const journalPath = path.join(absStateDir, "journal.json");
+  if (!fs.existsSync(journalPath)) return { recovered: false, journalPath };
+  let journal;
+  try {
+    journal = JSON.parse(fs.readFileSync(journalPath, "utf8"));
+  } catch (parseErr) {
+    throw new Error(`Corrupted unfinished ceremony sync journal detected at ${journalPath}: ${parseErr?.message || parseErr}`);
+  }
+  const entries = Array.isArray(journal?.entries) ? journal.entries : [];
+  if (entries.length === 0) {
+    throw new Error(`Unfinished ceremony sync journal detected at ${journalPath} without recoverable backups.`);
+  }
+  for (const entry of entries) {
+    const targetPath = path.resolve(String(entry?.targetPath || ""));
+    if (!targetPath) {
+      throw new Error(`Invalid targetPath in ceremony sync journal: ${journalPath}`);
+    }
+    if (entry.existedBefore) {
+      const backupPath = path.resolve(String(entry?.backupPath || ""));
+      if (!backupPath.startsWith(absStateDir + path.sep) || !fs.existsSync(backupPath)) {
+        throw new Error(`Missing backup artifact ${backupPath} for unfinished ceremony sync journal ${journalPath}`);
+      }
+      const tmpRestore = `${targetPath}.restore.${process.pid}.${crypto.randomBytes(4).toString("hex")}`;
+      fs.writeFileSync(tmpRestore, fs.readFileSync(backupPath));
+      fs.renameSync(tmpRestore, targetPath);
+    } else if (fs.existsSync(targetPath)) {
+      fs.unlinkSync(targetPath);
+    }
+  }
+  if (journal.backupDir) {
+    const absBackupDir = path.resolve(String(journal.backupDir));
+    if (absBackupDir.startsWith(absStateDir + path.sep) && fs.existsSync(absBackupDir)) {
+      fs.rmSync(absBackupDir, { recursive: true, force: true });
+    }
+  }
+  fs.unlinkSync(journalPath);
+  return { recovered: true, mode: "restored_backups", journalPath };
+}
+
+export function createCeremonyArtifactLockPlugin(options = {}) {
+  const stateDir = path.resolve(options.stateDir || path.join(REPO_ROOT, ".local", "ceremony_sync_state"));
+  const proverPath = path.resolve(options.proverPath || path.join(REPO_ROOT, "crypto", "zk", "groth16_prover.js"));
+  const lockTimeoutMs = options.lockTimeoutMs ?? 30000;
+  let resolvedPublicDir = path.resolve(options.publicDir || path.join(__dirname, "public"));
+  let command = "build";
+  let activeLock = null;
+  let exitCleanup = null;
+
+  const releaseActiveLock = () => {
+    if (exitCleanup) {
+      try {
+        process.removeListener("exit", exitCleanup);
+      } catch {}
+      exitCleanup = null;
+    }
+    if (activeLock) {
+      try {
+        activeLock.release();
+      } finally {
+        activeLock = null;
+      }
+    }
+  };
+
+  return {
+    name: "genochain-ceremony-artifact-lock",
+    configResolved(resolvedCfg) {
+      if (resolvedCfg?.publicDir) {
+        resolvedPublicDir = path.resolve(resolvedCfg.publicDir);
+      }
+      if (resolvedCfg?.command) {
+        command = resolvedCfg.command;
+      }
+    },
+    async buildStart() {
+      activeLock = await acquireViteCeremonySyncLock(stateDir, {
+        role: `vite-${command}`,
+        timeoutMs: lockTimeoutMs,
+      });
+      exitCleanup = () => releaseActiveLock();
+      process.once("exit", exitCleanup);
+      try {
+        checkAndRecoverViteCeremonyJournal(stateDir);
+        const {
+          EXPECTED_ZKEY_SHA256,
+          EXPECTED_VK_HASH,
+          computeVerificationKeyHash,
+        } = await import(`${pathToFileURL(proverPath).href}?v=${Date.now()}`);
+
+        const zkeyPath = path.join(resolvedPublicDir, "zk", "genomic_variant.zkey");
+        const vkPath = path.join(resolvedPublicDir, "zk", "verification_key.json");
+        if (!fs.existsSync(zkeyPath)) {
+          throw new Error(`Missing ZK proving key artifact during Vite build: ${zkeyPath}`);
+        }
+        if (!fs.existsSync(vkPath)) {
+          throw new Error(`Missing ZK verification key artifact during Vite build: ${vkPath}`);
+        }
+        const zkeyBytes = fs.readFileSync(zkeyPath);
+        const actualZkeySha256 = `0x${crypto.createHash("sha256").update(zkeyBytes).digest("hex")}`.toLowerCase();
+        if (actualZkeySha256 !== String(EXPECTED_ZKEY_SHA256 || "").toLowerCase()) {
+          throw new Error(
+            `ZK-04 build parity mismatch: genomic_variant.zkey SHA-256 (${actualZkeySha256}) != EXPECTED_ZKEY_SHA256 (${EXPECTED_ZKEY_SHA256})`
+          );
+        }
+        const vkObj = JSON.parse(fs.readFileSync(vkPath, "utf8"));
+        const actualVkHash = computeVerificationKeyHash(vkObj).toLowerCase();
+        if (actualVkHash !== String(EXPECTED_VK_HASH || "").toLowerCase()) {
+          throw new Error(
+            `ZK-04 build parity mismatch: verification_key.json Keccak hash (${actualVkHash}) != EXPECTED_VK_HASH (${EXPECTED_VK_HASH})`
+          );
+        }
+      } catch (err) {
+        releaseActiveLock();
+        throw err;
+      } finally {
+        if (command === "serve") {
+          releaseActiveLock();
+        }
+      }
+    },
+    buildEnd(err) {
+      if (err) {
+        try {
+          // Error path must always release sync.lock even if closeBundle is skipped
+        } finally {
+          releaseActiveLock();
+        }
+      }
+    },
+    closeBundle() {
+      try {
+        // Hold sync.lock continuously through bundle emission, then release in finally
+      } finally {
+        releaseActiveLock();
+      }
+    },
+  };
+}
 
 function normalizePositiveChainId(rawValue) {
   const trimmed = String(rawValue ?? "").trim();
@@ -355,7 +574,11 @@ export default defineConfig(({ mode }) => {
       __GENOCHAIN_BAKED_CHAIN_ID__: JSON.stringify(bakedChainId),
       __GENOCHAIN_CHAIN_ADDRESS_MISMATCH__: JSON.stringify(isChainAddressMismatch),
     },
-    plugins: [react(), stripLoopbackCspForNonLocalChains(isNonLocal, connectAllowlist, localExtraOrigins)],
+    plugins: [
+      react(),
+      createCeremonyArtifactLockPlugin(),
+      stripLoopbackCspForNonLocalChains(isNonLocal, connectAllowlist, localExtraOrigins),
+    ],
     resolve: {
       alias: {
         ethers: path.resolve(__dirname, "node_modules/ethers"),

@@ -13,16 +13,16 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
+import crypto from "node:crypto";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { execFileSync } from "node:child_process";
 import * as snarkjs from "snarkjs";
 import { ethers } from "ethers";
 import {
-  EXPECTED_VK_HASH,
-  computeVerificationKeyHash,
-  generateGroth16ProofWithZkey,
-  terminateGroth16Prover,
-} from "../../crypto/zk/groth16_prover.js";
+  DEFAULT_CEREMONY_SYNC_STATE_DIR,
+  acquireCeremonySyncLock,
+  checkAndRecoverCeremonyJournal,
+} from "./sync_ceremony_artifacts.mjs";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
 const R_MOD = 21888242871839275222246405745257275088548364400416034343698204186575808495617n;
@@ -474,151 +474,206 @@ function detectCircomBinary() {
   }
 }
 
-async function main() {
-  const circomPath = path.join(REPO_ROOT, "circuits", "genomic_variant_proof.circom");
-  const r1csPath = path.join(REPO_ROOT, "circuits", "build", "genomic_variant.r1cs");
-  const zkeyPath = path.join(REPO_ROOT, "frontend", "public", "zk", "genomic_variant.zkey");
-  const vkPath = path.join(REPO_ROOT, "frontend", "public", "zk", "verification_key.json");
+export async function verifyCircomR1csParity(options = {}) {
+  const circomPath = path.resolve(options.circomPath || path.join(REPO_ROOT, "circuits", "genomic_variant_proof.circom"));
+  const r1csPath = path.resolve(options.r1csPath || path.join(REPO_ROOT, "circuits", "build", "genomic_variant.r1cs"));
+  const zkeyPath = path.resolve(options.zkeyPath || path.join(REPO_ROOT, "frontend", "public", "zk", "genomic_variant.zkey"));
+  const vkPath = path.resolve(options.vkPath || path.join(REPO_ROOT, "frontend", "public", "zk", "verification_key.json"));
+  const proverPath = path.resolve(options.proverPath || path.join(REPO_ROOT, "crypto", "zk", "groth16_prover.js"));
+  const stateDir = path.resolve(options.stateDir || DEFAULT_CEREMONY_SYNC_STATE_DIR);
+  const lockTimeoutMs = options.lockTimeoutMs ?? 30000;
+  const quiet = Boolean(options.quiet);
 
-  for (const p of [circomPath, r1csPath, zkeyPath, vkPath]) {
-    assert(fs.existsSync(p), `Required ZK artifact missing: ${p}`);
-  }
+  // ZK-04: Acquire .local/ceremony_sync_state/sync.lock FIRST before checking journal or importing prover constants
+  const lock = await acquireCeremonySyncLock(stateDir, {
+    role: "verify_circom_r1cs_parity",
+    timeoutMs: lockTimeoutMs,
+  });
+  try {
+    const journalStatus = checkAndRecoverCeremonyJournal(stateDir);
+    if (journalStatus.recovered && !quiet) {
+      console.log(`[RECOVERY] Restored interrupted ceremony sync journal (${journalStatus.mode}).`);
+    }
 
-  // 1. Parse .circom independently
-  const circomText = fs.readFileSync(circomPath, "utf8");
-  const spec = parseCircomSpec(circomText);
-  const expectedConstraints = buildExpectedR1csFromCircom(spec);
+    const {
+      EXPECTED_ZKEY_SHA256,
+      EXPECTED_VK_HASH,
+      computeVerificationKeyHash,
+      generateGroth16ProofWithZkey,
+      terminateGroth16Prover,
+      verifyZkeyIntegrity,
+    } = await import(`${pathToFileURL(proverPath).href}?v=${Date.now()}`);
 
-  // 2. Parse binary .r1cs independently & compare EVERY constraint
-  const r1cs = parseR1csBinary(fs.readFileSync(r1csPath));
-  assert(r1cs.n8 === 32, `n8=${r1cs.n8} != 32`);
-  assert(r1cs.prime === R_MOD, "R1CS prime != BN254 Fr R_MOD");
-  assert(r1cs.nWires === 370, `nWires=${r1cs.nWires} != 370`);
-  assert(r1cs.nPubOut === 0, `nPubOut=${r1cs.nPubOut} != 0`);
-  assert(r1cs.nPubIn === 3, `nPubIn=${r1cs.nPubIn} != 3`);
-  assert(r1cs.nPrvIn === 2, `nPrvIn=${r1cs.nPrvIn} != 2`);
-  assert(r1cs.mConstraints === expectedConstraints.length, `mConstraints=${r1cs.mConstraints} != ${expectedConstraints.length}`);
+    for (const p of [circomPath, r1csPath, zkeyPath, vkPath]) {
+      assert(fs.existsSync(p), `Required ZK artifact missing: ${p}`);
+    }
 
-  for (let i = 0; i < expectedConstraints.length; i++) {
-    const exp = expectedConstraints[i];
-    const got = r1cs.constraints[i];
-    for (let k = 0; k < 3; k++) {
-      assert(
-        got[k].length === exp[k].length,
-        `Constraint #${i} LC[${k}] term count mismatch (${got[k].length} != ${exp[k].length})`
-      );
-      for (let t = 0; t < exp[k].length; t++) {
+    // 1. Parse .circom independently
+    const circomText = fs.readFileSync(circomPath, "utf8");
+    const spec = parseCircomSpec(circomText);
+    const expectedConstraints = buildExpectedR1csFromCircom(spec);
+
+    // 2. Parse binary .r1cs independently & compare EVERY constraint
+    const r1cs = parseR1csBinary(fs.readFileSync(r1csPath));
+    assert(r1cs.n8 === 32, `n8=${r1cs.n8} != 32`);
+    assert(r1cs.prime === R_MOD, "R1CS prime != BN254 Fr R_MOD");
+    assert(r1cs.nWires === 370, `nWires=${r1cs.nWires} != 370`);
+    assert(r1cs.nPubOut === 0, `nPubOut=${r1cs.nPubOut} != 0`);
+    assert(r1cs.nPubIn === 3, `nPubIn=${r1cs.nPubIn} != 3`);
+    assert(r1cs.nPrvIn === 2, `nPrvIn=${r1cs.nPrvIn} != 2`);
+    assert(r1cs.mConstraints === expectedConstraints.length, `mConstraints=${r1cs.mConstraints} != ${expectedConstraints.length}`);
+
+    for (let i = 0; i < expectedConstraints.length; i++) {
+      const exp = expectedConstraints[i];
+      const got = r1cs.constraints[i];
+      for (let k = 0; k < 3; k++) {
         assert(
-          got[k][t][0] === exp[k][t][0] && got[k][t][1] === exp[k][t][1],
-          `Constraint #${i} LC[${k}] term #${t} mismatch`
+          got[k].length === exp[k].length,
+          `Constraint #${i} LC[${k}] term count mismatch (${got[k].length} != ${exp[k].length})`
         );
-      }
-    }
-  }
-
-  // 3. Independent witness evaluation + negative tamper checks against binary .r1cs
-  const vectors = [
-    [123456789n, 987654321n, 555555555n],
-    [R_MOD - 1n, 1n, R_MOD - 2n],
-    [
-      BigInt(ethers.keccak256(ethers.toUtf8Bytes("PARITY_VEC_S"))) % R_MOD,
-      BigInt(ethers.keccak256(ethers.toUtf8Bytes("PARITY_VEC_DTB"))) % R_MOD,
-      BigInt(ethers.keccak256(ethers.toUtf8Bytes("PARITY_VEC_DH"))) % R_MOD,
-    ],
-  ];
-  for (const [s, dtb, dh] of vectors) {
-    const w = evaluateIndependentWitness(spec, s, dtb, dh);
-    for (let i = 0; i < r1cs.constraints.length; i++) {
-      const [A, B, C] = r1cs.constraints[i];
-      const lhs = (evalLc(A, w) * evalLc(B, w)) % R_MOD;
-      const rhs = evalLc(C, w);
-      assert(lhs === rhs, `Valid witness failed R1CS constraint #${i}`);
-    }
-    // Tamper each public input & witnessSecret -> MUST violate at least one constraint
-    for (const wireIdx of [1, 2, 3, 4]) {
-      const badW = [...w];
-      badW[wireIdx] = (badW[wireIdx] + 1n) % R_MOD;
-      let violated = false;
-      for (const [A, B, C] of r1cs.constraints) {
-        if ((evalLc(A, badW) * evalLc(B, badW)) % R_MOD !== evalLc(C, badW)) {
-          violated = true;
-          break;
+        for (let t = 0; t < exp[k].length; t++) {
+          assert(
+            got[k][t][0] === exp[k][t][0] && got[k][t][1] === exp[k][t][1],
+            `Constraint #${i} LC[${k}] term #${t} mismatch`
+          );
         }
       }
-      assert(violated, `Tampering wire ${wireIdx} unexpectedly satisfied all 366 R1CS constraints!`);
     }
-  }
 
-  // 4. Verify .zkey <-> verification_key.json exact export equality & live Groth16 proof/tamper checks
-  const diskVk = JSON.parse(fs.readFileSync(vkPath, "utf8"));
-  const exportedVk = await snarkjs.zKey.exportVerificationKey(zkeyPath);
-  assert(
-    JSON.stringify(exportedVk) === JSON.stringify(diskVk),
-    "verification_key.json on disk does NOT match snarkjs.zKey.exportVerificationKey(genomic_variant.zkey)"
-  );
-  assert(exportedVk.protocol === "groth16" && exportedVk.curve === "bn128", "Unexpected VK protocol/curve");
-  assert(Number(exportedVk.nPublic) === 3 && Array.isArray(exportedVk.IC) && exportedVk.IC.length === 4, "Expected 3-public-input VK (IC.length === 4)");
-  const computedVkHash = computeVerificationKeyHash(exportedVk);
-  assert(
-    computedVkHash.toLowerCase() === EXPECTED_VK_HASH.toLowerCase(),
-    `VK_HASH mismatch: expected ${EXPECTED_VK_HASH}, got ${computedVkHash}`
-  );
-
-  try {
-    const proofRes = await generateGroth16ProofWithZkey({
-      snarkjs,
-      zkeySource: zkeyPath,
-      donorAddress: "0x70997970C51812dc3A010C7d01b50e0d17dc79C8",
-      targetTraitId: ethers.id("ALDH2_rs671"),
-      witnessSecret: "PARITY_CHECK_SECRET_V1",
-      bountyId: 1,
-      verifierAddress: "0xCf7Ed3AccA5a467e9e704C703E8D87F634fB0Fc9",
-      chainId: 31337,
-      vkEpoch: 1,
-    });
-    const ok = await snarkjs.groth16.verify(diskVk, proofRes.publicSignals, proofRes.snarkjsProof);
-    assert(ok === true, "Authentic Groth16 proof failed verification against verification_key.json");
-    for (let idx = 0; idx < 3; idx++) {
-      const tampered = [...proofRes.publicSignals];
-      tampered[idx] = ((BigInt(tampered[idx]) + 1n) % R_MOD).toString();
-      const badOk = await snarkjs.groth16.verify(diskVk, tampered, proofRes.snarkjsProof);
-      assert(badOk === false, `Tampered publicSignals[${idx}] was unexpectedly accepted by Groth16 verifier`);
+    // 3. Independent witness evaluation + negative tamper checks against binary .r1cs
+    const vectors = [
+      [123456789n, 987654321n, 555555555n],
+      [R_MOD - 1n, 1n, R_MOD - 2n],
+      [
+        BigInt(ethers.keccak256(ethers.toUtf8Bytes("PARITY_VEC_S"))) % R_MOD,
+        BigInt(ethers.keccak256(ethers.toUtf8Bytes("PARITY_VEC_DTB"))) % R_MOD,
+        BigInt(ethers.keccak256(ethers.toUtf8Bytes("PARITY_VEC_DH"))) % R_MOD,
+      ],
+    ];
+    for (const [s, dtb, dh] of vectors) {
+      const w = evaluateIndependentWitness(spec, s, dtb, dh);
+      for (let i = 0; i < r1cs.constraints.length; i++) {
+        const [A, B, C] = r1cs.constraints[i];
+        const lhs = (evalLc(A, w) * evalLc(B, w)) % R_MOD;
+        const rhs = evalLc(C, w);
+        assert(lhs === rhs, `Valid witness failed R1CS constraint #${i}`);
+      }
+      // Tamper each public input & witnessSecret -> MUST violate at least one constraint
+      for (const wireIdx of [1, 2, 3, 4]) {
+        const badW = [...w];
+        badW[wireIdx] = (badW[wireIdx] + 1n) % R_MOD;
+        let violated = false;
+        for (const [A, B, C] of r1cs.constraints) {
+          if ((evalLc(A, badW) * evalLc(B, badW)) % R_MOD !== evalLc(C, badW)) {
+            violated = true;
+            break;
+          }
+        }
+        assert(violated, `Tampering wire ${wireIdx} unexpectedly satisfied all 366 R1CS constraints!`);
+      }
     }
-  } finally {
-    await terminateGroth16Prover();
-  }
 
-  const circomBin = detectCircomBinary();
-  let circomCompiledStatus = "absent (verified via independent mathematical parser + binary R1CS + Groth16 proof)";
-  if (circomBin) {
-    const tmpOut = fs.mkdtempSync(path.join(os.tmpdir(), "genochain-circom-parity-"));
+    // 4. Verify .zkey SHA-256 + verification_key.json Keccak hash + exact export equality & live Groth16 proof/tamper checks
+    const zkeyBytes = fs.readFileSync(zkeyPath);
+    const zkeySha256 = `0x${crypto.createHash("sha256").update(zkeyBytes).digest("hex")}`.toLowerCase();
+    assert(
+      zkeySha256 === String(EXPECTED_ZKEY_SHA256 || "").toLowerCase(),
+      `ZKEY SHA-256 mismatch: expected ${EXPECTED_ZKEY_SHA256}, got ${zkeySha256}`
+    );
+    verifyZkeyIntegrity(new Uint8Array(zkeyBytes), EXPECTED_ZKEY_SHA256);
+
+    const vkRawText = fs.readFileSync(vkPath, "utf8");
+    const diskVk = JSON.parse(vkRawText);
+    const diskVkHash = computeVerificationKeyHash(diskVk);
+    assert(
+      diskVkHash.toLowerCase() === EXPECTED_VK_HASH.toLowerCase(),
+      `Disk VK_HASH mismatch: expected ${EXPECTED_VK_HASH}, got ${diskVkHash}`
+    );
+
+    const exportedVk = await snarkjs.zKey.exportVerificationKey(zkeyPath);
+    assert(
+      JSON.stringify(exportedVk) === JSON.stringify(diskVk),
+      "verification_key.json on disk does NOT match snarkjs.zKey.exportVerificationKey(genomic_variant.zkey)"
+    );
+    assert(exportedVk.protocol === "groth16" && exportedVk.curve === "bn128", "Unexpected VK protocol/curve");
+    assert(Number(exportedVk.nPublic) === 3 && Array.isArray(exportedVk.IC) && exportedVk.IC.length === 4, "Expected 3-public-input VK (IC.length === 4)");
+    const computedVkHash = computeVerificationKeyHash(exportedVk);
+    assert(
+      computedVkHash.toLowerCase() === EXPECTED_VK_HASH.toLowerCase(),
+      `VK_HASH mismatch: expected ${EXPECTED_VK_HASH}, got ${computedVkHash}`
+    );
+
     try {
-      execFileSync("circom", [circomPath, "--r1cs", "--sym", "--O2", "-o", tmpOut], {
-        stdio: ["ignore", "pipe", "pipe"],
-        timeout: 30000,
+      const proofRes = await generateGroth16ProofWithZkey({
+        snarkjs,
+        zkeySource: zkeyPath,
+        donorAddress: "0x70997970C51812dc3A010C7d01b50e0d17dc79C8",
+        targetTraitId: ethers.id("ALDH2_rs671"),
+        witnessSecret: "PARITY_CHECK_SECRET_V1",
+        bountyId: 1,
+        verifierAddress: "0xCf7Ed3AccA5a467e9e704C703E8D87F634fB0Fc9",
+        chainId: 31337,
+        vkEpoch: 1,
       });
-      const compiledR1csPath = path.join(tmpOut, "genomic_variant_proof.r1cs");
-      const compiledSymPath = path.join(tmpOut, "genomic_variant_proof.sym");
-      const compiledR1cs = parseR1csBinary(fs.readFileSync(compiledR1csPath));
-      const compiledSymText = fs.existsSync(compiledSymPath) ? fs.readFileSync(compiledSymPath, "utf8") : "";
-      const evalStats = verifyCompiledR1csWitnessParity(compiledR1cs, spec, vectors, {
-        symText: compiledSymText,
-        expectedMConstraints: r1cs.mConstraints,
-        expectedNWires: r1cs.nWires,
-      });
-      circomCompiledStatus = `${circomBin} -> compiled ${compiledR1cs.mConstraints}/366 R1CS constraints (${compiledR1cs.nWires} wires), ${evalStats.validPassed}/${vectors.length} valid witness vectors & ${evalStats.tamperRejected} tamper checks verified`;
+      const ok = await snarkjs.groth16.verify(diskVk, proofRes.publicSignals, proofRes.snarkjsProof);
+      assert(ok === true, "Authentic Groth16 proof failed verification against verification_key.json");
+      for (let idx = 0; idx < 3; idx++) {
+        const tampered = [...proofRes.publicSignals];
+        tampered[idx] = ((BigInt(tampered[idx]) + 1n) % R_MOD).toString();
+        const badOk = await snarkjs.groth16.verify(diskVk, tampered, proofRes.snarkjsProof);
+        assert(badOk === false, `Tampered publicSignals[${idx}] was unexpectedly accepted by Groth16 verifier`);
+      }
     } finally {
-      try {
-        fs.rmSync(tmpOut, { recursive: true, force: true });
-      } catch {}
+      await terminateGroth16Prover();
     }
+
+    const circomBin = detectCircomBinary();
+    let circomCompiledStatus = "absent (verified via independent mathematical parser + binary R1CS + Groth16 proof)";
+    if (circomBin) {
+      const tmpOut = fs.mkdtempSync(path.join(os.tmpdir(), "genochain-circom-parity-"));
+      try {
+        execFileSync("circom", [circomPath, "--r1cs", "--sym", "--O2", "-o", tmpOut], {
+          stdio: ["ignore", "pipe", "pipe"],
+          timeout: 30000,
+        });
+        const compiledR1csPath = path.join(tmpOut, "genomic_variant_proof.r1cs");
+        const compiledSymPath = path.join(tmpOut, "genomic_variant_proof.sym");
+        const compiledR1cs = parseR1csBinary(fs.readFileSync(compiledR1csPath));
+        const compiledSymText = fs.existsSync(compiledSymPath) ? fs.readFileSync(compiledSymPath, "utf8") : "";
+        const evalStats = verifyCompiledR1csWitnessParity(compiledR1cs, spec, vectors, {
+          symText: compiledSymText,
+          expectedMConstraints: r1cs.mConstraints,
+          expectedNWires: r1cs.nWires,
+        });
+        circomCompiledStatus = `${circomBin} -> compiled ${compiledR1cs.mConstraints}/366 R1CS constraints (${compiledR1cs.nWires} wires), ${evalStats.validPassed}/${vectors.length} valid witness vectors & ${evalStats.tamperRejected} tamper checks verified`;
+      } finally {
+        try {
+          fs.rmSync(tmpOut, { recursive: true, force: true });
+        } catch {}
+      }
+    }
+    if (!quiet) {
+      console.log("[PASS] .circom <-> .r1cs <-> .zkey <-> verification_key.json independent parity verified:");
+      console.log(`  - .circom constants & algebraic gates : ${spec.rounds} MiMC-7 rounds, 3 public inputs, 0 slack`);
+      console.log(`  - .r1cs binary constraint parity      : ${r1cs.mConstraints} / 366 exact wire+coeff matches (${r1cs.nWires} wires)`);
+      console.log(`  - Witness + negative tamper vectors   : ${vectors.length} valid vectors passed; 12/12 tampered wires rejected`);
+      console.log(`  - .zkey <-> verification_key.json     : SHA-256=${zkeySha256}, exact export match (IC=${exportedVk.IC.length}), VK_HASH=${computedVkHash}, authentic proof verified, 3/3 tamper rejected`);
+      console.log(`  - circom CLI binary on PATH           : ${circomCompiledStatus}`);
+    }
+    return {
+      zkeySha256,
+      vkHash: computedVkHash,
+      mConstraints: r1cs.mConstraints,
+      nWires: r1cs.nWires,
+      circomCompiledStatus,
+    };
+  } finally {
+    lock.release();
   }
-  console.log("[PASS] .circom <-> .r1cs <-> .zkey <-> verification_key.json independent parity verified:");
-  console.log(`  - .circom constants & algebraic gates : ${spec.rounds} MiMC-7 rounds, 3 public inputs, 0 slack`);
-  console.log(`  - .r1cs binary constraint parity      : ${r1cs.mConstraints} / 366 exact wire+coeff matches (${r1cs.nWires} wires)`);
-  console.log(`  - Witness + negative tamper vectors   : ${vectors.length} valid vectors passed; 12/12 tampered wires rejected`);
-  console.log(`  - .zkey <-> verification_key.json     : exact export match (IC=${exportedVk.IC.length}), VK_HASH=${computedVkHash}, authentic proof verified, 3/3 tamper rejected`);
-  console.log(`  - circom CLI binary on PATH           : ${circomCompiledStatus}`);
+}
+
+async function main() {
+  await verifyCircomR1csParity();
 }
 
 const isDirectCli =

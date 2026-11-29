@@ -1354,7 +1354,7 @@ def create_gateway_server(
                     return
                 try:
                     code, body = upload_limiter.handle_mint_state_payload(
-                        recovered_addr, payload, kubo_adapter=kubo_adapter, now_ts=eff_now
+                        recovered_addr, payload, kubo_adapter=kubo_adapter, registry_adapter=registry_adapter, now_ts=eff_now
                     )
                 except Exception as exc:
                     _log_gateway_error("Unexpected mint-state dispatch error", exc)

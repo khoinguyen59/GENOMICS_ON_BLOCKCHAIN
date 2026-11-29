@@ -473,6 +473,391 @@ def resolve_node_binary() -> str:
     raise RuntimeError("Node.js binary not found via NODE_BIN, PATH, or NVM_HOME/NVM_SYMLINK for zk_prover_cli.mjs execution.")
 
 
+VALID_GA4GH_SEX_ENUMS = {"UNKNOWN_SEX", "FEMALE", "MALE", "OTHER_SEX"}
+VALID_GA4GH_KARYOTYPE_ENUMS = {
+    "UNKNOWN_KARYOTYPE",
+    "XX",
+    "XY",
+    "XO",
+    "XXY",
+    "XXX",
+    "XXYY",
+    "XXXY",
+    "XXXX",
+    "XYY",
+    "OTHER_KARYOTYPE",
+}
+ALLOWED_GENOCHAIN_SCHEMA_VERSIONS = {"2.0", "2.0.0"}
+LAYER1_FORBIDDEN_FILE_ATTR_KEYS = {
+    "geneSymbol",
+    "hgncId",
+    "variantId",
+    "chromosome",
+    "position",
+    "zygosity",
+    "allelicStateId",
+    "cohortTraitLabel",
+    "acmgClassification",
+    "genomeAssembly",
+}
+LAYER1_FORBIDDEN_PLAINTEXT_MARKERS = (
+    "ALDH2",
+    "rs671",
+    "111803962",
+    "Heterozygous",
+    "Vietnamese",
+    "Acetaldehyde",
+    "HANCESTRO:0755",
+    "MRN_",
+)
+INV11_PATHOLOGICAL_RE = re.compile(r"\b(?:PATHOGENIC|LIKELY_PATHOGENIC|CAUSATIVE|BRCA1|BRCA2)\b", re.IGNORECASE)
+
+
+def build_demo_phenopacket_pair(
+    *,
+    pseudonym_subj: str,
+    now_iso: str,
+    pinned_raw_cid: str,
+    pinned_summary_cid: str,
+    raw_data_hash: bytes,
+    summary_artifact_hash: bytes,
+    summary_key: bytes,
+    pheno_iv: Optional[bytes] = None,
+) -> tuple[dict, dict]:
+    """Build the canonical 2-layer GA4GH Phenopackets v2 pair (clinical Layer-2 + encrypted public Layer-1)."""
+    ncbitaxon_res = {
+        "id": "ncbitaxon",
+        "name": "NCBI Organismal Classification",
+        "url": "http://purl.obolibrary.org/obo/ncbitaxon.owl",
+        "version": "2024-04",
+        "namespacePrefix": "NCBITaxon",
+        "iriPrefix": "http://purl.obolibrary.org/obo/NCBITaxon_",
+    }
+    hancestro_res = {
+        "id": "hancestro",
+        "name": "Human Ancestry Ontology",
+        "url": "http://purl.obolibrary.org/obo/hancestro.owl",
+        "version": "2025-04-01",
+        "namespacePrefix": "HANCESTRO",
+        "iriPrefix": "http://purl.obolibrary.org/obo/HANCESTRO_",
+    }
+    hp_res = {
+        "id": "hp",
+        "name": "Human Phenotype Ontology",
+        "url": "http://purl.obolibrary.org/obo/hp.owl",
+        "version": "2024-04-26",
+        "namespacePrefix": "HP",
+        "iriPrefix": "http://purl.obolibrary.org/obo/HP_",
+    }
+    hgnc_res = {
+        "id": "hgnc",
+        "name": "HUGO Gene Nomenclature Committee",
+        "url": "https://www.genenames.org",
+        "version": "2024-04",
+        "namespacePrefix": "HGNC",
+        "iriPrefix": "https://www.genenames.org/data/gene-symbol-report/#!/hgnc_id/HGNC:",
+    }
+    geno_res = {
+        "id": "geno",
+        "name": "Genotype Ontology",
+        "url": "http://purl.obolibrary.org/obo/geno.owl",
+        "version": "2023-10-08",
+        "namespacePrefix": "GENO",
+        "iriPrefix": "http://purl.obolibrary.org/obo/GENO_",
+    }
+    clinical_meta_obj = {
+        "id": f"clinical-{pseudonym_subj}",
+        "files": [
+            {
+                "uri": f"ipfs://{pinned_raw_cid}",
+                "individualToFileIdentifiers": {pseudonym_subj: f"{pseudonym_subj}.vcf"},
+                "fileAttributes": {
+                    "fileFormat": "VCF v4.2",
+                    "genomeAssembly": "GRCh38",
+                    "isEncrypted": "true",
+                    "encryptionAlgorithm": "AES-256-GCM",
+                    "rawDataHash": f"0x{raw_data_hash.hex()}",
+                    "cohortTraitLabel": "Acetaldehyde Metabolism Polymorphism",
+                    "geneSymbol": "ALDH2",
+                    "hgncId": "HGNC:404",
+                    "variantId": "rs671",
+                    "chromosome": "chr12",
+                    "position": "111803962",
+                    "zygosity": "0/1 Heterozygous",
+                    "allelicStateId": "GENO:0000135",
+                    "acmgClassification": "BENIGN",
+                },
+            }
+        ],
+        "subject": {
+            "id": pseudonym_subj,
+            "sex": "UNKNOWN_SEX",
+            "karyotypicSex": "UNKNOWN_KARYOTYPE",
+            "taxonomy": {"id": "NCBITaxon:9606", "label": "Homo sapiens"},
+        },
+        "phenotypicFeatures": [
+            {"type": {"id": "HP:0001939", "label": "Acetaldehyde Metabolism Polymorphism"}, "excluded": False},
+            {"type": {"id": "HANCESTRO:0755", "label": "Vietnamese Kinh"}, "excluded": False},
+        ],
+        "diseases": [],
+        "interpretations": [],
+        "metaData": {
+            "created": now_iso,
+            "createdBy": "GenomicsBlockchainRegistry_v2",
+            "resources": [ncbitaxon_res, hancestro_res, hp_res, hgnc_res, geno_res],
+            "phenopacketSchemaVersion": "2.0.0",
+        },
+    }
+    clinical_meta_bytes = json.dumps(clinical_meta_obj, separators=(",", ":")).encode("utf-8")
+    iv = pheno_iv if pheno_iv is not None else os.urandom(12)
+    enc_clinical_hex = (
+        iv + AESGCM(summary_key).encrypt(iv, clinical_meta_bytes, b"GENOCHAIN-AES256GCM-SINGLE-V1")
+    ).hex()
+    public_meta_obj = {
+        "id": f"public-cohort-{pseudonym_subj[:16]}",
+        "files": [
+            {
+                "uri": f"ipfs://{pinned_raw_cid}",
+                "fileAttributes": {
+                    "fileFormat": "VCF v4.2",
+                    "isEncrypted": "true",
+                    "encryptionAlgorithm": "AES-256-GCM",
+                    "rawDataHash": f"0x{raw_data_hash.hex()}",
+                },
+            },
+            {
+                "uri": f"ipfs://{pinned_summary_cid}",
+                "fileAttributes": {
+                    "fileFormat": "application/pdf",
+                    "isEncrypted": "true",
+                    "encryptionAlgorithm": "AES-256-GCM",
+                    "summaryDataHash": f"0x{summary_artifact_hash.hex()}",
+                },
+            },
+        ],
+        "subject": {
+            "id": pseudonym_subj,
+            "sex": "UNKNOWN_SEX",
+            "karyotypicSex": "UNKNOWN_KARYOTYPE",
+            "taxonomy": {"id": "NCBITaxon:9606", "label": "Homo sapiens"},
+        },
+        "phenotypicFeatures": [],
+        "metaData": {
+            "created": now_iso,
+            "createdBy": "GenoChain Two-Layer GA4GH Pipeline",
+            "resources": [ncbitaxon_res],
+            "phenopacketSchemaVersion": "2.0.0",
+            "externalReferences": [
+                {"id": "GENOMICS_BLOCKCHAIN_INTEGRITY", "description": f"SHA-256 rawDataHash: 0x{raw_data_hash.hex()}"},
+                {"id": "GENOCHAIN_ENCRYPTED_PHENOPACKET_V2", "description": f"AES-256-GCM:{enc_clinical_hex}"},
+            ],
+        },
+    }
+    return clinical_meta_obj, public_meta_obj
+
+
+def validate_ga4gh_phenopacket_v2_schema(phenopacket: dict) -> tuple[bool, list[str]]:
+    """Pure GA4GH Phenopackets v2 protobuf schema validator (subject & taxonomy are optional per GA4GH v2 proto)."""
+    errors: list[str] = []
+    if not isinstance(phenopacket, dict):
+        return False, ["Phenopacket must be a JSON object"]
+    if "schemaVersion" in phenopacket:
+        errors.append("Top-level 'schemaVersion' is invalid in GA4GH v2 (use metaData.phenopacketSchemaVersion)")
+    if not isinstance(phenopacket.get("id"), str) or not phenopacket["id"].strip():
+        errors.append("Missing required non-empty string field: id")
+
+    # subject and subject.taxonomy are OPTIONAL in the GA4GH Phenopackets v2 proto
+    subj = phenopacket.get("subject")
+    if subj is not None:
+        if not isinstance(subj, dict):
+            errors.append("subject must be an object when provided")
+        else:
+            if not isinstance(subj.get("id"), str) or not subj["id"].strip():
+                errors.append("subject.id must be a non-empty string when subject is present")
+            if "sex" in subj and subj["sex"] is not None:
+                if not isinstance(subj["sex"], str) or subj["sex"] not in VALID_GA4GH_SEX_ENUMS:
+                    errors.append(f"Invalid GA4GH subject.sex enum: {subj['sex']!r}")
+            if "karyotypicSex" in subj and subj["karyotypicSex"] is not None:
+                if not isinstance(subj["karyotypicSex"], str) or subj["karyotypicSex"] not in VALID_GA4GH_KARYOTYPE_ENUMS:
+                    errors.append(f"Invalid GA4GH subject.karyotypicSex enum: {subj['karyotypicSex']!r}")
+            if "ancestry" in subj:
+                errors.append("subject must not contain non-standard 'ancestry' field")
+            if "bloodGroup" in subj:
+                errors.append("subject must not contain non-standard 'bloodGroup' field")
+            tax = subj.get("taxonomy")
+            if tax is not None:
+                if not isinstance(tax, dict) or not isinstance(tax.get("id"), str) or not tax["id"].strip():
+                    errors.append("subject.taxonomy must be an OntologyClass with non-empty id when present")
+
+    pheno_features = phenopacket.get("phenotypicFeatures")
+    if not isinstance(pheno_features, list):
+        errors.append("phenotypicFeatures must be a list")
+    else:
+        for idx, feat in enumerate(pheno_features):
+            if not isinstance(feat, dict) or not isinstance(feat.get("type"), dict):
+                errors.append(f"phenotypicFeatures[{idx}].type must be an OntologyClass object")
+                continue
+            ftype = feat["type"]
+            if not isinstance(ftype.get("id"), str) or ":" not in ftype["id"]:
+                errors.append(f"phenotypicFeatures[{idx}].type.id must be a CURIE string")
+            if not isinstance(ftype.get("label"), str) or not ftype["label"].strip():
+                errors.append(f"phenotypicFeatures[{idx}].type.label must be a non-empty string")
+            if "excluded" in feat and not isinstance(feat["excluded"], bool):
+                errors.append(f"phenotypicFeatures[{idx}].excluded must be a boolean")
+
+    if "files" in phenopacket:
+        files = phenopacket["files"]
+        if not isinstance(files, list):
+            errors.append("files must be a list when provided")
+        else:
+            for idx, fentry in enumerate(files):
+                if not isinstance(fentry, dict) or not isinstance(fentry.get("uri"), str) or not fentry["uri"].strip():
+                    errors.append(f"files[{idx}].uri must be a non-empty string")
+                elif "fileAttributes" in fentry:
+                    attrs = fentry["fileAttributes"]
+                    if not isinstance(attrs, dict) or any(
+                        not isinstance(k, str) or not isinstance(v, str) for k, v in attrs.items()
+                    ):
+                        errors.append(f"files[{idx}].fileAttributes must be map<string, string>")
+
+    meta = phenopacket.get("metaData")
+    if not isinstance(meta, dict):
+        errors.append("metaData object is required")
+    else:
+        schema_ver = meta.get("phenopacketSchemaVersion")
+        if schema_ver not in ALLOWED_GENOCHAIN_SCHEMA_VERSIONS:
+            errors.append(f"Invalid metaData.phenopacketSchemaVersion: {schema_ver!r}")
+        resources = meta.get("resources")
+        if not isinstance(resources, list):
+            errors.append("metaData.resources must be a list")
+        else:
+            declared_prefixes: set[str] = set()
+            for idx, res in enumerate(resources):
+                if not isinstance(res, dict):
+                    errors.append(f"metaData.resources[{idx}] must be an object")
+                    continue
+                for req_k in ("id", "name", "url", "version", "namespacePrefix", "iriPrefix"):
+                    if not isinstance(res.get(req_k), str) or not res[req_k].strip():
+                        errors.append(f"metaData.resources[{idx}].{req_k} must be a non-empty string")
+                if isinstance(res.get("namespacePrefix"), str) and res["namespacePrefix"].strip():
+                    declared_prefixes.add(res["namespacePrefix"].strip())
+
+            # Check CURIE prefixes used in phenotypicFeatures and optional subject.taxonomy
+            curies_to_check: list[str] = []
+            if isinstance(subj, dict) and isinstance(subj.get("taxonomy"), dict) and isinstance(subj["taxonomy"].get("id"), str):
+                curies_to_check.append(subj["taxonomy"]["id"])
+            if isinstance(pheno_features, list):
+                for feat in pheno_features:
+                    if isinstance(feat, dict) and isinstance(feat.get("type"), dict) and isinstance(feat["type"].get("id"), str):
+                        curies_to_check.append(feat["type"]["id"])
+            for curie in curies_to_check:
+                if ":" in curie:
+                    ns = curie.split(":", 1)[0]
+                    if ns not in declared_prefixes:
+                        errors.append(f"Undeclared CURIE namespace prefix '{ns}' for '{curie}' in metaData.resources")
+
+    return (len(errors) == 0), errors
+
+
+def validate_genochain_demo_policy(phenopacket: dict, *, layer: Optional[str] = None) -> tuple[bool, list[str]]:
+    """GenoChain project policy validator (2.0/2.0.0 compat, HANCESTRO:0755 clinical, benign omits diagnosis, Layer-1 0 PII, INV-11)."""
+    errors: list[str] = []
+    if not isinstance(phenopacket, dict):
+        return False, ["Phenopacket must be a JSON object"]
+
+    meta = phenopacket.get("metaData") if isinstance(phenopacket.get("metaData"), dict) else {}
+    schema_ver = meta.get("phenopacketSchemaVersion")
+    if schema_ver not in ALLOWED_GENOCHAIN_SCHEMA_VERSIONS:
+        errors.append(f"GenoChain policy requires metaData.phenopacketSchemaVersion in {sorted(ALLOWED_GENOCHAIN_SCHEMA_VERSIONS)}, got {schema_ver!r}")
+
+    ext_refs = meta.get("externalReferences") if isinstance(meta.get("externalReferences"), list) else []
+    has_enc_ref = any(isinstance(r, dict) and r.get("id") == "GENOCHAIN_ENCRYPTED_PHENOPACKET_V2" for r in ext_refs)
+    pkt_id = str(phenopacket.get("id") or "")
+    resolved_layer = layer if layer in ("clinical", "public") else (
+        "public" if (pkt_id.startswith("public-cohort-") or has_enc_ref) else "clinical"
+    )
+
+    # Benign sample policy: omit diagnosis & diseases
+    if phenopacket.get("diseases"):
+        errors.append("Benign GenoChain demo Phenopacket must omit non-empty diseases[]")
+    if "diagnosis" in phenopacket:
+        errors.append("Benign GenoChain demo Phenopacket must omit diagnosis")
+    for idx, interp in enumerate(phenopacket.get("interpretations") or []):
+        if isinstance(interp, dict) and "diagnosis" in interp:
+            errors.append(f"Benign GenoChain demo Phenopacket interpretations[{idx}] must omit diagnosis")
+
+    # INV-11: zero pathological / causative disease claims
+    sanitized_for_text = json.loads(json.dumps(phenopacket))
+    for ref in (sanitized_for_text.get("metaData") or {}).get("externalReferences") or []:
+        if isinstance(ref, dict) and ref.get("id") == "GENOCHAIN_ENCRYPTED_PHENOPACKET_V2":
+            ref["description"] = "AES-256-GCM:<CIPHERTEXT_REDACTED>"
+    plaintext_dump = json.dumps(sanitized_for_text)
+    if INV11_PATHOLOGICAL_RE.search(plaintext_dump):
+        errors.append("INV-11 violation: pathological or clinical-cancer term detected in Phenopacket")
+
+    files = phenopacket.get("files") if isinstance(phenopacket.get("files"), list) else []
+    for fidx, fentry in enumerate(files):
+        if not isinstance(fentry, dict):
+            continue
+        attrs = fentry.get("fileAttributes") if isinstance(fentry.get("fileAttributes"), dict) else {}
+        acmg = str(attrs.get("acmgClassification") or "").strip().upper()
+        if acmg in {"PATHOGENIC", "LIKELY_PATHOGENIC"}:
+            errors.append(f"INV-11 violation: files[{fidx}].fileAttributes.acmgClassification={acmg!r} is forbidden")
+
+    pheno_features = phenopacket.get("phenotypicFeatures") if isinstance(phenopacket.get("phenotypicFeatures"), list) else []
+
+    if resolved_layer == "clinical":
+        if not any(
+            isinstance(f, dict) and isinstance(f.get("type"), dict) and f["type"].get("id") == "HANCESTRO:0755"
+            for f in pheno_features
+        ):
+            errors.append("Clinical Layer-2 Phenopacket must include HANCESTRO:0755 ancestry feature")
+        if any(
+            isinstance(f, dict) and isinstance(f.get("type"), dict) and str(f["type"].get("id") or "").startswith("SO:")
+            for f in pheno_features
+        ):
+            errors.append("Clinical Layer-2 phenotypicFeatures must not place Sequence Ontology SO:* codes as phenotypes")
+        if not files or not isinstance(files[0], dict):
+            errors.append("Clinical Layer-2 Phenopacket requires at least one file entry")
+        else:
+            attrs = files[0].get("fileAttributes") if isinstance(files[0].get("fileAttributes"), dict) else {}
+            if attrs.get("isEncrypted") != "true" or attrs.get("encryptionAlgorithm") != "AES-256-GCM":
+                errors.append("Clinical Layer-2 fileAttributes must declare AES-256-GCM encrypted payload")
+    else:
+        # Layer-1 public shell: 0 PII / 0 sensitive clinical traits
+        if len(pheno_features) > 0:
+            errors.append("Layer-1 public Phenopacket must have empty phenotypicFeatures[]")
+        subj = phenopacket.get("subject")
+        if isinstance(subj, dict):
+            sid = str(subj.get("id") or "")
+            if not (sid.startswith("ANON_") or sid.startswith("COHORT_")):
+                errors.append(f"Layer-1 subject.id must be pseudonymous (ANON_*/COHORT_*), got {sid!r}")
+        for fidx, fentry in enumerate(files):
+            if not isinstance(fentry, dict):
+                continue
+            if "individualToFileIdentifiers" in fentry:
+                errors.append(f"Layer-1 files[{fidx}] must omit individualToFileIdentifiers")
+            attrs = fentry.get("fileAttributes") if isinstance(fentry.get("fileAttributes"), dict) else {}
+            leaked_keys = sorted(LAYER1_FORBIDDEN_FILE_ATTR_KEYS.intersection(attrs.keys()))
+            if leaked_keys:
+                errors.append(f"Layer-1 files[{fidx}].fileAttributes leaked sensitive keys: {leaked_keys}")
+        for marker in LAYER1_FORBIDDEN_PLAINTEXT_MARKERS:
+            if marker in plaintext_dump:
+                errors.append(f"Layer-1 public Phenopacket leaked sensitive plaintext marker {marker!r}")
+        enc_desc = next(
+            (
+                str(r.get("description") or "")
+                for r in ext_refs
+                if isinstance(r, dict) and r.get("id") == "GENOCHAIN_ENCRYPTED_PHENOPACKET_V2"
+            ),
+            "",
+        )
+        if not enc_desc.startswith("AES-256-GCM:") or len(enc_desc) <= len("AES-256-GCM:") + 24:
+            errors.append("Layer-1 public Phenopacket missing valid GENOCHAIN_ENCRYPTED_PHENOPACKET_V2 AES-256-GCM envelope")
+
+    return (len(errors) == 0), errors
+
+
 def main():
     import argparse
 
@@ -590,7 +975,7 @@ def main():
     print("    [OK] verifyDatasetBoundTrait(uint256,bytes32) & claimDatasetAttestedZkBounty(...) [Groth16 BN254]")
 
     if offline_allowed:
-        # DEMO-06: Run full offline cryptographic & schema self-test and return BEFORE touching live RPC (:8545)
+        # DEMO-06: Run full offline cryptographic, shared Phenopacket pair, split schema/policy validators & negative self-tests
         test_pdf = build_iso32000_pdf_summary(["GenoChain Offline Self-Test", "Line 2: Structured ISO 32000 PDF"])
         assert test_pdf.startswith(b"%PDF-1.4") and b"T* (Line 2:" in test_pdf
         off_aes_key = AESGCM.generate_key(bit_length=256)
@@ -607,8 +992,64 @@ def main():
             abi_encode(["string", "string", "string", "bytes32"], ["GENOCHAIN_BLIND_TAG_V1", "gene", "ALDH2", off_private_salt])
         )
         assert len(off_tag) == 32
+
+        off_raw_hash = compute_raw_hash(off_ct)
+        off_sum_hash = compute_raw_hash(test_pdf)
+        off_raw_cid = compute_ipfs_cidv0(off_ct)
+        off_sum_cid = compute_ipfs_cidv0(test_pdf)
+        off_subj = f"ANON_{hashlib.sha256(b'OFFLINE_DEMO:' + off_raw_hash).hexdigest()[:32]}"
+        off_sum_key = AESGCM.generate_key(bit_length=256)
+        off_clinical, off_public = build_demo_phenopacket_pair(
+            pseudonym_subj=off_subj,
+            now_iso=datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            pinned_raw_cid=off_raw_cid,
+            pinned_summary_cid=off_sum_cid,
+            raw_data_hash=off_raw_hash,
+            summary_artifact_hash=off_sum_hash,
+            summary_key=off_sum_key,
+        )
+
+        # Positive validation: both clinical & public layers pass GA4GH v2 schema + GenoChain policy
+        ok_clin_schema, errs_clin_schema = validate_ga4gh_phenopacket_v2_schema(off_clinical)
+        assert ok_clin_schema, f"Clinical GA4GH v2 schema failed: {errs_clin_schema}"
+        ok_pub_schema, errs_pub_schema = validate_ga4gh_phenopacket_v2_schema(off_public)
+        assert ok_pub_schema, f"Public GA4GH v2 schema failed: {errs_pub_schema}"
+        ok_clin_pol, errs_clin_pol = validate_genochain_demo_policy(off_clinical, layer="clinical")
+        assert ok_clin_pol, f"Clinical GenoChain policy failed: {errs_clin_pol}"
+        ok_pub_pol, errs_pub_pol = validate_genochain_demo_policy(off_public, layer="public")
+        assert ok_pub_pol, f"Public GenoChain policy failed: {errs_pub_pol}"
+
+        # Pure GA4GH v2 proto allows omitting optional `subject` & `taxonomy` while accepting "2.0" / "2.0.0"
+        minimal_ga4gh = {
+            "id": "ga4gh-minimal-no-subject",
+            "phenotypicFeatures": [],
+            "metaData": {"phenopacketSchemaVersion": "2.0", "resources": []},
+        }
+        ok_min, errs_min = validate_ga4gh_phenopacket_v2_schema(minimal_ga4gh)
+        assert ok_min, f"Minimal GA4GH v2 packet without optional subject/taxonomy should pass schema: {errs_min}"
+
+        # Negative test 1: Layer-1 public leak (geneSymbol + phenotypicFeatures) MUST fail GenoChain policy
+        leaked_public = json.loads(json.dumps(off_public))
+        leaked_public["files"][0]["fileAttributes"]["geneSymbol"] = "ALDH2"
+        leaked_public["phenotypicFeatures"] = [{"type": {"id": "NCBITaxon:9606", "label": "Homo sapiens"}, "excluded": False}]
+        neg1_ok, neg1_errs = validate_genochain_demo_policy(leaked_public, layer="public")
+        assert not neg1_ok and neg1_errs, "Negative test 1 failed: Layer-1 PII/trait leak was not rejected"
+
+        # Negative test 2: INV-11 pathological claim + diagnosis MUST fail GenoChain policy
+        bad_clinical = json.loads(json.dumps(off_clinical))
+        bad_clinical["files"][0]["fileAttributes"]["acmgClassification"] = "PATHOGENIC"
+        bad_clinical["diseases"] = [{"term": {"id": "MONDO:0000001", "label": "Pathological"}}]
+        neg2_ok, neg2_errs = validate_genochain_demo_policy(bad_clinical, layer="clinical")
+        assert not neg2_ok and neg2_errs, "Negative test 2 failed: INV-11 PATHOGENIC / diseases was not rejected"
+
+        # Negative test 3: Invalid GA4GH v2 schema (missing id + invalid schemaVersion) MUST fail schema validator
+        bad_schema = {"phenotypicFeatures": [], "metaData": {"phenopacketSchemaVersion": "1.0", "resources": []}}
+        neg3_ok, neg3_errs = validate_ga4gh_phenopacket_v2_schema(bad_schema)
+        assert not neg3_ok and neg3_errs, "Negative test 3 failed: invalid GA4GH v2 schema was not rejected"
+
         print(
-            "[*] Chế độ --offline-demo: Xác nhận ABI binding, PDF-1.4 đa dòng, AES-256-GCM, RSA-OAEP-2048 & CSPRNG blind tag đạt chuẩn 100% (0 giao dịch EVM)."
+            "[*] Chế độ --offline-demo: Xác nhận ABI binding, PDF-1.4 đa dòng, AES-256-GCM, RSA-OAEP-2048, "
+            "CSPRNG blind tag, Phenopacket v2 cặp 2 lớp & 3 ca phủ định đạt chuẩn 100% (0 giao dịch EVM)."
         )
         return
 
@@ -738,137 +1179,24 @@ def main():
     pinned_summary_cid = kubo_sum_cid or compute_ipfs_cidv0(encrypted_summary_payload)
 
     # 2-Layer Privacy GA4GH Phenopacket v2 (public cohort shell + AES-256-GCM encrypted clinical payload)
-    ncbitaxon_res = {
-        "id": "ncbitaxon",
-        "name": "NCBI Organismal Classification",
-        "url": "http://purl.obolibrary.org/obo/ncbitaxon.owl",
-        "version": "2024-04",
-        "namespacePrefix": "NCBITaxon",
-        "iriPrefix": "http://purl.obolibrary.org/obo/NCBITaxon_",
-    }
-    hancestro_res = {
-        "id": "hancestro",
-        "name": "Human Ancestry Ontology",
-        "url": "http://purl.obolibrary.org/obo/hancestro.owl",
-        "version": "2025-04-01",
-        "namespacePrefix": "HANCESTRO",
-        "iriPrefix": "http://purl.obolibrary.org/obo/HANCESTRO_",
-    }
-    hp_res = {
-        "id": "hp",
-        "name": "Human Phenotype Ontology",
-        "url": "http://purl.obolibrary.org/obo/hp.owl",
-        "version": "2024-04-26",
-        "namespacePrefix": "HP",
-        "iriPrefix": "http://purl.obolibrary.org/obo/HP_",
-    }
-    hgnc_res = {
-        "id": "hgnc",
-        "name": "HUGO Gene Nomenclature Committee",
-        "url": "https://www.genenames.org",
-        "version": "2024-04",
-        "namespacePrefix": "HGNC",
-        "iriPrefix": "https://www.genenames.org/data/gene-symbol-report/#!/hgnc_id/HGNC:",
-    }
-    geno_res = {
-        "id": "geno",
-        "name": "Genotype Ontology",
-        "url": "http://purl.obolibrary.org/obo/geno.owl",
-        "version": "2023-10-08",
-        "namespacePrefix": "GENO",
-        "iriPrefix": "http://purl.obolibrary.org/obo/GENO_",
-    }
-    clinical_meta_obj = {
-        "id": f"clinical-{pseudonym_subj}",
-        "files": [
-            {
-                "uri": f"ipfs://{pinned_raw_cid}",
-                "individualToFileIdentifiers": {pseudonym_subj: f"{pseudonym_subj}.vcf"},
-                "fileAttributes": {
-                    "fileFormat": "VCF v4.2",
-                    "genomeAssembly": "GRCh38",
-                    "isEncrypted": "true",
-                    "encryptionAlgorithm": "AES-256-GCM",
-                    "rawDataHash": f"0x{raw_data_hash.hex()}",
-                    "cohortTraitLabel": "Acetaldehyde Metabolism Polymorphism",
-                    "geneSymbol": "ALDH2",
-                    "hgncId": "HGNC:404",
-                    "variantId": "rs671",
-                    "chromosome": "chr12",
-                    "position": "111803962",
-                    "zygosity": "0/1 Heterozygous",
-                    "allelicStateId": "GENO:0000135",
-                    "acmgClassification": "BENIGN",
-                },
-            }
-        ],
-        "subject": {
-            "id": pseudonym_subj,
-            "sex": "UNKNOWN_SEX",
-            "karyotypicSex": "UNKNOWN_KARYOTYPE",
-            "taxonomy": {"id": "NCBITaxon:9606", "label": "Homo sapiens"},
-        },
-        "phenotypicFeatures": [
-            {"type": {"id": "HP:0001939", "label": "Acetaldehyde Metabolism Polymorphism"}, "excluded": False},
-            {"type": {"id": "HANCESTRO:0755", "label": "Vietnamese Kinh"}, "excluded": False},
-        ],
-        "diseases": [],
-        "interpretations": [],
-        "metaData": {
-            "created": now_iso,
-            "createdBy": "GenomicsBlockchainRegistry_v2",
-            "resources": [ncbitaxon_res, hancestro_res, hp_res, hgnc_res, geno_res],
-            "phenopacketSchemaVersion": "2.0.0",
-        },
-    }
-    clinical_meta_bytes = json.dumps(clinical_meta_obj, separators=(",", ":")).encode("utf-8")
-    pheno_iv = os.urandom(12)
-    enc_clinical_hex = (
-        pheno_iv + AESGCM(summary_key).encrypt(pheno_iv, clinical_meta_bytes, b"GENOCHAIN-AES256GCM-SINGLE-V1")
-    ).hex()
-    public_meta_bytes = json.dumps(
-        {
-            "id": f"public-cohort-{pseudonym_subj[:16]}",
-            "files": [
-                {
-                    "uri": f"ipfs://{pinned_raw_cid}",
-                    "fileAttributes": {
-                        "fileFormat": "VCF v4.2",
-                        "isEncrypted": "true",
-                        "encryptionAlgorithm": "AES-256-GCM",
-                        "rawDataHash": f"0x{raw_data_hash.hex()}",
-                    },
-                },
-                {
-                    "uri": f"ipfs://{pinned_summary_cid}",
-                    "fileAttributes": {
-                        "fileFormat": "application/pdf",
-                        "isEncrypted": "true",
-                        "encryptionAlgorithm": "AES-256-GCM",
-                        "summaryDataHash": f"0x{summary_artifact_hash.hex()}",
-                    },
-                },
-            ],
-            "subject": {
-                "id": pseudonym_subj,
-                "sex": "UNKNOWN_SEX",
-                "karyotypicSex": "UNKNOWN_KARYOTYPE",
-                "taxonomy": {"id": "NCBITaxon:9606", "label": "Homo sapiens"},
-            },
-            "phenotypicFeatures": [],
-            "metaData": {
-                "created": now_iso,
-                "createdBy": "GenoChain Two-Layer GA4GH Pipeline",
-                "resources": [ncbitaxon_res],
-                "phenopacketSchemaVersion": "2.0.0",
-                "externalReferences": [
-                    {"id": "GENOMICS_BLOCKCHAIN_INTEGRITY", "description": f"SHA-256 rawDataHash: 0x{raw_data_hash.hex()}"},
-                    {"id": "GENOCHAIN_ENCRYPTED_PHENOPACKET_V2", "description": f"AES-256-GCM:{enc_clinical_hex}"},
-                ],
-            },
-        },
-        indent=2,
-    ).encode("utf-8")
+    clinical_meta_obj, public_meta_obj = build_demo_phenopacket_pair(
+        pseudonym_subj=pseudonym_subj,
+        now_iso=now_iso,
+        pinned_raw_cid=pinned_raw_cid,
+        pinned_summary_cid=pinned_summary_cid,
+        raw_data_hash=raw_data_hash,
+        summary_artifact_hash=summary_artifact_hash,
+        summary_key=summary_key,
+    )
+    ok_clin_schema, errs_clin_schema = validate_ga4gh_phenopacket_v2_schema(clinical_meta_obj)
+    assert ok_clin_schema, f"Clinical GA4GH v2 schema failed: {errs_clin_schema}"
+    ok_pub_schema, errs_pub_schema = validate_ga4gh_phenopacket_v2_schema(public_meta_obj)
+    assert ok_pub_schema, f"Public GA4GH v2 schema failed: {errs_pub_schema}"
+    ok_clin_pol, errs_clin_pol = validate_genochain_demo_policy(clinical_meta_obj, layer="clinical")
+    assert ok_clin_pol, f"Clinical GenoChain policy failed: {errs_clin_pol}"
+    ok_pub_pol, errs_pub_pol = validate_genochain_demo_policy(public_meta_obj, layer="public")
+    assert ok_pub_pol, f"Public GenoChain policy failed: {errs_pub_pol}"
+    public_meta_bytes = json.dumps(public_meta_obj, indent=2).encode("utf-8")
     metadata_artifact_hash = compute_raw_hash(public_meta_bytes)
     kubo_meta_cid = upload_to_kubo(
         public_meta_bytes, "phenopacket_metadata.json", kubo_rpc=kubo_rpc, allow_offline=offline_allowed

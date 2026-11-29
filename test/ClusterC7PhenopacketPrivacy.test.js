@@ -1,6 +1,8 @@
 import { expect } from "chai";
 import hre from "hardhat";
+import fs from "node:fs";
 import http from "node:http";
+import path from "node:path";
 import {
   clearVaultMemoryCache,
   computeDataHash,
@@ -733,6 +735,15 @@ describe("Cluster C7 — Two-Layer Phenopacket Privacy, Ontology Accuracy, Hones
       // Allowed public attribute ("format") still matches under "GENOCHAIN_COHORT_SALT_V1"
       const publicFormatTag = computeBlindTagHex("format", "VCF v4.2", "GENOCHAIN_COHORT_SALT_V1");
       expect(await registry.matchesBlindTag(1n, publicFormatTag)).to.equal(true);
+
+      // Sibling UI sweep: PatientSovereignVault never defaults private blind tags to public salt, and GenomicFilterBar exposes format/platform
+      const vaultUiSrc = fs.readFileSync(path.resolve("frontend/src/features/donor/PatientSovereignVault.jsx"), "utf8");
+      const filterBarSrc = fs.readFileSync(path.resolve("frontend/src/features/researcher/GenomicFilterBar.jsx"), "utf8");
+      expect(vaultUiSrc).to.not.include("useState(DEFAULT_PUBLIC_COHORT_SALT)");
+      expect(vaultUiSrc).to.not.include("cleanSalt || DEFAULT_PUBLIC_COHORT_SALT");
+      expect(vaultUiSrc).to.include("PUBLIC_BLIND_TRAIT_KEYS");
+      expect(filterBarSrc).to.include('<option value="format">');
+      expect(filterBarSrc).to.include('<option value="platform">');
     } finally {
       if (prevKubo === undefined) delete process.env.KUBO_RPC;
       else process.env.KUBO_RPC = prevKubo;

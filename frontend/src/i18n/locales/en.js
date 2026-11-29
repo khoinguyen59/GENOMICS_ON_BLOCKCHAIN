@@ -368,7 +368,7 @@ export const en = {
   vaultDispatcherOn: "Auto-Dispatch: ON", vaultBlindTagsQueued: "Queued Blind Tags",
   vaultRemoveTagTitle: "Remove blind tag", vaultAddTagTitle: "Add blinded trait tag",
   vaultAddTagBtn: "Add Tag", escrowManualExtTag: "+7d Manual Hold",
-  filterSearchKeyTrait: "Trait (trait)", filterSearchKeyRsid: "dbSNP rsID (rsid)",
+  filterSearchKeyTrait: "Trait (trait)", filterSearchKeyRsid: "dbSNP rsID (rsid)", filterSearchKeyFormat: "Format (format)", filterSearchKeyPlatform: "Platform (platform)",
   escrowDisputeTimeoutClaiming: "Claiming 30-day arbitration timeout refund...", escrowDisputeTimeoutSuccess: "Arbitration timeout refund settled to your wallet!",
   licensedReuseFeeLabel: "reuse fee", escrowDisputeDeadlineLabel: "Dispute Window Ends:",
   escrowDisputeTimeoutDeadlineLabel: "Arbitration Timeout Unlocks:", btnClaimDisputeTimeoutRefund: "Claim Timeout Refund",

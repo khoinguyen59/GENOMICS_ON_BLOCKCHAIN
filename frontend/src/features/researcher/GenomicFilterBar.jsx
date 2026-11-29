@@ -379,6 +379,8 @@ export default function GenomicFilterBar({ children, onPurchase }) {
           <option value="hpo">{t("filterSearchKeyHpo")}</option>
           <option value="ancestry">{t("filterSearchKeyAncestry")}</option>
           <option value="rsid">{t("filterSearchKeyRsid") || "dbSNP rsID (rsid)"}</option>
+          <option value="format">{t("filterSearchKeyFormat")}</option>
+          <option value="platform">{t("filterSearchKeyPlatform")}</option>
         </select>
         <input
           id="blind-search-val"

@@ -1796,9 +1796,11 @@ export async function gcUnreferencedOrphanPins({
   const totalCount = Number(await registry.dataCount());
   for (let id = 1; id <= totalCount; id += 1) {
     const d = await registry.getGenomicData(id);
-    markReferenced(d?.rawCiphertextCid ?? d?.[2]);
-    markReferenced(d?.summaryCiphertextCid ?? d?.[3]);
-    markReferenced(d?.metadataCid ?? d?.[4]);
+    // GenomicData struct layout: [0]=dataId, [1]=tokenId, [2]=currentOwner, [3]=rawDataHash,
+    // [4]=rawCiphertextCid, [5]=summaryCiphertextCid, [6]=metadataCid
+    markReferenced(d?.rawCiphertextCid ?? d?.[4]);
+    markReferenced(d?.summaryCiphertextCid ?? d?.[5]);
+    markReferenced(d?.metadataCid ?? d?.[6]);
     if (nft && typeof nft.tokenURI === "function") {
       try {
         const uri = await nft.tokenURI(d?.tokenId ?? d?.[1] ?? id);

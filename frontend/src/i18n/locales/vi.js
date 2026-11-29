@@ -368,7 +368,7 @@ export const vi = {
   vaultDispatcherOn: "Gửi Tự Động: BẬT", vaultBlindTagsQueued: "Thẻ Ẩn Danh Đang Chờ",
   vaultRemoveTagTitle: "Xóa thẻ ẩn danh", vaultAddTagTitle: "Thêm thẻ đặc tính ẩn danh",
   vaultAddTagBtn: "Thêm Thẻ", escrowManualExtTag: "+7 ngày giữ thủ công",
-  filterSearchKeyTrait: "Tính trạng (trait)", filterSearchKeyRsid: "Mã dbSNP rsID (rsid)",
+  filterSearchKeyTrait: "Tính trạng (trait)", filterSearchKeyRsid: "Mã dbSNP rsID (rsid)", filterSearchKeyFormat: "Định dạng (format)", filterSearchKeyPlatform: "Nền tảng (platform)",
   escrowDisputeTimeoutClaiming: "Đang yêu cầu hoàn tiền hết hạn trọng tài 30 ngày...", escrowDisputeTimeoutSuccess: "Đã hoàn tiền ký quỹ do quá hạn trọng tài về ví!",
   licensedReuseFeeLabel: "phí tái sử dụng", escrowDisputeDeadlineLabel: "Hạn Khiếu Nại Kết Thúc:",
   escrowDisputeTimeoutDeadlineLabel: "Hoàn Tiền Quá Hạn Trọng Tài:", btnClaimDisputeTimeoutRefund: "Nhận Hoàn Tiền Quá Hạn",

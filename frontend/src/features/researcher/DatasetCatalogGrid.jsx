@@ -35,6 +35,7 @@ export default function DatasetCatalogGrid({ onPurchase }) {
     <div className="opensea-nft-grid">
       {filteredDatasets.map((ds) => {
         const purchasedItem = purchasedData.find((p) => p.dataId === ds.dataId);
+        const viewDs = purchasedItem?.clinicalPhenopacketUnlocked ? { ...ds, ...purchasedItem } : ds;
         const isPurchased = Boolean(purchasedItem);
         const isEscrowDisputed = Boolean(purchasedItem?.escrowInfo?.isDisputed);
         const isEscrowPendingDelivery = Boolean(
@@ -42,10 +43,10 @@ export default function DatasetCatalogGrid({ onPurchase }) {
           !(purchasedItem?.capsuleDelivered ?? purchasedItem?.escrowInfo?.capsuleDelivered)
         );
         const isOwner = account && ds.owner.toLowerCase() === account.toLowerCase();
-        const displayTitle = getLocalizedTitle ? getLocalizedTitle(ds, lang) : ds.disease;
+        const displayTitle = getLocalizedTitle ? getLocalizedTitle(viewDs, lang) : viewDs.disease;
         const displayCategory = getLocalizedSignificance
-          ? getLocalizedSignificance(ds.clinicalSignificance, lang)
-          : (ds.clinicalSignificance || "UNSPECIFIED");
+          ? getLocalizedSignificance(viewDs.clinicalSignificance, lang)
+          : (viewDs.clinicalSignificance || "UNSPECIFIED");
 
         return (
           <article
@@ -57,20 +58,20 @@ export default function DatasetCatalogGrid({ onPurchase }) {
               <button
                 type="button"
                 className="nft-card-image-scaler"
-                onClick={() => setSelectedAssetModal(ds)}
+                onClick={() => setSelectedAssetModal(viewDs)}
                 aria-label={`${t("inspectProofs") || "View Details"}: ${displayTitle}`}
               >
-                <GenomicVisualCover dataset={ds} height={190} showAvatar={false} showBadges={false} />
+                <GenomicVisualCover dataset={viewDs} height={190} showAvatar={false} showBadges={false} />
               </button>
 
               {/* Top Floating Badges */}
               <div className="nft-card-overlay-top">
                 <div className="nft-gene-badge">
-                  <span className="gene-name">{ds.geneSymbol?.split(" ")?.[0] || ds.gene || "—"}</span>
-                  <span className="gene-chrom">{ds.chromosome || "—"}</span>
+                  <span className="gene-name">{viewDs.geneSymbol?.split(" ")?.[0] || viewDs.gene || "—"}</span>
+                  <span className="gene-chrom">{viewDs.chromosome || "—"}</span>
                 </div>
                 <div className="nft-format-badge">
-                  <span>{ds.format || "N/A"}</span>
+                  <span>{viewDs.format || "N/A"}</span>
                 </div>
               </div>
 
@@ -78,7 +79,7 @@ export default function DatasetCatalogGrid({ onPurchase }) {
               <button
                 type="button"
                 className="nft-hover-inspect-btn"
-                onClick={() => setSelectedAssetModal(ds)}
+                onClick={() => setSelectedAssetModal(viewDs)}
                 title={t("inspectProofs") || "View Details"}
                 aria-label={t("inspectProofs") || "View Details"}
               >
@@ -91,11 +92,11 @@ export default function DatasetCatalogGrid({ onPurchase }) {
               className="nft-card-content"
               role="button"
               tabIndex={0}
-              onClick={() => setSelectedAssetModal(ds)}
+              onClick={() => setSelectedAssetModal(viewDs)}
               onKeyDown={(e) => {
                 if (e.key === "Enter" || e.key === " ") {
                   e.preventDefault();
-                  setSelectedAssetModal(ds);
+                  setSelectedAssetModal(viewDs);
                 }
               }}
             >
@@ -106,8 +107,8 @@ export default function DatasetCatalogGrid({ onPurchase }) {
                 </div>
                 <span className="nft-creator-name">
                   {lang === "vi"
-                    ? ds.categoryVi || ds.clinicalSignificance
-                    : ds.categoryEn || ds.clinicalSignificance}
+                    ? viewDs.categoryVi || viewDs.clinicalSignificance
+                    : viewDs.categoryEn || viewDs.clinicalSignificance}
                 </span>
                 {ds.metadataVerificationStatus === "verified" && !ds.metadataTampered ? (
                   <span data-verification-badge="verified" title={t("evmSha256Match") || "EVM SHA-256 MATCH"} style={{ display: "inline-flex", alignItems: "center" }}>
@@ -148,10 +149,10 @@ export default function DatasetCatalogGrid({ onPurchase }) {
                   {displayCategory}
                 </span>
                 <span className="nft-trait-pill mono">
-                  {ds.rsId || "—"}
+                  {viewDs.rsId || "—"}
                 </span>
                 <span className="nft-trait-pill subtle">
-                  {ds.ancestry ? ds.ancestry.split(" ")?.[0] : "—"}
+                  {viewDs.ancestry ? viewDs.ancestry.split(" ")?.[0] : "—"}
                 </span>
               </div>
             </div>

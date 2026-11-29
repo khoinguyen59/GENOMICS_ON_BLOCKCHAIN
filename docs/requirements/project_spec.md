@@ -38,7 +38,7 @@
 | Tham Số Kỹ Thuật | Giá Trị Giới Hạn | Ý Nghĩa / Chuẩn Áp Dụng |
 | :--- | :--- | :--- |
 | **Trần Bytecode Hợp Đồng** | **24,576 bytes** | Giới hạn tối đa của EVM theo tiêu chuẩn **EIP-170** |
-| **Bytecode `GenomicsRegistry`** | **23,104 bytes** (Dư **1,472 bytes**) | Đã phân tách mô-đun phi lưu ký (`GenomicsMetadataStore` `11,519 B` với kiểm soát ASCII khóa công khai, `GenomicsEscrowEngine` `12,168 B` với `onlyRegistry` cả trên đọc capsule và `REPAUSE_COOLDOWN = 15m`; initcode `GenomicsRegistry` `48,417 B` / deploy +96 B args `48,513 B <= 49,152 B` dư `639 B`) và `optimizer.runs: 200` (`viaIR: true`), giữ nguyên `100%` lưu ký `$GENO`, trần `MAX_PRICE = 100M $GENO`, khóa tạm `EIP-1153`, `Ownable2Step` + `GenomicTimelock` tự trị (`5,279 B`, OpenZeppelin `TimelockController`, `admin=address(0)`), `GenomicNFT` (`18,662 B`), `GenomicZkVerifier` (`19,639 B`) & `GenomicToken` (`5,626 B`), đạt `0` cảnh báo Solhint (`--max-warnings 0`) và `0` lỗi High/Medium Slither (`100` raw / `80` prod) |
+| **Bytecode `GenomicsRegistry`** | **23,104 bytes** (Dư **1,472 bytes**) | Đã phân tách mô-đun phi lưu ký (`GenomicsMetadataStore` `11,519 B` với kiểm soát ASCII khóa công khai, `GenomicsEscrowEngine` `12,168 B` với `onlyRegistry` cả trên đọc capsule và `REPAUSE_COOLDOWN = 15m`; initcode `GenomicsRegistry` `48,417 B` / deploy +96 B args `48,513 B <= 49,152 B` dư `639 B`) và `optimizer.runs: 200` (`viaIR: true`), giữ nguyên `100%` lưu ký `$GENO`, trần `MAX_PRICE = 100M $GENO`, khóa tạm `EIP-1153`, `Ownable2Step` + `GenomicTimelock` tự trị (`5,279 B`, OpenZeppelin `TimelockController`, `admin=address(0)`), `GenomicNFT` (`18,662 B`), `GenomicZkVerifier` (`21,050 B`) & `GenomicToken` (`5,626 B`), đạt `0` cảnh báo Solhint (`--max-warnings 0`) và `0` lỗi High/Medium Slither (`105` raw / `84` prod) |
 | **Tổng Cung Khởi Tạo / Trần $GENO** | **10,000,000 $GENO** khởi tạo / trần cứng **100,000,000 $GENO** (`18` decimals) | Đúc khởi tạo cho Contract Owner khi deploy; `mint()` và faucet bị chặn cứng bởi `MAX_TOTAL_SUPPLY` |
 | **Hạn Mức Faucet Mỗi Lần** | **1,000 $GENO** / lần gọi | Phục vụ thử nghiệm và nghiên cứu viên |
 | **Thời Gian Cooldown Faucet** | **3,600 giây (1 giờ)** | Chống bòn rút Sybil kép trên cả `msg.sender` và `to`, chặn hợp đồng (`extcodesize == 0`) & khóa giao dịch tạm thời `EIP-1153` (`TLOAD`/`TSTORE`) |
@@ -52,9 +52,9 @@
 ### 4.1 Định dạng tệp dữ liệu được hỗ trợ
 * **VCF v4.2 & VCF.GZ (Variant Call Format / BGZF):** Lưu trữ biến dị nucleotide đơn (SNP), thêm/mất đoạn (Indel) dạng văn bản hoặc nén nhị phân nguyên vẹn.
 * **BAM & Crypt4GH (`.bam`, `.c4gh`):** Luồng nhị phân căn chỉnh giải trình tự và container mã hóa sinh học không biến đổi UTF-8.
-* **FASTQ (NGS Raw Reads):** Chuỗi nucleotide đọc thô kèm thang điểm chất lượng Phred (+33 Q30) từ hệ máy giải trình tự Illumina.
+* **FASTQ (NGS Raw Reads):** Chuỗi nucleotide đọc thô kèm chuỗi mã hóa chất lượng ASCII Phred+33 trên từng lượt đọc của hệ máy giải trình tự (báo cáo tóm tắt PDF không tự bịa điểm chất lượng khi thiếu phép đo).
 * **FASTA (Chromosomal / Contigs):** Trình tự nucleotide tham chiếu hệ gen ty thể (chrM) và contig chuẩn GRCh38.
-* **JSON (GA4GH Phenopackets v2):** Metadata công khai mô tả kiểu hình, tính trạng, cơ sở dữ liệu đối chiếu.
+* **JSON (GA4GH Phenopackets v2 hai lớp — `PRIV-01`):** Vỏ công khai `metadataCid` chỉ công bố thông số tệp & loài cấp cohort (`NCBITaxon:9606`, `0` đặc tính cá thể nhạy cảm) kèm phong bì lâm sàng mã hóa `GENOCHAIN_ENCRYPTED_PHENOPACKET_V2` mở khóa sau mua.
 * **PDF (Genomic Report):** Báo cáo tóm tắt phân tích hoặc chứng chỉ giải trình tự mã hóa nhị phân.
 
 ### 4.2 Danh mục 13 bộ dữ liệu mẫu (Presets)

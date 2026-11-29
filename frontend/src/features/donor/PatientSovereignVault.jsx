@@ -33,7 +33,9 @@ import {
   buildResearcherCohortSearchEnvelope,
   getAllCohortBlindSaltsPersistent,
   persistCohortBlindSaltAsync,
-  rotateRevokedDatasetEncryption
+  rotateRevokedDatasetEncryption,
+  generatePrivateCohortSaltHex,
+  PUBLIC_BLIND_TRAIT_KEYS
 } from "../../services/datasetService";
 import { useModalFocusTrap } from "../../hooks/useModalFocusTrap";
 import { runWithConcurrency } from "../../utils/asyncResilience";
@@ -49,14 +51,24 @@ import {
 const DEFAULT_PUBLIC_COHORT_SALT = "GENOCHAIN_COHORT_SALT_V1";
 
 function generatePrivateBlindSalt() {
-  const bytes = new Uint8Array(16);
-  if (typeof window !== "undefined" && window.crypto?.getRandomValues) {
-    window.crypto.getRandomValues(bytes);
-  } else if (globalThis.crypto?.getRandomValues) {
-    globalThis.crypto.getRandomValues(bytes);
+  const bytes = new Uint8Array(32);
+  try {
+    if (typeof window !== "undefined" && window.crypto?.getRandomValues) {
+      window.crypto.getRandomValues(bytes);
+    } else if (globalThis.crypto?.getRandomValues) {
+      globalThis.crypto.getRandomValues(bytes);
+    }
+    return generatePrivateCohortSaltHex ? "0x" + Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("") : "";
+  } finally {
+    bytes.fill(0);
   }
-  const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
-  return `PRIVATE_COHORT_${hex}`;
+}
+
+function isNonPlaceholderBlindValue(val) {
+  const s = String(val || "").trim();
+  if (!s || s === "UNSPECIFIED" || s === "N/A") return false;
+  if (/^(?:Target Locus:|Molecular Genomic Cohort #|Mẫu Hệ Gen Phân Tử #)/i.test(s)) return false;
+  return true;
 }
 
 function loadBlindTagsFromSession(addr) {
@@ -162,7 +174,7 @@ export default function PatientSovereignVault({
   const [tagsModalData, setTagsModalData] = useState(null);
   const [tagKeyInput, setTagKeyInput] = useState("gene");
   const [tagValInput, setTagValInput] = useState("ALDH2");
-  const [tagSaltInput, setTagSaltInput] = useState(DEFAULT_PUBLIC_COHORT_SALT);
+  const [tagSaltInput, setTagSaltInput] = useState("");
   const [tagEntries, setTagEntries] = useState([]);
   const [escrowModalData, setEscrowModalData] = useState(null);
   const [escrowModalNowSec, setEscrowModalNowSec] = useState(() => Math.floor(Date.now() / 1000));
@@ -1173,22 +1185,26 @@ export default function PatientSovereignVault({
                             const persisted = freshSessionMap[d.dataId] || savedTagsByDataId[d.dataId] || null;
                             if (persisted && Array.isArray(persisted.entries)) {
                               setTagEntries(persisted.entries);
-                              // F27: Never silently revert a custom-salted dataset back to the public default salt
-                              setTagSaltInput(
-                                persisted.salt || (persisted.customSaltUsed ? "" : DEFAULT_PUBLIC_COHORT_SALT)
-                              );
+                              // F-09 / PRIV-03: Preserve persisted private cohort salt; never default to public salt
+                              setTagSaltInput(persisted.salt || "");
                             } else {
+                              const rawGeneCandidate = String(d.geneSymbol || d.gene || "").trim();
+                              const cleanGeneCandidate = isNonPlaceholderBlindValue(rawGeneCandidate)
+                                ? rawGeneCandidate.split(/[\s(/,:]/)[0]
+                                : "";
                               const baseEntries = [
-                                { key: "gene", value: String(d.geneSymbol || d.gene || "ALDH2").split(/[\s(/,:]/)[0] },
+                                { key: "format", value: String(d.format || "VCF v4.2") },
+                                { key: "platform", value: String(d.platform || "") },
+                                { key: "gene", value: cleanGeneCandidate },
                                 { key: "disease", value: String(d.disease || "") },
                                 { key: "trait", value: String(d.disease || d.traitEn || "") },
                                 ...(d.clinicalSignificance ? [{ key: "trait", value: String(d.clinicalSignificance) }] : []),
                                 { key: "hpo", value: String(d.hpoTerm || "").split(/\s/)[0] },
                                 { key: "ancestry", value: String(d.ancestry || d.region || "") },
-                                { key: "rsid", value: String(d.rsId && d.rsId !== "N/A" ? d.rsId : "") }
-                              ].filter((it) => it.value && it.value.trim().length > 0);
+                                { key: "rsid", value: String(d.rsId || "") }
+                              ].filter((it) => isNonPlaceholderBlindValue(it.value));
                               setTagEntries(baseEntries);
-                              setTagSaltInput(DEFAULT_PUBLIC_COHORT_SALT);
+                              setTagSaltInput("");
                             }
                             setTagKeyInput("gene");
                             setTagValInput("");
@@ -1676,6 +1692,8 @@ export default function PatientSovereignVault({
                     <option value="hpo">hpo</option>
                     <option value="ancestry">ancestry</option>
                     <option value="rsid">rsid</option>
+                    <option value="format">format</option>
+                    <option value="platform">platform</option>
                   </select>
                 </div>
                 <div style={{ flex: 1, minWidth: "160px" }}>
@@ -1727,7 +1745,7 @@ export default function PatientSovereignVault({
                   id="input-vault-tag-salt"
                   type="text"
                   className="field-input"
-                  placeholder={DEFAULT_PUBLIC_COHORT_SALT}
+                  placeholder={t("blindSaltPlaceholder")}
                   aria-label={t("blindSaltLabel")}
                   value={tagSaltInput}
                   onChange={(e) => setTagSaltInput(e.target.value)}
@@ -1841,15 +1859,29 @@ export default function PatientSovereignVault({
                   const existingPersisted =
                     loadBlindTagsFromSession(submitAccount)[targetDataId] || savedTagsByDataId[targetDataId] || null;
                   const cleanSalt = tagSaltInput.trim();
-                  if (!cleanSalt && existingPersisted?.customSaltUsed) {
+                  if (!cleanSalt && existingPersisted?.customSaltUsed && existingPersisted?.salt) {
                     showToast?.(t("blindSaltCustomRequiredErr"), "error");
                     return;
                   }
-                  const submitSalt = cleanSalt || DEFAULT_PUBLIC_COHORT_SALT;
+                  const submitSalt = cleanSalt || generatePrivateBlindSalt();
                   const customSaltUsed = submitSalt !== DEFAULT_PUBLIC_COHORT_SALT;
                   const uniqueHex = Array.from(
-                    new Set(dedupedEntries.map((it) => computeBlindTagHex(it.key, it.value, submitSalt)))
+                    new Set(
+                      dedupedEntries.map((it) => {
+                        const isPubKey = PUBLIC_BLIND_TRAIT_KEYS.has(String(it.key || "").toLowerCase());
+                        const traitSalt = isPubKey && !cleanSalt ? DEFAULT_PUBLIC_COHORT_SALT : submitSalt;
+                        return computeBlindTagHex(it.key, it.value, traitSalt);
+                      })
+                    )
                   );
+                  if (submitAccount) {
+                    try {
+                      await persistCohortBlindSaltAsync(submitAccount, String(targetDataId), submitSalt, dedupedEntries);
+                    } catch (saltErr) {
+                      showToast?.(saltErr?.message || String(saltErr), "error");
+                      return;
+                    }
+                  }
                   const ok = await onUpdateBlindTags?.(targetDataId, uniqueHex);
                   if (ok) {
                     if (
@@ -1865,7 +1897,6 @@ export default function PatientSovereignVault({
                       };
                       saveBlindTagsToSession(submitAccount, nextSessionMap);
                       setSavedTagsByDataId((prev) => ({ ...prev, [targetDataId]: savedRecord }));
-                      void persistCohortBlindSaltAsync(submitAccount, String(targetDataId), submitSalt, dedupedEntries);
                       setSharedSearchEnvelope("");
                       setTagsModalData(null);
                     }

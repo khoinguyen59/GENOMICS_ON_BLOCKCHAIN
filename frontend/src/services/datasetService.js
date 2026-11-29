@@ -170,13 +170,17 @@ export function computeRegistrationCommitKey(commitHash, account) {
 }
 
 const BYTES32_HEX_RE = /^0x[0-9a-fA-F]{64}$/;
-const PUBLIC_BLIND_TRAIT_KEYS = new Set(["format", "platform"]);
+export const PUBLIC_BLIND_TRAIT_KEYS = new Set(["format", "platform"]);
 
-function generatePrivateCohortSaltHex() {
+export function generatePrivateCohortSaltHex() {
   const cryptoApi = typeof window !== "undefined" && window.crypto ? window.crypto : globalThis.crypto;
   const bytes = new Uint8Array(32);
-  cryptoApi.getRandomValues(bytes);
-  return "0x" + Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+  try {
+    cryptoApi.getRandomValues(bytes);
+    return "0x" + Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+  } finally {
+    bytes.fill(0);
+  }
 }
 
 /**
@@ -670,10 +674,11 @@ export async function publishGenomicDataset({
         if (account) {
           const scopeKey =
             mintedDataId !== null && mintedDataId !== undefined ? String(mintedDataId) : resumed.rawCid;
-          saveCohortBlindSaltPersistent(account, scopeKey, finalResumedSalt, blindTagEntries);
           try {
             await persistCohortBlindSaltAsync(account, scopeKey, finalResumedSalt, blindTagEntries);
-          } catch {}
+          } catch (idbWarn) {
+            console.warn("Post-resume IndexedDB cohort salt re-key warning:", idbWarn);
+          }
         }
         return {
           dataId: mintedDataId,
@@ -872,10 +877,7 @@ export async function publishGenomicDataset({
       { summaryKeyHex }
     );
     await saveOwnerCapsulePersistent(rawCid, ownerCapsule, account);
-    saveCohortBlindSaltPersistent(account, rawCid, effectiveBlindTagSalt, blindTagEntries);
-    try {
-      await persistCohortBlindSaltAsync(account, rawCid, effectiveBlindTagSalt, blindTagEntries);
-    } catch {}
+    await persistCohortBlindSaltAsync(account, rawCid, effectiveBlindTagSalt, blindTagEntries);
   } catch (e) {
     throw new Error(
       `Không thể lưu bản sao khóa AES của chủ sở hữu vào IndexedDB; đã hủy giao dịch đúc on-chain để tránh mất khóa / Failed to persist owner AES capsule in IndexedDB; aborted on-chain mint: ${e?.message || e}`
@@ -985,7 +987,6 @@ export async function publishGenomicDataset({
   if (account) {
     const scopeKey =
       mintedDataId !== null && mintedDataId !== undefined ? String(mintedDataId) : rawCid;
-    saveCohortBlindSaltPersistent(account, scopeKey, effectiveBlindTagSalt, blindTagEntries);
     try {
       await persistCohortBlindSaltAsync(
         account,
@@ -993,7 +994,9 @@ export async function publishGenomicDataset({
         effectiveBlindTagSalt,
         blindTagEntries
       );
-    } catch {}
+    } catch (idbWarn) {
+      console.warn("Post-mint IndexedDB cohort salt re-key warning:", idbWarn);
+    }
   }
   return {
     dataId: mintedDataId,

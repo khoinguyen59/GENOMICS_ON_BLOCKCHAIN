@@ -1969,6 +1969,9 @@ def _sanitize_pending_orders(raw_pending) -> dict:
         "inFlightGasPrice",
         "rbfAttempts",
         "inFlightRbfAttempts",
+        "gatewayFinalityRetries",
+        "gatewayFinalityFirstAt",
+        "nextRetryAfter",
         "addedAt",
         "updatedAt",
     )
@@ -2358,6 +2361,7 @@ def mark_pending_order(
     reason: str,
     *,
     clear_inflight: bool = False,
+    preserve_finality: bool = False,
 ) -> dict:
     """Persist transiently skipped order into checkpoint pendingOrders, preserving inFlight* metadata unless cleared."""
     now_ts = int(time.time())
@@ -2377,7 +2381,7 @@ def mark_pending_order(
         for field in INFLIGHT_FIELDS:
             if field in existing:
                 entry[field] = existing[field]
-    if isinstance(existing, dict):
+    if preserve_finality and isinstance(existing, dict):
         for fin_field in ("gatewayFinalityRetries", "gatewayFinalityFirstAt", "nextRetryAfter"):
             if fin_field in existing:
                 entry[fin_field] = existing[fin_field]
@@ -4832,12 +4836,17 @@ def main():
                         )
 
                     # F-02: Respect exponential backoff timestamp when waiting for Gateway `safe` finality catch-up
+                    # (clamped against NTP clock step-back / corrupt far-future checkpoint timestamps)
                     existing_pending_rec = pending_orders.get(order_key)
                     if isinstance(existing_pending_rec, dict):
                         retry_after_ts = _parse_optional_int(existing_pending_rec.get("nextRetryAfter"), min_value=1)
-                        if retry_after_ts is not None and time.time() < retry_after_ts:
-                            skipped_count += 1
-                            continue
+                        if retry_after_ts is not None:
+                            now_check_ts = time.time()
+                            max_backoff_cap = max(60.0, gateway_finality_backoff_sec * 16.0)
+                            effective_retry_after = min(float(retry_after_ts), now_check_ts + max_backoff_cap)
+                            if now_check_ts < effective_retry_after:
+                                skipped_count += 1
+                                continue
 
                     # DISP-01 & DISP-02: Unwrap DEK(s) on-demand into zeroable buffers, stream-verify full-file
                     # SHA-256 + AES-GCM/GNC2 decryption for BOTH raw and summary BEFORE wrapping or sending TX!
@@ -4859,6 +4868,9 @@ def main():
                                     kubo_rpc_url=kubo_rpc_url,
                                     private_key=resolved_private_key,
                                 )
+                                if isinstance(existing_pending_rec, dict):
+                                    for _fin_k in ("gatewayFinalityRetries", "gatewayFinalityFirstAt", "nextRetryAfter"):
+                                        existing_pending_rec.pop(_fin_k, None)
                             capsule_json = package_rsa_capsule(
                                 raw_dek_buf,
                                 buyer_pubkey,
@@ -4923,6 +4935,7 @@ def main():
                                     redact_sensitive_url_text(
                                         f"gateway_finality_lag_http_{http_code} ({next_fin_retries}/{gateway_finality_max_retries}, state={latest_state}): {http_err}"
                                     ),
+                                    preserve_finality=True,
                                 )
                                 deferred_entry["gatewayFinalityRetries"] = next_fin_retries
                                 deferred_entry["gatewayFinalityFirstAt"] = first_fin_at

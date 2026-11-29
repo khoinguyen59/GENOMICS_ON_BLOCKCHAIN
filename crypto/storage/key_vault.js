@@ -158,6 +158,29 @@ function buildCohortSaltRecordAad(normAccount, cleanScope) {
   return new TextEncoder().encode(`GENOCHAIN_IDB_COHORT_SALT_AAD_V2:${normAccount}:${cleanScope}`);
 }
 
+const cohortSaltKeyInitInFlight = new Map();
+
+async function ensureAccountKeyPairForCohortSalt(norm) {
+  const existing = await loadPersistentKeyPair(norm);
+  if (existing?.publicKey && existing?.privateKey) return existing;
+  if (cohortSaltKeyInitInFlight.has(norm)) {
+    return await cohortSaltKeyInitInFlight.get(norm);
+  }
+  const initPromise = (async () => {
+    const rechecked = await loadPersistentKeyPair(norm);
+    if (rechecked?.publicKey && rechecked?.privateKey) return rechecked;
+    const generated = await generateAsymmetricKeyPair(false);
+    await savePersistentKeyPair(norm, generated, { preserveActiveAccount: true });
+    return generated;
+  })();
+  cohortSaltKeyInitInFlight.set(norm, initPromise);
+  try {
+    return await initPromise;
+  } finally {
+    cohortSaltKeyInitInFlight.delete(norm);
+  }
+}
+
 async function persistCohortSaltRecordToIdb(norm, cleanScope, record, { failClosed = false } = {}) {
   const idbPresent =
     (typeof window !== "undefined" && Boolean(window.indexedDB)) ||
@@ -165,12 +188,7 @@ async function persistCohortSaltRecordToIdb(norm, cleanScope, record, { failClos
   if (!idbPresent) return false;
   const scopedKey = `${COHORT_SALT_SCOPE_PREFIX}${norm}:${cleanScope}`;
   try {
-    let kp = await loadPersistentKeyPair(norm);
-    if (!kp?.publicKey || !kp?.privateKey) {
-      const generated = await generateAsymmetricKeyPair(false);
-      await savePersistentKeyPair(norm, generated, { preserveActiveAccount: true });
-      kp = generated;
-    }
+    const kp = await ensureAccountKeyPairForCohortSalt(norm);
     if (!kp?.publicKey || !kp?.privateKey) {
       throw new Error("Account RSA-OAEP keypair unavailable; refusing plaintext cohort salt persistence in IndexedDB.");
     }
@@ -1634,6 +1652,7 @@ export async function createWalletKeyBackup(signer, account, keyPair, extraBuyer
   const buyerCapsules = Array.from(buyerMap.values());
   const portableRecords = await buildPortableRecords(norm, capsules, keyPair);
   const portableBuyerRecords = await buildPortableRecords(norm, buyerCapsules, keyPair);
+  const cohortSalts = await getAllCohortBlindSaltsPersistent(norm);
   const iv = cryptoObj.getRandomValues(new Uint8Array(12));
   const ivHex = toHex(iv);
   const createdAt = Date.now();
@@ -1646,6 +1665,7 @@ export async function createWalletKeyBackup(signer, account, keyPair, extraBuyer
       portableRecords,
       buyerCapsules,
       portableBuyerRecords,
+      ...(cohortSalts.length > 0 ? { cohortSalts } : {}),
       account: norm,
       domain
     })
@@ -1826,6 +1846,15 @@ export async function restoreWalletKeyBackup(signer, account, backupData, option
     portableBuyerRecords || [],
     { preserveActiveAccount: true }
   );
+  if (Array.isArray(parsed.cohortSalts)) {
+    for (const item of parsed.cohortSalts) {
+      if (item && item.scopeId && typeof item.salt === "string" && item.salt.trim()) {
+        try {
+          await persistCohortBlindSaltAsync(norm, item.scopeId, item.salt, item.entries || []);
+        } catch {}
+      }
+    }
+  }
   const effectiveKeyRotated = keyRotated || Boolean(capsulesKeyRotated);
   return {
     publicKey,
@@ -1835,6 +1864,7 @@ export async function restoreWalletKeyBackup(signer, account, backupData, option
     restoredCount: restoredCids.length + restoredBuyerCids.length,
     ownerRestoredCount: restoredCids.length,
     buyerRestoredCount: restoredBuyerCids.length,
+    restoredCohortSaltsCount: Array.isArray(parsed.cohortSalts) ? parsed.cohortSalts.length : 0,
     rawCids: restoredCids,
     buyerCids: restoredBuyerCids
   };

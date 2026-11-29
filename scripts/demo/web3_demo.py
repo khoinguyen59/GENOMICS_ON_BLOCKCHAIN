@@ -647,12 +647,12 @@ def main():
     # Claim faucet from an account not currently in 1h anti-Sybil cooldown (fail-closed if transaction reverts!)
     latest_ts = int(w3.eth.get_block("latest")["timestamp"])
     faucet_target, faucet_pk = researcher, researcher_pk
-    if hasattr(token_contract.functions, "lastFaucetClaim"):
-        last_claim_res = int(token_contract.functions.lastFaucetClaim(researcher).call())
+    if hasattr(token_contract.functions, "lastFaucetTime"):
+        last_claim_res = int(token_contract.functions.lastFaucetTime(researcher).call())
         if last_claim_res > 0 and (latest_ts - last_claim_res) < 3600:
             faucet_target, faucet_pk = third_party, third_party_pk
-            last_claim_tp = int(token_contract.functions.lastFaucetClaim(third_party).call())
-            if last_claim_tp > 0 and (latest_ts - last_claim_tp) < 3600:
+            last_claim_tp = int(token_contract.functions.lastFaucetTime(third_party).call())
+            if last_claim_tp > 0 and (latest_ts - last_claim_tp) < 3600 and chain_id in (31337, 1337):
                 w3.provider.make_request("evm_increaseTime", [3605])
                 w3.provider.make_request("evm_mine", [])
                 faucet_target, faucet_pk = researcher, researcher_pk

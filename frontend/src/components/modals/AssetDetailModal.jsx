@@ -48,6 +48,13 @@ export default function AssetDetailModal({ onPurchase }) {
   });
 
   const modalRef = useModalFocusTrap(Boolean(selectedAssetModal), () => setSelectedAssetModal(null));
+  const purchasedRecord = selectedAssetModal
+    ? purchasedData?.find((p) => p.dataId === selectedAssetModal.dataId)
+    : null;
+  const activeAsset =
+    selectedAssetModal && purchasedRecord?.clinicalPhenopacketUnlocked
+      ? { ...selectedAssetModal, ...purchasedRecord }
+      : selectedAssetModal;
 
   useEffect(() => {
     setUseEscrow(true);
@@ -55,7 +62,7 @@ export default function AssetDetailModal({ onPurchase }) {
 
   useEffect(() => {
     let active = true;
-    if (!selectedAssetModal?.dataId || !contracts?.registry) {
+    if (!activeAsset?.dataId || !contracts?.registry) {
       setZkStatus({
         linked: false,
         verifierAddress: "",
@@ -69,17 +76,17 @@ export default function AssetDetailModal({ onPurchase }) {
       };
     }
     verifyDatasetTraitZkStatus({
-      dataId: selectedAssetModal.dataId,
+      dataId: activeAsset.dataId,
       contracts,
-      rawDataHash: selectedAssetModal.rawDataHash || null,
-      variantCommitment: selectedAssetModal.variantCommitment || null,
-      targetTraitId: selectedAssetModal.bountyTargetTraitId || null,
-      bountyTargetTraitId: selectedAssetModal.bountyTargetTraitId || null,
-      geneSymbol: selectedAssetModal.geneSymbol || selectedAssetModal.gene || "",
-      rsId: selectedAssetModal.rsId || "",
-      clinvarId: selectedAssetModal.clinvarId || "",
-      owner: selectedAssetModal.owner,
-      originalCreator: selectedAssetModal.originalCreator,
+      rawDataHash: activeAsset.rawDataHash || null,
+      variantCommitment: activeAsset.variantCommitment || null,
+      targetTraitId: activeAsset.bountyTargetTraitId || null,
+      bountyTargetTraitId: activeAsset.bountyTargetTraitId || null,
+      geneSymbol: activeAsset.geneSymbol || activeAsset.gene || "",
+      rsId: activeAsset.rsId || "",
+      clinvarId: activeAsset.clinvarId || "",
+      owner: activeAsset.owner,
+      originalCreator: activeAsset.originalCreator,
     })
       .then((res) => {
         if (active) setZkStatus(res);
@@ -100,16 +107,16 @@ export default function AssetDetailModal({ onPurchase }) {
       active = false;
     };
   }, [
-    selectedAssetModal?.dataId,
-    selectedAssetModal?.rawDataHash,
-    selectedAssetModal?.variantCommitment,
-    selectedAssetModal?.bountyTargetTraitId,
-    selectedAssetModal?.geneSymbol,
-    selectedAssetModal?.gene,
-    selectedAssetModal?.rsId,
-    selectedAssetModal?.clinvarId,
-    selectedAssetModal?.owner,
-    selectedAssetModal?.originalCreator,
+    activeAsset?.dataId,
+    activeAsset?.rawDataHash,
+    activeAsset?.variantCommitment,
+    activeAsset?.bountyTargetTraitId,
+    activeAsset?.geneSymbol,
+    activeAsset?.gene,
+    activeAsset?.rsId,
+    activeAsset?.clinvarId,
+    activeAsset?.owner,
+    activeAsset?.originalCreator,
     contracts,
   ]);
 
@@ -118,10 +125,6 @@ export default function AssetDetailModal({ onPurchase }) {
   const isOwner = Boolean(
     account && selectedAssetModal.owner && account.toLowerCase() === selectedAssetModal.owner.toLowerCase()
   );
-  const purchasedRecord = purchasedData?.find((p) => p.dataId === selectedAssetModal.dataId);
-  const activeAsset = purchasedRecord?.clinicalPhenopacketUnlocked
-    ? { ...selectedAssetModal, ...purchasedRecord }
-    : selectedAssetModal;
   const isPurchased = Boolean(purchasedRecord);
   const isEscrowDisputed = Boolean(purchasedRecord?.escrowInfo?.isDisputed);
   const isEscrowPending = Boolean(
@@ -226,10 +229,10 @@ export default function AssetDetailModal({ onPurchase }) {
             <GenoLogoIcon size={22} color="var(--accent-cyan)" />
             <div style={{ display: "flex", alignItems: "center", gap: "8px" }}>
               <span style={{ fontSize: "14px", fontWeight: 800, color: "var(--text-primary)" }}>
-                {t("modalSpecTitle")}{selectedAssetModal.dataId}
+                {t("modalSpecTitle")}{activeAsset.dataId}
               </span>
               <span className="chrom-chip" style={{ fontSize: "11px", padding: "2px 8px" }}>
-                {selectedAssetModal.gene}
+                {activeAsset.gene}
               </span>
               <span style={{ fontSize: "11px", color: "var(--text-muted)", fontFamily: "var(--font-mono)" }}>
                 Token #{displayTokenId}
@@ -253,7 +256,7 @@ export default function AssetDetailModal({ onPurchase }) {
           <div className="opensea-modal-left-col">
             {/* Visual Cover Container */}
             <div className="opensea-modal-artwork-box">
-              <GenomicVisualCover dataset={selectedAssetModal} height={215} showAvatar={false} />
+              <GenomicVisualCover dataset={activeAsset} height={215} showAvatar={false} />
             </div>
 
             {/* Smart Contract Specifications (OpenSea Details Accordion) */}
@@ -378,15 +381,15 @@ export default function AssetDetailModal({ onPurchase }) {
                 }}
               >
                 {lang === "vi"
-                  ? (selectedAssetModal.categoryVi ||
+                  ? (activeAsset.categoryVi ||
                       (getLocalizedSignificance
-                        ? getLocalizedSignificance(selectedAssetModal.category || selectedAssetModal.clinicalSignificance, "vi")
-                        : selectedAssetModal.category) ||
+                        ? getLocalizedSignificance(activeAsset.category || activeAsset.clinicalSignificance, "vi")
+                        : activeAsset.category) ||
                       "Mẫu Di Truyền On-Chain")
-                  : (selectedAssetModal.categoryEn ||
+                  : (activeAsset.categoryEn ||
                       (getLocalizedSignificance
-                        ? getLocalizedSignificance(selectedAssetModal.category || selectedAssetModal.clinicalSignificance, "en")
-                        : selectedAssetModal.category) ||
+                        ? getLocalizedSignificance(activeAsset.category || activeAsset.clinicalSignificance, "en")
+                        : activeAsset.category) ||
                       "On-Chain Cohort")}
               </span>
               {verificationStatus === "verified" ? (

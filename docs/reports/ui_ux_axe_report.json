@@ -226,7 +226,7 @@
     },
     {
       "scenario": "desktop_light_en_admin",
-      "passes_count": 38,
+      "passes_count": 39,
       "violations_count": 0,
       "axe_violations_count": 0,
       "blocking_count": 0,
@@ -256,7 +256,7 @@
     },
     {
       "scenario": "desktop_dark_en_admin",
-      "passes_count": 38,
+      "passes_count": 39,
       "violations_count": 0,
       "axe_violations_count": 0,
       "blocking_count": 0,
@@ -346,7 +346,7 @@
     },
     {
       "scenario": "desktop_light_vi_modal",
-      "passes_count": 44,
+      "passes_count": 45,
       "violations_count": 0,
       "axe_violations_count": 0,
       "blocking_count": 0,
@@ -361,7 +361,7 @@
     },
     {
       "scenario": "desktop_dark_vi_modal",
-      "passes_count": 44,
+      "passes_count": 45,
       "violations_count": 0,
       "axe_violations_count": 0,
       "blocking_count": 0,
@@ -706,7 +706,7 @@
     },
     {
       "scenario": "mobile_light_vi_modal",
-      "passes_count": 44,
+      "passes_count": 45,
       "violations_count": 0,
       "axe_violations_count": 0,
       "blocking_count": 0,
@@ -721,7 +721,7 @@
     },
     {
       "scenario": "mobile_dark_vi_modal",
-      "passes_count": 44,
+      "passes_count": 45,
       "violations_count": 0,
       "axe_violations_count": 0,
       "blocking_count": 0,

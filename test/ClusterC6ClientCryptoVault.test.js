@@ -6,6 +6,7 @@ import path from "node:path";
 import {
   clearVaultMemoryCache,
   computeDataHash,
+  createWalletKeyBackup,
   decryptGenomicDataChunked,
   decryptKeyCapsule,
   encryptGenomicData,
@@ -569,8 +570,11 @@ describe("Cluster C6 — Client Cryptography, Passphrase Policy, Legacy Recovery
         { key: "gene", value: "ALDH2" },
         { key: "ancestry", value: "HANCESTRO:0391" },
       ];
-      // Note: walletOther has NO pre-initialized RSA keypair yet — persistCohortBlindSaltAsync auto-generates one with preserveActiveAccount=true!
-      await persistCohortBlindSaltAsync(walletOther.address, "77", hugeSalt, entries);
+      // Note: walletOther has NO pre-initialized RSA keypair yet — concurrent persistCohortBlindSaltAsync calls share single keypair init with preserveActiveAccount=true!
+      await Promise.all([
+        persistCohortBlindSaltAsync(walletOther.address, "77", hugeSalt, entries),
+        persistCohortBlindSaltAsync(walletOther.address, "78", "0x" + "ab".repeat(32), [{ key: "rsid", value: "rs671" }]),
+      ]);
 
       // Active vault account MUST still be donor.address!
       expect(await loadOwnerCapsulePersistent("QmActiveAnchorForDonor1111111111111111111111111")).to.equal('{"anchor":true}');
@@ -583,15 +587,24 @@ describe("Cluster C6 — Client Cryptography, Passphrase Policy, Legacy Recovery
       expect(idbRaw).to.not.include(hugeSalt);
       expect(idbRaw).to.not.include("ALDH2");
 
-      // Wipe RAM and verify clean IndexedDB decryption of the >650-char salt
+      // Wipe RAM and verify clean IndexedDB decryption of BOTH concurrently persisted cohort salts
       const keypairBackupInIdb = idbStores.keypairs.get(walletOther.address.toLowerCase());
       expect(keypairBackupInIdb).to.exist;
       clearVaultMemoryCache();
       const hydrated = await getAllCohortBlindSaltsPersistent(walletOther.address);
-      expect(hydrated).to.have.lengthOf(1);
-      expect(hydrated[0].scopeId).to.equal("77");
-      expect(hydrated[0].salt).to.equal(hugeSalt);
-      expect(hydrated[0].entries).to.deep.equal(entries);
+      expect(hydrated).to.have.lengthOf(2);
+      const hydrated77 = hydrated.find((r) => r.scopeId === "77");
+      expect(hydrated77?.salt).to.equal(hugeSalt);
+      expect(hydrated77?.entries).to.deep.equal(entries);
+
+      // Verify GENO-WALLET-BACKUP-v2 also preserves and restores cohortSalts across devices
+      const walletBackupJson = await createWalletKeyBackup(walletOther, walletOther.address, keypairBackupInIdb);
+      clearVaultMemoryCache();
+      idbStores.vault_capsules.clear();
+      const walletRestoreRes = await restoreWalletKeyBackup(walletOther, walletOther.address, walletBackupJson);
+      expect(walletRestoreRes.restoredCohortSaltsCount).to.equal(2);
+      const restoredWalletSalts = await getAllCohortBlindSaltsPersistent(walletOther.address);
+      expect(restoredWalletSalts.find((r) => r.scopeId === "77")?.salt).to.equal(hugeSalt);
     } finally {
       globalThis.indexedDB = prevIdb;
       if (prevIpfsRpc === undefined) delete process.env.IPFS_RPC;

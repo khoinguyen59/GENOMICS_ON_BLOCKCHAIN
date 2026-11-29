@@ -16,13 +16,20 @@ function resolveExpectedVkHash() {
   if (ceremonyVkPath) {
     const resolvedPath = path.resolve(ceremonyVkPath);
     const parsedVk = JSON.parse(fs.readFileSync(resolvedPath, "utf8"));
-    return computeVerificationKeyHash(parsedVk);
+    return { hash: computeVerificationKeyHash(parsedVk).toLowerCase(), source: "ceremony_file" };
   }
   const explicitExpected = String(process.env.EXPECTED_VK_HASH || "").trim();
-  if (/^0x[0-9a-fA-F]{64}$/.test(explicitExpected)) {
-    return explicitExpected.toLowerCase();
+  if (explicitExpected) {
+    if (!/^0x[0-9a-fA-F]{64}$/.test(explicitExpected)) {
+      throw new Error(`Malformed EXPECTED_VK_HASH="${explicitExpected}": expected 0x-prefixed 32-byte hex string.`);
+    }
+    const normExp = explicitExpected.toLowerCase();
+    return {
+      hash: normExp,
+      source: normExp === EXPECTED_VK_HASH.toLowerCase() ? "dev_default" : "explicit_env",
+    };
   }
-  return EXPECTED_VK_HASH.toLowerCase();
+  return { hash: EXPECTED_VK_HASH.toLowerCase(), source: "dev_default" };
 }
 
 /**
@@ -47,6 +54,7 @@ async function main() {
   const actualChainId = BigInt(networkInfo.chainId);
   const isMainnet = MAINNET_CHAIN_IDS.has(actualChainId);
   const allowEoaOwnerNonLocal = parseEnvFlag("ALLOW_EOA_OWNER_NONLOCAL");
+  const allowDevZkVkNonLocal = parseEnvFlag("ALLOW_DEV_ZK_VK_ON_NONLOCAL");
   const allowUnconfiguredVk =
     parseEnvFlag("ALLOW_UNCONFIGURED_VK") || parseEnvFlag("SKIP_ZK_CEREMONY");
 
@@ -350,14 +358,32 @@ async function main() {
   const pinnedVkHash = await zkVerifier.verificationKeyHash();
   if (!allowUnconfiguredVk) {
     let expectedVkHash = "";
+    let expectedVkSource = "";
     try {
-      expectedVkHash = resolveExpectedVkHash();
+      const resolvedVk = resolveExpectedVkHash();
+      expectedVkHash = resolvedVk.hash;
+      expectedVkSource = resolvedVk.source;
     } catch (vkErr) {
       check(
         "Expected Groth16 VK_HASH resolved cleanly",
         false,
         vkErr?.message || String(vkErr)
       );
+    }
+    if (actualChainId !== 31337n && expectedVkSource === "dev_default") {
+      if (!isMainnet && allowDevZkVkNonLocal) {
+        warn(
+          "Non-mainnet testnet deployment uses single-process local dev Groth16 VK under ALLOW_DEV_ZK_VK_ON_NONLOCAL=1",
+          `chainId=${actualChainId.toString()}, VK_HASH=${expectedVkHash}`
+        );
+      } else {
+        check(
+          "Non-local deployment uses an external multi-party Groth16 ceremony VK (single-process dev VK forbidden)",
+          false,
+          `chainId=${actualChainId.toString()}, VK_HASH=${pinnedVkHash}; provide VERIFIED_ZK_CEREMONY_VK_PATH` +
+            (isMainnet ? " (mandatory on mainnet)" : " or set ALLOW_DEV_ZK_VK_ON_NONLOCAL=1 on staging testnets")
+        );
+      }
     }
     check(
       "GenomicZkVerifier.vkEpoch > 0 (Groth16 VK configured)",

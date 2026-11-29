@@ -386,11 +386,27 @@ describe("Cluster C3 Verification: Tokenomics, Royalty Vault Attribution (ADD-01
             {
               encoding: "utf8",
               timeout: 30000,
-              env: { ...sepEnv, ALLOW_EOA_OWNER_NONLOCAL: "1" },
+              env: { ...sepEnv, ALLOW_EOA_OWNER_NONLOCAL: "1", ALLOW_DEV_ZK_VK_ON_NONLOCAL: "1" },
             }
           );
           expect(`${sepVerifyWarn}\n${sepVerifyStderr}`).to.include("[WARN]");
           expect(sepVerifyWarn).to.include("failures=0");
+
+          let sepNoDevVkFlagFailed = false;
+          try {
+            await execFileAsync(
+              process.execPath,
+              [hhCli, "run", "scripts/deploy/verify_deployment.js", "--network", "sepolia"],
+              {
+                encoding: "utf8",
+                timeout: 30000,
+                env: { ...sepEnv, ALLOW_EOA_OWNER_NONLOCAL: "1", ALLOW_DEV_ZK_VK_ON_NONLOCAL: "0" },
+              }
+            );
+          } catch {
+            sepNoDevVkFlagFailed = true;
+          }
+          expect(sepNoDevVkFlagFailed, "verify_deployment.js must fail closed on non-local dev VK without ALLOW_DEV_ZK_VK_ON_NONLOCAL=1").to.equal(true);
 
           let sepNoFlagFailed = false;
           try {

@@ -750,6 +750,25 @@ try:
     assert "summaryKeyCipher" in cap_obj and len(cap_obj["summaryKeyCipher"]) >= 512
     cp_ok_data = json.load(open(cp_ok, "r", encoding="utf-8"))
     assert int(cp_ok_data.get("cumulativeGasWeiSpent", 0)) > 0
+
+    # Verify checkpoint sanitization & non-finality reset for finality fields
+    sanitized_p = cd._sanitize_pending_orders({
+        "1:0x" + "1" * 40: {
+            "dataId": "1",
+            "buyer": buyer_cs,
+            "gatewayFinalityRetries": "3",
+            "gatewayFinalityFirstAt": "1700000000",
+            "nextRetryAfter": "corrupt_ts",
+        }
+    })
+    only_rec = list(sanitized_p.values())[0]
+    assert only_rec["gatewayFinalityRetries"] == 3
+    assert only_rec["gatewayFinalityFirstAt"] == 1700000000
+    assert "nextRetryAfter" not in only_rec
+    cd.mark_pending_order(sanitized_p, list(sanitized_p.keys())[0], 1, buyer_cs, True, "transient_non_finality")
+    reset_rec = list(sanitized_p.values())[0]
+    assert "gatewayFinalityRetries" not in reset_rec
+    assert "gatewayFinalityFirstAt" not in reset_rec
 finally:
     gw_srv.shutdown(); gw_srv.server_close()
     kubo_srv.shutdown(); kubo_srv.server_close()

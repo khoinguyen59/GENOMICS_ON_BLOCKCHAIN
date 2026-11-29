@@ -240,6 +240,35 @@ describe("Cluster C8 — IPFS Client Pipeline, Vite Proxy CSRF & Pinata RAM Isol
       expect(queriedTokenIds).to.deep.equal([99n]);
       expect(shiftedGc.removed).to.deep.equal([]);
       expect(shiftedGc.skippedReferenced).to.include(nonMatchingMetaCid);
+
+      // Verify positional GenomicData tuple [dataId, tokenId, currentOwner, rawDataHash, rawCid, sumCid, metaCid, ...] protects all 3 CIDs
+      recordStagedOrphanUpload(donor1.address, [upRaw1.cid, upSum1.cid, upMeta1.cid]);
+      const positionalRegistryStub = {
+        dataCount: async () => 1n,
+        getGenomicData: async (id) => [
+          BigInt(id),
+          99n,
+          donor1.address,
+          encRaw.rawDataHash,
+          upRaw1.cid,
+          upSum1.cid,
+          upMeta1.cid,
+          100n,
+          86400n,
+          0n,
+          0n,
+          1n,
+        ],
+      };
+      const tupleGc = await gcUnreferencedOrphanPins({
+        account: donor1.address,
+        registry: positionalRegistryStub,
+        nft: null,
+        kuboRpc,
+        candidateCids: [upRaw1.cid, upSum1.cid, upMeta1.cid],
+      });
+      expect(tupleGc.removed).to.deep.equal([]);
+      expect(tupleGc.skippedReferenced).to.include.members([upRaw1.cid, upSum1.cid, upMeta1.cid]);
     } finally {
       if (prevIpfsRpc === undefined) delete process.env.IPFS_RPC;
       else process.env.IPFS_RPC = prevIpfsRpc;

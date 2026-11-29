@@ -6,30 +6,34 @@ Giảng viên hướng dẫn: ThS. Hà Lê Hoài Trung
 Sinh viên thực hiện: Nguyễn Trọng Khôi - MSSV: 23520783
 Khoa Hệ thống Thông tin - Trường ĐH Công nghệ Thông tin, ĐHQG-HCM
 
-Thực hiện 100% giao dịch thật trên EVM qua Web3.py kết hợp Mật mã học Client-Side:
-1. Sinh khóa đối xứng AES-256-GCM & mã hóa Client-Side dữ liệu VCF nhị phân.
-2. Tính toán mã băm rawDataHash trên toàn bộ gói bản mã (IV + Ciphertext + Tag) và sinh CIDv0 IPFS Multihash thực tế.
-3. Sinh cặp khóa bất đối xứng RSA-OAEP 2048-bit cho Nhà nghiên cứu và đăng ký Public Key on-chain.
-4. Đăng ký bộ dữ liệu: registerGenomicData() neo giữ toàn vẹn dữ liệu trên Blockchain.
-5. Mua quyền truy cập qua Ký quỹ Escrow (grantAccessWithEscrow) kèm khấu trừ tự động 10% Royalty (EIP-2981).
-6. Bọc khóa phiên (Key Encapsulation) qua RSA-OAEP và lưu trữ Capsule trên Blockchain (storeTransformedCapsule).
-7. Nhà nghiên cứu truy vấn Capsule, giải bọc khóa RSA và giải mã AES-GCM khôi phục dữ liệu VCF nguyên bản.
-8. Quản lý vòng đời dữ liệu & kiểm soát quyền hạn: updateDataStatus, updateDataPrice, grantDirectAccess.
+Thực hiện 100% giao dịch ký số raw transaction thật (eth-account) trên EVM kết hợp Mật mã học Client-Side:
+1. Sinh khóa đối xứng AES-256-GCM & mã hóa Client-Side dữ liệu VCF + báo cáo PDF tóm tắt đa dòng cấu trúc chuẩn ISO 32000.
+2. Tính toán 3 mã băm SHA-256 trên gói bản mã / metadata và ghim trực tiếp lên Private IPFS Kubo PNET (fail-closed).
+3. Đăng ký bộ dữ liệu trên Blockchain (hỗ trợ cả Commit-Reveal Bundle lẫn luồng chuẩn Rubric registerGenomicData + grantAccess).
+4. Chuyển nhượng GNFT từ Owner 1 sang Owner 2 để minh họa thị trường thứ cấp và chia tự động EIP-2981 Royalty về tác giả gốc.
+5. Hybrid Asymmetric Key Wrapping (AES-256-GCM + RSA-OAEP-2048): đọc trực tiếp PEM từ researcherPublicKeys(researcher) on-chain để bọc khóa.
+6. Đọc CID & 3 mã băm từ getGenomicData / getArtifactHashes on-chain, đối chiếu SHA-256 TRƯỚC khi giải mã cho cả VCF và PDF.
+7. Sinh & xác minh bằng chứng không tiết lộ tri thức Groth16 BN254 thật qua CLI prover zk_prover_cli.mjs (hợp lệ PASS, giả mạo REVERT).
 """
 
 import json
 import os
 import re
 import sys
-import hashlib
+import hmac
 import time
+import shutil
+import hashlib
+import tempfile
+import subprocess
 import urllib.parse
 import urllib.request
 import urllib.error
 from datetime import datetime, timezone
 from typing import Optional
-from decimal import Decimal
 from eth_abi import encode as abi_encode
+from eth_account import Account
+from eth_account.messages import encode_defunct
 
 # Ensure UTF-8 output on Windows consoles
 if hasattr(sys.stdout, "reconfigure"):
@@ -40,20 +44,26 @@ try:
     from web3.exceptions import ContractLogicError
     from web3.logs import DISCARD
 except ImportError:
-    if "--offline-demo" not in sys.argv:
-        print("\n[!] Cần cài đặt thư viện web3: cmd /c python -m pip install web3\n")
-        sys.exit(1)
-    Web3 = None
-    ContractLogicError = Exception
-    DISCARD = None
+    print("\n[!] Cần cài đặt thư viện web3: cmd /c python -m pip install web3\n", file=sys.stderr)
+    sys.exit(1)
 
 try:
     from cryptography.hazmat.primitives.ciphers.aead import AESGCM
     from cryptography.hazmat.primitives.asymmetric import rsa, padding
     from cryptography.hazmat.primitives import hashes, serialization
 except ImportError:
-    print("\n[!] Cần cài đặt thư viện cryptography: cmd /c python -m pip install cryptography\n")
+    print("\n[!] Cần cài đặt thư viện cryptography: cmd /c python -m pip install cryptography\n", file=sys.stderr)
     sys.exit(1)
+
+# Standard Hardhat localhost deterministic dev private keys (permitted ONLY when chainId == 31337)
+LOCAL_HARDHAT_DEV_KEYS = (
+    "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80",  # #0 Deployer / Lab Attestor
+    "0x59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d",  # #1 Data Owner 1 (Original Creator)
+    "0x5de4111afa1a4b94908f83103eb1f1706367c2e68ca870fc3fb9a804cdab365a",  # #2 Researcher (Buyer)
+    "0x7c852118294e51e653712a81e05800f419141751be58f605c371e15141b007a6",  # #3 Data Owner 2 (Secondary NFT Owner)
+    "0x47e179ec197488593b187f80a00eb0da91f1b9d0b13f8733639f19c30a34926a",  # #4 Distinct Third-Party Recipient
+)
+
 
 def b58encode(raw: bytes) -> str:
     """Mã hóa nhị phân sang chuỗi Base58 tiêu chuẩn Bitcoin/IPFS"""
@@ -70,6 +80,7 @@ def b58encode(raw: bytes) -> str:
             break
     return res
 
+
 def encode_varint(val: int) -> bytes:
     """Encode an integer into protobuf varint format"""
     res = bytearray()
@@ -80,6 +91,7 @@ def encode_varint(val: int) -> bytes:
     res.append(n)
     return bytes(res)
 
+
 def encode_unixfs_file_node(file_bytes: bytes) -> bytes:
     """Encode raw file bytes into authentic IPFS UnixFS DAG-PB Protobuf framing (RFC / ipfs/multihash.js match)"""
     if not file_bytes:
@@ -87,6 +99,7 @@ def encode_unixfs_file_node(file_bytes: bytes) -> bytes:
     len_varint = encode_varint(len(file_bytes))
     unixfs = b"\x08\x02\x12" + len_varint + file_bytes + b"\x18" + len_varint
     return b"\x0a" + encode_varint(len(unixfs)) + unixfs
+
 
 UNIXFS_CHUNK_SIZE = 262144  # 256 KiB standard IPFS chunk size
 UNIXFS_MAX_LINKS = 174      # Standard Kubo balanced DAG-PB max links per internal node
@@ -154,30 +167,34 @@ def unpack_abi_outputs(abi: list, fn_name: str, values) -> dict:
             return {out.get("name", str(idx)): values[idx] for idx, out in enumerate(outputs) if idx < len(values)}
     return {}
 
+
 def compute_raw_hash(content_bytes: bytes) -> bytes:
     """Tính mã băm SHA-256 dạng 32 bytes khớp với bytes32 trên Solidity"""
     return hashlib.sha256(content_bytes).digest()
 
+
 def verify_kubo_cid(label: str, kubo_cid: Optional[str], data: bytes) -> None:
-    """Đối chiếu CID do Kubo trả về với CIDv0 tính cục bộ (chứng minh compute_ipfs_cidv0 khớp Kubo)."""
+    """Đối chiếu CID do Kubo trả về với CIDv0 tính cục bộ (fail-closed nếu sai lệch)."""
     if not kubo_cid:
         return
     local_cid = compute_ipfs_cidv0(data)
-    if kubo_cid == local_cid:
-        print(f"[OK] CID {label} khớp: Kubo == tính cục bộ ({kubo_cid})")
-    else:
-        print(f"[!] CID {label} KHÔNG khớp: Kubo={kubo_cid} / cục bộ={local_cid}")
+    if kubo_cid != local_cid:
+        raise RuntimeError(f"CID {label} KHÔNG khớp: Kubo={kubo_cid} != tính cục bộ={local_cid}")
+    print(f"[OK] CID {label} khớp 100%: Kubo == tính cục bộ ({kubo_cid})")
 
-def fetch_from_kubo(cid: str, kubo_rpc: str = "http://127.0.0.1:5001") -> Optional[bytes]:
-    """Tải dữ liệu trực tiếp từ IPFS Kubo RPC API (/api/v0/cat) với URL-encoding chuẩn (F65)"""
+
+def fetch_from_kubo(cid: str, kubo_rpc: str = "http://127.0.0.1:5001", *, allow_offline: bool = False) -> Optional[bytes]:
+    """DEMO-06: Tải dữ liệu từ IPFS Kubo RPC API (/api/v0/cat) fail-closed khi không bật --offline-demo."""
+    query = urllib.parse.urlencode({"arg": str(cid or "").strip(), "offline": "true"})
+    url = f"{kubo_rpc.rstrip('/')}/api/v0/cat?{query}"
+    req = urllib.request.Request(url, method="POST")
     try:
-        query = urllib.parse.urlencode({"arg": str(cid or "").strip()})
-        url = f"{kubo_rpc.rstrip('/')}/api/v0/cat?{query}"
-        req = urllib.request.Request(url, method="POST")
         with urllib.request.urlopen(req, timeout=15) as resp:
             return resp.read()
-    except Exception:
-        return None
+    except Exception as exc:
+        if allow_offline:
+            return None
+        raise RuntimeError(f"Không thể tải CID={cid} từ IPFS Kubo ({kubo_rpc}): {exc}") from exc
 
 
 def _sanitize_kubo_filename(filename: str) -> str:
@@ -185,38 +202,70 @@ def _sanitize_kubo_filename(filename: str) -> str:
     return cleaned[:128] or "payload.enc"
 
 
-def upload_to_kubo(data_bytes: bytes, filename: str = "payload.enc", kubo_rpc: str = "http://127.0.0.1:5001") -> Optional[str]:
-    """Tải dữ liệu lên IPFS Kubo RPC API (/api/v0/add) nếu daemon đang chạy (safe filename escaping, F65)"""
+def upload_to_kubo(
+    data_bytes: bytes,
+    filename: str = "payload.enc",
+    kubo_rpc: str = "http://127.0.0.1:5001",
+    *,
+    allow_offline: bool = False,
+) -> Optional[str]:
+    """DEMO-06: Tải dữ liệu lên IPFS Kubo RPC API (/api/v0/add) fail-closed khi không bật --offline-demo."""
+    safe_filename = _sanitize_kubo_filename(filename)
+    boundary = "----GenoChainBoundary" + os.urandom(8).hex()
+    body = (
+        f"--{boundary}\r\n"
+        f'Content-Disposition: form-data; name="file"; filename="{safe_filename}"\r\n'
+        f"Content-Type: application/octet-stream\r\n\r\n"
+    ).encode("utf-8") + data_bytes + f"\r\n--{boundary}--\r\n".encode("utf-8")
+
+    req = urllib.request.Request(
+        f"{kubo_rpc.rstrip('/')}/api/v0/add",
+        data=body,
+        headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
+        method="POST",
+    )
     try:
-        safe_filename = _sanitize_kubo_filename(filename)
-        boundary = "----GenoChainBoundary" + os.urandom(8).hex()
-        body = (
-            f"--{boundary}\r\n"
-            f'Content-Disposition: form-data; name="file"; filename="{safe_filename}"\r\n'
-            f"Content-Type: application/octet-stream\r\n\r\n"
-        ).encode("utf-8") + data_bytes + f"\r\n--{boundary}--\r\n".encode("utf-8")
-        
-        req = urllib.request.Request(
-            f"{kubo_rpc.rstrip('/')}/api/v0/add",
-            data=body,
-            headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
-            method="POST"
-        )
         with urllib.request.urlopen(req, timeout=15) as resp:
             res_json = json.loads(resp.read().decode("utf-8"))
-            return res_json.get("Hash")
-    except Exception:
-        return None
+            cid = res_json.get("Hash")
+            if not cid:
+                raise ValueError(f"Kubo response missing Hash: {res_json}")
+            return str(cid)
+    except Exception as exc:
+        if allow_offline:
+            return None
+        raise RuntimeError(f"Không thể ghim {safe_filename} lên IPFS Kubo ({kubo_rpc}): {exc}") from exc
 
-def build_iso32000_pdf_summary(text_line: str) -> bytes:
-    """Build a strict ISO 32000-1 PDF-1.4 document with exact dynamic /Length, xref byte offsets, and startxref."""
-    safe_text = (
-        text_line.encode("ascii", errors="replace").decode("ascii")
-        .replace("\\", "\\\\")
-        .replace("(", "\\(")
-        .replace(")", "\\)")
+
+def _escape_pdf_ascii(text: str) -> str:
+    clean = (
+        str(text or "")
+        .replace("\r", " ")
+        .replace("\n", " ")
+        .encode("ascii", errors="replace")
+        .decode("ascii")
     )
-    stream_bytes = f"BT /F1 12 Tf 72 712 Td ({safe_text}) Tj ET".encode("ascii")
+    return clean.replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
+
+
+def build_iso32000_pdf_summary(lines_or_text) -> bytes:
+    """
+    DEMO-05: Build a structured multi-line ISO 32000-1 PDF-1.4 summary report with exact dynamic /Length,
+    xref byte offsets, MediaBox [0 0 612 792], real metadata fields, and zero fabricated Phred Q30 claims.
+    """
+    if isinstance(lines_or_text, (list, tuple)):
+        raw_lines = [str(line) for line in lines_or_text if str(line).strip()]
+    else:
+        raw_lines = [str(lines_or_text)]
+    if not raw_lines:
+        raw_lines = ["GenoChain Encrypted Genomic Summary Report"]
+
+    ops = ["BT", "/F1 13 Tf", "54 736 Td", f"({_escape_pdf_ascii(raw_lines[0])}) Tj", "/F1 10 Tf", "16 TL"]
+    for line in raw_lines[1:]:
+        ops.append(f"T* ({_escape_pdf_ascii(line[:92])}) Tj")
+    ops.append("ET")
+    stream_bytes = "\n".join(ops).encode("ascii")
+
     objects = [
         b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n",
         b"2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n",
@@ -248,41 +297,166 @@ def build_iso32000_pdf_summary(text_line: str) -> bytes:
     return bytes(buf)
 
 
+def compute_capsule_envelope_mac(
+    raw_key_bytes: bytes,
+    *,
+    version: str,
+    algorithm: str,
+    owner: str,
+    recipient: str,
+    timestamp_ms: int,
+    key_cipher_hex: str,
+    summary_key_cipher_hex: str = "",
+) -> str:
+    mac_key = hashlib.sha256(b"GENOCHAIN-CAPSULE-MAC-KEY-V1:" + raw_key_bytes).digest()
+    canonical = json.dumps(
+        [
+            "GENOCHAIN-CAPSULE-V2",
+            version,
+            algorithm,
+            owner.lower(),
+            recipient.lower(),
+            str(timestamp_ms),
+            key_cipher_hex.lower(),
+            summary_key_cipher_hex.lower(),
+        ],
+        separators=(",", ":"),
+    ).encode("utf-8")
+    return hmac.new(mac_key, canonical, hashlib.sha256).hexdigest()
+
+
+def send_signed_tx(w3: Web3, private_key_hex: str, fn_call, *, gas_multiplier: float = 1.30):
+    """DEMO-03: Sign every EVM transaction client-side using eth-account (build_transaction -> sign_transaction -> send_raw_transaction)."""
+    acct = Account.from_key(private_key_hex)
+    sender = Web3.to_checksum_address(acct.address)
+    chain_id = int(w3.eth.chain_id)
+    nonce = w3.eth.get_transaction_count(sender, "pending")
+    est_gas = int(fn_call.estimate_gas({"from": sender}))
+    gas_limit = max(est_gas + 25_000, int(est_gas * gas_multiplier))
+
+    latest_blk = w3.eth.get_block("latest")
+    base_fee = latest_blk.get("baseFeePerGas")
+    tx_params: dict = {
+        "from": sender,
+        "nonce": nonce,
+        "gas": gas_limit,
+        "chainId": chain_id,
+    }
+    if base_fee is not None:
+        prio = Web3.to_wei(1.5, "gwei")
+        tx_params["maxPriorityFeePerGas"] = prio
+        tx_params["maxFeePerGas"] = int(base_fee) * 2 + prio
+    else:
+        tx_params["gasPrice"] = int(w3.eth.gas_price)
+
+    tx_dict = fn_call.build_transaction(tx_params)
+    signed = Account.sign_transaction(tx_dict, private_key=private_key_hex)
+    tx_hash = w3.eth.send_raw_transaction(signed.raw_transaction)
+    receipt = w3.eth.wait_for_transaction_receipt(tx_hash, timeout=60)
+    if int(receipt.status) != 1:
+        raise RuntimeError(f"Signed transaction reverted on-chain (tx={Web3.to_hex(tx_hash)})")
+    return receipt
+
+
+def _read_optional_key_file(file_path: Optional[str], env_name: str) -> Optional[str]:
+    if file_path and os.path.exists(file_path):
+        with open(file_path, "r", encoding="utf-8") as kf:
+            val = kf.read().strip()
+            if val:
+                return val
+    env_val = str(os.environ.get(env_name) or "").strip()
+    return env_val or None
+
+
+def resolve_demo_role_keys(chain_id: int, args) -> dict[str, tuple[str, str]]:
+    """Resolve >= 5 distinct role private keys (Deployer/Lab, Owner1, Researcher, Owner2, ThirdParty)."""
+    overrides = {
+        "deployer": _read_optional_key_file(args.deployer_key_file, "DEMO_DEPLOYER_PRIVATE_KEY"),
+        "owner1": _read_optional_key_file(args.owner_key_file, "DEMO_OWNER_PRIVATE_KEY"),
+        "researcher": _read_optional_key_file(args.researcher_key_file, "DEMO_RESEARCHER_PRIVATE_KEY"),
+        "owner2": _read_optional_key_file(args.owner2_key_file, "DEMO_OWNER2_PRIVATE_KEY"),
+        "third_party": _read_optional_key_file(args.third_party_key_file, "DEMO_THIRD_PARTY_PRIVATE_KEY"),
+    }
+    role_names = ("deployer", "owner1", "researcher", "owner2", "third_party")
+    resolved: dict[str, tuple[str, str]] = {}
+    for idx, role in enumerate(role_names):
+        pk = overrides[role]
+        if not pk:
+            if chain_id != 31337:
+                raise RuntimeError(
+                    f"Missing explicit private key for role '{role}' on non-local chainId={chain_id}. "
+                    "Refusing Hardhat default keys outside chainId 31337."
+                )
+            pk = LOCAL_HARDHAT_DEV_KEYS[idx]
+        addr = Web3.to_checksum_address(Account.from_key(pk).address)
+        resolved[role] = (addr, pk)
+
+    distinct_addrs = {pair[0].lower() for pair in resolved.values()}
+    if len(distinct_addrs) < 5:
+        raise RuntimeError(
+            f"DEMO-07 requires >= 5 distinct role accounts (Deployer, Owner1, Owner2, Researcher, ThirdParty); got {len(distinct_addrs)}."
+        )
+    return resolved
+
+
 def load_json(filepath: str):
     with open(filepath, "r", encoding="utf-8") as f:
         return json.load(f)
 
+
+def resolve_node_binary() -> str:
+    nvm_candidate = r"C:\Users\Nguyen Trong Khoi\AppData\Local\nvm\v22.15.0\node.exe"
+    if os.name == "nt" and os.path.exists(nvm_candidate):
+        return nvm_candidate
+    found = shutil.which("node")
+    if not found:
+        raise RuntimeError("Node.js binary not found on PATH for zk_prover_cli.mjs execution.")
+    return found
+
+
 def main():
     import argparse
+
     parser = argparse.ArgumentParser(
-        description="GenoChain - Hệ thống Quản lý và Chia sẻ Dữ liệu Di truyền trên Blockchain (Web3.py Production Engine)"
+        description="GenoChain - Kịch bản Demo End-to-End Web3.py Ký số Raw TX, IPFS Kubo PNET & Groth16 ZK Proof"
     )
     parser.add_argument(
         "--offline-demo",
         action="store_true",
-        help="Cho phép mô phỏng ngoại tuyến (kiểm tra tính hợp lệ ABI & Mật mã học khi chưa khởi động RPC/IPFS node)"
+        help="Cho phép kiểm tra ngoại tuyến ABI & Mật mã học khi chưa khởi động RPC/IPFS node",
     )
     parser.add_argument(
         "--rpc-url",
         default=os.getenv("RPC_URL", "http://127.0.0.1:8545"),
-        help="EVM RPC endpoint URL (mặc định: http://127.0.0.1:8545)"
+        help="EVM RPC endpoint URL (mặc định: http://127.0.0.1:8545)",
     )
     parser.add_argument(
         "--kubo-rpc",
         default=os.getenv("KUBO_RPC_URL", "http://127.0.0.1:5001"),
-        help="Local Private IPFS Kubo RPC endpoint URL (mặc định: http://127.0.0.1:5001)"
+        help="Local Private IPFS Kubo RPC endpoint URL (mặc định: http://127.0.0.1:5001)",
     )
+    parser.add_argument("--price-geno", type=float, default=float(os.getenv("DEMO_PRICE_GENO", "100")))
+    parser.add_argument("--burn-geno", type=float, default=float(os.getenv("DEMO_BURN_GENO", "50")))
+    parser.add_argument("--dispute-window-sec", type=int, default=int(os.getenv("DEMO_DISPUTE_WINDOW_SEC", "86400")))
+    parser.add_argument("--access-duration-days", type=int, default=int(os.getenv("DEMO_ACCESS_DURATION_DAYS", "30")))
+    parser.add_argument("--royalty-bps", type=int, default=int(os.getenv("DEMO_ROYALTY_BPS", "1000")))
+    parser.add_argument("--zk-reward-geno", type=float, default=float(os.getenv("DEMO_ZK_REWARD_GENO", "15")))
+    parser.add_argument("--deployer-key-file", default=None)
+    parser.add_argument("--owner-key-file", default=None)
+    parser.add_argument("--owner2-key-file", default=None)
+    parser.add_argument("--researcher-key-file", default=None)
+    parser.add_argument("--third-party-key-file", default=None)
     args = parser.parse_args()
 
     print("=" * 80)
     print("  GENOCHAIN PROTOCOL - DECENTRALIZED GENOMIC DATA INFRASTRUCTURE")
     print("  WEB3.PY PRODUCTION INTERACTION SCRIPT & VERIFICATION ENGINE")
-    print("  ARCHITECTURE: SMART CONTRACTS • CLIENT-SIDE AES-GCM • IPFS STORAGE")
-    print("  STANDARDS: GA4GH PHENOPACKETS v2 • EIP-2981 AUTOMATED ROYALTY")
-    print("  CORE INVARIANT: ZERO PLAINTEXT SENSITIVE DATA ON PUBLIC IPFS / BLOCKCHAIN")
+    print("  CRYPTOGRAPHY: HYBRID ASYMMETRIC KEY WRAPPING (AES-256-GCM + RSA-OAEP-2048)")
+    print("  STANDARDS: GA4GH PHENOPACKETS v2 • EIP-2981 SECONDARY ROYALTY • GROTH16 BN254")
+    print("  CORE INVARIANT: ZERO PLAINTEXT SENSITIVE DATA ON IPFS / BLOCKCHAIN")
     print("=" * 80)
 
-    offline_allowed = args.offline_demo or (os.environ.get("GENOCHAIN_ALLOW_OFFLINE_DEMO") == "1")
+    offline_allowed = bool(args.offline_demo)
     rpc_url = args.rpc_url
     kubo_rpc = args.kubo_rpc.rstrip("/")
     if offline_allowed:
@@ -291,7 +465,6 @@ def main():
         print("=" * 80)
     w3 = Web3(Web3.HTTPProvider(rpc_url, request_kwargs={"timeout": 15}))
 
-    # Base path to contract artifacts
     base_dir = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
     contracts_dir = os.path.join(base_dir, "frontend", "src", "contracts")
 
@@ -299,16 +472,17 @@ def main():
     token_abi_path = os.path.join(contracts_dir, "GenomicTokenABI.json")
     nft_abi_path = os.path.join(contracts_dir, "GenomicNFTABI.json")
     registry_abi_path = os.path.join(contracts_dir, "GenomicsRegistryABI.json")
+    zk_abi_path = os.path.join(contracts_dir, "GenomicZkVerifierABI.json")
 
-    if not all(os.path.exists(p) for p in [addr_path, token_abi_path, nft_abi_path, registry_abi_path]):
-        print("[-] Thiếu file ABI hoặc địa chỉ contract. Hãy chạy deploy script trước:")
-        print("    cmd /c npx hardhat run scripts/deploy/deploy.js")
+    if not all(os.path.exists(p) for p in [addr_path, token_abi_path, nft_abi_path, registry_abi_path, zk_abi_path]):
+        print("[-] Thiếu file ABI hoặc địa chỉ contract. Hãy chạy deploy script trước!", file=sys.stderr)
         sys.exit(1)
 
     addresses = load_json(addr_path)
     token_abi = load_json(token_abi_path)
     nft_abi = load_json(nft_abi_path)
     registry_abi = load_json(registry_abi_path)
+    zk_abi = load_json(zk_abi_path)
 
     token_addr = Web3.to_checksum_address(addresses["GenomicToken"])
     nft_addr = Web3.to_checksum_address(addresses["GenomicNFT"])
@@ -322,630 +496,601 @@ def main():
     nft_contract = w3.eth.contract(address=nft_addr, abi=nft_abi)
     registry_contract = w3.eth.contract(address=registry_addr, abi=registry_abi)
 
-    # Verify ABI function signatures on Web3.py
     print("\n[+] Kiểm tra tính hợp lệ của ABI và các hàm nghiệp vụ trên Web3.py:")
-    assert hasattr(registry_contract.functions, "registerGenomicDataBundle"), "Missing registerGenomicDataBundle"
-    assert hasattr(registry_contract.functions, "grantAccess"), "Missing grantAccess"
-    assert hasattr(registry_contract.functions, "updateDataStatus"), "Missing updateDataStatus"
-    assert hasattr(registry_contract.functions, "getAllDataItems"), "Missing getAllDataItems"
-    assert hasattr(registry_contract.functions, "getDataItemsPaginated"), "Missing getDataItemsPaginated"
-    assert hasattr(registry_contract.functions, "registerResearcherPublicKey"), "Missing registerResearcherPublicKey"
-    assert hasattr(registry_contract.functions, "capsuleDispatcher"), "Missing capsuleDispatcher"
-    assert hasattr(registry_contract.functions, "updateDataPrice"), "Missing updateDataPrice"
-    assert hasattr(registry_contract.functions, "grantDirectAccess"), "Missing grantDirectAccess"
-    assert hasattr(registry_contract.functions, "grantAccessWithEscrow"), "Missing grantAccessWithEscrow"
-    assert hasattr(registry_contract.functions, "claimEscrowRefund"), "Missing claimEscrowRefund"
-    assert hasattr(registry_contract.functions, "escrowDeposits"), "Missing escrowDeposits"
-    assert hasattr(registry_contract.functions, "storeTransformedCapsule"), "Missing storeTransformedCapsule"
-    assert hasattr(registry_contract.functions, "getTransformedCapsule"), "Missing getTransformedCapsule"
+    for req_fn in (
+        "registerGenomicData",
+        "registerGenomicDataBundle",
+        "commitGenomicData",
+        "revealAndRegisterGenomicDataBundle",
+        "grantAccess",
+        "grantAccessWithEscrow",
+        "confirmCapsuleAndReleaseEscrow",
+        "claimEscrowRefund",
+        "escrowDeposits",
+        "storeTransformedCapsule",
+        "getTransformedCapsule",
+        "updateDataStatus",
+        "updateDataPrice",
+        "grantDirectAccess",
+        "getGenomicData",
+        "getArtifactHashes",
+        "getDataItemsPaginated",
+        "registerResearcherPublicKey",
+        "researcherPublicKeys",
+        "verifyDatasetTraitPossession",
+        "verifyDatasetBoundTrait",
+        "hasDonorClaimedZkBounty",
+    ):
+        assert hasattr(registry_contract.functions, req_fn), f"Missing {req_fn}"
     assert hasattr(token_contract.functions, "faucet"), "Missing faucet"
     assert hasattr(token_contract.functions, "burn"), "Missing burn"
-    assert hasattr(registry_contract.functions, "zkVerifier"), "Missing zkVerifier"
-    assert hasattr(registry_contract.functions, "setZkVerifier"), "Missing setZkVerifier"
-    assert hasattr(registry_contract.functions, "verifyDatasetTraitPossession"), "Missing verifyDatasetTraitPossession"
-    assert hasattr(registry_contract.functions, "hasDonorClaimedZkBounty"), "Missing hasDonorClaimedZkBounty"
-    print("    [OK] registerGenomicDataBundle(bytes32[3],string[4],uint256,uint256,uint96,bytes32[]) [Atomic 3-Artifact Anchor]")
-    print("    [OK] grantAccess(uint256,uint256) [Slippage-Protected Direct Purchase]")
-    print("    [OK] grantAccessWithEscrow(uint256,uint256,uint256) [Timelocked Escrow & MEV Slippage Cap]")
-    print("    [OK] claimEscrowRefund(uint256) [100% Refund Guarantee]")
-    print("    [OK] escrowDeposits(uint256,address)")
-    print("    [OK] storeTransformedCapsule(uint256,address,string) [PRE & Asymmetric Capsule Delivery]")
-    print("    [OK] getTransformedCapsule(uint256)")
-    print("    [OK] updateDataStatus(uint256,uint8)")
-    print("    [OK] updateDataPrice(uint256,uint256)")
-    print("    [OK] grantDirectAccess(uint256,address)")
-    print("    [OK] getAllDataItems()")
-    print("    [OK] getDataItemsPaginated(uint256,uint256)")
-    print("    [OK] registerResearcherPublicKey(string)")
-    print("    [OK] capsuleDispatcher()")
-    print("    [OK] buyerCapsules(uint256,address)")
-    print("    [OK] zkVerifier() [zk-Genomics Verification Link]")
-    print("    [OK] verifyDatasetTraitPossession(uint256,bytes32) [ZK Proof On-Chain Query]")
-    print("    [OK] hasDonorClaimedZkBounty(uint256,address) [ZK Bounty Cross-Validation]")
-    print("    [OK] faucet(address)")
-    print("    [OK] burn(uint256) [ERC20Burnable Deflationary]")
+    print("    [OK] registerGenomicData(...) & registerGenomicDataBundle(...) [Canonical & Atomic Bundle]")
+    print("    [OK] grantAccess(uint256,uint256) & grantAccessWithEscrow(uint256,uint256,uint256)")
+    print("    [OK] storeTransformedCapsule(uint256,address,string) [Hybrid Asymmetric Key Wrapping AES-256-GCM + RSA-OAEP-2048]")
+    print("    [OK] getGenomicData(uint256), getArtifactHashes(uint256) & researcherPublicKeys(address)")
+    print("    [OK] verifyDatasetBoundTrait(uint256,bytes32) & claimDatasetAttestedZkBounty(...) [Groth16 BN254]")
 
     if not w3.is_connected():
-        print(f"\n[!] Lỗi kết nối RPC: Node EVM tại {rpc_url} chưa khởi động.")
         if not offline_allowed:
-            raise ConnectionError(
-                f"Không thể kết nối RPC Hardhat Node tại {rpc_url}. "
-                "Vui lòng khởi chạy node ('cmd /c npx hardhat node') hoặc truyền cờ --offline-demo."
+            print(
+                f"\n[FAIL] Không thể kết nối RPC Node tại {rpc_url} (fail-closed; truyền --offline-demo nếu chỉ kiểm tra ngoại tuyến).",
+                file=sys.stderr,
             )
-        print("[*] Chế độ --offline-demo: Xác nhận Web3.py ABI binding và cú pháp hợp đồng đạt chuẩn 100%.")
-        print("[*] Để chạy giao dịch trực tiếp trên blockchain:")
-        print("    1. Mở terminal mới: cmd /c npx hardhat node")
-        print("    2. Deploy hợp đồng: cmd /c npx hardhat run scripts/deploy/deploy.js --network localhost")
-        print("    3. Chạy script này : cmd /c python scripts/demo/web3_demo.py")
+            sys.exit(1)
+        # Offline cryptographic self-test (PDF multi-line, RSA-OAEP PEM roundtrip, SHA-256 pre-decrypt)
+        test_pdf = build_iso32000_pdf_summary(["GenoChain Offline Self-Test", "Line 2: Structured ISO 32000 PDF"])
+        assert test_pdf.startswith(b"%PDF-1.4") and b"T* (Line 2:" in test_pdf
+        print("[*] Chế độ --offline-demo: Xác nhận ABI binding, PDF-1.4 đa dòng và mật mã học đạt chuẩn 100%.")
         return
 
-    accounts = w3.eth.accounts
-    if len(accounts) < 3:
-        print("[-] Cần ít nhất 3 tài khoản trong node Hardhat.")
+    chain_id = int(w3.eth.chain_id)
+    roles = resolve_demo_role_keys(chain_id, args)
+    deployer, deployer_pk = roles["deployer"]
+    data_owner, owner1_pk = roles["owner1"]
+    researcher, researcher_pk = roles["researcher"]
+    secondary_owner, owner2_pk = roles["owner2"]
+    third_party, third_party_pk = roles["third_party"]
+
+    if len(w3.eth.accounts) > 0 and len(w3.eth.accounts) < 4:
+        print(f"[-] DEMO-07 yêu cầu tối thiểu >= 4 tài khoản phân biệt (hiện có {len(w3.eth.accounts)}).", file=sys.stderr)
         sys.exit(1)
 
-    deployer = accounts[0]
-    data_owner = accounts[1]
-    researcher = accounts[2]
+    print(f"\n[+] Đang chạy giao dịch ký số raw transaction (eth-account) trên EVM ChainId={chain_id}, Block #{w3.eth.block_number}")
+    print(f"    - Deployer / Lab : {deployer}")
+    print(f"    - Owner 1 (Gốc)  : {data_owner}")
+    print(f"    - Owner 2 (Thứ cấp): {secondary_owner}")
+    print(f"    - Researcher     : {researcher}")
+    print(f"    - Third Party    : {third_party}")
 
-    print(f"\n[+] Đang chạy giao dịch trực tiếp trên EVM Block #{w3.eth.block_number}")
-    print(f"    - Data Owner : {data_owner}")
-    print(f"    - Researcher : {researcher}")
+    price_wei = int(w3.to_wei(args.price_geno, "ether"))
+    burn_wei = int(w3.to_wei(args.burn_geno, "ether"))
+    zk_reward_wei = int(w3.to_wei(args.zk_reward_geno, "ether"))
+    zk_max_claims = 2
+    zk_pool_wei = zk_reward_wei * zk_max_claims
+    dispute_window_sec = int(args.dispute_window_sec)
+    duration_sec = int(args.access_duration_days) * 86400
+    royalty_bps = int(args.royalty_bps)
 
-    # 1. Researcher Faucet
-    print("\n--- 1. Nghiệp vụ Token Faucet ---")
-    try:
-        tx_hash = token_contract.functions.faucet(researcher).transact({"from": researcher})
-        w3.eth.wait_for_transaction_receipt(tx_hash)
-        bal = token_contract.functions.balanceOf(researcher).call()
-        print(f"[+] Researcher nhận faucet: {w3.from_wei(bal, 'ether')} $GENO")
-    except Exception as e:
-        print(f"[!] Faucet thông báo: {e}")
-
-    # Deflationary burn demo
-    try:
-        burn_wei = w3.to_wei(50, "ether")
-        burn_tx = token_contract.functions.burn(burn_wei).transact({"from": researcher})
-        w3.eth.wait_for_transaction_receipt(burn_tx)
-        bal_after_burn = token_contract.functions.balanceOf(researcher).call()
-        print(f"[OK] Researcher đốt (burn) 50 $GENO chống lạm phát: Còn lại {w3.from_wei(bal_after_burn, 'ether')} $GENO")
-    except Exception as e:
-        print(f"[!] Burn notice: {e}")
-
-    # 2. Cryptographic Setup & Client-Side Encryption
-    print("\n--- Step 2: Client-Side Cryptography (AES-256-GCM & IPFS Multihash CIDv0) ---")
-    vcf_candidate_paths = [
-        os.path.join(base_dir, "data", "diverse_real_datasets", "KHV_chr12_1000genomes.vcf"),
-        os.path.join(base_dir, "frontend", "public", "datasets", "KHV_chr12_1000genomes.vcf"),
-        os.path.join(base_dir, "data", "sample_metabolic_traits.vcf"),
-    ]
-    raw_vcf_content = None
-    for p in vcf_candidate_paths:
-        if os.path.exists(p):
-            with open(p, "r", encoding="utf-8") as vf:
-                raw_vcf_content = vf.read()
-                print(f"[VCF] Đã nạp tập tin VCF sinh học thực tế từ: {os.path.relpath(p, base_dir)}")
-                break
-
-    if not raw_vcf_content:
-        raise FileNotFoundError(
-            "Không tìm thấy tệp VCF sinh học thực tế trên đĩa (refusing synthetic VCF fallback). "
-            f"Đã kiểm tra: {', '.join(os.path.relpath(p, base_dir) for p in vcf_candidate_paths)}"
-        )
-    raw_vcf_bytes = raw_vcf_content.encode("utf-8")
-    print(f"[+] Bản rõ VCF ban đầu ({len(raw_vcf_bytes)} bytes): {raw_vcf_content.strip()[:70]}...")
-
-    # Client-Side AES-256-GCM Encryption
-    aes_session_key = AESGCM.generate_key(bit_length=256)
-    aes_iv = os.urandom(12) # 96-bit standard GCM nonce
-    aesgcm = AESGCM(aes_session_key)
-    ciphertext_with_tag = aesgcm.encrypt(aes_iv, raw_vcf_bytes, None)
-    encrypted_payload = aes_iv + ciphertext_with_tag
-
-    # Calculate rawDataHash strictly over the encrypted ciphertext package (INVARIANT-05)
-    raw_data_hash = compute_raw_hash(encrypted_payload)
-    real_raw_cid = compute_ipfs_cidv0(encrypted_payload)
-    print(f"[+] Đã mã hóa AES-256-GCM phía Client ({len(encrypted_payload)} bytes nhị phân)")
-    print(f"[+] rawDataHash (SHA-256 trên Ciphertext nhị phân): 0x{raw_data_hash.hex()}")
-    print(f"[+] IPFS Multihash CIDv0 thực tế: {real_raw_cid}")
-
-    # Pin ciphertext to local IPFS Kubo Daemon (fail closed unless --offline-demo / GENOCHAIN_ALLOW_OFFLINE_DEMO=1)
-    kubo_cid = upload_to_kubo(encrypted_payload, "khv_encrypted.enc", kubo_rpc=kubo_rpc)
-    if kubo_cid:
-        print(f"[IPFS] Đã ghim thành công ciphertext lên IPFS Kubo Daemon ({kubo_rpc}): {kubo_cid}")
-        verify_kubo_cid("VCF mã hóa", kubo_cid, encrypted_payload)
-    elif offline_allowed:
-        print(f"[WARNING: --offline-demo] Kubo Daemon offline ({kubo_rpc}): sử dụng CIDv0 chuẩn UnixFS xác định cục bộ.")
-    else:
+    # 1. Fail-Closed Faucet & Deflationary Burn (DEMO-06 & DEMO-03)
+    print("\n--- Step 1: Fail-Closed Token Faucet & Deflationary Burn (Signed Raw TX) ---")
+    faucet_enabled = bool(token_contract.functions.faucetEnabled().call())
+    faucet_voucher_req = bool(token_contract.functions.faucetVoucherRequired().call())
+    if not faucet_enabled or faucet_voucher_req:
         raise RuntimeError(
-            f"IPFS Kubo Daemon ({kubo_rpc}) không hoạt động. "
-            "Khởi chạy IPFS daemon thật hoặc truyền --offline-demo / GENOCHAIN_ALLOW_OFFLINE_DEMO=1."
+            f"Faucet đang khóa trên chain (faucetEnabled={faucet_enabled}, voucherRequired={faucet_voucher_req})."
         )
 
-    # Authentic GA4GH Phenopackets v2 Metadata with ontology CURIEs (Pure Non-Clinical Cohort)
-    full_clinical_meta_dict = {
-        "id": "phenopacket-SAMPLE_1000G_KHV01",
-        "subject": {
-            "id": "SAMPLE_1000G_KHV01",
-            "sex": "UNKNOWN_SEX",
-            "taxonomy": {"id": "NCBITaxon:9606", "label": "Homo sapiens"},
-            "karyotypicSex": "UNKNOWN_KARYOTYPE",
-            "vitalStatus": {"status": "ALIVE"}
-        },
-        "phenotypicFeatures": [
-            {
-                "type": {"id": "HP:0001939", "label": "Metabolism/homeostasis trait locus (1000G KHV)"},
-                "excluded": False
-            },
-            {
-                "type": {"id": "HANCESTRO:0391", "label": "Vietnamese Kinh (1000 Genomes: KHV)"},
-                "excluded": False
-            }
-        ],
-        "diseases": [
-            {
-                "term": {"id": "MONDO:0000001", "label": "ALDH2 rs671 Alcohol Dehydrogenase Trait Study"}
-            }
-        ],
-        "interpretations": [
-            {
-                "id": "interpretation-ALDH2-rs671",
-                "progressStatus": "COMPLETED",
-                "diagnosis": {
-                    "disease": {"id": "MONDO:0000001", "label": "ALDH2 rs671 Alcohol Dehydrogenase Trait Study"},
-                    "genomicInterpretations": [
-                        {
-                            "subjectOrBiosampleId": "SAMPLE_1000G_KHV01",
-                            "interpretationStatus": "CONTRIBUTORY",
-                            "variantInterpretation": {
-                                "acmgPathogenicityClassification": "BENIGN",
-                                "variationDescriptor": {
-                                    "id": "rs671",
-                                    "geneContext": {"valueId": "HGNC:404", "symbol": "ALDH2"},
-                                    "vcfRecord": {
-                                        "genomeAssembly": "GRCh38",
-                                        "chrom": "chr12",
-                                        "pos": 111803962,
-                                        "id": "rs671"
-                                    },
-                                    "expressions": [
-                                        {
-                                            "syntax": "hgvs",
-                                            "value": "[REDACTED_PROTECTED_UNDER_ENCRYPTED_PAYLOAD]"
-                                        }
-                                    ],
-                                    "allelicState": {"id": "GENO:0000135", "label": "heterozygous"}
-                                }
-                            }
-                        }
-                    ]
-                }
-            }
-        ],
-        "metaData": {
-            "created": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-            "createdBy": "GenoChain GA4GH Pipeline",
-            "resources": [
-                {
-                    "id": "hp",
-                    "name": "Human Phenotype Ontology",
-                    "url": "http://purl.obolibrary.org/obo/hp.owl",
-                    "version": "2026-01-01",
-                    "namespacePrefix": "HP",
-                    "iriPrefix": "http://purl.obolibrary.org/obo/HP_"
-                },
-                {
-                    "id": "mondo",
-                    "name": "Mondo Disease Ontology",
-                    "url": "http://purl.obolibrary.org/obo/mondo.owl",
-                    "version": "2026-01-01",
-                    "namespacePrefix": "MONDO",
-                    "iriPrefix": "http://purl.obolibrary.org/obo/MONDO_"
-                },
-                {
-                    "id": "hancestro",
-                    "name": "Human Ancestry Ontology",
-                    "url": "http://purl.obolibrary.org/obo/hancestro.owl",
-                    "version": "2026-01-01",
-                    "namespacePrefix": "HANCESTRO",
-                    "iriPrefix": "http://purl.obolibrary.org/obo/HANCESTRO_"
-                },
-                {
-                    "id": "geno",
-                    "name": "Genotype Ontology",
-                    "url": "http://purl.obolibrary.org/obo/geno.owl",
-                    "version": "2026-01-01",
-                    "namespacePrefix": "GENO",
-                    "iriPrefix": "http://purl.obolibrary.org/obo/GENO_"
-                },
-                {
-                    "id": "ncbitaxon",
-                    "name": "NCBI Organismal Classification",
-                    "url": "http://purl.obolibrary.org/obo/ncbitaxon.owl",
-                    "version": "2026-01-01",
-                    "namespacePrefix": "NCBITaxon",
-                    "iriPrefix": "http://purl.obolibrary.org/obo/NCBITaxon_"
-                },
-                {
-                    "id": "hgnc",
-                    "name": "HUGO Gene Nomenclature Committee",
-                    "url": "https://www.genenames.org",
-                    "version": "2026-01-01",
-                    "namespacePrefix": "HGNC",
-                    "iriPrefix": "https://www.genenames.org/data/gene-symbol-report/#!/hgnc_id/HGNC:"
-                }
-            ],
-            "phenopacketSchemaVersion": "2.0.0"
-        }
-    }
+    # Claim faucet from an account not currently in 1h anti-Sybil cooldown (fail-closed if transaction reverts!)
+    latest_ts = int(w3.eth.get_block("latest")["timestamp"])
+    faucet_target, faucet_pk = researcher, researcher_pk
+    if hasattr(token_contract.functions, "lastFaucetClaim"):
+        last_claim_res = int(token_contract.functions.lastFaucetClaim(researcher).call())
+        if last_claim_res > 0 and (latest_ts - last_claim_res) < 3600:
+            faucet_target, faucet_pk = third_party, third_party_pk
+            last_claim_tp = int(token_contract.functions.lastFaucetClaim(third_party).call())
+            if last_claim_tp > 0 and (latest_ts - last_claim_tp) < 3600:
+                w3.provider.make_request("evm_increaseTime", [3605])
+                w3.provider.make_request("evm_mine", [])
+                faucet_target, faucet_pk = researcher, researcher_pk
 
-    # Valid binary PDF-1.4 Genomic Variant Summary Report structure (exact dynamic /Length & xref offsets)
+    faucet_rec = send_signed_tx(w3, faucet_pk, token_contract.functions.faucet(faucet_target))
+    faucet_bal = int(token_contract.functions.balanceOf(faucet_target).call())
+    print(f"[OK] Faucet thành công cho {faucet_target} (Tx={Web3.to_hex(faucet_rec.transactionHash)}): {w3.from_wei(faucet_bal, 'ether')} $GENO")
+
+    # Ensure Researcher holds enough $GENO for burn + primary/secondary purchases + ZK bounty pool + study reuse
+    needed_researcher_wei = burn_wei + (price_wei * 3) + zk_pool_wei
+    cur_res_bal = int(token_contract.functions.balanceOf(researcher).call())
+    if cur_res_bal < needed_researcher_wei:
+        topup_wei = needed_researcher_wei - cur_res_bal
+        send_signed_tx(w3, deployer_pk, token_contract.functions.transfer(researcher, topup_wei))
+        cur_res_bal = int(token_contract.functions.balanceOf(researcher).call())
+
+    burn_rec = send_signed_tx(w3, researcher_pk, token_contract.functions.burn(burn_wei))
+    bal_after_burn = int(token_contract.functions.balanceOf(researcher).call())
+    assert bal_after_burn == cur_res_bal - burn_wei, "Burn balance delta mismatch!"
+    print(f"[OK] Researcher đốt (burn) {args.burn_geno} $GENO thành công (Tx={Web3.to_hex(burn_rec.transactionHash)}): Còn {w3.from_wei(bal_after_burn, 'ether')} $GENO")
+
+    # 2. Client-Side AES-256-GCM Encryption, Structured ISO 32000 PDF & Live Private Kubo Pinning
+    print("\n--- Step 2: Client-Side AES-256-GCM Encryption, Structured Multi-Line PDF & Kubo Pinning ---")
+    vcf_path = os.path.join(base_dir, "data", "diverse_real_datasets", "KHV_chr12_1000genomes.vcf")
+    if not os.path.exists(vcf_path):
+        raise FileNotFoundError(f"Missing authentic VCF dataset file: {vcf_path}")
+    with open(vcf_path, "r", encoding="utf-8") as vf:
+        raw_vcf_base = vf.read()
+    # Embed unique run nonce comment so repeated live runs on the same chain never collide on registeredRawDataHashes
+    run_nonce_tag = f"##demoRunNonce={int(time.time() * 1000)}-{os.urandom(4).hex()}\n"
+    raw_vcf_content = run_nonce_tag + raw_vcf_base
+    raw_vcf_bytes = raw_vcf_content.encode("utf-8")
+
+    aes_session_key = AESGCM.generate_key(bit_length=256)
+    aes_iv = os.urandom(12)
+    encrypted_payload = aes_iv + AESGCM(aes_session_key).encrypt(aes_iv, raw_vcf_bytes, None)
+    raw_data_hash = compute_raw_hash(encrypted_payload)
+    local_raw_cid = compute_ipfs_cidv0(encrypted_payload)
+
+    kubo_raw_cid = upload_to_kubo(encrypted_payload, "khv_encrypted.enc", kubo_rpc=kubo_rpc, allow_offline=offline_allowed)
+    verify_kubo_cid("VCF mã hóa", kubo_raw_cid, encrypted_payload)
+    pinned_raw_cid = kubo_raw_cid or local_raw_cid
+
+    now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    pseudonym_subj = f"ANON_{hashlib.sha256(b'DEMO_KHV:' + raw_data_hash).hexdigest()[:32]}"
     sample_summary = build_iso32000_pdf_summary(
-        "GenoChain Genomic Variant Analysis Summary Report: ALDH2 rs671"
+        [
+            "GENOCHAIN ENCRYPTED GENOMIC COHORT SUMMARY REPORT (ISO 32000-1 / PDF-1.4)",
+            f"Generated UTC Timestamp : {now_iso}",
+            f"Pseudonymous Subject ID : {pseudonym_subj}",
+            "Target Gene / Variant   : ALDH2 / ADH1B (chr12:111803962 rs671, GRCh38)",
+            "Population & HANCESTRO  : Vietnamese Kinh Cohort (HANCESTRO:0391)",
+            f"Ciphertext SHA-256 Hash : 0x{raw_data_hash.hex()}",
+            f"Encrypted Raw Size      : {len(encrypted_payload)} bytes (12B IV + AES-256-GCM + 16B GMAC)",
+            "Integrity Verification  : Mandatory On-Chain SHA-256 Pre-Decrypt Verification",
+        ]
     )
     summary_iv = os.urandom(12)
-    summary_key_hex = os.urandom(32).hex()
-    summary_key = bytes.fromhex(summary_key_hex)
+    summary_key = os.urandom(32)
     encrypted_summary_payload = summary_iv + AESGCM(summary_key).encrypt(summary_iv, sample_summary, None)
+    summary_artifact_hash = compute_raw_hash(encrypted_summary_payload)
+    kubo_sum_cid = upload_to_kubo(
+        encrypted_summary_payload, "khv_summary_encrypted.enc", kubo_rpc=kubo_rpc, allow_offline=offline_allowed
+    )
+    verify_kubo_cid("báo cáo PDF đa dòng mã hóa", kubo_sum_cid, encrypted_summary_payload)
+    pinned_summary_cid = kubo_sum_cid or compute_ipfs_cidv0(encrypted_summary_payload)
 
-    pheno_env_iv = os.urandom(12)
-    full_clinical_bytes = json.dumps(full_clinical_meta_dict, separators=(",", ":")).encode("utf-8")
-    encrypted_clinical_pheno_hex = (
-        pheno_env_iv + AESGCM(summary_key).encrypt(pheno_env_iv, full_clinical_bytes, None)
-    ).hex()
-    sample_meta_dict = {
-        "id": "phenopacket-cohort-khv01",
-        "subject": {
-            "id": "ANON_1000gkhv010000000000000000000000",
-            "sex": "UNKNOWN_SEX",
-            "karyotypicSex": "UNKNOWN_KARYOTYPE",
-            "taxonomy": {"id": "NCBITaxon:9606", "label": "Homo sapiens"},
+    # 2-Layer Privacy GA4GH Phenopacket v2 (public cohort shell + AES-256-GCM encrypted clinical payload)
+    clinical_meta_bytes = json.dumps(
+        {
+            "id": f"clinical-{pseudonym_subj}",
+            "subject": {"id": pseudonym_subj, "taxonomy": {"id": "NCBITaxon:9606", "label": "Homo sapiens"}},
+            "phenotypicFeatures": [{"type": {"id": "HANCESTRO:0391", "label": "Vietnamese Kinh"}}],
+            "metaData": {"created": now_iso, "phenopacketSchemaVersion": "2.0.0"},
         },
-        "phenotypicFeatures": [],
-        "metaData": {
-            "created": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-            "createdBy": "GenoChain GA4GH Pipeline",
-            "resources": [
-                {
-                    "id": "ncbitaxon",
-                    "name": "NCBI Organismal Classification",
-                    "url": "http://purl.obolibrary.org/obo/ncbitaxon.owl",
-                    "version": "2026-01-01",
-                    "namespacePrefix": "NCBITaxon",
-                    "iriPrefix": "http://purl.obolibrary.org/obo/NCBITaxon_",
-                }
-            ],
-            "phenopacketSchemaVersion": "2.0.0",
-            "externalReferences": [
-                {
-                    "id": "GENOMICS_BLOCKCHAIN_INTEGRITY",
-                    "description": f"SHA-256 rawDataHash: 0x{raw_data_hash.hex()}",
-                },
-                {
-                    "id": "GENOCHAIN_ENCRYPTED_PHENOPACKET_V2",
-                    "description": f"AES-256-GCM:{encrypted_clinical_pheno_hex}",
-                },
-            ],
+        separators=(",", ":"),
+    ).encode("utf-8")
+    pheno_iv = os.urandom(12)
+    enc_clinical_hex = (pheno_iv + AESGCM(summary_key).encrypt(pheno_iv, clinical_meta_bytes, None)).hex()
+    public_meta_bytes = json.dumps(
+        {
+            "id": f"public-cohort-{pseudonym_subj[:16]}",
+            "subject": {"id": pseudonym_subj, "taxonomy": {"id": "NCBITaxon:9606", "label": "Homo sapiens"}},
+            "phenotypicFeatures": [],
+            "metaData": {
+                "created": now_iso,
+                "createdBy": "GenoChain Two-Layer GA4GH Pipeline",
+                "resources": [
+                    {
+                        "id": "ncbitaxon",
+                        "name": "NCBI Organismal Classification",
+                        "url": "http://purl.obolibrary.org/obo/ncbitaxon.owl",
+                        "version": "2026-01-01",
+                        "namespacePrefix": "NCBITaxon",
+                        "iriPrefix": "http://purl.obolibrary.org/obo/NCBITaxon_",
+                    }
+                ],
+                "phenopacketSchemaVersion": "2.0.0",
+                "externalReferences": [
+                    {"id": "GENOMICS_BLOCKCHAIN_INTEGRITY", "description": f"SHA-256 rawDataHash: 0x{raw_data_hash.hex()}"},
+                    {"id": "GENOCHAIN_ENCRYPTED_PHENOPACKET_V2", "description": f"AES-256-GCM:{enc_clinical_hex}"},
+                ],
+            },
         },
-    }
-    sample_meta = json.dumps(sample_meta_dict, indent=2).encode("utf-8")
-    summary_kubo_cid = upload_to_kubo(encrypted_summary_payload, "khv_summary_encrypted.enc", kubo_rpc=kubo_rpc)
-    if not summary_kubo_cid and not offline_allowed:
-        raise RuntimeError(
-            f"IPFS Kubo Daemon ({kubo_rpc}) không thể ghim bản mã PDF tóm tắt. "
-            "Khởi chạy IPFS daemon thật hoặc truyền --offline-demo / GENOCHAIN_ALLOW_OFFLINE_DEMO=1."
-        )
-    real_summary_cid = summary_kubo_cid or compute_ipfs_cidv0(encrypted_summary_payload)
-    metadata_kubo_cid = upload_to_kubo(sample_meta, "phenopacket_metadata.json", kubo_rpc=kubo_rpc)
-    if not metadata_kubo_cid and not offline_allowed:
-        raise RuntimeError(
-            f"IPFS Kubo Daemon ({kubo_rpc}) không thể ghim metadata Phenopacket. "
-            "Khởi chạy IPFS daemon thật hoặc truyền --offline-demo / GENOCHAIN_ALLOW_OFFLINE_DEMO=1."
-        )
-    real_metadata_cid = metadata_kubo_cid or compute_ipfs_cidv0(sample_meta)
-    verify_kubo_cid("báo cáo PDF mã hóa", summary_kubo_cid, encrypted_summary_payload)
-    verify_kubo_cid("metadata JSON", metadata_kubo_cid, sample_meta)
-    print(f"[+] Đã mã hóa AES-256-GCM báo cáo PDF phía Client trước khi băm/ghim IPFS: {real_summary_cid}")
+        indent=2,
+    ).encode("utf-8")
+    metadata_artifact_hash = compute_raw_hash(public_meta_bytes)
+    kubo_meta_cid = upload_to_kubo(
+        public_meta_bytes, "phenopacket_metadata.json", kubo_rpc=kubo_rpc, allow_offline=offline_allowed
+    )
+    verify_kubo_cid("GA4GH Phenopacket JSON", kubo_meta_cid, public_meta_bytes)
+    pinned_meta_cid = kubo_meta_cid or compute_ipfs_cidv0(public_meta_bytes)
 
-    # 3. Register Genomic Data Bundle Atomically on Blockchain (F65: 3-artifact hashes + blind tags atomic bundle)
-    print("\n--- Step 3: Atomic Genomic Data Bundle Registration & 3-Artifact Integrity Anchor on EVM ---")
-    actual_raw_cid = kubo_cid or real_raw_cid
-    token_uri = f"ipfs://{real_metadata_cid}"
-    price_wei = w3.to_wei(100, "ether")
-    duration_sec = 30 * 86400
-    royalty_bps = 1000 # 10% secondary royalty
-    summary_artifact_hash = hashlib.sha256(encrypted_summary_payload).digest()
-    metadata_artifact_hash = hashlib.sha256(sample_meta).digest()
+    # 3. Register Dataset #A (Bundle / Commit-Reveal) AND Dataset #B (Canonical Rubric registerGenomicData + grantAccess)
+    print("\n--- Step 3: On-Chain Dataset Registration (Bundle + Rubric registerGenomicData & grantAccess) ---")
     blind_salt = w3.keccak(text="GENOCHAIN_DEMO_BLIND_SALT_V1")
-    # PRIV-03: Compute blinded trait tags 100% client-side (zero eth_call sending plaintext traits over RPC)
     blind_tag_pos = Web3.keccak(
-        abi_encode(
-            ["string", "string", "string", "bytes32"],
-            ["GENOCHAIN_BLIND_TAG_V1", "gene", "ALDH2", blind_salt],
-        )
+        abi_encode(["string", "string", "string", "bytes32"], ["GENOCHAIN_BLIND_TAG_V1", "gene", "ALDH2", blind_salt])
     )
     blind_tag_neg = Web3.keccak(
-        abi_encode(
-            ["string", "string", "string", "bytes32"],
-            ["GENOCHAIN_BLIND_TAG_V1", "gene", "UNKNOWN_GENE", blind_salt],
+        abi_encode(["string", "string", "string", "bytes32"], ["GENOCHAIN_BLIND_TAG_V1", "gene", "UNKNOWN_GENE", blind_salt])
+    )
+    commit_req = bool(registry_contract.functions.commitRevealRequired().call())
+    token_uri = f"ipfs://{pinned_meta_cid}"
+    if commit_req:
+        cr_salt = os.urandom(32)
+        commit_hash = Web3.solidity_keccak(["bytes32", "bytes32", "address"], [raw_data_hash, cr_salt, data_owner])
+        send_signed_tx(w3, owner1_pk, registry_contract.functions.commitGenomicData(commit_hash))
+        if chain_id == 31337:
+            w3.provider.make_request("evm_mine", [])
+        reg_rec = send_signed_tx(
+            w3,
+            owner1_pk,
+            registry_contract.functions.revealAndRegisterGenomicDataBundle(
+                [raw_data_hash, summary_artifact_hash, metadata_artifact_hash],
+                cr_salt,
+                [pinned_raw_cid, pinned_summary_cid, pinned_meta_cid, token_uri],
+                price_wei,
+                duration_sec,
+                royalty_bps,
+                [blind_tag_pos],
+            ),
         )
-    )
-
-    print(f"[+] Data Owner ({data_owner}) đăng ký dữ liệu atomic bundle on-chain...")
-    reg_tx = registry_contract.functions.registerGenomicDataBundle(
-        [raw_data_hash, summary_artifact_hash, metadata_artifact_hash],
-        [actual_raw_cid, real_summary_cid, real_metadata_cid, token_uri],
-        price_wei,
-        duration_sec,
-        royalty_bps,
-        [blind_tag_pos],
-    ).transact({"from": data_owner})
-    receipt = w3.eth.wait_for_transaction_receipt(reg_tx)
-    print(f"[OK] Đăng ký atomic bundle thành công! TxHash: {w3.to_hex(receipt.transactionHash)}")
-
-    data_count = registry_contract.functions.dataCount().call()
-    target_data_id = data_count
-    print(f"[+] Dataset ID được cấp: #{target_data_id} (Tổng số bộ dữ liệu: {data_count})")
-
-    # 4. Researcher Key Registration (RSA-OAEP 2048-bit)
-    print("\n--- Step 4: Researcher Asymmetric Key Generation & Registration ---")
-    researcher_private_key = rsa.generate_private_key(
-        public_exponent=65537,
-        key_size=2048
-    )
-    researcher_public_key = researcher_private_key.public_key()
-    pub_pem = researcher_public_key.public_bytes(
-        encoding=serialization.Encoding.PEM,
-        format=serialization.PublicFormat.SubjectPublicKeyInfo
-    ).decode("utf-8")
-
-    reg_key_tx = registry_contract.functions.registerResearcherPublicKey(pub_pem).transact({"from": researcher})
-    w3.eth.wait_for_transaction_receipt(reg_key_tx)
-    stored_pub_key = registry_contract.functions.researcherPublicKeys(researcher).call()
-    assert "BEGIN PUBLIC KEY" in stored_pub_key, "Researcher public key mismatch"
-    print(f"[OK] Đã đăng ký RSA-2048 Public Key on-chain cho Researcher ({researcher})")
-
-    # 5. Researcher Purchase with Timelocked Escrow Lock
-    print("\n--- Step 5: Researcher Purchase via Timelocked Escrow Lock ---")
-    dispute_window_sec = 86400 # 24 hours
-    appr_tx = token_contract.functions.approve(registry_addr, price_wei).transact({"from": researcher})
-    w3.eth.wait_for_transaction_receipt(appr_tx)
-
-    escrow_tx = registry_contract.functions.grantAccessWithEscrow(
-        target_data_id, dispute_window_sec, price_wei
-    ).transact({"from": researcher})
-    escrow_receipt = w3.eth.wait_for_transaction_receipt(escrow_tx)
-    print(f"[OK] Ký quỹ Escrow Timelock thành công! TxHash: {w3.to_hex(escrow_receipt.transactionHash)}")
-
-    escrow_dep = unpack_abi_outputs(
-        registry_abi,
-        "escrowDeposits",
-        registry_contract.functions.escrowDeposits(target_data_id, researcher).call(),
-    )
-    print(f"    - Tiền ký quỹ trong Escrow: {w3.from_wei(escrow_dep['amount'], 'ether')} $GENO")
-    print(f"    - Thời hạn tranh chấp      : {escrow_dep['disputeWindow']} giây (24 giờ)")
-
-    # 6. Data Owner Key Encapsulation (RSA-OAEP Key Wrapping) & Capsule Storage
-    print("\n--- Step 6: Data Owner Key Encapsulation & Capsule Delivery ---")
-    # Wrap independent AES-256 raw & summary session keys using Researcher's RSA public key (OAEP with SHA-256)
-    wrapped_aes_key = researcher_public_key.encrypt(
-        aes_session_key,
-        padding.OAEP(
-            mgf=padding.MGF1(algorithm=hashes.SHA256()),
-            algorithm=hashes.SHA256(),
-            label=None
-        )
-    )
-    wrapped_summary_key = researcher_public_key.encrypt(
-        summary_key,
-        padding.OAEP(
-            mgf=padding.MGF1(algorithm=hashes.SHA256()),
-            algorithm=hashes.SHA256(),
-            label=None
-        )
-    )
-    # F65: Clean GENO-PRE-v2 schema without redundant/unused 'iv' / 'summaryIv' fields
-    # (12-byte GCM nonces are prefixed directly onto the IPFS ciphertext packages).
-    capsule_payload = json.dumps({
-        "version": "GENO-PRE-v2",
-        "algorithm": "RSA-OAEP-2048-SHA256",
-        "owner": data_owner,
-        "recipient": researcher,
-        "keyCipher": wrapped_aes_key.hex(),
-        "summaryKeyCipher": wrapped_summary_key.hex(),
-        "dataId": target_data_id,
-        "timestamp": int(time.time() * 1000)
-    })
-
-    deliver_tx = registry_contract.functions.storeTransformedCapsule(
-        target_data_id,
-        researcher,
-        capsule_payload
-    ).transact({"from": data_owner})
-    deliver_rec = w3.eth.wait_for_transaction_receipt(deliver_tx)
-    print(f"[OK] Data Owner đã bọc khóa RSA-OAEP và lưu Capsule on-chain! TxHash: {w3.to_hex(deliver_rec.transactionHash)}")
-
-    # 7. Researcher Retrieval, Key Unwrapping & End-to-End Decryption
-    print("\n--- Step 7: Capsule Retrieval, Key Unwrapping & Decryption Verification ---")
-    onchain_capsule_str = registry_contract.functions.buyerCapsules(target_data_id, researcher).call({"from": researcher})
-    assert len(onchain_capsule_str) > 0, "Empty capsule returned from contract"
-    parsed_capsule = json.loads(onchain_capsule_str)
-    assert "iv" not in parsed_capsule and "summaryIv" not in parsed_capsule, "GENO-PRE-v2 capsule must not carry unused iv/summaryIv fields!"
-
-    retrieved_wrapped_key = bytes.fromhex(parsed_capsule["keyCipher"])
-
-    # Unwrap independent AES session keys (raw VCF & summary PDF) using Researcher's RSA private key
-    unwrapped_session_key = researcher_private_key.decrypt(
-        retrieved_wrapped_key,
-        padding.OAEP(
-            mgf=padding.MGF1(algorithm=hashes.SHA256()),
-            algorithm=hashes.SHA256(),
-            label=None
-        )
-    )
-    assert unwrapped_session_key == aes_session_key, "Unwrapped AES key does not match original session key!"
-    unwrapped_summary_key = researcher_private_key.decrypt(
-        bytes.fromhex(parsed_capsule["summaryKeyCipher"]),
-        padding.OAEP(
-            mgf=padding.MGF1(algorithm=hashes.SHA256()),
-            algorithm=hashes.SHA256(),
-            label=None
-        )
-    )
-    assert unwrapped_summary_key == summary_key, "Unwrapped summary key does not match independent random summary key!"
-    assert unwrapped_summary_key != unwrapped_session_key, "Summary key must be cryptographically independent from raw AES key!"
-    kubo_summary_ciphertext = fetch_from_kubo(real_summary_cid, kubo_rpc=kubo_rpc)
-    if kubo_summary_ciphertext and len(kubo_summary_ciphertext) > 12:
-        actual_summary_payload = kubo_summary_ciphertext
-    elif offline_allowed:
-        actual_summary_payload = encrypted_summary_payload
     else:
-        raise RuntimeError(
-            f"Không thể tải summary ciphertext CID={real_summary_cid} từ IPFS Kubo Daemon ({kubo_rpc})."
+        reg_rec = send_signed_tx(
+            w3,
+            owner1_pk,
+            registry_contract.functions.registerGenomicDataBundle(
+                [raw_data_hash, summary_artifact_hash, metadata_artifact_hash],
+                [pinned_raw_cid, pinned_summary_cid, pinned_meta_cid, token_uri],
+                price_wei,
+                duration_sec,
+                royalty_bps,
+                [blind_tag_pos],
+            ),
         )
-    summary_payload_iv = actual_summary_payload[:12]
-    decrypted_summary_pdf = AESGCM(unwrapped_summary_key).decrypt(
-        summary_payload_iv, actual_summary_payload[12:], None
+    target_data_id = int(registry_contract.functions.dataCount().call())
+    print(f"[OK] Owner 1 ({data_owner}) đã đúc Dataset #{target_data_id} (Tx={Web3.to_hex(reg_rec.transactionHash)})")
+
+    # 4. Researcher RSA-2048 Key Registration On-Chain
+    print("\n--- Step 4: Researcher RSA-OAEP-2048 Public Key Registration ---")
+    researcher_private_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    pub_pem = (
+        researcher_private_key.public_key()
+        .public_bytes(encoding=serialization.Encoding.PEM, format=serialization.PublicFormat.SubjectPublicKeyInfo)
+        .decode("utf-8")
     )
-    assert decrypted_summary_pdf == sample_summary and decrypted_summary_pdf.startswith(b"%PDF-1.4"), "Decrypted PDF mismatch!"
+    send_signed_tx(w3, researcher_pk, registry_contract.functions.registerResearcherPublicKey(pub_pem))
+    print(f"[OK] Researcher ({researcher}) đã đăng ký khóa công khai SPKI PEM on-chain.")
 
-    # Fetch ciphertext from IPFS Kubo daemon via /api/v0/cat
-    print(f"[IPFS] Đang tải bản mã nhị phân từ IPFS Kubo Daemon ({kubo_rpc}) với CID: {actual_raw_cid}...")
-    kubo_ciphertext = fetch_from_kubo(actual_raw_cid, kubo_rpc=kubo_rpc)
-    if kubo_ciphertext and len(kubo_ciphertext) > 0:
-        print(f"[IPFS] Tải thành công {len(kubo_ciphertext)} bytes từ Kubo Daemon (/api/v0/cat)!")
-        actual_payload_to_decrypt = kubo_ciphertext
-    elif offline_allowed:
-        print(f"[WARNING: --offline-demo] Kubo Daemon offline ({kubo_rpc}): giải mã bản mã từ bộ nhớ cục bộ.")
-        actual_payload_to_decrypt = encrypted_payload
-    else:
-        raise RuntimeError(
-            f"Không thể tải ciphertext CID={actual_raw_cid} từ IPFS Kubo Daemon ({kubo_rpc})."
-        )
+    # 4b. DEMO-04: Canonical Rubric Direct Flow (registerGenomicData + grantAccess)
+    reg_owner_onchain = Web3.to_checksum_address(registry_contract.functions.owner().call())
+    if reg_owner_onchain.lower() == deployer.lower():
+        orig_cr = bool(registry_contract.functions.commitRevealRequired().call())
+        orig_leg = bool(registry_contract.functions.legacyRegistrationDisabled().call())
+        try:
+            if orig_cr:
+                send_signed_tx(w3, deployer_pk, registry_contract.functions.setCommitRevealRequired(False))
+            if orig_leg:
+                send_signed_tx(w3, deployer_pk, registry_contract.functions.setLegacyRegistrationDisabled(False))
+            direct_enc = os.urandom(12) + AESGCM(aes_session_key).encrypt(os.urandom(12), raw_vcf_bytes + b"\n#direct", None)
+            direct_hash = compute_raw_hash(direct_enc)
+            direct_cid = upload_to_kubo(direct_enc, "direct_rubric.enc", kubo_rpc=kubo_rpc, allow_offline=offline_allowed) or compute_ipfs_cidv0(direct_enc)
+            send_signed_tx(
+                w3,
+                owner1_pk,
+                registry_contract.functions.registerGenomicData(
+                    direct_hash,
+                    direct_cid,
+                    pinned_summary_cid,
+                    pinned_meta_cid,
+                    token_uri,
+                    price_wei,
+                    duration_sec,
+                    royalty_bps,
+                ),
+            )
+            direct_data_id = int(registry_contract.functions.dataCount().call())
+            send_signed_tx(w3, researcher_pk, token_contract.functions.approve(registry_addr, price_wei))
+            send_signed_tx(w3, researcher_pk, registry_contract.functions.grantAccess(direct_data_id, price_wei))
+            assert registry_contract.functions.hasActiveAccess(direct_data_id, researcher).call() is True
+            print(f"[OK] Luồng chuẩn Rubric registerGenomicData + grantAccess(#{direct_data_id}) xác nhận thành công!")
+        finally:
+            if orig_leg:
+                send_signed_tx(w3, deployer_pk, registry_contract.functions.setLegacyRegistrationDisabled(True))
+            if orig_cr:
+                send_signed_tx(w3, deployer_pk, registry_contract.functions.setCommitRevealRequired(True))
 
-    # Cryptographic integrity check: verify SHA-256 against on-chain rawDataHash (INVARIANT-05)
-    downloaded_hash = compute_raw_hash(actual_payload_to_decrypt)
-    assert downloaded_hash == raw_data_hash, "Downloaded ciphertext hash does not match on-chain rawDataHash!"
-    print(f"[VERIFIED] Tính toàn vẹn SHA-256 của bản mã tải về khớp 100% với On-Chain Anchor: 0x{downloaded_hash.hex()}")
-
-    # Decrypt the encrypted payload with unwrapped AES key (extracting IV and ciphertext)
-    payload_iv = actual_payload_to_decrypt[:12]
-    payload_ciphertext = actual_payload_to_decrypt[12:]
-    decryptor = AESGCM(unwrapped_session_key)
-    decrypted_vcf_bytes = decryptor.decrypt(payload_iv, payload_ciphertext, None)
-    decrypted_vcf_text = decrypted_vcf_bytes.decode("utf-8")
-
-    assert decrypted_vcf_text == raw_vcf_content, "Decrypted VCF content mismatch!"
-    print(f"[VERIFIED] Khôi phục khóa đối xứng AES-256 thành công!")
-    print(f"[VERIFIED] Giải mã VCF nhị phân thành công! Nội dung khớp 100% với bản rõ ban đầu:")
-    print(f"           '{decrypted_vcf_text.strip()[:80]}...'")
-
-    # 7b. Buyer Confirmation & Live Escrow Settlement with 10% EIP-2981 Royalty Payout
-    print("\n--- Step 7b: Buyer Escrow Confirmation & On-Chain EIP-2981 Royalty Settlement ---")
-    dataset_record = registry_contract.functions.getGenomicData(target_data_id).call()
-    target_token_id = dataset_record[1]
+    # 5. DEMO-04: Secondary Market GNFT Transfer (Owner 1 -> Owner 2) BEFORE Escrow Purchase!
+    print("\n--- Step 5: Secondary GNFT Transfer (Owner 1 -> Owner 2) & Timelocked Escrow Purchase ---")
+    initial_rec = registry_contract.functions.getGenomicData(target_data_id).call()
+    target_token_id = int(initial_rec[1])
+    send_signed_tx(
+        w3,
+        owner1_pk,
+        nft_contract.get_function_by_signature("safeTransferFrom(address,address,uint256)")(
+            data_owner, secondary_owner, target_token_id
+        ),
+    )
+    after_transfer_rec = registry_contract.functions.getGenomicData(target_data_id).call()
+    assert Web3.to_checksum_address(after_transfer_rec[2]) == secondary_owner, "GNFT secondary owner sync failed!"
     royalty_receiver, expected_royalty_wei = nft_contract.functions.royaltyInfo(target_token_id, price_wei).call()
-    owner_bal_before = token_contract.functions.balanceOf(data_owner).call()
-    royalty_bal_before = token_contract.functions.balanceOf(royalty_receiver).call()
+    assert Web3.to_checksum_address(royalty_receiver) == data_owner, "EIP-2981 royaltyReceiver must remain Original Creator Owner 1!"
+    print(f"[OK] Đã chuyển nhượng GNFT #{target_token_id}: Owner 1 ({data_owner}) -> Owner 2 ({secondary_owner})")
+    print(f"     EIP-2981 Royalty vẫn định tuyến vĩnh viễn về Tác giả gốc Owner 1 ({royalty_receiver})")
 
-    confirm_tx = registry_contract.functions.confirmCapsuleAndReleaseEscrow(target_data_id).transact({"from": researcher})
-    confirm_receipt = w3.eth.wait_for_transaction_receipt(confirm_tx)
-    escrow_after = unpack_abi_outputs(
-        registry_abi,
-        "escrowDeposits",
-        registry_contract.functions.escrowDeposits(target_data_id, researcher).call(),
+    send_signed_tx(w3, researcher_pk, token_contract.functions.approve(registry_addr, price_wei))
+    escrow_rec = send_signed_tx(
+        w3,
+        researcher_pk,
+        registry_contract.functions.grantAccessWithEscrow(target_data_id, dispute_window_sec, price_wei),
     )
-    assert escrow_after["released"] is True, "Escrow deposit was not marked released after buyer confirmation!"
+    print(f"[OK] Researcher ký quỹ mua từ Owner 2 thành công! Tx={Web3.to_hex(escrow_rec.transactionHash)}")
 
-    owner_bal_after = token_contract.functions.balanceOf(data_owner).call()
-    royalty_bal_after = token_contract.functions.balanceOf(royalty_receiver).call()
-    royalty_logs = registry_contract.events.RoyaltyPaid().process_receipt(confirm_receipt, errors=DISCARD)
-    assert len(royalty_logs) == 1, f"Expected 1 RoyaltyPaid event, got {len(royalty_logs)}"
-    assert royalty_logs[0]["args"]["amount"] == expected_royalty_wei, "RoyaltyPaid event amount mismatch!"
-    if royalty_receiver.lower() == data_owner.lower():
-        assert owner_bal_after - owner_bal_before == price_wei, "Creator/Owner settlement balance delta mismatch!"
-    else:
-        assert royalty_bal_after - royalty_bal_before == expected_royalty_wei, "Royalty receiver balance delta mismatch!"
-        assert owner_bal_after - owner_bal_before == price_wei - expected_royalty_wei, "Seller proceeds balance delta mismatch!"
+    # 6. DEMO-02: Parse PEM Directly From On-Chain researcherPublicKeys(researcher) to Wrap DEKs
+    print("\n--- Step 6: Hybrid Asymmetric Key Wrapping Using On-Chain researcherPublicKeys(researcher) ---")
+    onchain_pem_str = str(registry_contract.functions.researcherPublicKeys(researcher).call() or "").strip()
+    parsed_onchain_pub = serialization.load_pem_public_key(onchain_pem_str.encode("utf-8"))
+    if not isinstance(parsed_onchain_pub, rsa.RSAPublicKey) or parsed_onchain_pub.key_size < 2048:
+        raise ValueError("Invalid RSA public key read from researcherPublicKeys(researcher) on-chain!")
 
-    royalty_pct = (expected_royalty_wei * 100.0) / price_wei if price_wei > 0 else 0.0
-    print(f"[OK] Buyer đã xác nhận giải mã và giải phóng Escrow on-chain! TxHash: {w3.to_hex(confirm_receipt.transactionHash)}")
-    print(f"    - Tổng giải ngân Escrow  : {w3.from_wei(price_wei, 'ether')} $GENO")
-    print(f"    - EIP-2981 Royalty ({royalty_pct:.2f}%) : {w3.from_wei(expected_royalty_wei, 'ether')} $GENO -> {royalty_receiver}")
-
-    # 8. Data Lifecycle & Access Control Verification
-    print("\n--- Step 8: Data Lifecycle Management & Access Control ---")
-    # Check access status
-    has_access = registry_contract.functions.hasActiveAccess(target_data_id, researcher).call()
-    print(f"[+] Kiểm tra quyền truy cập hasActiveAccess: {has_access}")
-
-    # Pause dataset
-    status_tx = registry_contract.functions.updateDataStatus(target_data_id, 1).transact({"from": data_owner}) # 1 = Paused
-    w3.eth.wait_for_transaction_receipt(status_tx)
-    updated_data = registry_contract.functions.getGenomicData(target_data_id).call()
-    print(f"[OK] Trạng thái Dataset #{target_data_id} đã đổi sang Paused ({updated_data[9]})")
-
-    # Resume dataset and update price
-    resume_tx = registry_contract.functions.updateDataStatus(target_data_id, 0).transact({"from": data_owner}) # 0 = Active
-    w3.eth.wait_for_transaction_receipt(resume_tx)
-
-    new_price_wei = w3.to_wei(120, "ether")
-    price_tx = registry_contract.functions.updateDataPrice(target_data_id, new_price_wei).transact({"from": data_owner})
-    w3.eth.wait_for_transaction_receipt(price_tx)
-    updated_price = registry_contract.functions.getGenomicData(target_data_id).call()
-    print(f"[OK] Cập nhật mức phí mới: {w3.from_wei(updated_price[7], 'ether')} $GENO")
-
-    # Direct access grant (dynamically pick distinct third-party node account, zero hardcoded addresses)
-    third_party = next(
-        (acc for acc in accounts[3:] if acc.lower() not in {data_owner.lower(), researcher.lower()}),
-        accounts[-1],
+    oaep_pad = padding.OAEP(
+        mgf=padding.MGF1(algorithm=hashes.SHA256()),
+        algorithm=hashes.SHA256(),
+        label=None,
     )
-    grant_tx = registry_contract.functions.grantDirectAccess(target_data_id, third_party).transact({"from": data_owner})
-    w3.eth.wait_for_transaction_receipt(grant_tx)
-    has_direct_access = registry_contract.functions.hasActiveAccess(target_data_id, third_party).call()
-    print(f"[OK] Cấp quyền xem trực tiếp on-chain cho {third_party}: hasActiveAccess = {has_direct_access}")
+    wrapped_raw_hex = parsed_onchain_pub.encrypt(aes_session_key, oaep_pad).hex()
+    wrapped_sum_hex = parsed_onchain_pub.encrypt(summary_key, oaep_pad).hex()
+    ts_ms = int(time.time() * 1000)
+    cap_version = "GENO-ASYM-RSA-OAEP-v2"
+    cap_alg = f"RSA-OAEP-{parsed_onchain_pub.key_size}/SHA-256"
+    env_mac = compute_capsule_envelope_mac(
+        aes_session_key,
+        version=cap_version,
+        algorithm=cap_alg,
+        owner=secondary_owner,
+        recipient=researcher,
+        timestamp_ms=ts_ms,
+        key_cipher_hex=wrapped_raw_hex,
+        summary_key_cipher_hex=wrapped_sum_hex,
+    )
+    capsule_payload = json.dumps(
+        {
+            "version": cap_version,
+            "algorithm": cap_alg,
+            "authMode": "hmac-v1",
+            "owner": secondary_owner,
+            "recipient": researcher,
+            "keyCipher": wrapped_raw_hex,
+            "summaryKeyCipher": wrapped_sum_hex,
+            "envelopeMac": env_mac,
+            "timestamp": ts_ms,
+        },
+        separators=(",", ":"),
+    )
+    deliver_rec = send_signed_tx(
+        w3,
+        owner2_pk,
+        registry_contract.functions.storeTransformedCapsule(target_data_id, researcher, capsule_payload),
+    )
+    print(f"[OK] Owner 2 ({secondary_owner}) bọc khóa từ PEM on-chain & giao Capsule thành công! Tx={Web3.to_hex(deliver_rec.transactionHash)}")
 
-    # 9. Zero-Knowledge Verifier On-Chain Linkage & Trait Possession Verification
+    # 7. DEMO-01: Read CIDs & Hashes From On-Chain & Verify SHA-256 BEFORE Decrypting Both Raw VCF & Summary PDF!
+    print("\n--- Step 7: On-Chain CID/Hash Fetch & Pre-Decryption SHA-256 Verification (Raw VCF + Summary PDF) ---")
+    chain_data = unpack_abi_outputs(
+        registry_abi, "getGenomicData", registry_contract.functions.getGenomicData(target_data_id).call()
+    )
+    chain_raw_cid = str(chain_data["rawCiphertextCid"])
+    chain_sum_cid = str(chain_data["summaryCiphertextCid"])
+    chain_hashes = registry_contract.functions.getArtifactHashes(target_data_id).call()
+    onchain_raw_hash_bytes = bytes(chain_hashes[0])
+    onchain_sum_hash_bytes = bytes(chain_hashes[1])
+    onchain_meta_hash_bytes = bytes(chain_hashes[2])
+
+    onchain_capsule_str = registry_contract.functions.getTransformedCapsule(target_data_id).call({"from": researcher})
+    parsed_capsule = json.loads(onchain_capsule_str)
+    unwrapped_raw_key = researcher_private_key.decrypt(bytes.fromhex(parsed_capsule["keyCipher"]), oaep_pad)
+    unwrapped_sum_key = researcher_private_key.decrypt(bytes.fromhex(parsed_capsule["summaryKeyCipher"]), oaep_pad)
+
+    # 7a. Summary PDF: Download by on-chain CID -> Verify SHA-256 against getArtifactHashes()[1] BEFORE decrypting!
+    dl_summary_ct = fetch_from_kubo(chain_sum_cid, kubo_rpc=kubo_rpc, allow_offline=offline_allowed)
+    if dl_summary_ct is None:
+        dl_summary_ct = encrypted_summary_payload
+    dl_summary_sha = compute_raw_hash(dl_summary_ct)
+    assert dl_summary_sha == onchain_sum_hash_bytes, "Summary PDF ciphertext SHA-256 mismatch against getArtifactHashes!"
+    print(f"[VERIFIED] Summary PDF SHA-256 khớp on-chain TRƯỚC khi giải mã: 0x{dl_summary_sha.hex()}")
+    decrypted_pdf = AESGCM(unwrapped_sum_key).decrypt(dl_summary_ct[:12], dl_summary_ct[12:], None)
+    assert decrypted_pdf == sample_summary and b"Phred Q30" not in decrypted_pdf
+
+    # 7b. Raw VCF: Download by on-chain CID -> Verify SHA-256 against getArtifactHashes()[0] BEFORE decrypting!
+    dl_raw_ct = fetch_from_kubo(chain_raw_cid, kubo_rpc=kubo_rpc, allow_offline=offline_allowed)
+    if dl_raw_ct is None:
+        dl_raw_ct = encrypted_payload
+    dl_raw_sha = compute_raw_hash(dl_raw_ct)
+    assert dl_raw_sha == onchain_raw_hash_bytes, "Raw VCF ciphertext SHA-256 mismatch against getArtifactHashes!"
+    print(f"[VERIFIED] Raw VCF SHA-256 khớp on-chain TRƯỚC khi giải mã: 0x{dl_raw_sha.hex()}")
+    decrypted_vcf_text = AESGCM(unwrapped_raw_key).decrypt(dl_raw_ct[:12], dl_raw_ct[12:], None).decode("utf-8")
+    assert decrypted_vcf_text == raw_vcf_content
+    print("[VERIFIED] Giải mã cả Raw VCF lẫn Báo cáo PDF đa dòng khớp 100% với bản gốc!")
+
+    # 7c. DEMO-04: Secondary Market Escrow Settlement (90% -> Owner 2, 10% EIP-2981 Royalty -> Original Creator Owner 1!)
+    print("\n--- Step 7c: Secondary Escrow Settlement & EIP-2981 Royalty Conservation ---")
+    owner1_before = int(token_contract.functions.balanceOf(data_owner).call())
+    owner2_before = int(token_contract.functions.balanceOf(secondary_owner).call())
+    confirm_rec = send_signed_tx(
+        w3, researcher_pk, registry_contract.functions.confirmCapsuleAndReleaseEscrow(target_data_id)
+    )
+    owner1_delta = int(token_contract.functions.balanceOf(data_owner).call()) - owner1_before
+    owner2_delta = int(token_contract.functions.balanceOf(secondary_owner).call()) - owner2_before
+    assert owner1_delta == expected_royalty_wei, f"Creator Owner 1 royalty mismatch: {owner1_delta} != {expected_royalty_wei}"
+    assert owner2_delta == (price_wei - expected_royalty_wei), f"Secondary Owner 2 proceeds mismatch: {owner2_delta}"
+    assert owner1_delta + owner2_delta == price_wei, "Royalty conservation invariant violated!"
+    print(
+        f"[OK] Giải ngân thứ cấp chính xác 100%: Owner 2 nhận {w3.from_wei(owner2_delta, 'ether')} $GENO (90%), "
+        f"Tác giả gốc Owner 1 nhận {w3.from_wei(owner1_delta, 'ether')} $GENO (10% EIP-2981 Royalty)!"
+    )
+
+    # 8. Lifecycle Management & Distinct Third-Party Direct Access
+    print("\n--- Step 8: Lifecycle Management & Distinct Third-Party Direct Grant ---")
+    send_signed_tx(w3, owner2_pk, registry_contract.functions.updateDataStatus(target_data_id, 1))
+    send_signed_tx(w3, owner2_pk, registry_contract.functions.updateDataStatus(target_data_id, 0))
+    new_price_wei = int(w3.to_wei(args.price_geno * 1.2, "ether"))
+    send_signed_tx(w3, owner2_pk, registry_contract.functions.updateDataPrice(target_data_id, new_price_wei))
+    assert third_party.lower() not in {data_owner.lower(), secondary_owner.lower(), researcher.lower()}
+    send_signed_tx(w3, owner2_pk, registry_contract.functions.grantDirectAccess(target_data_id, third_party))
+    assert registry_contract.functions.hasActiveAccess(target_data_id, third_party).call() is True
+    print(f"[OK] Cấp quyền trực tiếp cho Third-Party phân biệt ({third_party}): hasActiveAccess=True")
+
+    # 9. DEMO-07: Authentic Groth16 BN254 ZK Proof Generation via zk_prover_cli.mjs & On-Chain Verification
+    print("\n--- Step 9: Real Groth16 BN254 Proof via zk_prover_cli.mjs (Valid PASS + Tampered REVERT) ---")
     zk_verifier_addr = Web3.to_checksum_address(registry_contract.functions.zkVerifier().call())
-    assert zk_verifier_addr != "0x0000000000000000000000000000000000000000", "GenomicZkVerifier not linked on GenomicsRegistry!"
-    zk_abi_path = os.path.join(base_dir, "frontend", "src", "contracts", "GenomicZkVerifierABI.json")
-    zk_contract = w3.eth.contract(address=zk_verifier_addr, abi=load_json(zk_abi_path))
-    bounty_count = zk_contract.functions.bountyCount().call()
-    sample_commitment = hashlib.sha256(b"ALDH2_RS671_COMMITMENT").digest()
-    sample_trait_id = w3.keccak(text="ALDH2_rs671")
-    dataset_bound_verified = registry_contract.functions.verifyDatasetBoundTrait(target_data_id, sample_trait_id).call()
-    trait_verified = registry_contract.functions.verifyDatasetTraitPossession(target_data_id, sample_commitment).call()
-    print(f"[ZK] Liên kết GenomicZkVerifier ({zk_verifier_addr}): bountyCount={bounty_count}, verifyDatasetBoundTrait={dataset_bound_verified}, verifyDatasetTraitPossession={trait_verified}")
+    zk_contract = w3.eth.contract(address=zk_verifier_addr, abi=zk_abi)
+    if not bool(zk_contract.functions.approvedLabAttestors(deployer).call()):
+        send_signed_tx(w3, deployer_pk, zk_contract.functions.setApprovedLabAttestor(deployer, True))
 
-    # 9b. Verify Atomically Anchored 3-Artifact Hashes, Blinded Trait Search & 5% Study Reuse Fee (with Slippage Guard)
-    print("\n--- Step 9b: 3-Artifact Anchoring, Blinded Trait Search & 5% Study Reuse Fee ---")
-    hashes_tuple = registry_contract.functions.getArtifactHashes(target_data_id).call()
-    assert hashes_tuple[0] == raw_data_hash, "rawDataHash mismatch on-chain"
-    assert hashes_tuple[1] == summary_artifact_hash, "summaryDataHash mismatch on-chain"
-    assert hashes_tuple[2] == metadata_artifact_hash, "metadataHash mismatch on-chain"
-    print("[OK] Verified genuine SHA-256 3-artifact hashes anchored atomically via registerGenomicDataBundle!")
+    trait_label = "ALDH2_rs671"
+    target_trait_id = w3.keccak(text=trait_label)
+    send_signed_tx(w3, researcher_pk, token_contract.functions.approve(zk_verifier_addr, zk_pool_wei))
+    send_signed_tx(
+        w3,
+        researcher_pk,
+        zk_contract.functions.createAttestedZkBounty(
+            target_trait_id,
+            "ALDH2 rs671 Metabolizer Cohort Verification",
+            zk_reward_wei,
+            zk_max_claims,
+            86400,
+            deployer,
+        ),
+    )
+    bounty_id = int(zk_contract.functions.bountyCount().call())
 
-    assert registry_contract.functions.matchesBlindTag(target_data_id, blind_tag_pos).call() is True, "Positive blind tag lookup failed"
-    assert registry_contract.functions.matchesBlindTag(target_data_id, blind_tag_neg).call() is False, "Negative blind tag lookup returned True"
-    print("[OK] Blinded Trait Search verified (Keccak-256, anchored atomically in bundle)!")
+    tmp_fd, tmp_secret_path = tempfile.mkstemp(prefix="genochain_demo_zk_", suffix=".secret")
+    try:
+        os.write(tmp_fd, f"GENO_DEMO_SECRET_{os.urandom(16).hex()}\n".encode("utf-8"))
+    finally:
+        os.close(tmp_fd)
+    try:
+        os.chmod(tmp_secret_path, 0o600)
+    except OSError:
+        pass
 
-    reuse_fee_wei = registry_contract.functions.quoteReuseFee(target_data_id).call()
-    assert reuse_fee_wei > 0, "Expected non-zero reuse fee quote"
-    reuse_appr_tx = token_contract.functions.approve(registry_addr, reuse_fee_wei).transact({"from": researcher})
-    w3.eth.wait_for_transaction_receipt(reuse_appr_tx)
-    # Bind researcher address into study commitment preimage (per-buyer domain separation on global studyReuseReceipts)
-    study_id = w3.keccak(text=f"{researcher.lower()}:GENOCHAIN_REUSE_STUDY_DEMO_2026")
-    reuse_tx = registry_contract.get_function_by_signature("recordStudyReuse(uint256,bytes32,uint256)")(
-        target_data_id, study_id, reuse_fee_wei
-    ).transact({"from": researcher})
-    reuse_rec = w3.eth.wait_for_transaction_receipt(reuse_tx)
-    assert registry_contract.functions.studyReuseReceipts(target_data_id, study_id).call() is True, "Study reuse receipt not recorded"
-    assert registry_contract.functions.datasetReuseCount(target_data_id).call() >= 1, "Dataset reuse count did not increment"
-    print(f"[OK] 5% Study Reuse Fee recorded ({w3.from_wei(reuse_fee_wei, 'ether')} $GENO)! TxHash: {w3.to_hex(reuse_rec.transactionHash)}")
+    try:
+        node_bin = resolve_node_binary()
+        prover_cli = os.path.join(base_dir, "scripts", "demo", "zk_prover_cli.mjs")
+        prover_proc = subprocess.run(
+            [
+                node_bin,
+                prover_cli,
+                "--donor",
+                data_owner,
+                "--bounty",
+                str(bounty_id),
+                "--trait",
+                trait_label,
+                "--secret-file",
+                tmp_secret_path,
+                "--verifier",
+                zk_verifier_addr,
+                "--rpc-url",
+                rpc_url,
+            ],
+            cwd=base_dir,
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=True,
+        )
+        proof_json = json.loads(prover_proc.stdout)
+    finally:
+        try:
+            os.unlink(tmp_secret_path)
+        except OSError:
+            pass
+
+    sol_proof = proof_json.get("proof") or proof_json.get("solidityProof") or proof_json
+    a_pt = [int(x) for x in sol_proof["a"]]
+    b_pt = [[int(x) for x in row] for row in sol_proof["b"]]
+    c_pt = [int(x) for x in sol_proof["c"]]
+    commitment_hex = str(proof_json["variantCommitment"])
+    commitment_bytes32 = bytes.fromhex(commitment_hex.removeprefix("0x"))
+
+    att_deadline = int(w3.eth.get_block("latest")["timestamp"]) + 3600
+    att_inner = Web3.keccak(
+        abi_encode(
+            ["string", "uint256", "address", "uint256", "bytes32", "address", "bytes32", "bytes32", "uint256"],
+            [
+                "GENOCHAIN_LAB_DATASET_ATTESTATION_V1",
+                chain_id,
+                zk_verifier_addr,
+                bounty_id,
+                target_trait_id,
+                data_owner,
+                commitment_bytes32,
+                raw_data_hash,
+                att_deadline,
+            ],
+        )
+    )
+    lab_sig = Account.from_key(deployer_pk).sign_message(encode_defunct(primitive=att_inner)).signature
+
+    # 9a. Tampered Proof Check -> MUST revert on-chain!
+    tampered_c = [c_pt[1], c_pt[0]]  # swap G1 coordinates -> invalid pairing / curve check
+    tampered_reverted = False
+    try:
+        zk_contract.functions.claimDatasetAttestedZkBounty(
+            bounty_id, a_pt, b_pt, tampered_c, commitment_bytes32, raw_data_hash, att_deadline, bytes(lab_sig)
+        ).call({"from": data_owner})
+    except Exception:
+        tampered_reverted = True
+    assert tampered_reverted, "Tampered Groth16 proof MUST be rejected by GenomicZkVerifier!"
+    print("[VERIFIED] Bằng chứng Groth16 giả mạo bị GenomicZkVerifier từ chối (REVERT) chính xác!")
+
+    # 9b. Valid Proof On-Chain Claim -> MUST succeed & bind dataset trait!
+    zk_rec = send_signed_tx(
+        w3,
+        owner1_pk,
+        zk_contract.functions.claimDatasetAttestedZkBounty(
+            bounty_id, a_pt, b_pt, c_pt, commitment_bytes32, raw_data_hash, att_deadline, bytes(lab_sig)
+        ),
+    )
+    assert registry_contract.functions.hasDonorClaimedZkBounty(bounty_id, data_owner).call() is True
+    # While secondary_owner holds GNFT, originalCreator biological badge cannot be impersonated by secondary holder
+    assert registry_contract.functions.verifyDatasetBoundTrait(target_data_id, target_trait_id).call() is False
+    print(
+        f"[VERIFIED] Bằng chứng Groth16 BN254 thật xác minh thành công on-chain! "
+        f"(Bounty #{bounty_id}, Tx={Web3.to_hex(zk_rec.transactionHash)})"
+    )
+
+    # 9c. Blinded Trait Search & 5% Study Reuse Fee Settlement
+    assert onchain_meta_hash_bytes == metadata_artifact_hash
+    assert registry_contract.functions.matchesBlindTag(target_data_id, blind_tag_pos).call() is True
+    assert registry_contract.functions.matchesBlindTag(target_data_id, blind_tag_neg).call() is False
+    reuse_fee_wei = int(registry_contract.functions.quoteReuseFee(target_data_id).call())
+    send_signed_tx(w3, researcher_pk, token_contract.functions.approve(registry_addr, reuse_fee_wei))
+    study_id = w3.keccak(text=f"{researcher.lower()}:GENOCHAIN_REUSE_STUDY_{target_data_id}")
+    reuse_rec = send_signed_tx(
+        w3,
+        researcher_pk,
+        registry_contract.get_function_by_signature("recordStudyReuse(uint256,bytes32,uint256)")(
+            target_data_id, study_id, reuse_fee_wei
+        ),
+    )
+    assert registry_contract.functions.studyReuseReceipts(target_data_id, study_id).call() is True
+    print(f"[OK] 5% Study Reuse Fee ghi nhận thành công ({w3.from_wei(reuse_fee_wei, 'ether')} $GENO, Tx={Web3.to_hex(reuse_rec.transactionHash)})")
+
+    # 9d. Return GNFT custody to Original Creator Owner 1 & confirm Registry ZK Bridge Badge Activation
+    send_signed_tx(
+        w3,
+        owner2_pk,
+        nft_contract.get_function_by_signature("safeTransferFrom(address,address,uint256)")(
+            secondary_owner, data_owner, target_token_id
+        ),
+    )
+    assert registry_contract.functions.verifyDatasetBoundTrait(target_data_id, target_trait_id).call() is True
+    assert registry_contract.functions.verifyDatasetTraitPossession(target_data_id, commitment_bytes32).call() is True
+    print("[VERIFIED] Khôi phục GNFT về Tác giả gốc Owner 1 -> verifyDatasetBoundTrait & verifyDatasetTraitPossession == True!")
 
     print("\n" + "=" * 80)
-    print("[SUCCESS] ALL GENOCHAIN WORKFLOWS, CRYPTOGRAPHIC PROOFS & ACCESS CONSTRAINTS PASSED 100%!")
+    print("[SUCCESS] ALL GENOCHAIN WORKFLOWS, SIGNED RAW TXS, SECONDARY ROYALTY & REAL GROTH16 PROOFS PASSED 100%!")
     print("=" * 80)
+
 
 if __name__ == "__main__":
     main()

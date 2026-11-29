@@ -23,6 +23,8 @@ import {
   exportSovereignVault,
   importSovereignVault,
   validateVaultPassphrase,
+  hasConfirmedVaultBackup,
+  markVaultBackupConfirmed,
   computeBlindTagHex,
   computeDonorWitnessCommitment,
   claimZkTraitBounty,
@@ -122,6 +124,12 @@ export default function PatientSovereignVault({
     setTagSaltInput(DEFAULT_PUBLIC_COHORT_SALT);
     setShowPassphraseInput(false);
     setVaultFeedback(null);
+    setPendingConfirmFingerprint("");
+    try {
+      setVaultBackupConfirmed(account ? hasConfirmedVaultBackup(account) : false);
+    } catch {
+      setVaultBackupConfirmed(false);
+    }
 
     if (account) {
       const targetAcct = account;
@@ -336,6 +344,14 @@ export default function PatientSovereignVault({
   const [vaultPassphrase, setVaultPassphrase] = useState("");
   const [showPassphraseInput, setShowPassphraseInput] = useState(true);
   const [useWalletSigVaultKdf, setUseWalletSigVaultKdf] = useState(false);
+  const [pendingConfirmFingerprint, setPendingConfirmFingerprint] = useState("");
+  const [vaultBackupConfirmed, setVaultBackupConfirmed] = useState(() => {
+    try {
+      return account ? hasConfirmedVaultBackup(account) : false;
+    } catch {
+      return false;
+    }
+  });
   const fileInputRef = useRef(null);
 
   const grantModalRef = useModalFocusTrap(Boolean(grantModalData), () => setGrantModalData(null));
@@ -461,10 +477,18 @@ export default function PatientSovereignVault({
     }
   };
 
-  const handleExportVault = async () => {
+  useEffect(() => {
+    try {
+      setVaultBackupConfirmed(account ? hasConfirmedVaultBackup(account) : false);
+    } catch {
+      setVaultBackupConfirmed(false);
+    }
+  }, [account, datasets]);
+
+  const prepareVaultExportPayload = async () => {
     if (!account) {
       showToast(t("vaultErrConnectWallet"), "error");
-      return;
+      return null;
     }
     const cleanPass = vaultPassphrase.trim() || null;
     if (!useWalletSigVaultKdf && !cleanPass) {
@@ -472,7 +496,7 @@ export default function PatientSovereignVault({
       const errMsg = t("vaultPassphraseRequiredErr");
       setVaultFeedback({ type: "error", msg: errMsg });
       showToast(errMsg, "error");
-      return;
+      return null;
     }
     if (!useWalletSigVaultKdf || cleanPass) {
       try {
@@ -481,42 +505,138 @@ export default function PatientSovereignVault({
         const errMsg = pwErr?.message || t("vaultPassphraseTooShort");
         setVaultFeedback({ type: "error", msg: errMsg });
         showToast(errMsg, "error");
-        return;
+        return null;
       }
     }
+    const effectivePass = useWalletSigVaultKdf && !cleanPass ? null : cleanPass;
+    const activeSigner = effectivePass ? null : (signer || (await getProviderAndSigner?.())?.signer);
+    const exportResult = await exportSovereignVault({
+      signer: activeSigner,
+      account,
+      password: effectivePass,
+      contracts,
+      datasets,
+      includeMeta: true
+    });
+    const payloadJson = typeof exportResult === "string" ? exportResult : exportResult.payloadJson;
+    const vaultFingerprint = typeof exportResult === "object" && exportResult ? (exportResult.vaultFingerprint || "") : "";
+    const shortAddr = account.slice(0, 8);
+    const filename = `genochain-sovereign-vault-${shortAddr}-${Date.now()}.json`;
+    return { payloadJson, vaultFingerprint, filename };
+  };
+
+  const handleExportVaultPicker = async () => {
     setVaultLoading(true);
     setVaultFeedback(null);
     try {
-      const effectivePass = useWalletSigVaultKdf && !cleanPass ? null : cleanPass;
-      const activeSigner = effectivePass ? null : (signer || (await getProviderAndSigner?.())?.signer);
-      const backupJson = await exportSovereignVault({
-        signer: activeSigner,
-        account,
-        password: effectivePass,
-        contracts,
-        datasets
+      const prepared = await prepareVaultExportPayload();
+      if (!prepared) return;
+      const { payloadJson, vaultFingerprint, filename } = prepared;
+      if (typeof window === "undefined" || typeof window.showSaveFilePicker !== "function") {
+        throw new Error(t("vaultExportError"));
+      }
+      const handle = await window.showSaveFilePicker({
+        suggestedName: filename,
+        types: [{ description: "GenoChain Sovereign Vault (.json)", accept: { "application/json": [".json"] } }]
       });
+      const writable = await handle.createWritable();
+      try {
+        await writable.write(payloadJson);
+        await writable.close();
+      } catch (writeErr) {
+        try {
+          await writable.abort?.();
+        } catch {
+          // ignore stream abort cleanup errors
+        }
+        throw writeErr;
+      }
 
-      const blob = new Blob([backupJson], { type: "application/json" });
+      // CRY-02: Confirm ONLY after writable.close() succeeds, binding the exact exportedFingerprint
+      if (vaultFingerprint) {
+        markVaultBackupConfirmed(account, vaultFingerprint);
+      }
+      setPendingConfirmFingerprint("");
+      const confirmedNow = hasConfirmedVaultBackup(account);
+      setVaultBackupConfirmed(confirmedNow);
+
+      const parsed = JSON.parse(payloadJson);
+      if (confirmedNow) {
+        const successMsg = `${t("vaultExportSuccessPrefix")} (${parsed.capsuleCount || 0} ${t("vaultExportCapsulesSuffix")}).`;
+        setVaultFeedback({ type: "success", msg: successMsg });
+        showToast?.(successMsg, "success");
+      } else {
+        const warnMsg = t("vaultNewKeyAddedDuringSaveNotice");
+        setVaultFeedback({ type: "error", msg: warnMsg });
+        showToast?.(warnMsg, "warning");
+      }
+    } catch (err) {
+      if (err?.name === "AbortError") {
+        const cancelMsg = t("vaultExportCancelledNotice");
+        setVaultFeedback({ type: "error", msg: cancelMsg });
+        showToast?.(cancelMsg, "info");
+      } else {
+        console.error("Vault picker export error:", err);
+        setVaultFeedback({ type: "error", msg: err.message || t("vaultExportError") });
+      }
+      try {
+        setVaultBackupConfirmed(account ? hasConfirmedVaultBackup(account) : false);
+      } catch {
+        setVaultBackupConfirmed(false);
+      }
+    } finally {
+      setVaultLoading(false);
+    }
+  };
+
+  const handleExportVaultDownload = async () => {
+    setVaultLoading(true);
+    setVaultFeedback(null);
+    try {
+      const prepared = await prepareVaultExportPayload();
+      if (!prepared) return;
+      const { payloadJson, vaultFingerprint, filename } = prepared;
+
+      const blob = new Blob([payloadJson], { type: "application/json" });
       const url = URL.createObjectURL(blob);
       const link = document.createElement("a");
-      const shortAddr = account.slice(0, 8);
       link.href = url;
-      link.download = `genochain-sovereign-vault-${shortAddr}-${Date.now()}.json`;
+      link.download = filename;
       document.body.appendChild(link);
       link.click();
       document.body.removeChild(link);
       setTimeout(() => URL.revokeObjectURL(url), 1000);
 
-      const parsed = JSON.parse(backupJson);
-      const successMsg = `${t("vaultExportSuccessPrefix")} (${parsed.capsuleCount || 0} ${t("vaultExportCapsulesSuffix")}).`;
-      setVaultFeedback({ type: "success", msg: successMsg });
-      showToast?.(successMsg, "success");
+      // CRY-02: Do NOT auto-confirm on <a download>; store exact exportedFingerprint until user confirms saved
+      setPendingConfirmFingerprint(vaultFingerprint || "");
+      setVaultBackupConfirmed(hasConfirmedVaultBackup(account));
+
+      const parsed = JSON.parse(payloadJson);
+      const promptMsg = `${t("vaultExportSuccessPrefix")} (${parsed.capsuleCount || 0} ${t("vaultExportCapsulesSuffix")}). ${t("vaultConfirmSavedPrompt")}`;
+      setVaultFeedback({ type: "success", msg: promptMsg });
+      showToast?.(promptMsg, "info");
     } catch (err) {
       console.error("Vault export error:", err);
       setVaultFeedback({ type: "error", msg: err.message || t("vaultExportError") });
     } finally {
       setVaultLoading(false);
+    }
+  };
+
+  const handleConfirmVaultBackupSaved = () => {
+    if (!account || !pendingConfirmFingerprint) return;
+    markVaultBackupConfirmed(account, pendingConfirmFingerprint);
+    setPendingConfirmFingerprint("");
+    const confirmedNow = hasConfirmedVaultBackup(account);
+    setVaultBackupConfirmed(confirmedNow);
+    if (confirmedNow) {
+      const okMsg = t("vaultBackupConfirmedToast");
+      setVaultFeedback({ type: "success", msg: okMsg });
+      showToast?.(okMsg, "success");
+    } else {
+      const warnMsg = t("vaultNewKeyAddedDuringSaveNotice");
+      setVaultFeedback({ type: "error", msg: warnMsg });
+      showToast?.(warnMsg, "warning");
     }
   };
 
@@ -596,7 +716,7 @@ export default function PatientSovereignVault({
             </div>
           </div>
 
-          <div style={{ display: "flex", alignItems: "center", gap: "8px" }}>
+          <div style={{ display: "flex", alignItems: "center", gap: "8px", flexWrap: "wrap" }}>
             <input
               type="file"
               ref={fileInputRef}
@@ -615,9 +735,23 @@ export default function PatientSovereignVault({
               <WalletKeyIcon size={12} color="#94a3b8" />
               <span>{showPassphraseInput ? t("vaultHidePassphrase") : t("vaultSetPassphrase")}</span>
             </button>
+            {typeof window !== "undefined" && typeof window.showSaveFilePicker === "function" && (
+              <button
+                id="btn-export-vault-picker"
+                className="btn-terminal btn-terminal-primary"
+                onClick={handleExportVaultPicker}
+                disabled={vaultLoading || !account}
+                style={{ fontSize: "11px", height: "30px", padding: "0 12px" }}
+                type="button"
+              >
+                <SealedCipherIcon size={12} />
+                <span>{vaultLoading ? t("vaultSecuring") : t("vaultExportPickerBtn")}</span>
+              </button>
+            )}
             <button
+              id="btn-export-vault-download"
               className="btn-terminal btn-terminal-primary"
-              onClick={handleExportVault}
+              onClick={handleExportVaultDownload}
               disabled={vaultLoading || !account}
               style={{ fontSize: "11px", height: "30px", padding: "0 12px" }}
               type="button"
@@ -625,6 +759,18 @@ export default function PatientSovereignVault({
               <SealedCipherIcon size={12} />
               <span>{vaultLoading ? t("vaultSecuring") : t("vaultExportJson")}</span>
             </button>
+            {pendingConfirmFingerprint && (
+              <button
+                id="btn-confirm-vault-saved"
+                className="btn-terminal btn-terminal-success"
+                onClick={handleConfirmVaultBackupSaved}
+                style={{ fontSize: "11px", height: "30px", padding: "0 12px" }}
+                type="button"
+              >
+                <CheckCircleIcon size={12} color="#10b981" />
+                <span>{t("btnConfirmVaultSaved")}</span>
+              </button>
+            )}
             <button
               className="btn-terminal btn-terminal-success"
               onClick={() => fileInputRef.current?.click()}
@@ -637,6 +783,21 @@ export default function PatientSovereignVault({
             </button>
           </div>
         </div>
+        {!vaultBackupConfirmed && account && (
+          <div
+            id="vault-backup-unconfirmed-notice"
+            style={{
+              fontSize: "11px",
+              color: "var(--accent-amber-text)",
+              background: "rgba(245, 158, 11, 0.08)",
+              border: "1px solid rgba(245, 158, 11, 0.3)",
+              borderRadius: "var(--radius-sm)",
+              padding: "6px 10px"
+            }}
+          >
+            {t("vaultBackupUnconfirmedBanner")}
+          </div>
+        )}
 
         {showPassphraseInput && (
           <div style={{ display: "flex", flexDirection: "column", gap: "8px", background: "var(--bg-input)", padding: "8px 12px", borderRadius: "var(--radius-sm)", border: "1px solid var(--border-subtle)" }}>
@@ -1115,13 +1276,24 @@ export default function PatientSovereignVault({
                   <div style={{ fontFamily: "var(--font-mono)", fontSize: "12px", color: "var(--text-primary)" }}>
                     {d.accessCount} {t("purchasesCount")}
                   </div>
-                  <div style={{ fontSize: "11px", color: "var(--accent-amber-text)" }}>
-                    +{royaltyView.walletEarnedGeno.toFixed(1)} {t("earnedRoyalty")} ({Number(((d.royaltyBps ?? 1000) / 100).toFixed(2))}%)
-                  </div>
-                  {royaltyView.datasetTotalRoyaltyGeno > 0 && !royaltyView.isOriginalCreator && (
-                    <div style={{ fontSize: "10px", color: "var(--text-muted)", fontFamily: "var(--font-mono)" }}>
-                      {t("vaultDatasetTotalRoyalty")}: {royaltyView.datasetTotalRoyaltyGeno.toFixed(1)} $GENO
+                  {royaltyView.royaltySyncStatus === "error" || royaltyView.walletEarnedGeno === null ? (
+                    <div
+                      className="royalty-sync-error-label"
+                      style={{ fontSize: "11px", color: "var(--accent-rose-text, #f43f5e)", fontWeight: 600 }}
+                    >
+                      {t("royaltySyncErrorLabel")}
                     </div>
+                  ) : (
+                    <>
+                      <div style={{ fontSize: "11px", color: "var(--accent-amber-text)" }}>
+                        +{royaltyView.walletEarnedGeno.toFixed(1)} {t("earnedRoyalty")} ({Number(((d.royaltyBps ?? 1000) / 100).toFixed(2))}%)
+                      </div>
+                      {royaltyView.datasetTotalRoyaltyGeno > 0 && !royaltyView.isOriginalCreator && (
+                        <div style={{ fontSize: "10px", color: "var(--text-muted)", fontFamily: "var(--font-mono)" }}>
+                          {t("vaultDatasetTotalRoyalty")}: {royaltyView.datasetTotalRoyaltyGeno.toFixed(1)} $GENO
+                        </div>
+                      )}
+                    </>
                   )}
                 </td>
                 <td>
@@ -2228,16 +2400,19 @@ export default function PatientSovereignVault({
                       autoRevokeIfNeeded: false,
                       rawFileText: seqText,
                       subjectId: `DONOR_ROT_${rotateModalData.dataId}`,
-                      disease: rotateModalData.disease || rotateModalData.traitEn || "Genomic Cohort",
-                      geneSymbol: rotateModalData.geneSymbol || rotateModalData.gene || "COHORT",
-                      hpoCode: rotateModalData.hpoTerm || "HP:0000005",
+                      disease: rotateModalData.disease || rotateModalData.traitEn || "",
+                      geneSymbol: rotateModalData.geneSymbol || rotateModalData.gene || "",
+                      hpoCode: rotateModalData.hpoTerm || "",
                       format: rotateModalData.format || "VCF v4.2",
-                      ancestryRegion: rotateModalData.ancestry || rotateModalData.region || "Global Cohort",
+                      ancestryRegion: rotateModalData.ancestry || rotateModalData.region || "",
                       priceGeno: String(rotateModalData.priceFormatted || rotateModalData.price || "50"),
                       durationDays: String(rotateModalData.durationDays || 30),
                       royaltyBps: Number(rotateModalData.royaltyBps ?? 1000),
                       account,
                       signer: activeSigner,
+                      contracts,
+                      researcherKeyPair,
+                      dataset: rotateModalData,
                       registryAddress: contracts?.registry?.target || contractAddresses.GenomicsRegistry
                     });
                     showToast(`${t("vaultRotateSuccessToast")}${rotRes.rotatedDataId})`);

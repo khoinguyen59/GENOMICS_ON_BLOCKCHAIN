@@ -15,8 +15,10 @@ import {
 import {
   isExactTargetChain,
   ensureWalletOnConfiguredChain,
-  measureCiphertextWireTelemetry
+  measureCiphertextWireTelemetry,
+  executeGuardedSessionAbort
 } from "../frontend/src/utils/web3ChainHelpers.js";
+import { computeWalletDatasetRoyalty } from "../frontend/src/utils/royaltyAccounting.js";
 import { PRESET_CATALOG } from "../frontend/src/services/vcf/presetCatalog.js";
 import { KHV_1000G_MULTI_LOCUS_VCF } from "../frontend/src/services/vcf/presetSyntheticSamples.js";
 import { parseVcfMetadata } from "../frontend/src/services/vcf/vcfParser.js";
@@ -340,5 +342,181 @@ describe("Cluster C10 — Frontend Behavioral Unit Suite (FE-01..06, ADD-03a..e,
       if (prevAllow === undefined) delete process.env.VITE_CSP_CONNECT_ALLOWLIST;
       else process.env.VITE_CSP_CONNECT_ALLOWLIST = prevAllow;
     }
+  });
+
+  it("CP-2 / F5-30: guards BOTH forward and reverse Web3 epoch races before incrementing epoch or wiping session/RAM keys", async function () {
+    // 1. FORWARD RACE: Session #1 resolves LATE after Session #2 aborted on wrong chain -> RAM & context stay wiped
+    const epochRef = { current: 0 };
+    const ctxState = {
+      account: "",
+      signer: null,
+      contractsSigner: null,
+      researcherKeyPair: null,
+      isPubKeyRegisteredOnChain: false,
+      wrongChain: false,
+    };
+
+    // Start Session #1
+    const epoch1 = ++epochRef.current; // 1
+    // Session #2 starts before Session #1 completes, hits wrong chain and aborts
+    const epoch2 = ++epochRef.current; // 2
+    ctxState.account = "0x1111111111111111111111111111111111111111";
+    ctxState.signer = { addr: "stale" };
+    ctxState.contractsSigner = { addr: "stale" };
+    ctxState.researcherKeyPair = { privateKey: "ram-key-1" };
+    ctxState.isPubKeyRegisteredOnChain = true;
+
+    const abortedForward = executeGuardedSessionAbort(epochRef, epoch2, () => {
+      ctxState.account = "";
+      ctxState.signer = null;
+      ctxState.contractsSigner = null;
+      ctxState.researcherKeyPair = null;
+      ctxState.isPubKeyRegisteredOnChain = false;
+      ctxState.wrongChain = true;
+    });
+    expect(abortedForward).to.equal(true);
+    expect(epochRef.current).to.equal(3);
+    // Late Session #1 completion checks epochRef.current === epoch1 -> skipped!
+    if (epochRef.current === epoch1) {
+      ctxState.account = "0x1111111111111111111111111111111111111111";
+      ctxState.researcherKeyPair = { privateKey: "leaked-stale-key" };
+    }
+    expect(ctxState.account).to.equal("");
+    expect(ctxState.signer).to.equal(null);
+    expect(ctxState.contractsSigner).to.equal(null);
+    expect(ctxState.researcherKeyPair).to.equal(null);
+    expect(ctxState.isPubKeyRegisteredOnChain).to.equal(false);
+    expect(ctxState.wrongChain).to.equal(true);
+
+    // 2. REVERSE RACE: Session #1 error arrives LATE after Wallet #2 already connected cleanly -> MUST be ignored without incrementing epoch or wiping Wallet #2!
+    const epochWallet2 = ++epochRef.current; // 4
+    ctxState.account = "0x2222222222222222222222222222222222222222";
+    ctxState.signer = { addr: "wallet2" };
+    ctxState.contractsSigner = { addr: "wallet2" };
+    ctxState.researcherKeyPair = { privateKey: "wallet2-ram-key" };
+    ctxState.isPubKeyRegisteredOnChain = true;
+    ctxState.wrongChain = false;
+
+    let staleCleanupCalled = false;
+    const abortedReverse = executeGuardedSessionAbort(epochRef, epoch1, () => {
+      staleCleanupCalled = true;
+      ctxState.account = "";
+      ctxState.researcherKeyPair = null;
+    });
+    expect(abortedReverse).to.equal(false);
+    expect(staleCleanupCalled).to.equal(false);
+    expect(epochRef.current).to.equal(epochWallet2);
+    expect(ctxState.account).to.equal("0x2222222222222222222222222222222222222222");
+    expect(ctxState.signer).to.deep.equal({ addr: "wallet2" });
+    expect(ctxState.researcherKeyPair).to.deep.equal({ privateKey: "wallet2-ram-key" });
+    expect(ctxState.isPubKeyRegisteredOnChain).to.equal(true);
+
+    // Source verification that Web3Context wires executeGuardedSessionAbort across connectWallet, accountsChanged & chainChanged
+    const web3CtxSrc = fs.readFileSync(path.resolve("frontend/src/context/Web3Context.jsx"), "utf8");
+    expect(web3CtxSrc).to.include("executeGuardedSessionAbort");
+    expect(web3CtxSrc).to.include("abortAndClearSessionKeys(myEpoch");
+    const chainBlock = web3CtxSrc.slice(web3CtxSrc.indexOf("const handleChainChanged"));
+    expect(chainBlock).to.include("abortAndClearSessionKeys(myEpoch");
+  });
+
+  it("CP-2 / ADD-01 & FE-02: propagates RoyaltyPaid RPC error state (null instead of 0.0) and enforces 3-stage sliding-window + VCF-header wire audit with zero hardcoded 0-byte string", async function () {
+    // 1. ADD-01: computeWalletDatasetRoyalty returns error + null (NOT 0) when RoyaltyPaid RPC sync fails
+    const errRoyalty = computeWalletDatasetRoyalty(
+      {
+        dataId: 1,
+        originalCreator: "0x70997970C51812dc3A010C7d01b50e0d17dc79C8",
+        currentOwner: "0x70997970C51812dc3A010C7d01b50e0d17dc79C8",
+        royaltySyncStatus: "error",
+        accumulatedRoyalty: null,
+        royaltyWeiByReceiver: null,
+      },
+      "0x70997970C51812dc3A010C7d01b50e0d17dc79C8"
+    );
+    expect(errRoyalty.royaltySyncStatus).to.equal("error");
+    expect(errRoyalty.walletEarnedGeno).to.equal(null);
+    expect(errRoyalty.datasetTotalRoyaltyGeno).to.equal(null);
+
+    const catalogSrc = fs.readFileSync(path.resolve("frontend/src/hooks/useGenomicCatalog.js"), "utf8");
+    const donorPortalSrc = fs.readFileSync(path.resolve("frontend/src/features/donor/DonorPortal.jsx"), "utf8");
+    const vaultSrc = fs.readFileSync(path.resolve("frontend/src/features/donor/PatientSovereignVault.jsx"), "utf8");
+    expect(catalogSrc).to.include('royaltySyncStatus = "error"');
+    expect(donorPortalSrc).to.include('id="donor-royalty-sync-error-banner"');
+    expect(vaultSrc).to.include('t("royaltySyncErrorLabel")');
+
+    // 2. FE-02: 3 distinct stages PREVIEW_RAM -> PAYLOAD_PREPARED -> WIRE_TRANSMITTED + interior sliding-window & VCF header leak detection
+    const largeVcf =
+      "##fileformat=VCFv4.2\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n" +
+      Array.from({ length: 400 }, (_, i) => `chr12\t${111800000 + i}\trs${600 + i}\tG\tA\t99\tPASS\tDP=50;AF=0.25`).join("\n") +
+      "\n";
+    const enc = await encryptGenomicData(largeVcf, null, { includeKeyHex: false });
+    const tagHex = Buffer.from(enc.ciphertext.subarray(enc.ciphertext.length - 16)).toString("hex");
+
+    const telPreview = measureCiphertextWireTelemetry({
+      plaintextBytes: largeVcf,
+      encryptedBytes: enc.payload,
+      ivHex: enc.ivHex,
+      tagHex,
+      dataHash: enc.rawDataHash,
+      sessionStage: "PREVIEW_RAM",
+    });
+    const telPrepared = measureCiphertextWireTelemetry({
+      plaintextBytes: largeVcf,
+      encryptedBytes: enc.payload,
+      ivHex: enc.ivHex,
+      tagHex,
+      dataHash: enc.rawDataHash,
+      sessionStage: "PAYLOAD_PREPARED",
+    });
+    const telTransmitted = measureCiphertextWireTelemetry({
+      plaintextBytes: largeVcf,
+      encryptedBytes: enc.payload,
+      ivHex: enc.ivHex,
+      tagHex,
+      dataHash: enc.rawDataHash,
+      sessionStage: "WIRE_TRANSMITTED",
+    });
+
+    expect(telPreview.sessionStage).to.equal("PREVIEW_RAM");
+    expect(telPreview.plaintextBytesOverWire).to.equal(0);
+    expect(telPrepared.sessionStage).to.equal("PAYLOAD_PREPARED");
+    expect(telPrepared.plaintextBytesOverWire).to.equal(0);
+    expect(telTransmitted.sessionStage).to.equal("WIRE_TRANSMITTED");
+    expect(telTransmitted.plaintextBytesOverWire).to.equal(0);
+
+    // Interior sliding-window leak: inject a plaintext slice from the MIDDLE of largeVcf into the MIDDLE of ciphertext
+    const mutatedMid = new Uint8Array(enc.payload);
+    const plainBytes = new TextEncoder().encode(largeVcf);
+    const midSlice = plainBytes.subarray(Math.floor(plainBytes.length / 2), Math.floor(plainBytes.length / 2) + 128);
+    mutatedMid.set(midSlice, Math.floor(mutatedMid.length / 2));
+    const telMidLeak = measureCiphertextWireTelemetry({
+      plaintextBytes: largeVcf,
+      encryptedBytes: mutatedMid,
+      ivHex: enc.ivHex,
+      tagHex,
+      dataHash: enc.rawDataHash,
+      sessionStage: "WIRE_TRANSMITTED",
+    });
+    expect(telMidLeak.plaintextBytesOverWire).to.be.greaterThan(0);
+
+    // VCF header marker leak even when plaintext differs: inject "##fileformat=VCF" into ciphertext
+    const mutatedHdr = new Uint8Array(enc.payload);
+    mutatedHdr.set(new TextEncoder().encode("##fileformat=VCFv4.2"), 64);
+    const telHdrLeak = measureCiphertextWireTelemetry({
+      plaintextBytes: "completely different content without vcf header",
+      encryptedBytes: mutatedHdr,
+      ivHex: enc.ivHex,
+      tagHex,
+      dataHash: enc.rawDataHash,
+      sessionStage: "WIRE_TRANSMITTED",
+    });
+    expect(telHdrLeak.plaintextBytesOverWire).to.be.greaterThan(0);
+
+    // Verify LiveTransmissionAudit.jsx no longer hardcodes statZeroLeakage unconditionally and handles all 3 stages
+    const auditUiSrc = fs.readFileSync(path.resolve("frontend/src/features/donor/LiveTransmissionAudit.jsx"), "utf8");
+    expect(auditUiSrc).to.include("WIRE_TRANSMITTED");
+    expect(auditUiSrc).to.include("PAYLOAD_PREPARED");
+    expect(auditUiSrc).to.include("PREVIEW_RAM");
+    expect(auditUiSrc).to.include("auditLeakDetectedVal");
+    expect(auditUiSrc).to.not.match(/<div className="summary-val zero-leakage">\s*\{t\("statZeroLeakage"\)\}\s*<\/div>/);
   });
 });

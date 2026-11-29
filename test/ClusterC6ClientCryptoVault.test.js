@@ -6,9 +6,14 @@ import path from "node:path";
 import {
   clearVaultMemoryCache,
   computeDataHash,
+  computeOwnerVaultFingerprint,
+  computeOwnerVaultFingerprintSync,
+  computeVaultFingerprintFromCapsules,
   createWalletKeyBackup,
+  decryptClinicalMetaSnapshot,
   decryptGenomicDataChunked,
   decryptKeyCapsule,
+  encryptClinicalMetaSnapshot,
   encryptGenomicData,
   encryptGenomicDataChunked,
   exportPublicKey,
@@ -18,12 +23,14 @@ import {
   hasConfirmedVaultBackup,
   importSovereignKeyVault,
   loadOwnerCapsulePersistent,
+  loadOwnerClinicalMetaSnapshotPersistent,
   markVaultBackupConfirmed,
   packageKeyCapsule,
   persistCohortBlindSaltAsync,
   restoreWalletKeyBackup,
   saveBuyerCapsulePersistent,
   saveOwnerCapsulePersistent,
+  saveOwnerClinicalMetaSnapshotPersistent,
   savePersistentKeyPair,
   validateVaultPassphrase,
 } from "../crypto/client_crypto.js";
@@ -32,6 +39,7 @@ import {
   decryptDatasetPayload,
   publishGenomicDataset,
   rotateRevokedDatasetEncryption,
+  updateDatasetStatus,
 } from "../frontend/src/services/datasetService.js";
 
 const cryptoObj = globalThis.crypto;
@@ -103,14 +111,27 @@ describe("Cluster C6 — Client Cryptography, Passphrase Policy, Legacy Recovery
     expect(validateVaultPassphrase("GenoChain-Vault-Strong!2026")).to.equal("GenoChain-Vault-Strong!2026");
     expect(validateVaultPassphrase("StrongPassword123!@#")).to.equal("StrongPassword123!@#");
 
-    // Seed activeVaultAccount for walletA, then verify walletB backup confirmation never hijacks walletA's active scope
+    // Seed activeVaultAccount for walletA, then verify walletB export/confirmation never hijacks walletA's active scope
     await saveOwnerCapsulePersistent("QmWalletAScopeAnchor11111111111111111111111111", '{"v":1}', walletA.address);
     expect(hasConfirmedVaultBackup(walletB.address)).to.equal(false);
 
+    // CRY-02: Default exportSovereignKeyVault() returns JSON string (backward compatible) and NEVER auto-confirms backup!
     const vaultBJson = await exportSovereignKeyVault({
       account: walletB.address,
       password: "GenoChain-Vault-Strong!2026",
     });
+    expect(vaultBJson).to.be.a("string");
+    expect(hasConfirmedVaultBackup(walletB.address)).to.equal(false);
+
+    // Explicit confirmation with exported fingerprint flips confirmed state without hijacking walletA's active scope
+    const vaultBMeta = await exportSovereignKeyVault({
+      account: walletB.address,
+      password: "GenoChain-Vault-Strong!2026",
+      includeMeta: true,
+    });
+    expect(vaultBMeta.payloadJson).to.be.a("string");
+    expect(vaultBMeta.vaultFingerprint).to.be.a("string").and.include("vf1:");
+    markVaultBackupConfirmed(walletB.address, vaultBMeta.vaultFingerprint);
     expect(hasConfirmedVaultBackup(walletB.address)).to.equal(true);
     // Unscoped read still resolves to walletA (activeVaultAccount untouched!)
     expect(await loadOwnerCapsulePersistent("QmWalletAScopeAnchor11111111111111111111111111")).to.equal('{"v":1}');
@@ -612,6 +633,415 @@ describe("Cluster C6 — Client Cryptography, Passphrase Policy, Legacy Recovery
       setKuboRpcEndpoint("http://127.0.0.1:5001");
       setKuboGatewayEndpoint("http://127.0.0.1:8080");
       await new Promise((r) => kuboStub.close(r));
+    }
+  });
+
+  it("CP-2 / CRY-02: preserves default string return, binds includeMeta vaultFingerprint across picker/download branches, and keeps reminder open when a new DEK is added mid-save", async function () {
+    const { ethers } = await hre.network.create();
+    const [donor] = await ethers.getSigners();
+    const STRONG_PW = "GenoChain-CP2-Vault!2026#";
+
+    await saveOwnerCapsulePersistent("QmCP2FirstCid111111111111111111111111111111111", JSON.stringify({ version: "GENO-CAPSULE-v2", keyCipher: "aa11" }), donor.address);
+    const fp1 = computeOwnerVaultFingerprintSync(donor.address);
+    expect(fp1).to.match(/^vf1:[0-9a-f]{64}$/);
+    expect(await computeOwnerVaultFingerprint(donor.address)).to.equal(fp1);
+
+    // 1. Default return type is strictly backward-compatible JSON string and does NOT auto-confirm
+    const defaultStr = await exportSovereignKeyVault({ account: donor.address, password: STRONG_PW });
+    expect(defaultStr).to.be.a("string");
+    expect(JSON.parse(defaultStr).format).to.equal("GENOCHAIN-ENCRYPTED-KEY-VAULT-v2");
+    expect(hasConfirmedVaultBackup(donor.address)).to.equal(false);
+
+    // 2. `{ includeMeta: true }` returns `{ payloadJson, vaultFingerprint }`
+    const { payloadJson, vaultFingerprint: exportedFp1 } = await exportSovereignKeyVault({
+      account: donor.address,
+      password: STRONG_PW,
+      includeMeta: true,
+    });
+    expect(payloadJson).to.be.a("string");
+    expect(exportedFp1).to.equal(fp1);
+    expect(hasConfirmedVaultBackup(donor.address)).to.equal(false);
+
+    // 3. Branch A (showSaveFilePicker): AbortError and stream write error leave marker unconfirmed
+    const simulatePickerSave = async ({ abort = false, writeFail = false, addDekMidSave = false }) => {
+      const res = await exportSovereignKeyVault({ account: donor.address, password: STRONG_PW, includeMeta: true });
+      if (abort) {
+        const err = new Error("User aborted");
+        err.name = "AbortError";
+        throw err;
+      }
+      if (addDekMidSave) {
+        await saveOwnerCapsulePersistent("QmCP2SecondCid22222222222222222222222222222222", JSON.stringify({ version: "GENO-CAPSULE-v2", keyCipher: "bb22" }), donor.address);
+      }
+      if (writeFail) {
+        throw new Error("Disk full during writable.close()");
+      }
+      markVaultBackupConfirmed(donor.address, res.vaultFingerprint);
+      return res.vaultFingerprint;
+    };
+
+    let aborted = false;
+    try { await simulatePickerSave({ abort: true }); } catch (e) { aborted = e.name === "AbortError"; }
+    expect(aborted).to.equal(true);
+    expect(hasConfirmedVaultBackup(donor.address)).to.equal(false);
+
+    let writeFailed = false;
+    try { await simulatePickerSave({ writeFail: true }); } catch { writeFailed = true; }
+    expect(writeFailed).to.equal(true);
+    expect(hasConfirmedVaultBackup(donor.address)).to.equal(false);
+
+    // Confirming exact exportedFp1 while a new DEK was added mid-save STILL keeps hasConfirmedVaultBackup === false!
+    const confirmedOldFp = await simulatePickerSave({ addDekMidSave: true });
+    expect(confirmedOldFp).to.equal(fp1);
+    const fp2 = computeOwnerVaultFingerprintSync(donor.address);
+    expect(fp2).to.not.equal(fp1);
+    expect(hasConfirmedVaultBackup(donor.address)).to.equal(false);
+    expect(hasConfirmedVaultBackup(donor.address, fp1)).to.equal(true);
+
+    // 4. Branch B (<a download> + explicit #btn-confirm-vault-saved): download alone leaves false; confirming stale fp2 after 3rd DEK stays false; fresh export + confirm turns true
+    const dlExport = await exportSovereignKeyVault({ account: donor.address, password: STRONG_PW, includeMeta: true });
+    expect(dlExport.vaultFingerprint).to.equal(fp2);
+    expect(hasConfirmedVaultBackup(donor.address)).to.equal(false);
+
+    // Add 3rd DEK before clicking "Tôi đã lưu tệp sao lưu an toàn"
+    await saveOwnerCapsulePersistent("QmCP2ThirdCid333333333333333333333333333333333", JSON.stringify({ version: "GENO-CAPSULE-v2", keyCipher: "cc33" }), donor.address);
+    markVaultBackupConfirmed(donor.address, dlExport.vaultFingerprint);
+    expect(hasConfirmedVaultBackup(donor.address)).to.equal(false);
+
+    // Final fresh export + confirm matches live fp3 -> true
+    const finalExport = await exportSovereignKeyVault({ account: donor.address, password: STRONG_PW, includeMeta: true });
+    markVaultBackupConfirmed(donor.address, finalExport.vaultFingerprint);
+    expect(hasConfirmedVaultBackup(donor.address)).to.equal(true);
+
+    // Verify UI wiring in PatientSovereignVault.jsx and DragDropMintingStudio.jsx
+    const vaultUi = fs.readFileSync(path.resolve("frontend/src/features/donor/PatientSovereignVault.jsx"), "utf8");
+    const studioUi = fs.readFileSync(path.resolve("frontend/src/features/donor/DragDropMintingStudio.jsx"), "utf8");
+    expect(vaultUi).to.include('id="btn-export-vault-picker"');
+    expect(vaultUi).to.include('id="btn-export-vault-download"');
+    expect(vaultUi).to.include('id="btn-confirm-vault-saved"');
+    expect(vaultUi).to.include("includeMeta: true");
+    expect(vaultUi).to.include("await writable.close()");
+    expect(studioUi).to.include('id="btn-post-mint-vault-picker"');
+    expect(studioUi).to.include('id="btn-post-mint-vault-download"');
+    expect(studioUi).to.include('id="btn-post-mint-confirm-vault-saved"');
+    expect(studioUi).to.include("includeMeta: true");
+    expect(computeVaultFingerprintFromCapsules(null)).to.equal("vf1:empty");
+  });
+
+  it("CP-2 / PRIV-04 & PRIV-02: backfills legacy Active clinicalMetaSnapshot before revoke (non-blocking on Gateway outage), survives fresh-browser RSA restore under Gateway 403, and fails closed when all sources lost", async function () {
+    const { ethers } = await hre.network.create();
+    const [admin, donor] = await ethers.getSigners();
+    const STRONG_PW = "GenoChain-CP2-Meta!2026#";
+
+    const TokenF = await ethers.getContractFactory("GenomicToken");
+    const token = await TokenF.deploy(admin.address);
+    await token.waitForDeployment();
+    const NftF = await ethers.getContractFactory("GenomicNFT");
+    const nft = await NftF.deploy(admin.address, 1000);
+    await nft.waitForDeployment();
+    const RegF = await ethers.getContractFactory("GenomicsRegistry");
+    const registry = await RegF.deploy(token.target, nft.target, admin.address);
+    await registry.waitForDeployment();
+    await (await nft.connect(admin).setRegistryContract(registry.target)).wait();
+
+    // Stub Kubo/Gateway that can toggle 403 on revoked CIDs and simulate network outage
+    const blobs = new Map();
+    const revokedBlockedCids = new Set();
+    let simulateGatewayOutage = false;
+
+    const gwStub = http.createServer(async (req, res) => {
+      const url = new URL(req.url, "http://127.0.0.1");
+      if (req.method === "POST" && url.pathname === "/api/v0/add") {
+        const chunks = [];
+        for await (const c of req) chunks.push(c);
+        const rawBody = Buffer.concat(chunks);
+        const marker = Buffer.from("\r\n\r\n");
+        const headerEnd = rawBody.indexOf(marker);
+        const trailingBoundary = rawBody.lastIndexOf(Buffer.from("\r\n--"));
+        const fileBytes =
+          headerEnd !== -1 && trailingBoundary > headerEnd + 4
+            ? new Uint8Array(rawBody.subarray(headerEnd + 4, trailingBoundary))
+            : new Uint8Array(rawBody);
+        const cid = await computeIpfsCidV0(fileBytes);
+        blobs.set(cid, fileBytes);
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ Name: "blob", Hash: cid, Size: String(fileBytes.byteLength) }));
+        return;
+      }
+      if ((req.method === "POST" && url.pathname === "/api/v0/cat") || (req.method === "GET" && url.pathname.startsWith("/ipfs/"))) {
+        const cid = req.method === "POST" ? (url.searchParams.get("arg") || "") : url.pathname.replace(/^\/ipfs\//, "").split("/")[0];
+        if (simulateGatewayOutage) {
+          res.writeHead(503, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: "gateway_offline" }));
+          return;
+        }
+        if (revokedBlockedCids.has(cid)) {
+          res.writeHead(403, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: "dataset_revoked_forbidden" }));
+          return;
+        }
+        const b = blobs.get(cid);
+        if (!b) {
+          res.writeHead(404);
+          res.end("not found");
+          return;
+        }
+        res.writeHead(200, { "Content-Type": "application/octet-stream" });
+        res.end(Buffer.from(b));
+        return;
+      }
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ Version: "0.32.1", Bootstrap: [], Routing: { Type: "none" }, Peers: [] }));
+    });
+    await new Promise((r) => gwStub.listen(0, "127.0.0.1", r));
+    const gwUrl = `http://127.0.0.1:${gwStub.address().port}`;
+    const prevIpfsRpc = process.env.IPFS_RPC;
+    process.env.IPFS_RPC = gwUrl;
+    setKuboRpcEndpoint(gwUrl);
+    setKuboGatewayEndpoint(gwUrl);
+
+    const prevIdb = globalThis.indexedDB;
+    const idbStores = { keypairs: new Map(), vault_capsules: new Map() };
+    globalThis.indexedDB = {
+      open: () => {
+        const openReq = { result: null, error: null, onupgradeneeded: null, onsuccess: null, onerror: null };
+        queueMicrotask(() => {
+          const db = {
+            objectStoreNames: { contains: (n) => Boolean(idbStores[n]) },
+            createObjectStore: (n) => { idbStores[n] = new Map(); return {}; },
+            close: () => {},
+            transaction: (storeName) => {
+              const storeMap = idbStores[storeName] || (idbStores[storeName] = new Map());
+              const tx = {
+                oncomplete: null, onerror: null, onabort: null,
+                objectStore: () => ({
+                  put: (val, key) => {
+                    storeMap.set(key, val);
+                    const r = { result: key, error: null, onsuccess: null, onerror: null };
+                    queueMicrotask(() => { r.onsuccess?.(); tx.oncomplete?.(); });
+                    return r;
+                  },
+                  get: (key) => {
+                    const r = { result: storeMap.get(key), error: null, onsuccess: null, onerror: null };
+                    queueMicrotask(() => { r.onsuccess?.(); tx.oncomplete?.(); });
+                    return r;
+                  },
+                  openCursor: () => {
+                    const entries = Array.from(storeMap.entries());
+                    let idx = 0;
+                    const r = { result: null, error: null, onsuccess: null, onerror: null };
+                    const step = () => {
+                      if (idx < entries.length) {
+                        const [k, v] = entries[idx++];
+                        const cursor = { key: k, value: v, continue: () => queueMicrotask(step) };
+                        r.result = cursor;
+                        r.onsuccess?.({ target: { result: cursor } });
+                      } else {
+                        r.result = null;
+                        r.onsuccess?.({ target: { result: null } });
+                        tx.oncomplete?.();
+                      }
+                    };
+                    queueMicrotask(step);
+                    return r;
+                  },
+                }),
+              };
+              return tx;
+            },
+          };
+          openReq.result = db;
+          openReq.onsuccess?.();
+        });
+        return openReq;
+      },
+    };
+
+    try {
+      const donorKp1 = await generateAsymmetricKeyPair(false);
+      await savePersistentKeyPair(donor.address, donorKp1);
+      await (await registry.connect(donor).registerResearcherPublicKey(await exportPublicKey(donorKp1.publicKey))).wait();
+
+      const vcfPayload = "##fileformat=VCFv4.2\n#CHROM\tPOS\tID\tREF\tALT\nchr12\t111803962\trs671\tG\tA\n";
+      const pub1 = await publishGenomicDataset({
+        rawFileText: vcfPayload,
+        subjectId: "DONOR_CP2_LEGACY_01",
+        disease: "ALDH2 Ethanol Metabolism Variant Cohort",
+        geneSymbol: "ALDH2",
+        hpoCode: "HP:0001939",
+        format: "VCF v4.2",
+        ancestryRegion: "Vietnamese Kinh",
+        clinicalSignificance: "Benign Polymorphism",
+        zygosity: "0/1 Heterozygous",
+        priceGeno: "60",
+        durationDays: "30",
+        royaltyBps: 1000,
+        account: donor.address,
+        signer: donor,
+        registryAddress: registry.target,
+      });
+      expect(pub1.dataId).to.equal(1);
+
+      // Verify publish auto-saved GENO-CLINICAL-META-SNAPSHOT-v1; now delete it to simulate a LEGACY Active dataset!
+      const snapKey1 = `clinical_meta:${donor.address.toLowerCase()}:${pub1.rawCid}`;
+      expect(idbStores.vault_capsules.has(snapKey1)).to.equal(true);
+      idbStores.vault_capsules.delete(snapKey1);
+      clearVaultMemoryCache();
+      expect(await loadOwnerClinicalMetaSnapshotPersistent(pub1.rawCid, donor.address)).to.equal(null);
+
+      // Case A: Pre-revoke backfill on legacy Active dataset while Gateway is online captures snapshot + executes revoke!
+      const ds1MetaObj = {
+        dataId: 1,
+        rawCid: pub1.rawCid,
+        summaryCid: pub1.summaryCid,
+        metadataCid: pub1.metadataCid,
+        price: 60,
+        durationDays: 30,
+        royaltyBps: 1000,
+      };
+      const rev1 = await updateDatasetStatus({
+        dataId: 1,
+        newStatusNum: 2,
+        signer: donor,
+        account: donor.address,
+        contracts: { registry },
+        dataset: ds1MetaObj,
+        researcherKeyPair: donorKp1,
+        registryAddress: registry.target,
+      });
+      expect(rev1.snapshotCapture?.captured).to.equal(true);
+      expect(Number((await registry.getGenomicData(1n)).status)).to.equal(2);
+      const backfilledEnv = await loadOwnerClinicalMetaSnapshotPersistent(pub1.rawCid, donor.address);
+      expect(backfilledEnv).to.exist;
+      expect(backfilledEnv.format).to.equal("GENO-CLINICAL-META-SNAPSHOT-v1");
+
+      // Case B: Legacy Active dataset while Gateway is OFFLINE warns, yet STILL executes revokeDataset without blocking!
+      const pub2 = await publishGenomicDataset({
+        rawFileText: vcfPayload,
+        subjectId: "DONOR_CP2_LEGACY_02",
+        disease: "ACTN3 Athletic Sprint Trait",
+        geneSymbol: "ACTN3",
+        hpoCode: "HP:0003700",
+        format: "VCF v4.2",
+        ancestryRegion: "East Asian",
+        priceGeno: "45",
+        durationDays: "30",
+        royaltyBps: 1000,
+        account: donor.address,
+        signer: donor,
+        registryAddress: registry.target,
+      });
+      idbStores.vault_capsules.delete(`clinical_meta:${donor.address.toLowerCase()}:${pub2.rawCid}`);
+      clearVaultMemoryCache();
+      simulateGatewayOutage = true;
+      const rev2 = await updateDatasetStatus({
+        dataId: 2,
+        newStatusNum: 2,
+        signer: donor,
+        account: donor.address,
+        contracts: { registry },
+        dataset: { dataId: 2, rawCid: pub2.rawCid, summaryCid: pub2.summaryCid, metadataCid: pub2.metadataCid },
+        researcherKeyPair: donorKp1,
+        registryAddress: registry.target,
+      });
+      simulateGatewayOutage = false;
+      expect(rev2.snapshotCapture?.warning).to.be.a("string").and.not.empty;
+      expect(Number((await registry.getGenomicData(2n)).status)).to.equal(2);
+
+      // Case C: Export Vault V2 -> wipe browser -> generate BRAND-NEW RSA keypair -> import Vault V2 -> Gateway returns 403 for revoked #1 -> rotate preserves 100% original metadata!
+      const vaultExportV2 = await exportSovereignKeyVault({
+        account: donor.address,
+        password: STRONG_PW,
+      });
+
+      // Wipe browser RAM + IndexedDB completely (fresh browser)
+      clearVaultMemoryCache();
+      idbStores.keypairs.clear();
+      idbStores.vault_capsules.clear();
+
+      // Fresh browser creates a brand-new RSA-OAEP keypair
+      const donorKpFresh = await generateAsymmetricKeyPair(false);
+      await savePersistentKeyPair(donor.address, donorKpFresh);
+      await (await registry.connect(donor).registerResearcherPublicKey(await exportPublicKey(donorKpFresh.publicKey))).wait();
+
+      const importRes = await importSovereignKeyVault({
+        account: donor.address,
+        backupData: vaultExportV2,
+        password: STRONG_PW,
+      });
+      expect(importRes.keyRotated).to.equal(true);
+      expect(importRes.restoredCount).to.be.at.least(1);
+
+      // Private Gateway now returns 403 Forbidden for all CIDs of Revoked dataset #1!
+      revokedBlockedCids.add(pub1.rawCid);
+      revokedBlockedCids.add(pub1.summaryCid);
+      revokedBlockedCids.add(pub1.metadataCid);
+
+      // Rotate #1 on the fresh browser WITHOUT passing manual metadata fields!
+      const rotFresh = await rotateRevokedDatasetEncryption({
+        revokedDataId: 1,
+        rawFileText: vcfPayload,
+        priceGeno: "60",
+        durationDays: "30",
+        royaltyBps: 1000,
+        account: donor.address,
+        signer: donor,
+        registryAddress: registry.target,
+        researcherKeyPair: donorKpFresh,
+      });
+      expect(rotFresh.rotatedDataId).to.equal(3);
+      expect(rotFresh.metadataSource).to.equal("local_encrypted_snapshot");
+      expect(rotFresh.preservedMetadata).to.exist;
+      expect(rotFresh.preservedMetadata.geneSymbol).to.equal("ALDH2");
+      expect(rotFresh.preservedMetadata.disease).to.include("ALDH2");
+      expect(rotFresh.preservedMetadata.ancestryRegion).to.include("Vietnamese");
+
+      // Case D: Delete all local snapshots + Gateway 403 -> rotation without manual metadata FAILS CLOSED cleanly!
+      idbStores.vault_capsules.delete(`clinical_meta:${donor.address.toLowerCase()}:${pub1.rawCid}`);
+      clearVaultMemoryCache();
+      let allLostRejected = false;
+      try {
+        await rotateRevokedDatasetEncryption({
+          revokedDataId: 1,
+          rawFileText: vcfPayload,
+          priceGeno: "60",
+          durationDays: "30",
+          royaltyBps: 1000,
+          account: donor.address,
+          signer: donor,
+          registryAddress: registry.target,
+          researcherKeyPair: donorKpFresh,
+        });
+      } catch (err) {
+        allLostRejected = /Cannot rotate revoked dataset #1 because all clinical metadata sources are unavailable/i.test(err.message);
+      }
+      expect(allLostRejected).to.equal(true);
+
+      // Also verify AAD binding tamper rejection on encryptClinicalMetaSnapshot / decryptClinicalMetaSnapshot
+      const testKey = "11".repeat(32);
+      const env = await encryptClinicalMetaSnapshot({
+        clinicalMeta: { geneSymbol: "ALDH2", disease: "Test Trait" },
+        summaryKeyHex: testKey,
+        rawCid: pub1.rawCid,
+        account: donor.address,
+        dataId: 1,
+      });
+      const decOk = await decryptClinicalMetaSnapshot({ envelope: env, summaryKeyHex: testKey, rawCid: pub1.rawCid, account: donor.address });
+      expect(decOk.geneSymbol).to.equal("ALDH2");
+      let aadTamperFailed = false;
+      try {
+        await decryptClinicalMetaSnapshot({ envelope: { ...env, dataId: "999" }, summaryKeyHex: testKey, rawCid: pub1.rawCid, account: donor.address });
+      } catch {
+        aadTamperFailed = true;
+      }
+      expect(aadTamperFailed).to.equal(true);
+    } finally {
+      globalThis.indexedDB = prevIdb;
+      if (prevIpfsRpc === undefined) delete process.env.IPFS_RPC;
+      else process.env.IPFS_RPC = prevIpfsRpc;
+      setKuboRpcEndpoint("http://127.0.0.1:5001");
+      setKuboGatewayEndpoint("http://127.0.0.1:8080");
+      await new Promise((r) => gwStub.close(r));
     }
   });
 });

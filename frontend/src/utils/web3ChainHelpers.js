@@ -83,6 +83,25 @@ export async function ensureWalletOnConfiguredChain(
   }
 }
 
+/**
+ * F5-30: Bidirectional epoch-guarded session abort helper.
+ * Checks `expectedEpoch === epochRef.current` FIRST before bumping the epoch or clearing session state:
+ * - Forward race: aborting current epoch bumps epochRef so any late-resolving stale session aborts.
+ * - Reverse race: a late failure from an older epoch (expectedEpoch !== epochRef.current) returns false
+ *   immediately without incrementing epoch or wiping a newer wallet session's RAM keys/state.
+ */
+export function executeGuardedSessionAbort(epochRef, expectedEpoch, cleanupFn) {
+  if (!epochRef || typeof epochRef !== "object") return false;
+  if (expectedEpoch !== undefined && expectedEpoch !== null && expectedEpoch !== epochRef.current) {
+    return false;
+  }
+  epochRef.current += 1;
+  if (typeof cleanupFn === "function") {
+    cleanupFn();
+  }
+  return true;
+}
+
 function findSubsequenceBytes(haystack, needle) {
   if (!(haystack instanceof Uint8Array) || !(needle instanceof Uint8Array)) return false;
   if (needle.length === 0 || haystack.length < needle.length) return false;
@@ -96,9 +115,17 @@ function findSubsequenceBytes(haystack, needle) {
   return false;
 }
 
+const VCF_HEADER_MARKERS = [
+  new TextEncoder().encode("##fileformat=VCF"),
+  new TextEncoder().encode("#CHROM\tPOS\tID\tREF\tALT"),
+  new TextEncoder().encode("##INFO=<"),
+  new TextEncoder().encode("##FORMAT=<"),
+];
+
 /**
- * Measure actual upload-session ciphertext bytes, IV/tag/hash, and empirically scan wire payload
- * against plaintext probe slices rather than hardcoding `plaintextBytesOverWire: 0` (FE-02).
+ * Measure actual ciphertext bytes, IV/tag/hash, and empirically scan wire payload
+ * using sliding windows + VCF header markers across 3 explicit phases:
+ * `PREVIEW_RAM` -> `PAYLOAD_PREPARED` -> `WIRE_TRANSMITTED` (FE-02).
  */
 export function measureCiphertextWireTelemetry({
   plaintextBytes = null,
@@ -107,8 +134,9 @@ export function measureCiphertextWireTelemetry({
   ivHex = "",
   tagHex = "",
   dataHash = "",
+  rawCid = "",
   encryptionFormat = "AES-256-GCM",
-  sessionStage = "UPLOAD_SESSION_VERIFIED"
+  sessionStage = "PAYLOAD_PREPARED"
 } = {}) {
   const wireBytes =
     encryptedBytes instanceof Uint8Array
@@ -124,14 +152,38 @@ export function measureCiphertextWireTelemetry({
         : null;
 
   let leakedPlaintextBytes = 0;
-  if (plainBuf && plainBuf.length >= 16 && wireBytes.length >= 16) {
-    const probeLen = Math.min(32, plainBuf.length);
-    const headProbe = plainBuf.subarray(0, probeLen);
-    const tailProbe = plainBuf.subarray(plainBuf.length - probeLen);
-    if (findSubsequenceBytes(wireBytes, headProbe)) {
-      leakedPlaintextBytes += headProbe.length;
-    } else if (plainBuf.length > probeLen && findSubsequenceBytes(wireBytes, tailProbe)) {
-      leakedPlaintextBytes += tailProbe.length;
+  if (wireBytes.length >= 16) {
+    // 1. Sliding window scan across plaintext buffer (head, tail, and distributed interior windows)
+    if (plainBuf && plainBuf.length >= 16) {
+      const probeLen = Math.min(32, plainBuf.length);
+      const windowLen = Math.min(24, plainBuf.length);
+      const maxWindows = 32;
+      const seenOffsets = new Set();
+      const offsets = [0, Math.max(0, plainBuf.length - probeLen)];
+      if (plainBuf.length > windowLen * 2) {
+        const span = plainBuf.length - windowLen;
+        const steps = Math.min(maxWindows, Math.max(4, Math.floor(plainBuf.length / 256)));
+        for (let k = 1; k < steps; k += 1) {
+          offsets.push(Math.floor((span * k) / steps));
+        }
+      }
+      for (const off of offsets) {
+        if (seenOffsets.has(off)) continue;
+        seenOffsets.add(off);
+        const len = off === 0 || off === plainBuf.length - probeLen ? probeLen : windowLen;
+        const probe = plainBuf.subarray(off, Math.min(plainBuf.length, off + len));
+        if (probe.length >= 16 && findSubsequenceBytes(wireBytes, probe)) {
+          leakedPlaintextBytes += probe.length;
+        }
+      }
+    }
+    // 2. Explicit VCF header & schema markers even if plaintextBytes was truncated/sampled
+    if (leakedPlaintextBytes === 0) {
+      for (const marker of VCF_HEADER_MARKERS) {
+        if (findSubsequenceBytes(wireBytes, marker)) {
+          leakedPlaintextBytes += marker.length;
+        }
+      }
     }
   }
 
@@ -142,6 +194,9 @@ export function measureCiphertextWireTelemetry({
         ? plainBuf.length
         : 0;
 
+  const normalizedStage = String(sessionStage || "PAYLOAD_PREPARED");
+  const cidSuffix = rawCid ? `, cid=${String(rawCid).slice(0, 12)}...` : "";
+
   return {
     plaintextSizeInRam: resolvedPlainSize,
     plaintextBytesOverWire: leakedPlaintextBytes,
@@ -149,11 +204,12 @@ export function measureCiphertextWireTelemetry({
     ivHex: String(ivHex || ""),
     tagHex: String(tagHex || ""),
     dataHash: String(dataHash || ""),
+    ...(rawCid ? { rawCid: String(rawCid) } : {}),
     encryptionFormat: String(encryptionFormat || "AES-256-GCM"),
-    sessionStage,
+    sessionStage: normalizedStage,
     status:
       leakedPlaintextBytes === 0
-        ? `${sessionStage}: ${encryptionFormat} (${wireBytes.byteLength.toLocaleString()} wire bytes, 0 leaked plaintext bytes)`
+        ? `${normalizedStage}: ${encryptionFormat} (${wireBytes.byteLength.toLocaleString()} bytes, 0 leaked plaintext bytes${cidSuffix})`
         : `SECURITY_ALERT: Detected ${leakedPlaintextBytes} unencrypted bytes in wire payload`
   };
 }

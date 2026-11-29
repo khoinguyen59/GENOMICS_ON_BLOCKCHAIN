@@ -95,9 +95,27 @@ function AppContent() {
   const handleUpdateStatus = async (dataId, newStatusNum) => {
     try {
       showToast(lang === "vi" ? `Đang gửi cập nhật trạng thái dữ liệu #${dataId}...` : `Broadcasting updateDataStatus(${dataId}, ${newStatusNum})...`, "info");
-      await updateDatasetStatus({ dataId, newStatusNum, account, signer });
+      const targetDataset = (datasets || []).find((d) => Number(d?.dataId) === Number(dataId)) || null;
+      const statusTx = await updateDatasetStatus({
+        dataId,
+        newStatusNum,
+        account,
+        signer,
+        dataset: targetDataset,
+        contracts,
+        researcherKeyPair
+      });
       const label = newStatusNum === 0 ? t("statusActive") : newStatusNum === 1 ? t("statusPaused") : t("statusRevoked");
-      showToast(lang === "vi" ? `Trạng thái dữ liệu #${dataId} đã cập nhật: ${label}` : `Dataset #${dataId} status updated to: ${label}`);
+      if (statusTx?.snapshotCapture && !statusTx.snapshotCapture.captured && statusTx.snapshotCapture.warning) {
+        showToast(
+          lang === "vi"
+            ? `Đã thu hồi #${dataId} (${label}). Lưu ý: không chụp được bản sao siêu dữ liệu trước thu hồi (${statusTx.snapshotCapture.warning})`
+            : `Dataset #${dataId} updated (${label}). Notice: pre-revoke metadata snapshot could not be captured (${statusTx.snapshotCapture.warning})`,
+          "warning"
+        );
+      } else {
+        showToast(lang === "vi" ? `Trạng thái dữ liệu #${dataId} đã cập nhật: ${label}` : `Dataset #${dataId} status updated to: ${label}`);
+      }
       await fetchOnChainDatasets(account);
       await refreshBalance(account);
     } catch (err) {

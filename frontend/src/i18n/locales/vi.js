@@ -450,6 +450,18 @@ export const vi = {
   postMintBackupRequiredDesc: "Khóa giải mã AES-256-GCM của bộ dữ liệu hiện CHỈ nằm trong IndexedDB của trình duyệt này. Nếu xóa dữ liệu trình duyệt khi chưa tải bản sao lưu Két Khóa V2 mã hóa PBKDF2, bạn sẽ mất vĩnh viễn khả năng giao khóa cho người mua mới.",
   postMintBackupDownloadBtn: "Mã Hóa & Tải Két V2 (.json)", postMintBackupDismissBtn: "Tôi Đã Hiểu, Sao Lưu Sau Tại Két", cohortSearchShareLabel: "Chia Sẻ Khóa Tìm Kiếm Nhóm Kín Cho Nhà Nghiên Cứu (0x...)", cohortSearchShareBtn: "Đóng Gói Khóa RSA", cohortSearchEnvelopeCopied: "Đã sao chép gói Khóa Tìm Kiếm Nhóm RSA-OAEP — nhà nghiên cứu có thể dán thẳng vào ô Muối!",
   vaultBtnRotateRevoked: "Mã Hóa Lại & Đúc Bản Kế Tiếp", vaultBtnRotateRevokedTitle: "Mã hóa lại dữ liệu bằng khóa AES-GCM 256-bit mới và đúc phiên bản kế tiếp", modalRotateRevokedTitle: "Xoay Khóa DEK & Đúc Bản Kế Tiếp #", modalRotateRevokedDesc: "Sinh khóa AES-256-GCM DEK + IV ngẫu nhiên hoàn toàn mới để bên giữ khóa cũ bị thu hồi không thể giải mã bản kế tiếp.", modalRotateSeqTextLabel: "Dữ Liệu Trình Tự Hệ Gen (.VCF / .FASTQ / .FASTA)", modalRotateSeqTextPlaceholder: "Dán nội dung VCF/FASTQ/FASTA để mã hóa lại bằng khóa DEK mới...", btnConfirmRotateRevoked: "Mã Hóa Lại & Phát Hành", vaultRotateSuccessToast: "Đã đúc phiên bản kế tiếp bằng khóa DEK mới (#", vaultRotateSeqRequiredErr: "Vui lòng cung cấp dữ liệu trình tự (.VCF/.FASTQ/.FASTA) trước khi xoay khóa mã hóa.", ipfsGcOrphansBtn: "Dọn Tệp IPFS Cục Bộ Không Tham Chiếu", ipfsGcOrphansHint: "Chỉ gỡ ghim các khối Kubo cục bộ do ví này tải lên tạm mà có 0 tham chiếu on-chain.", ipfsGcOrphansDoneToast: "Đã dọn rác IPFS cục bộ — số khối gỡ ghim: ",
+  royaltySyncErrorLabel: "Lỗi đồng bộ tiền bản quyền",
+  royaltySyncErrorBanner: "Không thể đồng bộ nhật ký sự kiện RoyaltyPaid từ RPC. Tổng tiền bản quyền tạm thời chưa xác định (không hiển thị sai thành 0.0 $GENO); hãy tải lại khi RPC ổn định.",
+  auditLeakDetectedVal: "Phát Hiện Rò Rỉ Chữ Ký Bản Rõ!",
+  auditStagePayloadPreparedVal: "Đã Đóng Gói Bản Mã Trong RAM (Chưa Truyền)",
+  auditStagePreviewRamVal: "Mô Phỏng Cục Bộ Trong RAM (Chưa Truyền)",
+  vaultExportPickerBtn: "Lưu Két Ra Đĩa...",
+  btnConfirmVaultSaved: "Tôi đã lưu tệp sao lưu an toàn",
+  vaultBackupUnconfirmedBanner: "Chưa xác nhận sao lưu Két Khóa: Hãy lưu và xác nhận bản sao lưu Két Khóa V2 mới nhất để bảo vệ mọi khóa DEK vừa tạo.",
+  vaultConfirmSavedPrompt: "Sau khi kiểm tra tệp .json đã tải về an toàn, hãy bấm 'Tôi đã lưu tệp sao lưu an toàn'.",
+  vaultBackupConfirmedToast: "Đã xác nhận sao lưu Két Khóa V2 khớp dấu vân tay két hiện tại.",
+  vaultNewKeyAddedDuringSaveNotice: "Két khóa vừa phát sinh thêm khóa DEK mới trong lúc lưu — bản vừa tải đã được xác nhận nhưng vui lòng sao lưu bản mới để bao gồm khóa vừa thêm.",
+  vaultExportCancelledNotice: "Đã hủy lưu tệp két khóa; trạng thái sao lưu vẫn chưa được xác nhận.",
 };
 
 export default vi;

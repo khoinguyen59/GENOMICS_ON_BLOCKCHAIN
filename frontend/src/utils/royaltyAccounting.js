@@ -73,6 +73,17 @@ export function computeWalletDatasetRoyalty(dataset, connectedAccount) {
 
   const isCurrentNftOwner = Boolean(acctLower && ownerLower && acctLower === ownerLower);
   const isOriginalCreator = Boolean(acctLower && creatorLower && acctLower === creatorLower);
+  const royaltySyncError = dataset?.royaltySyncStatus === "error" || dataset?.accumulatedRoyalty === null;
+  if (royaltySyncError) {
+    return {
+      royaltySyncStatus: "error",
+      walletEarnedWei: null,
+      walletEarnedGeno: null,
+      datasetTotalRoyaltyGeno: null,
+      isCurrentNftOwner,
+      isOriginalCreator,
+    };
+  }
 
   let walletEarnedWei = 0n;
   if (acctLower && dataset?.royaltyWeiByReceiver && typeof dataset.royaltyWeiByReceiver === "object") {
@@ -98,6 +109,7 @@ export function computeWalletDatasetRoyalty(dataset, connectedAccount) {
   const datasetTotalRoyaltyGeno = Number.isFinite(rawTotal) ? rawTotal : 0;
 
   return {
+    royaltySyncStatus: "ok",
     walletEarnedWei,
     walletEarnedGeno,
     datasetTotalRoyaltyGeno,

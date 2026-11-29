@@ -154,6 +154,7 @@ export function useGenomicCatalog({ account, getContracts, lang, chainEpoch = 0 
       // Query exact on-chain EIP-2981 RoyaltyPaid events once per sync, grouped by both dataId and (dataId, receiver) (ADD-01 / SC-13)
       let royaltyWeiByDataId = new Map();
       let royaltyReceiversByDataId = new Map();
+      let royaltySyncStatus = "ok";
       try {
         if (contracts.registry?.filters?.RoyaltyPaid) {
           const royaltyEvents = await queryFilterChunked(
@@ -166,7 +167,10 @@ export function useGenomicCatalog({ account, getContracts, lang, chainEpoch = 0 
           royaltyWeiByDataId = aggregated.totalWeiByDataId;
           royaltyReceiversByDataId = aggregated.receiverMapByDataId;
         }
-      } catch {}
+      } catch (royaltyErr) {
+        royaltySyncStatus = "error";
+        console.warn("ADD-01: Failed to sync on-chain RoyaltyPaid events:", royaltyErr);
+      }
       if (fetchSeqRef.current !== mySeq) return;
       let items;
       if (typeof contracts.registry.getDataItemsPaginated === "function") {
@@ -328,8 +332,12 @@ export function useGenomicCatalog({ account, getContracts, lang, chainEpoch = 0 
             clinvarId: (extracted.cleanRsId && extracted.cleanRsId !== "N/A" ? `dbSNP:${extracted.cleanRsId}` : "") || asSafeString(staticBioSeed?.clinvarId) || "N/A",
             bloodGroup: extracted.bloodGrp, bloodType: extracted.bloodGrp,
             price: priceFmt, priceWei: priceWeiStr, priceFormatted, durationDays: durationDay, accessDurationSec: asSafeNumber(raw.accessDuration, durationDay * 86400), accessCount,
-            accumulatedRoyalty: asSafeNumber(ethers.formatUnits(royaltyWeiByDataId.get(dId) || 0n, 18), 0),
-            royaltyWeiByReceiver: royaltyReceiversByDataId.get(dId) || {},
+            royaltySyncStatus,
+            accumulatedRoyalty:
+              royaltySyncStatus === "error"
+                ? null
+                : asSafeNumber(ethers.formatUnits(royaltyWeiByDataId.get(dId) || 0n, 18), 0),
+            royaltyWeiByReceiver: royaltySyncStatus === "error" ? null : (royaltyReceiversByDataId.get(dId) || {}),
             royaltyBps, status: statusStr, statusNum,
             rawCid: asSafeString(raw.rawCiphertextCid), summaryCid: asSafeString(raw.summaryCiphertextCid), metadataCid: asSafeString(raw.metadataCid),
             rawDataHash: asSafeString(raw.rawDataHash), summaryDataHash: resolvedSummaryHash,
@@ -364,8 +372,12 @@ export function useGenomicCatalog({ account, getContracts, lang, chainEpoch = 0 
             durationDays: asSafeNumber(raw?.accessDuration, 0) / 86400,
             accessDurationSec: asSafeNumber(raw?.accessDuration, 0),
             accessCount: asSafeNumber(raw?.accessCount, 0),
-            accumulatedRoyalty: asSafeNumber(ethers.formatUnits(royaltyWeiByDataId.get(dId) || 0n, 18), 0),
-            royaltyWeiByReceiver: royaltyReceiversByDataId.get(dId) || {},
+            royaltySyncStatus,
+            accumulatedRoyalty:
+              royaltySyncStatus === "error"
+                ? null
+                : asSafeNumber(ethers.formatUnits(royaltyWeiByDataId.get(dId) || 0n, 18), 0),
+            royaltyWeiByReceiver: royaltySyncStatus === "error" ? null : (royaltyReceiversByDataId.get(dId) || {}),
             royaltyBps: 1000, status: statusStr, statusNum,
             rawCid: asSafeString(raw?.rawCiphertextCid), summaryCid: asSafeString(raw?.summaryCiphertextCid),
             metadataCid: asSafeString(raw?.metadataCid), rawDataHash: asSafeString(raw?.rawDataHash),

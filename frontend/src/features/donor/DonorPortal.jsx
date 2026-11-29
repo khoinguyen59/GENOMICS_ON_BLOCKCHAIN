@@ -25,11 +25,33 @@ export default function DonorPortal({
   const { datasets } = useDatasets();
   const { t } = useLanguage();
 
-  const myDatasetsCount = selectVaultDatasetsForAccount(datasets, account).vaultDatasets.length;
+  const vaultSelection = selectVaultDatasetsForAccount(datasets, account);
+  const myDatasetsCount = vaultSelection.vaultDatasets.length;
+  const hasRoyaltySyncError = vaultSelection.vaultDatasets.some(
+    (d) => d?.royaltySyncStatus === "error" || d?.accumulatedRoyalty === null
+  );
 
   return (
     <div>
       <h1 className="sr-only">{t("roleDonorBadge")}</h1>
+      {hasRoyaltySyncError && (
+        <div
+          id="donor-royalty-sync-error-banner"
+          role="status"
+          style={{
+            marginBottom: "12px",
+            padding: "8px 12px",
+            borderRadius: "var(--radius-sm)",
+            border: "1px solid rgba(244, 63, 94, 0.35)",
+            background: "rgba(244, 63, 94, 0.08)",
+            color: "var(--accent-rose-text, #f43f5e)",
+            fontSize: "12px",
+            fontWeight: 600
+          }}
+        >
+          {t("royaltySyncErrorBanner")}
+        </div>
+      )}
       {/* Sub-navigation for Donor */}
       <div className="portal-subnav-bar">
         <div className="subnav-tabs">

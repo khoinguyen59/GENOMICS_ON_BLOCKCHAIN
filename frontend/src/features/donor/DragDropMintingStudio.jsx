@@ -9,6 +9,7 @@ import {
   encryptGenomicData,
   encryptGenomicDataChunked,
   hasConfirmedVaultBackup,
+  markVaultBackupConfirmed,
   validateVaultPassphrase
 } from "../../../../crypto/client_crypto.js";
 import { exportSovereignVault } from "../../services/datasetService";
@@ -28,6 +29,13 @@ export default function DragDropMintingStudio({ onPublishSuccess }) {
   const [needsPostMintBackup, setNeedsPostMintBackup] = useState(false);
   const [postMintPassphrase, setPostMintPassphrase] = useState("");
   const [postMintExporting, setPostMintExporting] = useState(false);
+  const [postMintPendingFingerprint, setPostMintPendingFingerprint] = useState("");
+
+  useEffect(() => {
+    setPostMintPendingFingerprint("");
+    setPostMintPassphrase("");
+    setNeedsPostMintBackup(false);
+  }, [account]);
 
   // Drag & Drop State
   const MAX_PREVIEW_SIZE = 10 * 1024 * 1024; // 10MB memory guard
@@ -622,39 +630,119 @@ export default function DragDropMintingStudio({ onPublishSuccess }) {
     }
   };
 
-  const handlePostMintVaultBackup = async () => {
-    if (!account) return;
+  const preparePostMintVaultExport = async () => {
+    if (!account) return null;
     try {
       validateVaultPassphrase(postMintPassphrase.trim());
     } catch (pwErr) {
       showToast(pwErr?.message || t("vaultPassphraseTooShort"), "error");
-      return;
+      return null;
     }
+    const activeSigner = signer || (await getProviderAndSigner?.())?.signer || null;
+    const exportResult = await exportSovereignVault({
+      signer: activeSigner,
+      account,
+      password: postMintPassphrase.trim(),
+      contracts,
+      includeMeta: true
+    });
+    const payloadJson = typeof exportResult === "string" ? exportResult : exportResult.payloadJson;
+    const vaultFingerprint = typeof exportResult === "object" && exportResult ? (exportResult.vaultFingerprint || "") : "";
+    const filename = `genochain-sovereign-vault-${account.slice(0, 8)}-${Date.now()}.json`;
+    return { payloadJson, vaultFingerprint, filename };
+  };
+
+  const handlePostMintVaultPicker = async () => {
+    if (!account) return;
     setPostMintExporting(true);
     try {
-      const activeSigner = signer || (await getProviderAndSigner?.())?.signer || null;
-      const backupJson = await exportSovereignVault({
-        signer: activeSigner,
-        account,
-        password: postMintPassphrase.trim(),
-        contracts
+      const prepared = await preparePostMintVaultExport();
+      if (!prepared) return;
+      const { payloadJson, vaultFingerprint, filename } = prepared;
+      if (typeof window === "undefined" || typeof window.showSaveFilePicker !== "function") {
+        throw new Error(t("vaultExportError"));
+      }
+      const handle = await window.showSaveFilePicker({
+        suggestedName: filename,
+        types: [{ description: "GenoChain Sovereign Vault (.json)", accept: { "application/json": [".json"] } }]
       });
-      const blob = new Blob([backupJson], { type: "application/json" });
+      const writable = await handle.createWritable();
+      try {
+        await writable.write(payloadJson);
+        await writable.close();
+      } catch (writeErr) {
+        try {
+          await writable.abort?.();
+        } catch {
+          // ignore cleanup failure
+        }
+        throw writeErr;
+      }
+
+      // CRY-02: Confirm exact exportedFingerprint ONLY after writable.close() succeeds
+      if (vaultFingerprint) {
+        markVaultBackupConfirmed(account, vaultFingerprint);
+      }
+      setPostMintPendingFingerprint("");
+      const confirmedNow = hasConfirmedVaultBackup(account);
+      if (confirmedNow) {
+        setPostMintPassphrase("");
+        setNeedsPostMintBackup(false);
+        showToast(t("vaultBackupConfirmedToast"), "success");
+      } else {
+        // New DEK added while save dialog was open -> keep reminder active!
+        setNeedsPostMintBackup(true);
+        showToast(t("vaultNewKeyAddedDuringSaveNotice"), "warning");
+      }
+    } catch (err) {
+      if (err?.name === "AbortError") {
+        showToast(t("vaultExportCancelledNotice"), "info");
+      } else {
+        showToast(err?.message || t("vaultExportError"), "error");
+      }
+    } finally {
+      setPostMintExporting(false);
+    }
+  };
+
+  const handlePostMintVaultBackup = async () => {
+    if (!account) return;
+    setPostMintExporting(true);
+    try {
+      const prepared = await preparePostMintVaultExport();
+      if (!prepared) return;
+      const { payloadJson, vaultFingerprint, filename } = prepared;
+      const blob = new Blob([payloadJson], { type: "application/json" });
       const url = URL.createObjectURL(blob);
       const link = document.createElement("a");
       link.href = url;
-      link.download = `genochain-sovereign-vault-${account.slice(0, 8)}-${Date.now()}.json`;
+      link.download = filename;
       document.body.appendChild(link);
       link.click();
       document.body.removeChild(link);
       setTimeout(() => URL.revokeObjectURL(url), 1000);
-      setPostMintPassphrase("");
-      setNeedsPostMintBackup(false);
-      showToast(t("vaultExportSuccessPrefix"), "success");
+      // CRY-02: Keep banner visible & unconfirmed until user explicitly confirms file was saved
+      setPostMintPendingFingerprint(vaultFingerprint || "");
+      showToast(`${t("vaultExportSuccessPrefix")}. ${t("vaultConfirmSavedPrompt")}`, "info");
     } catch (err) {
       showToast(err?.message || t("vaultExportError"), "error");
     } finally {
       setPostMintExporting(false);
+    }
+  };
+
+  const handlePostMintConfirmVaultSaved = () => {
+    if (!account || !postMintPendingFingerprint) return;
+    markVaultBackupConfirmed(account, postMintPendingFingerprint);
+    setPostMintPendingFingerprint("");
+    const confirmedNow = hasConfirmedVaultBackup(account);
+    if (confirmedNow) {
+      setPostMintPassphrase("");
+      setNeedsPostMintBackup(false);
+      showToast(t("vaultBackupConfirmedToast"), "success");
+    } else {
+      setNeedsPostMintBackup(true);
+      showToast(t("vaultNewKeyAddedDuringSaveNotice"), "warning");
     }
   };
 
@@ -705,6 +793,18 @@ export default function DragDropMintingStudio({ onPublishSuccess }) {
                 borderRadius: "4px"
               }}
             />
+            {typeof window !== "undefined" && typeof window.showSaveFilePicker === "function" && (
+              <button
+                id="btn-post-mint-vault-picker"
+                type="button"
+                className="btn-terminal btn-terminal-primary"
+                style={{ fontSize: "11px", minHeight: "30px", padding: "0 12px" }}
+                disabled={postMintExporting}
+                onClick={handlePostMintVaultPicker}
+              >
+                {postMintExporting ? t("vaultSecuring") : t("vaultExportPickerBtn")}
+              </button>
+            )}
             <button
               id="btn-post-mint-vault-download"
               type="button"
@@ -715,6 +815,17 @@ export default function DragDropMintingStudio({ onPublishSuccess }) {
             >
               {postMintExporting ? t("vaultSecuring") : t("postMintBackupDownloadBtn")}
             </button>
+            {postMintPendingFingerprint && (
+              <button
+                id="btn-post-mint-confirm-vault-saved"
+                type="button"
+                className="btn-terminal btn-terminal-success"
+                style={{ fontSize: "11px", minHeight: "30px", padding: "0 12px" }}
+                onClick={handlePostMintConfirmVaultSaved}
+              >
+                {t("btnConfirmVaultSaved")}
+              </button>
+            )}
             <button
               id="btn-post-mint-vault-dismiss"
               type="button"

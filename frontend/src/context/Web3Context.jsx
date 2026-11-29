@@ -38,7 +38,8 @@ import {
 import { clearBlindTagsMemoryStore } from "../utils/blindTagMemoryStore";
 import {
   isExactTargetChain,
-  ensureWalletOnConfiguredChain
+  ensureWalletOnConfiguredChain,
+  executeGuardedSessionAbort
 } from "../utils/web3ChainHelpers";
 
 const Web3Context = createContext(null);
@@ -385,6 +386,41 @@ export function Web3Provider({ children }) {
     return c;
   }, [buildContractBundle, getProviderAndSigner]);
 
+  // F5-30: Bidirectional epoch-guarded session abort helper — checks `expectedEpoch === connectionEpochRef.current`
+  // FIRST before bumping epoch or clearing RAM/UI state so neither forward nor reverse async races can leak or wipe a newer session.
+  const abortAndClearSessionKeys = useCallback((expectedEpoch, { markWrongChain = false, markManualDisconnect = false } = {}) => {
+    return executeGuardedSessionAbort(connectionEpochRef, expectedEpoch, () => {
+      if (markManualDisconnect) {
+        manualDisconnectRef.current = true;
+      }
+      clearVaultMemoryCache();
+      clearLocalIpfsCache();
+      clearBlindTagSessionStorage();
+      localAccountIndexRef.current = null;
+      accountRef.current = "";
+      signerRef.current = null;
+      providerRef.current = null;
+      contractsRef.current = null;
+      setLocalAccountIndex(null);
+      if (markWrongChain) {
+        setWrongChain(true);
+      }
+      if (!HAS_VALID_CHAIN_CONFIG) {
+        setEvmHealthStatus("unconfigured");
+      } else if (!LOCAL_RPC_PROVIDER) {
+        setEvmHealthStatus("wallet_required");
+      }
+      setAccount("");
+      setGenoBalance(0);
+      setSigner(null);
+      setProvider(null);
+      setContracts(null);
+      setResearcherKeyPair(null);
+      setIsPubKeyRegisteredOnChain(false);
+      setShowFaucetVoucherModal(false);
+    });
+  }, []);
+
   // Keypair Initializer (epoch-guarded to prevent stale account key overwrite)
   const initPersistentKey = useCallback(async (acc, contractsInstance = null, expectedEpoch = null) => {
     if (!acc) return null;
@@ -551,11 +587,15 @@ export function Web3Provider({ children }) {
           if (chainCheck?.stale || connectionEpochRef.current !== myEpoch) return null;
           isLocalChain = Boolean(chainCheck?.ok);
         } catch {
-          showToast(`Please switch MetaMask network to ${CONFIGURED_CHAIN_NAME}.`, "error");
-          throw new Error(`Unsupported network. Please switch to ${CONFIGURED_CHAIN_NAME}.`);
+          if (abortAndClearSessionKeys(myEpoch, { markWrongChain: true })) {
+            showToast(`Please switch MetaMask network to ${CONFIGURED_CHAIN_NAME}.`, "error");
+          }
+          return null;
         }
         if (!isLocalChain) {
-          showToast(`MetaMask is on an unsupported chain. Please switch to ${CONFIGURED_CHAIN_NAME}.`, "error");
+          if (abortAndClearSessionKeys(myEpoch, { markWrongChain: true })) {
+            showToast(`MetaMask is on an unsupported chain. Please switch to ${CONFIGURED_CHAIN_NAME}.`, "error");
+          }
           return null;
         }
         const p = new ethers.BrowserProvider(window.ethereum);
@@ -598,7 +638,7 @@ export function Web3Provider({ children }) {
           return userAddr;
         }
       } catch (err) {
-        if (connectionEpochRef.current === myEpoch) {
+        if (abortAndClearSessionKeys(myEpoch)) {
           showToast("MetaMask connection notice: " + (err.shortMessage || err.message), "error");
         }
         return null;
@@ -618,7 +658,7 @@ export function Web3Provider({ children }) {
       showToast(`Please install and unlock MetaMask to connect on ${CONFIGURED_CHAIN_NAME}.`, "error");
     }
     return null;
-  }, [connectLocalAccount, getContracts, initPersistentKey, showToast]);
+  }, [abortAndClearSessionKeys, connectLocalAccount, getContracts, initPersistentKey, showToast]);
 
   const confirmDevSignerConnect = useCallback(async () => {
     setShowDevSignerModal(false);
@@ -1057,21 +1097,10 @@ export function Web3Provider({ children }) {
           if (isStale()) return;
           setWrongChain(true);
         }
-        // Stop immediately on unsupported chains — clear stale account/signer/keypair/balance to prevent split-brain (M-01)
+        // Stop immediately on unsupported chains — epoch-guarded cleanup prevents split-brain (M-01 / F5-30)
         if (!onLocal || isStale()) {
           if (!isStale()) {
-            clearBlindTagSessionStorage();
-            accountRef.current = "";
-            signerRef.current = null;
-            providerRef.current = null;
-            contractsRef.current = null;
-            setAccount("");
-            setSigner(null);
-            setProvider(null);
-            setContracts(null);
-            setResearcherKeyPair(null);
-            setIsPubKeyRegisteredOnChain(false);
-            setGenoBalance(0);
+            abortAndClearSessionKeys(myEpoch, { markWrongChain: true });
           }
           return;
         }
@@ -1097,36 +1126,14 @@ export function Web3Provider({ children }) {
           setSigner(effectiveSigner);
           c = await getContracts(effectiveSigner, p, myEpoch);
         } catch (signerErr) {
-          // C-07: Atomic disconnect cleanup on signer failure (never leave zombie account with signer=null + green toast)
-          if (isStale()) return;
-          manualDisconnectRef.current = true;
-          clearVaultMemoryCache();
-          clearLocalIpfsCache();
-          clearBlindTagSessionStorage();
-          localAccountIndexRef.current = null;
-          accountRef.current = "";
-          signerRef.current = null;
-          providerRef.current = null;
-          contractsRef.current = null;
-          setLocalAccountIndex(null);
-          setWrongChain(false);
-          if (!HAS_VALID_CHAIN_CONFIG) {
-            setEvmHealthStatus("unconfigured");
-          } else if (!LOCAL_RPC_PROVIDER) {
-            setEvmHealthStatus("wallet_required");
+          // C-07 / F5-30: Epoch-guarded atomic disconnect cleanup on signer failure
+          if (abortAndClearSessionKeys(myEpoch, { markManualDisconnect: true })) {
+            setWrongChain(false);
+            showToast(
+              `${tRef.current("walletSignerErrorMsg")}: ${signerErr?.shortMessage || signerErr?.message || "Signer unavailable"}`,
+              "error"
+            );
           }
-          setAccount("");
-          setGenoBalance(0);
-          setSigner(null);
-          setProvider(null);
-          setContracts(null);
-          setResearcherKeyPair(null);
-          setIsPubKeyRegisteredOnChain(false);
-          setShowFaucetVoucherModal(false);
-          showToast(
-            `${tRef.current("walletSignerErrorMsg")}: ${signerErr?.shortMessage || signerErr?.message || "Signer unavailable"}`,
-            "error"
-          );
           return;
         }
         if (isStale()) return;
@@ -1147,14 +1154,24 @@ export function Web3Provider({ children }) {
     };
 
     const handleChainChanged = async (newChainIdHex) => {
-      // F79 / NEW-S4-03: Avoid disruptive hard page reloads on chainChanged; reset signer/cache/catalog state cleanly
-      // with strict post-await epoch + manualDisconnectRef guards and a single setChainEpoch bump.
+      // F79 / NEW-S4-03 / F5-30: Avoid disruptive hard page reloads on chainChanged; reset signer/cache/catalog state cleanly
+      // with strict bidirectional epoch guards via abortAndClearSessionKeys and a single setChainEpoch bump.
       if (!alive || localAccountIndexRef.current !== null) {
         return;
       }
       const myEpoch = ++connectionEpochRef.current;
       const onTarget = isSupportedTargetChain(newChainIdHex);
-      setWrongChain(!onTarget);
+      if (!onTarget) {
+        if (abortAndClearSessionKeys(myEpoch, { markWrongChain: true })) {
+          setChainEpoch((prev) => prev + 1);
+          showToast(
+            formatConfiguredChainText(tRef.current("wrongChainDesc") || "Unsupported network", CONFIGURED_CHAIN_ID, CONFIGURED_CHAIN_NAME),
+            "error"
+          );
+        }
+        return;
+      }
+      setWrongChain(false);
       clearVaultMemoryCache();
       clearLocalIpfsCache();
       clearBlindTagSessionStorage();
@@ -1167,17 +1184,6 @@ export function Web3Provider({ children }) {
       setResearcherKeyPair(null);
       setIsPubKeyRegisteredOnChain(false);
       setGenoBalance(0);
-      if (!onTarget) {
-        accountRef.current = "";
-        setAccount("");
-        setShowFaucetVoucherModal(false);
-        setChainEpoch((prev) => prev + 1);
-        showToast(
-          formatConfiguredChainText(tRef.current("wrongChainDesc") || "Unsupported network", CONFIGURED_CHAIN_ID, CONFIGURED_CHAIN_NAME),
-          "error"
-        );
-        return;
-      }
       try {
         const accs = await window.ethereum.request({ method: "eth_accounts" });
         if (!alive || connectionEpochRef.current !== myEpoch || localAccountIndexRef.current !== null) return;
@@ -1212,11 +1218,9 @@ export function Web3Provider({ children }) {
         }
         setChainEpoch((prev) => prev + 1);
       } catch {
-        if (!alive || connectionEpochRef.current !== myEpoch) return;
-        accountRef.current = "";
-        setAccount("");
-        setShowFaucetVoucherModal(false);
-        setChainEpoch((prev) => prev + 1);
+        if (alive && abortAndClearSessionKeys(myEpoch)) {
+          setChainEpoch((prev) => prev + 1);
+        }
       }
     };
 
@@ -1278,7 +1282,7 @@ export function Web3Provider({ children }) {
         clearTimeout(toastTimeoutRef.current);
       }
     };
-  }, [buildContractBundle, getContracts, initPersistentKey, refreshFaucetPolicy, showToast]);
+  }, [abortAndClearSessionKeys, buildContractBundle, getContracts, initPersistentKey, refreshFaucetPolicy, showToast]);
 
   // U-03 / R1-L3: Non-overlapping live IPFS / Private Gateway health probe (same-origin /ipfs-rpc parity,
   // zero duplicate /api/v0 prefix, AbortController on unmount, never dials loopback on non-local builds)

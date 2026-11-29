@@ -32,6 +32,12 @@ import {
   validateVaultPassphrase,
   hasConfirmedVaultBackup,
   markVaultBackupConfirmed,
+  computeOwnerVaultFingerprintSync,
+  computeOwnerVaultFingerprint,
+  encryptClinicalMetaSnapshot,
+  decryptClinicalMetaSnapshot,
+  saveOwnerClinicalMetaSnapshotPersistent,
+  loadOwnerClinicalMetaSnapshotPersistent,
   saveCohortBlindSaltPersistent,
   persistCohortBlindSaltAsync,
   loadCohortBlindSaltPersistent,
@@ -719,49 +725,56 @@ export async function publishGenomicDataset({
     format === "Crypt4GH" ||
     (typeof rawFileText === "string" && rawFileText.length > 64 * 1024);
 
+  let preparedTelemetryParams = null;
   if (isLargeOrChunked) {
     const inputData = rawFileBlob || rawFileText;
     encryptedRaw = await encryptGenomicDataChunked(inputData, {
       onProgress: onChunkProgress,
       includeKeyHex: false
     });
+    const pBytes = encryptedRaw.payload;
+    const ivHex = Array.from(pBytes.subarray(24, 36)).map((b) => b.toString(16).padStart(2, "0")).join("");
+    const chunk0Len = new DataView(pBytes.buffer, pBytes.byteOffset, pBytes.byteLength).getUint32(20, false);
+    const tagHex = Array.from(pBytes.subarray(24 + chunk0Len - 16, 24 + chunk0Len))
+      .map((b) => b.toString(16).padStart(2, "0"))
+      .join("");
+    preparedTelemetryParams = {
+      plaintextBytes: typeof rawFileText === "string" ? rawFileText : null,
+      plaintextSize: fileSize || encryptedRaw.totalPlaintextSize,
+      encryptedBytes: pBytes,
+      ivHex,
+      tagHex,
+      dataHash: encryptedRaw.rawDataHash,
+      encryptionFormat: "GNC2 (64KB AES-256-GCM)"
+    };
     if (typeof onEncryptionTelemetry === "function") {
-      const pBytes = encryptedRaw.payload;
-      const ivHex = Array.from(pBytes.subarray(24, 36)).map((b) => b.toString(16).padStart(2, "0")).join("");
-      const chunk0Len = new DataView(pBytes.buffer, pBytes.byteOffset, pBytes.byteLength).getUint32(20, false);
-      const tagHex = Array.from(pBytes.subarray(24 + chunk0Len - 16, 24 + chunk0Len))
-        .map((b) => b.toString(16).padStart(2, "0"))
-        .join("");
       onEncryptionTelemetry(
         measureCiphertextWireTelemetry({
-          plaintextBytes: typeof rawFileText === "string" ? rawFileText : null,
-          plaintextSize: fileSize || encryptedRaw.totalPlaintextSize,
-          encryptedBytes: pBytes,
-          ivHex,
-          tagHex,
-          dataHash: encryptedRaw.rawDataHash,
-          encryptionFormat: "GNC2 (64KB AES-256-GCM)",
-          sessionStage: "UPLOAD_SESSION_VERIFIED"
+          ...preparedTelemetryParams,
+          sessionStage: "PAYLOAD_PREPARED"
         })
       );
     }
   } else {
     encryptedRaw = await encryptGenomicData(rawFileText, null, { includeKeyHex: false });
+    const ct = encryptedRaw.ciphertext;
+    const tagHex = Array.from(ct.subarray(ct.length - 16))
+      .map((b) => b.toString(16).padStart(2, "0"))
+      .join("");
+    preparedTelemetryParams = {
+      plaintextBytes: rawFileText,
+      plaintextSize: fileSize || new TextEncoder().encode(typeof rawFileText === "string" ? rawFileText : "").length,
+      encryptedBytes: encryptedRaw.payload,
+      ivHex: encryptedRaw.ivHex,
+      tagHex,
+      dataHash: encryptedRaw.rawDataHash,
+      encryptionFormat: "AES-256-GCM"
+    };
     if (typeof onEncryptionTelemetry === "function") {
-      const ct = encryptedRaw.ciphertext;
-      const tagHex = Array.from(ct.subarray(ct.length - 16))
-        .map((b) => b.toString(16).padStart(2, "0"))
-        .join("");
       onEncryptionTelemetry(
         measureCiphertextWireTelemetry({
-          plaintextBytes: rawFileText,
-          plaintextSize: fileSize || new TextEncoder().encode(typeof rawFileText === "string" ? rawFileText : "").length,
-          encryptedBytes: encryptedRaw.payload,
-          ivHex: encryptedRaw.ivHex,
-          tagHex,
-          dataHash: encryptedRaw.rawDataHash,
-          encryptionFormat: "AES-256-GCM",
-          sessionStage: "UPLOAD_SESSION_VERIFIED"
+          ...preparedTelemetryParams,
+          sessionStage: "PAYLOAD_PREPARED"
         })
       );
     }
@@ -807,6 +820,16 @@ export async function publishGenomicDataset({
     uploadAuthCtx
   );
   const rawCid = rawUpload?.cid || rawUpload;
+  // FE-02: Emit WIRE_TRANSMITTED only AFTER encrypted raw ciphertext has actually finished transmitting over HTTP
+  if (typeof onEncryptionTelemetry === "function" && preparedTelemetryParams) {
+    onEncryptionTelemetry(
+      measureCiphertextWireTelemetry({
+        ...preparedTelemetryParams,
+        rawCid,
+        sessionStage: "WIRE_TRANSMITTED"
+      })
+    );
+  }
 
   const summaryUpload = await uploadEncryptedSummaryReport(
     encryptedSummary.payload,
@@ -879,6 +902,30 @@ export async function publishGenomicDataset({
     );
     await saveOwnerCapsulePersistent(rawCid, ownerCapsule, account);
     await persistCohortBlindSaltAsync(account, rawCid, effectiveBlindTagSalt, blindTagEntries);
+    // PRIV-04: Persist hybrid AES-256-GCM encrypted clinical metadata snapshot (survives fresh-browser Vault V2 restore & Gateway 403 post-revoke)
+    try {
+      const clinicalMetaSnapshotEnv = await encryptClinicalMetaSnapshot({
+        clinicalMeta: {
+          subjectId: safeSubjectId,
+          disease: safeDiseaseStr,
+          geneSymbol: safeGeneStr,
+          hpoCode: safeHpoStr,
+          fileFormat: resolvedFileFormat,
+          format: format || fileFormat || resolvedFileFormat,
+          ancestryRegion: safeAncestryStr,
+          bloodGroup: normalizedBloodGroup,
+          clinicalSignificance: resolvedClinicalSig,
+          zygosity: resolvedZygosity,
+          phenopacket: fullPhenopacket,
+        },
+        summaryKeyHex,
+        rawCid,
+        account,
+      });
+      await saveOwnerClinicalMetaSnapshotPersistent(rawCid, clinicalMetaSnapshotEnv, account);
+    } catch {
+      // Best-effort snapshot persistence; never blocks initial mint
+    }
   } catch (e) {
     throw new Error(
       `Không thể lưu bản sao khóa AES của chủ sở hữu vào IndexedDB; đã hủy giao dịch đúc on-chain để tránh mất khóa / Failed to persist owner AES capsule in IndexedDB; aborted on-chain mint: ${e?.message || e}`
@@ -1013,17 +1060,150 @@ export async function publishGenomicDataset({
 }
 
 /**
+ * PRIV-04: Best-effort non-blocking clinical metadata snapshot backfill for legacy Active records
+ * before calling `revokeDataset` (`updateDataStatus(dataId, 2)`).
+ * - If a local `GENO-CLINICAL-META-SNAPSHOT-v1` already exists -> returns `{ captured: true, existed: true }`.
+ * - If Gateway is online -> fetches & decrypts clinical Phenopacket while still Active, encrypts & persists locally.
+ * - If Gateway/IPFS fails -> returns `{ captured: false, warning }` and NEVER throws/blocks `revokeDataset`!
+ */
+export async function captureClinicalMetaSnapshotBeforeRevoke({
+  dataset = null,
+  dataId = null,
+  account = "",
+  signer = null,
+  contracts = null,
+  researcherKeyPair = null,
+} = {}) {
+  const effectiveDataId = dataId ?? dataset?.dataId ?? null;
+  const rawCid = String(dataset?.rawCid || dataset?.rawCiphertextCid || "").trim();
+  const metadataCid = String(dataset?.metadataCid || "").trim();
+  const activeAccount = String(account || (signer ? await signer.getAddress().catch(() => "") : "") || "").trim();
+  if (!activeAccount || !rawCid) {
+    return { captured: false, warning: "Missing account or rawCid for pre-revoke snapshot capture." };
+  }
+  try {
+    const existing = await loadOwnerClinicalMetaSnapshotPersistent(rawCid, activeAccount);
+    if (existing) {
+      return { captured: true, existed: true };
+    }
+  } catch { /* proceed to capture attempt */ }
+
+  try {
+    const ownerKeys = await recoverOwnerDatasetKeys({
+      dataId: effectiveDataId,
+      rawCid,
+      ownerAddress: activeAccount,
+      ownerKeyPair: researcherKeyPair,
+      registry: contracts?.registry || null,
+      includeKeyHex: true,
+    });
+    if (!ownerKeys?.summaryKeyHex && !ownerKeys?.keyHex) {
+      return { captured: false, warning: "Owner DEK unavailable locally; skipped pre-revoke metadata snapshot." };
+    }
+    if (!metadataCid) {
+      return { captured: false, warning: "Metadata CID missing; skipped pre-revoke metadata snapshot." };
+    }
+    const fetchedPheno = await fetchPhenopacketMetadata({
+      metadataCid,
+      expectedMetadataHash: dataset?.metadataHash || null,
+      signer,
+      account: activeAccount,
+      contracts,
+      dataId: effectiveDataId,
+      dataset: {
+        ...(dataset && typeof dataset === "object" ? dataset : {}),
+        dataId: effectiveDataId,
+        rawCid,
+        metadataCid,
+        owner: dataset?.owner || dataset?.currentOwner || activeAccount,
+        currentOwner: dataset?.currentOwner || dataset?.owner || activeAccount,
+      },
+      researcherKeyPair,
+    });
+    if (!fetchedPheno || typeof fetchedPheno !== "object") {
+      return { captured: false, warning: "Empty clinical Phenopacket returned before revoke." };
+    }
+    const { extractSafePhenopacketFields } = await import("../utils/phenopacketSafeParser.js");
+    const ext = extractSafePhenopacketFields({
+      ipfsMeta: fetchedPheno,
+      raw: { rawCiphertextCid: rawCid, summaryCiphertextCid: dataset?.summaryCid || "" },
+      dId: effectiveDataId,
+    });
+    const env = await encryptClinicalMetaSnapshot({
+      clinicalMeta: {
+        subjectId: String(fetchedPheno?.subject?.id || ""),
+        disease: ext.firstDiseaseLabel || ext.firstPhenoLabel || "",
+        geneSymbol: ext.geneSym !== "UNSPECIFIED" ? ext.geneSym : "",
+        hpoCode: ext.firstPhenoId ? `${ext.firstPhenoId}${ext.firstPhenoLabel ? ` - ${ext.firstPhenoLabel}` : ""}` : "",
+        fileFormat: ext.dataFormat !== "UNSPECIFIED" ? ext.dataFormat : "",
+        format: ext.dataFormat !== "UNSPECIFIED" ? ext.dataFormat : "",
+        ancestryRegion: ext.hancestroLabel || ext.subjectAncestry || "",
+        bloodGroup: ext.bloodGrp !== "N/A" ? ext.bloodGrp : "",
+        clinicalSignificance: ext.sig !== "UNSPECIFIED" ? ext.sig : "",
+        zygosity: ext.zyg !== "UNSPECIFIED" ? ext.zyg : "",
+        phenopacket: fetchedPheno,
+      },
+      summaryKeyHex: ownerKeys.summaryKeyHex || "",
+      rawKeyHex: ownerKeys.keyHex || "",
+      rawCid,
+      account: activeAccount,
+      dataId: effectiveDataId,
+    });
+    await saveOwnerClinicalMetaSnapshotPersistent(rawCid, env, activeAccount);
+    return { captured: true, existed: false };
+  } catch (err) {
+    return {
+      captured: false,
+      warning: `Pre-revoke metadata snapshot skipped (non-blocking): ${err?.message || err}`,
+    };
+  }
+}
+
+/**
  * Data Status Updates (Pause / Resume / Revoke) - Enforces onlyDataOwner
  */
-export async function updateDatasetStatus({ dataId, newStatusNum, account, signer }) {
+export async function updateDatasetStatus({
+  dataId,
+  newStatusNum,
+  account,
+  signer,
+  dataset = null,
+  contracts = null,
+  researcherKeyPair = null,
+  registryAddress = null,
+}) {
   if (!signer) throw new Error("Wallet not connected.");
   const activeAccount = account || (await signer.getAddress());
-  return executeSerializedTx(activeAccount, async () => {
-    const registry = new ethers.Contract(contractAddresses.GenomicsRegistry, GenomicsRegistryABI, signer);
-    const tx = await registry.updateDataStatus(dataId, newStatusNum);
-    await tx.wait();
-    return tx;
+  let snapshotCapture = null;
+  // PRIV-04: Non-blocking pre-revoke snapshot backfill for legacy Active records (NEVER blocks revoke tx!)
+  if (Number(newStatusNum) === 2 && dataset?.rawCid) {
+    try {
+      snapshotCapture = await captureClinicalMetaSnapshotBeforeRevoke({
+        dataset,
+        dataId,
+        account: activeAccount,
+        signer,
+        contracts,
+        researcherKeyPair,
+      });
+    } catch (capErr) {
+      snapshotCapture = { captured: false, warning: capErr?.message || String(capErr) };
+    }
+  }
+  const tx = await executeSerializedTx(activeAccount, async () => {
+    const registry = new ethers.Contract(
+      registryAddress || contractAddresses.GenomicsRegistry,
+      GenomicsRegistryABI,
+      signer
+    );
+    const sent = await registry.updateDataStatus(dataId, newStatusNum);
+    await sent.wait();
+    return sent;
   });
+  if (snapshotCapture && tx && typeof tx === "object") {
+    tx.snapshotCapture = snapshotCapture;
+  }
+  return tx;
 }
 
 /**
@@ -1560,7 +1740,8 @@ export async function resolveDatasetKeys({
 
   // 2. Check if caller is strictly the data owner with persistent capsule in IndexedDB OR on-chain owner handoff capsule (HIGH-06 / F19 / NEW-CRITIC-01)
   let ownerCapsuleDecryptError = null;
-  const isOwner = Boolean(account && dataset.owner && account.toLowerCase() === dataset.owner.toLowerCase());
+  const effectiveOwnerAddr = dataset?.owner || dataset?.currentOwner || "";
+  const isOwner = Boolean(account && effectiveOwnerAddr && account.toLowerCase() === effectiveOwnerAddr.toLowerCase());
   if (isOwner && researcherKeyPair?.privateKey) {
     const recoveredOwner = await recoverOwnerDatasetKeys({
       dataId: dataset.dataId,
@@ -1818,6 +1999,7 @@ export async function collectActiveBuyerCapsulesForAccount({
 
 /**
  * Export Sovereign Encrypted Key Vault Backup (.json)
+ * CRY-02: Preserves default `string` return type; pass `{ includeMeta: true }` to receive `{ payloadJson, vaultFingerprint }`.
  */
 export async function exportSovereignVault({
   signer,
@@ -1825,13 +2007,20 @@ export async function exportSovereignVault({
   password,
   contracts = null,
   datasets = null,
-  extraBuyerCapsules = []
+  extraBuyerCapsules = [],
+  includeMeta = false,
 }) {
   const harvested = contracts?.registry
     ? await collectActiveBuyerCapsulesForAccount({ account, contracts, datasets })
     : [];
   const mergedExtra = [...harvested, ...(Array.isArray(extraBuyerCapsules) ? extraBuyerCapsules : [])];
-  return await exportSovereignKeyVault({ signer, account, password, extraBuyerCapsules: mergedExtra });
+  return await exportSovereignKeyVault({
+    signer,
+    account,
+    password,
+    extraBuyerCapsules: mergedExtra,
+    includeMeta: Boolean(includeMeta),
+  });
 }
 
 /**
@@ -2660,13 +2849,13 @@ export async function rotateRevokedDatasetEncryption({
   rawFileBlob,
   isChunked = false,
   fileSize = 0,
-  subjectId,
-  disease,
-  geneSymbol,
-  hpoCode,
+  subjectId = "",
+  disease = "",
+  geneSymbol = "",
+  hpoCode = "",
   fileFormat = "",
   format = "",
-  ancestryRegion,
+  ancestryRegion = "",
   bloodGroup = "",
   clinicalSignificance = "",
   zygosity = "",
@@ -2677,6 +2866,10 @@ export async function rotateRevokedDatasetEncryption({
   blindTraits = null,
   account,
   signer,
+  contracts = null,
+  researcherKeyPair = null,
+  dataset = null,
+  requirePreservedMetadata = true,
   registryAddress = null,
   onStepProgress,
   onChunkProgress
@@ -2694,15 +2887,145 @@ export async function rotateRevokedDatasetEncryption({
   if (!priorOwner || priorOwner !== String(account).toLowerCase()) {
     throw new Error("Only the current dataset owner can rotate keys and publish a successor version.");
   }
+  const priorRawCid = String(priorRecord.rawCiphertextCid || dataset?.rawCid || "").trim();
+  const priorMetaCid = String(priorRecord.metadataCid || dataset?.metadataCid || "").trim();
   const currentStatus = Number(priorRecord.status);
   if (currentStatus !== 2) {
     if (!autoRevokeIfNeeded) {
       throw new Error(`Prior dataset #${revokedDataId} must be Revoked (status=2) before rotating encryption keys.`);
     }
+    await captureClinicalMetaSnapshotBeforeRevoke({
+      dataset: dataset || {
+        dataId: Number(revokedDataId),
+        rawCid: priorRawCid,
+        summaryCid: String(priorRecord.summaryCiphertextCid || ""),
+        metadataCid: priorMetaCid,
+      },
+      dataId: Number(revokedDataId),
+      account,
+      signer,
+      contracts: contracts || { registry },
+      researcherKeyPair,
+    });
     await executeSerializedTx(account, async () => {
       const revTx = await registry.updateDataStatus(revokedDataId, 2);
       await revTx.wait();
     });
+  }
+
+  let recoveredMeta = null;
+  let recoveredSource = null;
+  const ownerKeys = await recoverOwnerDatasetKeys({
+    dataId: Number(revokedDataId),
+    rawCid: priorRawCid,
+    ownerAddress: account,
+    ownerKeyPair: researcherKeyPair,
+    registry,
+    includeKeyHex: true,
+  });
+
+  if (priorRawCid && (ownerKeys?.summaryKeyHex || ownerKeys?.keyHex)) {
+    try {
+      const localSnapEnv = await loadOwnerClinicalMetaSnapshotPersistent(priorRawCid, account);
+      if (localSnapEnv) {
+        recoveredMeta = await decryptClinicalMetaSnapshot({
+          envelope: localSnapEnv,
+          summaryKeyHex: ownerKeys.summaryKeyHex || "",
+          rawKeyHex: ownerKeys.keyHex || "",
+          rawCid: priorRawCid,
+          account,
+        });
+        recoveredSource = "local_encrypted_snapshot";
+      }
+    } catch {
+      recoveredMeta = null;
+    }
+  }
+
+  if (!recoveredMeta && priorMetaCid) {
+    try {
+      const fetched = await fetchPhenopacketMetadata({
+        metadataCid: priorMetaCid,
+        signer,
+        account,
+        contracts: contracts || { registry },
+        dataId: Number(revokedDataId),
+        dataset: {
+          ...(dataset && typeof dataset === "object" ? dataset : {}),
+          dataId: Number(revokedDataId),
+          rawCid: priorRawCid,
+          metadataCid: priorMetaCid,
+          owner: account,
+          currentOwner: account,
+        },
+        researcherKeyPair,
+      });
+      if (fetched && typeof fetched === "object") {
+        const { extractSafePhenopacketFields } = await import("../utils/phenopacketSafeParser.js");
+        const ext = extractSafePhenopacketFields({
+          ipfsMeta: fetched,
+          raw: { rawCiphertextCid: priorRawCid, summaryCiphertextCid: String(priorRecord.summaryCiphertextCid || "") },
+          dId: Number(revokedDataId),
+        });
+        const hasRealClinical = Boolean(
+          (ext.firstDiseaseLabel && ext.firstDiseaseLabel !== "UNSPECIFIED") ||
+          (ext.geneSym && ext.geneSym !== "UNSPECIFIED")
+        );
+        if (hasRealClinical) {
+          recoveredMeta = {
+            subjectId: String(fetched?.subject?.id || ""),
+            disease: ext.firstDiseaseLabel || ext.firstPhenoLabel || "",
+            geneSymbol: ext.geneSym !== "UNSPECIFIED" ? ext.geneSym : "",
+            hpoCode: ext.firstPhenoId ? `${ext.firstPhenoId}${ext.firstPhenoLabel ? ` - ${ext.firstPhenoLabel}` : ""}` : "",
+            fileFormat: ext.dataFormat !== "UNSPECIFIED" ? ext.dataFormat : "",
+            format: ext.dataFormat !== "UNSPECIFIED" ? ext.dataFormat : "",
+            ancestryRegion: ext.hancestroLabel || ext.subjectAncestry || "",
+            bloodGroup: ext.bloodGrp !== "N/A" ? ext.bloodGrp : "",
+            clinicalSignificance: ext.sig !== "UNSPECIFIED" ? ext.sig : "",
+            zygosity: ext.zyg !== "UNSPECIFIED" ? ext.zyg : "",
+          };
+          recoveredSource = "ipfs_live";
+        }
+      }
+    } catch {
+      // Gateway 403 or IPFS unreachable after revocation
+    }
+  }
+
+  const isPlaceholderVal = (val) => {
+    const s = String(val || "").trim().toLowerCase();
+    return (
+      !s ||
+      s === "unspecified" ||
+      s === "n/a" ||
+      s === "genomic cohort" ||
+      s === "cohort" ||
+      s === "global cohort" ||
+      /^molecular genomic cohort #\d+$/i.test(s) ||
+      /^target locus:/i.test(s)
+    );
+  };
+
+  const resolvedDisease =
+    (!isPlaceholderVal(recoveredMeta?.disease) ? recoveredMeta.disease : "") ||
+    (!isPlaceholderVal(disease) ? String(disease).trim() : "");
+  const resolvedGene =
+    (!isPlaceholderVal(recoveredMeta?.geneSymbol) ? recoveredMeta.geneSymbol : "") ||
+    (!isPlaceholderVal(geneSymbol) ? String(geneSymbol).trim() : "");
+  const resolvedHpo = String(recoveredMeta?.hpoCode || hpoCode || "").trim();
+  const resolvedFormat = String(recoveredMeta?.format || recoveredMeta?.fileFormat || format || fileFormat || "VCF v4.2").trim();
+  const resolvedAncestry =
+    (!isPlaceholderVal(recoveredMeta?.ancestryRegion) ? recoveredMeta.ancestryRegion : "") ||
+    (!isPlaceholderVal(ancestryRegion) ? String(ancestryRegion).trim() : "");
+  const resolvedBlood = String(recoveredMeta?.bloodGroup || bloodGroup || "").trim();
+  const resolvedSig = String(recoveredMeta?.clinicalSignificance || clinicalSignificance || "").trim();
+  const resolvedZyg = String(recoveredMeta?.zygosity || zygosity || "").trim();
+  const resolvedSubject = String(recoveredMeta?.subjectId || subjectId || `DONOR_ROT_${revokedDataId}`).trim();
+
+  if (requirePreservedMetadata && !recoveredMeta && (!resolvedDisease || !resolvedGene)) {
+    throw new Error(
+      `PRIV-04 / PRIV-02 fail-closed: Cannot rotate revoked dataset #${revokedDataId} because all clinical metadata sources are unavailable (local GENO-CLINICAL-META-SNAPSHOT-v1 missing and Private Gateway/IPFS denied or unreachable). Restore Sovereign Vault V2 backup or explicitly supply original clinical metadata.`
+    );
   }
 
   const rotated = await publishGenomicDataset({
@@ -2710,16 +3033,16 @@ export async function rotateRevokedDatasetEncryption({
     rawFileBlob,
     isChunked,
     fileSize,
-    subjectId,
-    disease,
-    geneSymbol,
-    hpoCode,
-    fileFormat,
-    format,
-    ancestryRegion,
-    bloodGroup,
-    clinicalSignificance,
-    zygosity,
+    subjectId: resolvedSubject,
+    disease: resolvedDisease,
+    geneSymbol: resolvedGene,
+    hpoCode: resolvedHpo || "HP:0000005",
+    fileFormat: resolvedFormat,
+    format: resolvedFormat,
+    ancestryRegion: resolvedAncestry || "Global Reference",
+    bloodGroup: resolvedBlood,
+    clinicalSignificance: resolvedSig,
+    zygosity: resolvedZyg,
     priceGeno,
     durationDays,
     royaltyBps,
@@ -2748,6 +3071,16 @@ export async function rotateRevokedDatasetEncryption({
     rotatedRawCid: rotated.rawCid,
     rotatedSummaryCid: rotated.summaryCid,
     rotatedMetadataCid: rotated.metadataCid,
+    metadataSource: recoveredSource || "explicit_caller",
+    preservedMetadata: {
+      disease: resolvedDisease,
+      geneSymbol: resolvedGene,
+      hpoCode: resolvedHpo,
+      ancestryRegion: resolvedAncestry,
+      bloodGroup: resolvedBlood,
+      clinicalSignificance: resolvedSig,
+      zygosity: resolvedZyg,
+    },
     physicalRevocationNotice:
       "On-chain revocation immediately blocks capsule retrieval and SIWE Gateway downloads; rotated version uses a fresh AES-256-GCM DEK so prior DEK holders cannot decrypt new ciphertext, though plaintext downloaded locally prior to revocation cannot be erased retroactively."
   };
@@ -2759,6 +3092,12 @@ export {
   validateVaultPassphrase,
   hasConfirmedVaultBackup,
   markVaultBackupConfirmed,
+  computeOwnerVaultFingerprintSync,
+  computeOwnerVaultFingerprint,
+  encryptClinicalMetaSnapshot,
+  decryptClinicalMetaSnapshot,
+  saveOwnerClinicalMetaSnapshotPersistent,
+  loadOwnerClinicalMetaSnapshotPersistent,
   saveCohortBlindSaltPersistent,
   persistCohortBlindSaltAsync,
   loadCohortBlindSaltPersistent,

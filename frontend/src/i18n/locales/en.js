@@ -450,6 +450,18 @@ export const en = {
   postMintBackupRequiredDesc: "Your dataset's AES-256-GCM decryption key currently exists ONLY inside this browser's IndexedDB. Clearing browser site data without a PBKDF2-encrypted Vault V2 backup will permanently prevent future buyer capsule delivery.",
   postMintBackupDownloadBtn: "Encrypt & Download Vault V2 (.json)", postMintBackupDismissBtn: "I Understand, Backup Later in Vault", cohortSearchShareLabel: "Share Private Search Key with Licensed Researcher (0x...)", cohortSearchShareBtn: "Wrap RSA Search Key", cohortSearchEnvelopeCopied: "Encrypted Cohort Search Key Envelope copied — researcher can paste into Blind Tag Salt!",
   vaultBtnRotateRevoked: "Re-encrypt & Mint Rotated Version", vaultBtnRotateRevokedTitle: "Re-encrypt sequence with a fresh 256-bit AES-GCM DEK and mint a successor dataset", modalRotateRevokedTitle: "Rotate DEK & Mint Successor #", modalRotateRevokedDesc: "Generates a brand-new CSPRNG AES-256-GCM DEK + IV so revoked key holders cannot decrypt the successor dataset.", modalRotateSeqTextLabel: "Genomic Sequence Payload (.VCF / .FASTQ / .FASTA)", modalRotateSeqTextPlaceholder: "Paste VCF/FASTQ/FASTA sequence to re-encrypt with a fresh DEK...", btnConfirmRotateRevoked: "Re-encrypt & Publish Successor", vaultRotateSuccessToast: "Rotated successor dataset minted with fresh DEK (#", vaultRotateSeqRequiredErr: "Provide genomic sequence text (.VCF/.FASTQ/.FASTA) before rotating encryption keys.", ipfsGcOrphansBtn: "Clean Unreferenced Local IPFS Pins", ipfsGcOrphansHint: "Safely unpins staged local Kubo blocks uploaded by this wallet with zero on-chain references.", ipfsGcOrphansDoneToast: "Local IPFS orphan GC complete — unpinned blocks: ",
+  royaltySyncErrorLabel: "Royalty sync error",
+  royaltySyncErrorBanner: "Unable to synchronize RoyaltyPaid event logs from RPC. Exact royalty earnings are temporarily unavailable (not shown as 0.0 $GENO); retry syncing when RPC recovers.",
+  auditLeakDetectedVal: "Plaintext Signature Leak Detected!",
+  auditStagePayloadPreparedVal: "Payload Prepared in RAM (0B Transmitted)",
+  auditStagePreviewRamVal: "Local RAM Preview (Not Transmitted)",
+  vaultExportPickerBtn: "Save Vault to Disk...",
+  btnConfirmVaultSaved: "I Have Safely Saved the Backup File",
+  vaultBackupUnconfirmedBanner: "Unconfirmed Vault Backup: Save and confirm your latest encrypted Sovereign Key Vault V2 backup so newly minted DEKs are protected.",
+  vaultConfirmSavedPrompt: "After verifying the downloaded .json file is stored safely, click 'I Have Safely Saved the Backup File'.",
+  vaultBackupConfirmedToast: "Encrypted Sovereign Key Vault V2 backup confirmed for your current vault fingerprint.",
+  vaultNewKeyAddedDuringSaveNotice: "A new dataset key was added while saving — your previous backup was confirmed, but please export a fresh backup to cover the newly added DEK.",
+  vaultExportCancelledNotice: "Vault file save was cancelled; backup remains unconfirmed.",
 };
 
 export default en;

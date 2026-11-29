@@ -22,7 +22,8 @@ if (!cryptoObj || !cryptoObj.subtle) {
 const memKeyStore = new Map();
 const memCapsuleStore = new Map();
 const memCohortSaltStore = new Map();
-const memConfirmedBackupAccounts = new Set();
+const memClinicalMetaStore = new Map();
+const memConfirmedBackupAccounts = new Map();
 let activeVaultAccount = "";
 export const DEFAULT_PBKDF2_ITERATIONS = 600_000;
 export const MAX_PBKDF2_ITERATIONS = 2_000_000;
@@ -31,6 +32,7 @@ const LEGACY_PBKDF2_ITERATIONS = 100_000;
 const WALLET_BACKUP_PBKDF2_ITERATIONS = 100_000;
 const BUYER_SCOPE_PREFIX = "buyer:";
 const COHORT_SALT_SCOPE_PREFIX = "cohort_salt:";
+const CLINICAL_META_SCOPE_PREFIX = "clinical_meta:";
 const VAULT_BACKUP_CONFIRMED_PREFIX = "GENO_VAULT_BACKUP_CONFIRMED_V2:";
 const WEAK_PASSPHRASE_ROOTS = new Set([
   "password",
@@ -131,8 +133,339 @@ export function clearVaultMemoryCache() {
   memKeyStore.clear();
   memCapsuleStore.clear();
   memCohortSaltStore.clear();
+  memClinicalMetaStore.clear();
   memConfirmedBackupAccounts.clear();
   activeVaultAccount = "";
+}
+
+// Pure FIPS 180-4 synchronous SHA-256 over UTF-8 text (zero external deps, browser + Node compatible)
+// Used for deterministic synchronous owner-vault fingerprinting (CRY-02).
+const SHA256_K = new Uint32Array([
+  0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+  0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+  0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+  0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+  0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+  0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+  0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+  0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+]);
+
+function sha256HexSync(utf8Text) {
+  const src = new TextEncoder().encode(String(utf8Text || ""));
+  const bitLen = src.length * 8;
+  const padLen = ((src.length + 9 + 63) & ~63);
+  const buf = new Uint8Array(padLen);
+  buf.set(src);
+  buf[src.length] = 0x80;
+  const dv = new DataView(buf.buffer);
+  dv.setUint32(padLen - 8, Math.floor(bitLen / 0x100000000), false);
+  dv.setUint32(padLen - 4, bitLen >>> 0, false);
+
+  let h0 = 0x6a09e667, h1 = 0xbb67ae85, h2 = 0x3c6ef372, h3 = 0xa54ff53a;
+  let h4 = 0x510e527f, h5 = 0x9b05688c, h6 = 0x1f83d9ab, h7 = 0x5be0cd19;
+  const w = new Uint32Array(64);
+  for (let off = 0; off < padLen; off += 64) {
+    for (let i = 0; i < 16; i += 1) w[i] = dv.getUint32(off + i * 4, false);
+    for (let i = 16; i < 64; i += 1) {
+      const s0 = ((w[i - 15] >>> 7) | (w[i - 15] << 25)) ^ ((w[i - 15] >>> 18) | (w[i - 15] << 14)) ^ (w[i - 15] >>> 3);
+      const s1 = ((w[i - 2] >>> 17) | (w[i - 2] << 15)) ^ ((w[i - 2] >>> 19) | (w[i - 2] << 13)) ^ (w[i - 2] >>> 10);
+      w[i] = (w[i - 16] + s0 + w[i - 7] + s1) >>> 0;
+    }
+    let a = h0, b = h1, c = h2, d = h3, e = h4, f = h5, g = h6, h = h7;
+    for (let i = 0; i < 64; i += 1) {
+      const S1 = ((e >>> 6) | (e << 26)) ^ ((e >>> 11) | (e << 21)) ^ ((e >>> 25) | (e << 7));
+      const ch = (e & f) ^ (~e & g);
+      const t1 = (h + S1 + ch + SHA256_K[i] + w[i]) >>> 0;
+      const S0 = ((a >>> 2) | (a << 30)) ^ ((a >>> 13) | (a << 19)) ^ ((a >>> 22) | (a << 10));
+      const maj = (a & b) ^ (a & c) ^ (b & c);
+      const t2 = (S0 + maj) >>> 0;
+      h = g; g = f; f = e; e = (d + t1) >>> 0;
+      d = c; c = b; b = a; a = (t1 + t2) >>> 0;
+    }
+    h0 = (h0 + a) >>> 0; h1 = (h1 + b) >>> 0; h2 = (h2 + c) >>> 0; h3 = (h3 + d) >>> 0;
+    h4 = (h4 + e) >>> 0; h5 = (h5 + f) >>> 0; h6 = (h6 + g) >>> 0; h7 = (h7 + h) >>> 0;
+  }
+  return [h0, h1, h2, h3, h4, h5, h6, h7].map((v) => v.toString(16).padStart(8, "0")).join("");
+}
+
+function summarizeCapsuleVersionAndCipher(capsuleStr) {
+  if (typeof capsuleStr !== "string" || !capsuleStr) return "";
+  try {
+    const parsed = JSON.parse(capsuleStr);
+    if (parsed && typeof parsed === "object") {
+      const ver = String(parsed.version || "");
+      const kc = String(parsed.keyCipher || "");
+      const skc = String(parsed.summaryKeyCipher || "");
+      if (ver || kc || skc) {
+        return sha256HexSync(`${ver}|${kc}|${skc}`);
+      }
+    }
+  } catch { /* non-JSON fallback */ }
+  return sha256HexSync(capsuleStr);
+}
+
+/**
+ * CRY-02: Compute deterministic SHA-256 fingerprint over an owner capsule snapshot:
+ * hashes sorted quadruples `(rawCid, dataId, capsuleVersionAndCipherHash, encryptedClinicalMeta?.ciphertextHex || "")`.
+ */
+export function computeVaultFingerprintFromCapsules(ownerCapsules = []) {
+  if (!Array.isArray(ownerCapsules) || ownerCapsules.length === 0) {
+    return "vf1:empty";
+  }
+  const tuples = ownerCapsules
+    .filter((item) => item && typeof item.rawCid === "string" && item.rawCid.trim())
+    .map((item) => {
+      const cid = item.rawCid.trim();
+      const dId = item.dataId !== undefined && item.dataId !== null ? String(item.dataId) : "";
+      const capHash = summarizeCapsuleVersionAndCipher(item.capsule);
+      const metaCipher =
+        item.encryptedClinicalMeta && typeof item.encryptedClinicalMeta.ciphertextHex === "string"
+          ? item.encryptedClinicalMeta.ciphertextHex.trim()
+          : "";
+      return [cid, dId, capHash, metaCipher];
+    })
+    .sort((a, b) => (a[0] !== b[0] ? (a[0] < b[0] ? -1 : 1) : a[1] < b[1] ? -1 : a[1] > b[1] ? 1 : 0));
+  if (tuples.length === 0) return "vf1:empty";
+  return `vf1:${sha256HexSync(JSON.stringify(tuples))}`;
+}
+
+function getLiveOwnerCapsulesFromMemory(normAccount) {
+  const scopePrefix = `${normAccount}:`;
+  const list = [];
+  for (const [k, v] of memCapsuleStore.entries()) {
+    if (
+      typeof k === "string" &&
+      !k.startsWith(BUYER_SCOPE_PREFIX) &&
+      !k.startsWith(COHORT_SALT_SCOPE_PREFIX) &&
+      !k.startsWith(CLINICAL_META_SCOPE_PREFIX) &&
+      k.startsWith(scopePrefix)
+    ) {
+      const rawCid = k.slice(scopePrefix.length);
+      const metaEnv = memClinicalMetaStore.get(`${CLINICAL_META_SCOPE_PREFIX}${normAccount}:${rawCid}`) || null;
+      list.push({
+        rawCid,
+        capsule: v,
+        ...(metaEnv ? { encryptedClinicalMeta: metaEnv } : {}),
+      });
+    }
+  }
+  return list;
+}
+
+export function computeOwnerVaultFingerprintSync(account) {
+  const norm = normalizeRequiredAccount(account, "computeOwnerVaultFingerprintSync");
+  return computeVaultFingerprintFromCapsules(getLiveOwnerCapsulesFromMemory(norm));
+}
+
+export async function computeOwnerVaultFingerprint(account) {
+  const norm = normalizeRequiredAccount(account, "computeOwnerVaultFingerprint");
+  const rawOwnerCapsules = await getAllOwnerCapsulesPersistent(norm);
+  const clinicalMetaMap = await getAllOwnerClinicalMetaSnapshotsPersistent(norm);
+  const enriched = rawOwnerCapsules.map((item) => {
+    const metaEnv = clinicalMetaMap.get(item.rawCid) || null;
+    return metaEnv ? { ...item, encryptedClinicalMeta: metaEnv } : item;
+  });
+  return computeVaultFingerprintFromCapsules(enriched);
+}
+
+// PRIV-04 / PRIV-02: Hybrid AES-256-GCM encrypted clinical metadata snapshot (`GENO-CLINICAL-META-SNAPSHOT-v1`)
+function buildClinicalMetaSnapshotAad(normAccount, rawCid, cleanDataId = "") {
+  return new TextEncoder().encode(
+    `GENO-CLINICAL-META-SNAPSHOT-v1|${normAccount}|${rawCid}|${cleanDataId || ""}`
+  );
+}
+
+function isValidClinicalMetaEnvelope(env) {
+  return Boolean(
+    env &&
+      typeof env === "object" &&
+      !Array.isArray(env) &&
+      env.format === "GENO-CLINICAL-META-SNAPSHOT-v1" &&
+      env.aadVersion === 1 &&
+      typeof env.rawCid === "string" &&
+      env.rawCid.trim().length > 0 &&
+      typeof env.account === "string" &&
+      env.account.trim().length > 0 &&
+      typeof env.ivHex === "string" &&
+      /^[0-9a-fA-F]{24}$/.test(env.ivHex) &&
+      typeof env.ciphertextHex === "string" &&
+      env.ciphertextHex.length >= 32 &&
+      env.ciphertextHex.length % 2 === 0 &&
+      /^[0-9a-fA-F]+$/.test(env.ciphertextHex)
+  );
+}
+
+export async function encryptClinicalMetaSnapshot(params) {
+  if (!params || typeof params !== "object" || Array.isArray(params)) {
+    throw new Error("Options object is required for encryptClinicalMetaSnapshot.");
+  }
+  const { clinicalMeta, summaryKeyHex = "", rawKeyHex = "", rawCid, account, dataId = null } = params;
+  const normAccount = normalizeRequiredAccount(account, "encryptClinicalMetaSnapshot");
+  if (typeof rawCid !== "string" || !rawCid.trim()) {
+    throw new Error("Valid non-empty rawCid is required for encryptClinicalMetaSnapshot.");
+  }
+  if (!clinicalMeta || typeof clinicalMeta !== "object") {
+    throw new Error("Valid clinicalMeta object is required for encryptClinicalMetaSnapshot.");
+  }
+  const cleanCid = rawCid.trim();
+  const cleanDataId = normalizeVaultDataId(dataId) || "";
+  const cleanSumKey = typeof summaryKeyHex === "string" ? summaryKeyHex.trim().replace(/^0x/i, "") : "";
+  const cleanRawKey = typeof rawKeyHex === "string" ? rawKeyHex.trim().replace(/^0x/i, "") : "";
+  const chosenKeyHex = /^[0-9a-fA-F]{64}$/.test(cleanSumKey)
+    ? cleanSumKey
+    : /^[0-9a-fA-F]{64}$/.test(cleanRawKey)
+      ? cleanRawKey
+      : "";
+  if (!chosenKeyHex) {
+    throw new Error("Valid 256-bit summaryKeyHex or rawKeyHex is required for encryptClinicalMetaSnapshot.");
+  }
+  const keySource = /^[0-9a-fA-F]{64}$/.test(cleanSumKey) ? "summaryKey" : "rawKey";
+  const keyBytes = fromHex(chosenKeyHex);
+  const plainBytes = new TextEncoder().encode(JSON.stringify(clinicalMeta));
+  const iv = cryptoObj.getRandomValues(new Uint8Array(12));
+  const aad = buildClinicalMetaSnapshotAad(normAccount, cleanCid, cleanDataId);
+  try {
+    const aesKey = await cryptoObj.subtle.importKey("raw", keyBytes, { name: "AES-GCM", length: 256 }, false, ["encrypt"]);
+    const encBuf = await cryptoObj.subtle.encrypt({ name: "AES-GCM", iv, additionalData: aad }, aesKey, plainBytes);
+    return {
+      format: "GENO-CLINICAL-META-SNAPSHOT-v1",
+      aadVersion: 1,
+      rawCid: cleanCid,
+      ...(cleanDataId ? { dataId: cleanDataId } : {}),
+      account: normAccount,
+      keySource,
+      ivHex: toHex(iv),
+      ciphertextHex: toHex(new Uint8Array(encBuf)),
+      createdAt: Date.now(),
+    };
+  } finally {
+    keyBytes.fill(0);
+    plainBytes.fill(0);
+  }
+}
+
+export async function decryptClinicalMetaSnapshot(params) {
+  if (!params || typeof params !== "object" || Array.isArray(params)) {
+    throw new Error("Options object is required for decryptClinicalMetaSnapshot.");
+  }
+  const { envelope, summaryKeyHex = "", rawKeyHex = "", rawCid = "", account = "" } = params;
+  if (!isValidClinicalMetaEnvelope(envelope)) {
+    throw new Error("Invalid GENO-CLINICAL-META-SNAPSHOT-v1 envelope.");
+  }
+  const normAccount = account ? normalizeRequiredAccount(account, "decryptClinicalMetaSnapshot") : envelope.account.trim().toLowerCase();
+  const cleanCid = rawCid ? String(rawCid).trim() : envelope.rawCid.trim();
+  if (normAccount !== envelope.account.trim().toLowerCase() || cleanCid !== envelope.rawCid.trim()) {
+    throw new Error("Clinical metadata snapshot binding mismatch (account or rawCid).");
+  }
+  const cleanSumKey = typeof summaryKeyHex === "string" ? summaryKeyHex.trim().replace(/^0x/i, "") : "";
+  const cleanRawKey = typeof rawKeyHex === "string" ? rawKeyHex.trim().replace(/^0x/i, "") : "";
+  const candidates = [];
+  if (envelope.keySource === "summaryKey") {
+    if (/^[0-9a-fA-F]{64}$/.test(cleanSumKey)) candidates.push(cleanSumKey);
+    if (/^[0-9a-fA-F]{64}$/.test(cleanRawKey)) candidates.push(cleanRawKey);
+  } else {
+    if (/^[0-9a-fA-F]{64}$/.test(cleanRawKey)) candidates.push(cleanRawKey);
+    if (/^[0-9a-fA-F]{64}$/.test(cleanSumKey)) candidates.push(cleanSumKey);
+  }
+  if (candidates.length === 0) {
+    throw new Error("Valid 256-bit decryption key is required to unwrap GENO-CLINICAL-META-SNAPSHOT-v1.");
+  }
+  const aad = buildClinicalMetaSnapshotAad(normAccount, cleanCid, envelope.dataId ? String(envelope.dataId) : "");
+  const iv = fromHex(envelope.ivHex);
+  const ct = fromHex(envelope.ciphertextHex);
+  let lastErr = null;
+  for (const keyHex of candidates) {
+    const keyBytes = fromHex(keyHex);
+    let decView = null;
+    try {
+      const aesKey = await cryptoObj.subtle.importKey("raw", keyBytes, { name: "AES-GCM", length: 256 }, false, ["decrypt"]);
+      const decBuf = await cryptoObj.subtle.decrypt({ name: "AES-GCM", iv, additionalData: aad }, aesKey, ct);
+      decView = new Uint8Array(decBuf);
+      return JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(decView));
+    } catch (err) {
+      lastErr = err;
+    } finally {
+      keyBytes.fill(0);
+      if (decView) decView.fill(0);
+    }
+  }
+  throw new Error(`Failed to decrypt GENO-CLINICAL-META-SNAPSHOT-v1 (AAD or key mismatch): ${lastErr?.message || lastErr}`);
+}
+
+export async function saveOwnerClinicalMetaSnapshotPersistent(rawCid, envelope, account) {
+  const norm = normalizeRequiredAccount(account, "saveOwnerClinicalMetaSnapshotPersistent");
+  if (typeof rawCid !== "string" || !rawCid.trim()) {
+    throw new Error("Valid non-empty rawCid is required for saveOwnerClinicalMetaSnapshotPersistent.");
+  }
+  if (!isValidClinicalMetaEnvelope(envelope)) {
+    throw new Error("Valid GENO-CLINICAL-META-SNAPSHOT-v1 envelope is required.");
+  }
+  const cleanCid = rawCid.trim();
+  const scopedKey = `${CLINICAL_META_SCOPE_PREFIX}${norm}:${cleanCid}`;
+  const serialized = JSON.stringify(envelope);
+  await withStore("vault_capsules", "readwrite", (s) => s.put(serialized, scopedKey));
+  memClinicalMetaStore.set(scopedKey, envelope);
+  return true;
+}
+
+export async function loadOwnerClinicalMetaSnapshotPersistent(rawCid, account) {
+  const norm = normalizeRequiredAccount(account, "loadOwnerClinicalMetaSnapshotPersistent");
+  if (typeof rawCid !== "string" || !rawCid.trim()) return null;
+  const cleanCid = rawCid.trim();
+  const scopedKey = `${CLINICAL_META_SCOPE_PREFIX}${norm}:${cleanCid}`;
+  try {
+    const idbVal = await withStore("vault_capsules", "readonly", (s) => s.get(scopedKey));
+    if (typeof idbVal === "string" && idbVal.startsWith("{")) {
+      const parsed = JSON.parse(idbVal);
+      if (isValidClinicalMetaEnvelope(parsed)) {
+        memClinicalMetaStore.set(scopedKey, parsed);
+        return parsed;
+      }
+    }
+  } catch { /* ignore IDB read error and check volatile RAM */ }
+  return memClinicalMetaStore.get(scopedKey) || null;
+}
+
+async function getAllOwnerClinicalMetaSnapshotsPersistent(normAccount) {
+  const prefix = `${CLINICAL_META_SCOPE_PREFIX}${normAccount}:`;
+  const result = new Map();
+  const db = await openKeyDatabase();
+  if (db) {
+    try {
+      await new Promise((resolve, reject) => {
+        const tx = db.transaction("vault_capsules", "readonly");
+        tx.onerror = () => reject(tx.error || new Error("IDB clinical meta scan failed."));
+        tx.onabort = () => reject(tx.error || new Error("IDB clinical meta scan aborted."));
+        const req = tx.objectStore("vault_capsules").openCursor();
+        req.onsuccess = (e) => {
+          const c = e.target.result;
+          if (c) {
+            if (typeof c.key === "string" && c.key.startsWith(prefix) && typeof c.value === "string") {
+              try {
+                const parsed = JSON.parse(c.value);
+                if (isValidClinicalMetaEnvelope(parsed)) {
+                  result.set(c.key.slice(prefix.length), parsed);
+                }
+              } catch { /* ignore corrupt */ }
+            }
+            c.continue();
+          } else resolve();
+        };
+        req.onerror = () => reject(req.error);
+      });
+    } catch { /* ignore */ }
+    finally {
+      try { if (typeof db.close === "function") db.close(); } catch { /* ignore */ }
+    }
+  }
+  for (const [k, v] of memClinicalMetaStore.entries()) {
+    if (typeof k === "string" && k.startsWith(prefix) && isValidClinicalMetaEnvelope(v)) {
+      const cid = k.slice(prefix.length);
+      if (!result.has(cid)) result.set(cid, v);
+    }
+  }
+  return result;
 }
 
 async function deriveCohortEntriesAesKey(cleanSalt, usage) {
@@ -467,33 +800,49 @@ export async function getAllCohortBlindSaltsPersistent(account) {
 }
 
 /**
- * Check whether an account has completed an encrypted Sovereign Key Vault V2 backup (CRY-02).
+ * Check whether an account has confirmed an encrypted Sovereign Key Vault V2 backup
+ * matching the current live owner-capsule fingerprint (or explicit expectedFingerprint) (CRY-02).
  * Never mutates module-global `activeVaultAccount`.
  */
-export function hasConfirmedVaultBackup(account) {
+export function hasConfirmedVaultBackup(account, expectedFingerprint = null) {
   if (typeof account !== "string" || account.trim().length === 0) {
     throw new Error("Valid non-empty account string is required for hasConfirmedVaultBackup.");
   }
   const norm = account.trim().toLowerCase();
-  if (memConfirmedBackupAccounts.has(norm)) return true;
-  try {
-    if (typeof window !== "undefined" && window.localStorage) {
-      return window.localStorage.getItem(`${VAULT_BACKUP_CONFIRMED_PREFIX}${norm}`) === "1";
-    }
-  } catch { /* ignore storage restrictions */ }
-  return false;
+  let storedMarker = memConfirmedBackupAccounts.get(norm) || "";
+  if (!storedMarker) {
+    try {
+      if (typeof window !== "undefined" && window.localStorage) {
+        storedMarker = String(window.localStorage.getItem(`${VAULT_BACKUP_CONFIRMED_PREFIX}${norm}`) || "").trim();
+      }
+    } catch { /* ignore storage restrictions */ }
+  }
+  if (!storedMarker) return false;
+  const targetFp =
+    typeof expectedFingerprint === "string" && expectedFingerprint.trim().length > 0
+      ? expectedFingerprint.trim()
+      : computeOwnerVaultFingerprintSync(norm);
+  if (targetFp && targetFp !== "vf1:empty") {
+    return storedMarker === targetFp;
+  }
+  return storedMarker.length > 0;
 }
 
 /**
- * Record that an account has exported/confirmed a Sovereign Key Vault V2 backup (CRY-02).
- * Stores ONLY a boolean marker (`"1"`), zero secrets, and never mutates `activeVaultAccount`.
+ * Record that an account has actually saved/confirmed a Sovereign Key Vault V2 backup
+ * for a specific `vaultFingerprint` (CRY-02).
+ * Stores ONLY a non-secret SHA-256 vault state fingerprint, zero secrets, and never mutates `activeVaultAccount`.
  */
-export function markVaultBackupConfirmed(account) {
+export function markVaultBackupConfirmed(account, vaultFingerprint = null) {
   const norm = normalizeRequiredAccount(account, "markVaultBackupConfirmed");
-  memConfirmedBackupAccounts.add(norm);
+  const marker =
+    typeof vaultFingerprint === "string" && vaultFingerprint.trim().length > 0
+      ? vaultFingerprint.trim()
+      : computeOwnerVaultFingerprintSync(norm);
+  memConfirmedBackupAccounts.set(norm, marker);
   try {
     if (typeof window !== "undefined" && window.localStorage) {
-      window.localStorage.setItem(`${VAULT_BACKUP_CONFIRMED_PREFIX}${norm}`, "1");
+      window.localStorage.setItem(`${VAULT_BACKUP_CONFIRMED_PREFIX}${norm}`, marker);
     }
   } catch { /* ignore storage restrictions */ }
   return true;
@@ -935,7 +1284,8 @@ export async function getAllOwnerCapsulesPersistent(account = null) {
     if (
       typeof key !== "string" ||
       key.startsWith(BUYER_SCOPE_PREFIX) ||
-      key.startsWith(COHORT_SALT_SCOPE_PREFIX)
+      key.startsWith(COHORT_SALT_SCOPE_PREFIX) ||
+      key.startsWith(CLINICAL_META_SCOPE_PREFIX)
     ) {
       return null;
     }
@@ -1098,6 +1448,9 @@ async function buildPortableRecords(normAccount, capsules, explicitKeyPair = nul
           rawCid: item.rawCid,
           keyHex,
           ...(summaryKeyHex && summaryKeyHex.length === 64 ? { summaryKeyHex } : {}),
+          ...(isValidClinicalMetaEnvelope(item.encryptedClinicalMeta)
+            ? { encryptedClinicalMeta: item.encryptedClinicalMeta }
+            : {}),
           owner
         });
       }
@@ -1127,6 +1480,7 @@ async function restoreCapsuleCollection(
           rawCid: rec.rawCid,
           keyHex: rec.keyHex,
           summaryKeyHex: typeof rec.summaryKeyHex === "string" && /^[0-9a-fA-F]{64}$/.test(rec.summaryKeyHex) ? rec.summaryKeyHex : null,
+          encryptedClinicalMeta: isValidClinicalMetaEnvelope(rec.encryptedClinicalMeta) ? rec.encryptedClinicalMeta : null,
           owner: typeof rec.owner === "string" && rec.owner ? rec.owner : normAccount
         });
       }
@@ -1163,6 +1517,15 @@ async function restoreCapsuleCollection(
         }
       }
       await saveFn(item.rawCid, capsuleToStore, normAccount, cleanId);
+      const clinicalMetaEnv =
+        (isValidClinicalMetaEnvelope(item.encryptedClinicalMeta) && item.encryptedClinicalMeta) ||
+        (isValidClinicalMetaEnvelope(portableRec?.encryptedClinicalMeta) && portableRec.encryptedClinicalMeta) ||
+        null;
+      if (clinicalMetaEnv) {
+        try {
+          await saveOwnerClinicalMetaSnapshotPersistent(item.rawCid, clinicalMetaEnv, normAccount);
+        } catch { /* ignore best-effort snapshot restore */ }
+      }
       restoredCids.push(item.rawCid);
       seen.add(itemKey);
     }
@@ -1178,6 +1541,11 @@ async function restoreCapsuleCollection(
           rec.summaryKeyHex ? { summaryKeyHex: rec.summaryKeyHex } : null
         );
         await saveFn(rec.rawCid, rewrapped, normAccount, rec.dataId);
+        if (isValidClinicalMetaEnvelope(rec.encryptedClinicalMeta)) {
+          try {
+            await saveOwnerClinicalMetaSnapshotPersistent(rec.rawCid, rec.encryptedClinicalMeta, normAccount);
+          } catch { /* ignore best-effort snapshot restore */ }
+        }
         restoredCids.push(rec.rawCid);
         keyRotated = true;
       }
@@ -1248,6 +1616,7 @@ export async function exportSovereignKeyVault(params = {}) {
     password = null,
     extraBuyerCapsules = [],
     verifyDeterministicSignature = false,
+    includeMeta = false,
   } = params;
   const normAccount = normalizeRequiredAccount(account, "exportSovereignKeyVault");
   const passwordProvided = password !== null && password !== undefined;
@@ -1257,7 +1626,13 @@ export async function exportSovereignKeyVault(params = {}) {
   const normalizedPassword = passwordProvided ? validateVaultPassphrase(password) : null;
   const kdfType = passwordProvided ? "pbkdf2" : (signer ? "wallet-signature" : null);
   if (!kdfType) throw new Error("Signer or password required for secure vault export.");
-  const capsules = await getAllOwnerCapsulesPersistent(normAccount);
+  const rawOwnerCapsules = await getAllOwnerCapsulesPersistent(normAccount);
+  const clinicalMetaMap = await getAllOwnerClinicalMetaSnapshotsPersistent(normAccount);
+  const capsules = rawOwnerCapsules.map((item) => {
+    const metaEnv = clinicalMetaMap.get(item.rawCid) || null;
+    return metaEnv ? { ...item, encryptedClinicalMeta: metaEnv } : item;
+  });
+  const vaultFingerprint = computeVaultFingerprintFromCapsules(capsules);
   const storedBuyers = await getAllBuyerCapsulesPersistent(normAccount);
   const buyerMap = new Map(
     storedBuyers.map((item) => [formatBuyerItemKey(item.rawCid, item.dataId), item])
@@ -1352,6 +1727,7 @@ export async function exportSovereignKeyVault(params = {}) {
     capsuleCount,
     ownerCapsuleCount,
     buyerCapsuleCount,
+    vaultFingerprint,
     createdAt,
     ...(kdfType === "wallet-signature"
       ? {
@@ -1360,7 +1736,10 @@ export async function exportSovereignKeyVault(params = {}) {
         }
       : {}),
   }, null, 2);
-  markVaultBackupConfirmed(normAccount);
+  // CRY-02: Do NOT auto-confirm backup before disk save completes! Callers confirm explicitly with `markVaultBackupConfirmed(account, vaultFingerprint)`.
+  if (includeMeta === true) {
+    return { payloadJson: exportedPayload, vaultFingerprint };
+  }
   return exportedPayload;
 }
 
@@ -1627,7 +2006,12 @@ export async function createWalletKeyBackup(signer, account, keyPair, extraBuyer
   const aesKey = await deriveSigAesKeyV2(signer, norm, domain, kdfSaltHex, {
     verifyDeterministicSignature: Boolean(options?.verifyDeterministicSignature),
   });
-  const capsules = await getAllOwnerCapsulesPersistent(norm);
+  const rawOwnerCapsules = await getAllOwnerCapsulesPersistent(norm);
+  const clinicalMetaMap = await getAllOwnerClinicalMetaSnapshotsPersistent(norm);
+  const capsules = rawOwnerCapsules.map((item) => {
+    const metaEnv = clinicalMetaMap.get(item.rawCid) || null;
+    return metaEnv ? { ...item, encryptedClinicalMeta: metaEnv } : item;
+  });
   const storedBuyers = await getAllBuyerCapsulesPersistent(norm);
   const buyerMap = new Map(
     storedBuyers.map((item) => [formatBuyerItemKey(item.rawCid, item.dataId), item])

@@ -11,6 +11,22 @@ export default function LiveTransmissionAudit({ liveTransmissionAudit, rawFileTe
   const { t } = useLanguage();
   if (!liveTransmissionAudit) return null;
   const royaltyPct = Number(((Number(royaltyBps ?? 1000)) / 100).toFixed(2));
+  const leakedBytes = Number(liveTransmissionAudit.plaintextBytesOverWire ?? 0);
+  const stage = String(liveTransmissionAudit.sessionStage || "PREVIEW_RAM");
+  const wireExposureLabel =
+    leakedBytes > 0
+      ? `${leakedBytes.toLocaleString()} B (${t("auditLeakDetectedVal")})`
+      : stage === "WIRE_TRANSMITTED" || stage === "UPLOAD_SESSION_VERIFIED"
+        ? t("auditZeroLeakageVal")
+        : stage === "PAYLOAD_PREPARED"
+          ? t("auditStagePayloadPreparedVal")
+          : t("auditStagePreviewRamVal");
+  const wireExposureColor =
+    leakedBytes > 0
+      ? "var(--accent-rose-text, #f43f5e)"
+      : stage === "WIRE_TRANSMITTED" || stage === "UPLOAD_SESSION_VERIFIED"
+        ? "var(--accent-emerald-text)"
+        : "var(--accent-amber-text)";
 
   return (
     <div className="transmission-audit-card">
@@ -105,14 +121,12 @@ export default function LiveTransmissionAudit({ liveTransmissionAudit, rawFileTe
             <span>{t("auditWireHeader")}</span>
           </div>
           <div className="audit-box-sub">{t("auditWireSub")}</div>
-          <div className="audit-metric-val" style={{ color: "var(--accent-emerald-text)" }}>
-            {Number(liveTransmissionAudit.plaintextBytesOverWire ?? 0) === 0
-              ? t("auditZeroLeakageVal")
-              : `${Number(liveTransmissionAudit.plaintextBytesOverWire).toLocaleString()} B`}
+          <div className="audit-metric-val" style={{ color: wireExposureColor }}>
+            {wireExposureLabel}
           </div>
           <div className="audit-seq-preview">
             <code>
-              {`{\n  "alg": "${liveTransmissionAudit.encryptionFormat || "AES-256-GCM"}",\n  "stage": "${liveTransmissionAudit.sessionStage || "PREVIEW_RAM"}",\n  "iv": "${liveTransmissionAudit.ivHex || ""}",\n  "tag": "${(liveTransmissionAudit.tagHex || "").substring(0, 16)}...",\n  "ciphertext_len": ${liveTransmissionAudit.ciphertextSize || 0}\n}`}
+              {`{\n  "alg": "${liveTransmissionAudit.encryptionFormat || "AES-256-GCM"}",\n  "stage": "${stage}",\n  "iv": "${liveTransmissionAudit.ivHex || ""}",\n  "tag": "${(liveTransmissionAudit.tagHex || "").substring(0, 16)}...",\n  "ciphertext_len": ${liveTransmissionAudit.ciphertextSize || 0}${liveTransmissionAudit.rawCid ? `,\n  "cid": "${liveTransmissionAudit.rawCid}"` : ""}\n}`}
             </code>
           </div>
         </div>
@@ -122,7 +136,13 @@ export default function LiveTransmissionAudit({ liveTransmissionAudit, rawFileTe
       <div className="audit-summary-metrics">
         <div className="summary-metric-item">
           <span className="summary-label">{t("auditWireExposure")}</span>
-          <span className="summary-val zero-leakage">{t("auditZeroLeakageVal")}</span>
+          <span
+            id="audit-wire-exposure-value"
+            className={`summary-val ${leakedBytes === 0 && (stage === "WIRE_TRANSMITTED" || stage === "UPLOAD_SESSION_VERIFIED") ? "zero-leakage" : ""}`}
+            style={{ color: wireExposureColor }}
+          >
+            {wireExposureLabel}
+          </span>
         </div>
         <div className="summary-metric-item">
           <span className="summary-label">{t("auditSymmetricCipher")}</span>

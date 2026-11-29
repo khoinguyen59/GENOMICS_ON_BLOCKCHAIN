@@ -872,7 +872,7 @@ contract GenomicsRegistry is GenomicsRegistryStorage {
     }
 
     // =========================================================================
-    // PRE Key Capsule, Workers & Access Queries
+    // Hybrid Asymmetric Key Wrapping (RSA-OAEP Capsule), Workers & Access Queries
     // =========================================================================
 
     /**
@@ -1041,7 +1041,7 @@ contract GenomicsRegistry is GenomicsRegistryStorage {
     }
 
     /**
-     * @notice Store buyer-specific re-encrypted key capsule (Proxy Re-Encryption / RSA-OAEP).
+     * @notice Store buyer-specific wrapped key capsule (Hybrid Asymmetric Key Wrapping AES-256-GCM + RSA-OAEP-2048).
      * @param dataId Target dataset ID.
      * @param researcher Target researcher address.
      * @param capsule Serialized RSA-OAEP JSON key capsule.

@@ -1,7 +1,7 @@
 /**
  * Dataset Service
  * Orchestrates client-side encryption, IPFS decentralization, smart contract transactions,
- * RSA-OAEP/PRE key capsule exchange, and in-memory cryptographic verification.
+ * Hybrid Asymmetric Key Wrapping (AES-256-GCM + RSA-OAEP-2048) capsule exchange, and in-memory cryptographic verification.
  */
 import { ethers } from "ethers";
 import {

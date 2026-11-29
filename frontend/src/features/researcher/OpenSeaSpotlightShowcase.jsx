@@ -120,6 +120,8 @@ export default function OpenSeaSpotlightShowcase({ onPurchase }) {
     return list;
   }, [diverseOrderedDatasets, filterSignificance, activeChain, sortMode]);
 
+  const catalogFloorPrice = useMemo(() => computeCatalogFloorPrice(datasets), [datasets]);
+
   if (!datasets || datasets.length === 0) {
     if (!loadingChain) return null;
     return (
@@ -259,7 +261,6 @@ export default function OpenSeaSpotlightShowcase({ onPurchase }) {
     ? (featured.geneSymbol?.split(" ")?.[0] || featured.gene?.split(" ")?.[0] || "UNSPECIFIED")
     : "";
   const featuredConsortium = resolveDatasetAttribution(featured, lang);
-  const catalogFloorPrice = useMemo(() => computeCatalogFloorPrice(datasets), [datasets]);
 
   // 3 Square Thumbnails on the bottom-right of the Hero Banner
   const heroThumbIndices = slides.length <= 3

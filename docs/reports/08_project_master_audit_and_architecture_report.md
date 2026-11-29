@@ -3,8 +3,8 @@
 > **Document ID:** `RPT-GENOCHAIN-MASTER-08`  
 > **Course:** IS355 — Blockchain Technology (Faculty of Information Systems, UIT — VNU-HCM)  
 > **Instructor:** MSc. Ha Le Hoai Trung (`ThS. Hà Lê Hoài Trung`)  
-> **Student:** Nguyen Trong Khoi (`Nguyễn Trọng Khôi`, Student ID: `23520783`)  
-> **Verification Date:** 2026-11-28  
+> **Student:** Nguyen Trong Khoi (`Nguyễn Trọng Khôi`, Student ID: `23520783`) *(Submission note `DOC-04`: verify & append co-author names/student IDs if submitting as a multi-member team).*  
+> **Verification Date:** 2026-11-29  
 > **Integrity Standard:** 100% live empirical measurements on current workspace state (zero mockups, zero fabricated artifacts)
 
 ---
@@ -29,7 +29,7 @@ All 7 production Solidity contracts compile under `solc 0.8.24` (`evmVersion: "c
 | `contracts/GenomicsRegistry.sol` | `23,104 B` | `1,472 B` | `48,417 B` (`48,513 B` +96 B args) | PASS |
 | `contracts/registry/GenomicsMetadataStore.sol` | `11,519 B` | `13,057 B` | `11,850 B` | PASS |
 | `contracts/registry/GenomicsEscrowEngine.sol` | `12,168 B` | `12,408 B` | `12,442 B` | PASS |
-| `contracts/GenomicZkVerifier.sol` | `19,639 B` | `4,937 B` | `20,851 B` | PASS |
+| `contracts/GenomicZkVerifier.sol` | `21,050 B` | `3,526 B` | `22,277 B` | PASS |
 | `contracts/GenomicNFT.sol` | `18,662 B` | `5,914 B` | `19,860 B` | PASS |
 | `contracts/GenomicToken.sol` | `5,626 B` | `18,950 B` | `6,758 B` | PASS |
 | `contracts/GenomicTimelock.sol` | `5,279 B` | `19,297 B` | `6,533 B` | PASS |
@@ -84,14 +84,14 @@ All 5 frontend ABI artifacts (`GenomicTokenABI.json`, `GenomicNFTABI.json`, `Gen
 
 | Gate | Verification Scope | Observed Live Result | Status |
 | :---: | :--- | :--- | :---: |
-| 01 | `npx hardhat test` (`44` test files incl. `EscrowPauseInvariantFuzz.test.js` [`FUZZ_SEEDS=48` CI / `500` soak], `RubricAndSecurityAudit.test.js`, `RemediationRegression.test.js` & `Wave1..Wave9RemediationVerification.test.js`) | `642 passing, 0 failing` | PASS |
+| 01 | `npx hardhat test` (`54` test files incl. `EscrowPauseInvariantFuzz.test.js` [`FUZZ_SEEDS=48` CI / `500` soak], `RbacAccessControlMatrix.test.js`, `ClusterC3..ClusterC10*.test.js`, `RubricAndSecurityAudit.test.js`, `RemediationRegression.test.js` & `Wave1..Wave9RemediationVerification.test.js`) | `678 passing, 0 failing` | PASS |
 | 02 | `independent_stress_suite.mjs`, `test_diverse_datasets_e2e.mjs`, `test_chunked_fuzz.mjs` | `24/24 PASS`, `14/14 PASS`, `8/8 PASS` (incl. 4 `GNC2` negative tamper tests) | PASS |
-| 03 | `scripts/audit/check_eip170.py` (all 7 production contracts) | `7/7 PASS` (`GenomicsRegistry` `23,104 B` / init `48,417 B` [`48,513 B` +96 B args `<= 49,152 B`], `GenomicNFT` `18,662 B`, `GenomicZkVerifier` `19,639 B`, `GenomicsMetadataStore` `11,519 B`, `GenomicsEscrowEngine` `12,168 B` / init `12,442 B`) | PASS |
+| 03 | `scripts/audit/check_eip170.py` (all 7 production contracts) | `7/7 PASS` (`GenomicsRegistry` `23,104 B` / init `48,417 B` [`48,513 B` +96 B args `<= 49,152 B`], `GenomicNFT` `18,662 B`, `GenomicZkVerifier` `21,050 B`, `GenomicsMetadataStore` `11,519 B`, `GenomicsEscrowEngine` `12,168 B` / init `12,442 B`) | PASS |
 | 04 | `npm run lint:sol` (`solhint --max-warnings 0`) | `0 errors, 0 warnings` | PASS |
-| 05 | `slither . --exclude-dependencies` + `parse_slither.py` | `0 High, 0 Medium` on production `contracts/` (`100` raw detectors: `80` prod `0H/0M/44L/36I`, `20` excluded mocks) | PASS |
-| 06 | `i18n_parity.mjs` (`t()` + `tRef.current()`) & `verify_frontend_dictionaries.mjs` | `764/764 EN/VI`, `658` static keys, `0` missing, `70` SVG icons | PASS |
+| 05 | `slither . --exclude-dependencies` + `parse_slither.py` | `0 High, 0 Medium` on production `contracts/` (`105` raw detectors: `84` prod `0H/0M/44L/40I`, `21` excluded mocks) | PASS |
+| 06 | `i18n_parity.mjs` (`t()` + `tRef.current()`) & `verify_frontend_dictionaries.mjs` | `779/779 EN/VI`, `673` static keys, `0` missing, `70` SVG icons | PASS |
 | 07 | `npm audit --omit=dev` (root & `frontend/`) | `0` prod vulnerabilities (`48` root runtime deps, `53` frontend runtime deps) | PASS |
-| 08 | Hygiene selftest, `verify_evidence_stream_b.py`, UI/UX static suite, `verify_circom_r1cs_parity.mjs`, `sync_abis.py --check`, `check_architecture_budget.py`, `verify_gateway_split_ast.py`, `py_compile`, `bash -n`, `.gitattributes`/0-CRLF, `docker compose config` (2 profiles) | `3/3`, `30/30`, `15/15`, `366/366` R1CS, `5/5` ABI, `0` budget/DAO leaks, AST & SQL parity PASS (`124` syms / `13` modules), `34/34` Python (`18` legacy + `14` `genochain_gateway/` + `2` Wave 10 audit), `2/2` Shell, `IDX_CRLF=0` & `WT_CRLF=0` across all tracked & untracked text files, Docker Compose PASS | PASS |
+| 08 | Hygiene selftest, `verify_evidence_stream_b.py`, UI/UX static suite, `verify_circom_r1cs_parity.mjs`, `sync_abis.py --check`, `check_architecture_budget.py`, `verify_gateway_split_ast.py`, `py_compile`, `bash -n`, `.gitattributes`/0-CRLF, `docker compose config` (2 profiles) | `3/3`, `33/33`, `15/15`, `366/366` R1CS, `5/5` ABI, `0` budget/DAO leaks, AST & SQL parity PASS (`<= 2,333` lines/module across `14` gateway modules incl. `download_guard.py`), `py_compile` clean, `2/2` Shell, `IDX_CRLF=0` & `WT_CRLF=0` across all tracked & untracked text files, Docker Compose PASS | PASS |
 | 09 | Vite build (`235 modules`) with `VITE_CHAIN_ID=11155111` + `VITE_KUBO_GATEWAY`/`VITE_RPC_URL`/`VITE_CSP_CONNECT_ALLOWLIST`, `STRICT_CHAIN_ADDRESS_CHECK=1`, and rewritten non-local `contractAddresses.json` with `VITE_CHAIN_ID` unset | `0` errors, `0` loopback CSP/URL leaks, narrowed `connect-src`, fail-closed mismatch guard, `default-src 'self';`, `dist/_headers` HSTS + anti-clickjacking | PASS |
 | 10 | Axe-core WCAG 2.2 AA Offline (`:4173` preview, no EVM, temp `--output`) | `37/37 PASS`, `0` blocking violations (`29` incomplete), `0px` overflow | PASS |
 | 11 | Axe-core WCAG 2.2 AA Online (`:4173` + live `:8545` + `:5001`) | `52/52 PASS`, `0` blocking violations (`51` incomplete), `0px` overflow, fresh `docs/reports/ui_ux_axe_report.json` | PASS |
@@ -115,6 +115,9 @@ All 5 frontend ABI artifacts (`GenomicTokenABI.json`, `GenomicNFTABI.json`, `Gen
 - Enterprise Production Readiness Rubric (Scale B /40): [`docs/specs/06_production_readiness_rubric.md`](../specs/06_production_readiness_rubric.md)
 - Evaluation Checklist (26 items + OWASP 2026 + STLC): [`docs/specs/03_evaluation_checklist.md`](../specs/03_evaluation_checklist.md)
 - Frozen Escrow Pause State Machine Spec (`E1`–`E8`, `T1`–`T3`): [`docs/specs/07_escrow_pause_state_machine_spec.md`](../specs/07_escrow_pause_state_machine_spec.md)
+- RBAC Access Control Matrix (`C2`): [`docs/specs/08_rbac_access_control_matrix.md`](../specs/08_rbac_access_control_matrix.md)
+- Oral Defense One-Pager (`C12`): [`docs/DEFENSE_ONE_PAGER.md`](../DEFENSE_ONE_PAGER.md)
+- Public Testnet Deployment Guide & Manifest Template (`SC-16`): [`docs/deployments/README.md`](../deployments/README.md)
 - Verified Live Evidence Inventory: [`docs/evidence/README.md`](../evidence/README.md)
 - Production VPS & Timelock Runbook: [`deploy/DEPLOYMENT_RUNBOOK.md`](../../deploy/DEPLOYMENT_RUNBOOK.md)
 - Machine-Readable Static & Accessibility Reports: [`slither_latest.json`](slither_latest.json), [`ui_ux_axe_report.json`](ui_ux_axe_report.json)

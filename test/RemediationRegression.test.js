@@ -640,13 +640,16 @@ with tempfile.TemporaryDirectory() as td:
     now_box = [int(time.time())]
     reg = DosReg()
     kubo = DosKubo()
+    SIWE_DOM = "gateway.genochain.example"
+    UP_URI = f"https://{SIWE_DOM}/api/v0/upload"
+    DL_URI = f"https://{SIWE_DOM}/ipfs/{CID_PRIV}"
     nonces = gw.NonceStore(db_path=db_file, max_entries=100, upload_max_entries=2)
     srv = gw.create_gateway_server(
         host="127.0.0.1", port=0, chain_id=CHAIN_ID, registry_address=REG,
         registry_adapter=reg, kubo_adapter=kubo, nonce_store=nonces, state_db_path=db_file,
         max_upload_bytes_per_hour=100_000, max_global_upload_bytes_per_hour=500_000,
         max_total_pinned_bytes=5_000_000, upload_policy="onchain-eligible",
-        min_forced_refresh_sec=5.0,
+        min_forced_refresh_sec=5.0, expected_siwe_domain=SIWE_DOM,
     )
     # Seed an unanchored orphan pin directly into pending_uploads
     srv.gateway_upload_limiter.record_pending_upload(CID_ORPHAN, DONOR.address, 1024, uploaded_at=now_box[0])
@@ -670,7 +673,7 @@ with tempfile.TemporaryDirectory() as td:
         payload_small = b"A" * 1024
         sha_small = hashlib.sha256(payload_small).hexdigest()
         n_syb = "fix70c_sybil_nonce_00001"
-        s_syb = Account.sign_message(encode_defunct(text=gw.build_siwe_upload_message(CHAIN_ID, REG, sha_small, SYBIL.address, now_box[0], n_syb)), SYBIL.key).signature.hex()
+        s_syb = Account.sign_message(encode_defunct(text=gw.build_siwe_upload_message(CHAIN_ID, REG, sha_small, SYBIL.address, now_box[0], n_syb, domain=SIWE_DOM, uri=UP_URI)), SYBIL.key).signature.hex()
         cs = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
         cs.request("POST", "/api/v0/upload", body=payload_small, headers={
             "Content-Type": "application/octet-stream",
@@ -679,6 +682,8 @@ with tempfile.TemporaryDirectory() as td:
             "X-GenoChain-Nonce": n_syb,
             "X-GenoChain-Signature": s_syb,
             "X-GenoChain-Content-Sha256": sha_small,
+            "X-GenoChain-Domain": SIWE_DOM,
+            "X-GenoChain-Uri": UP_URI,
         })
         rs = cs.getresponse(); rs.read(); cs.close()
         assert rs.status == 403, f"Expected 403 for ineligible Sybil uploader, got {rs.status}"
@@ -686,7 +691,7 @@ with tempfile.TemporaryDirectory() as td:
 
         # 3. Record 1 valid download nonce BEFORE testing upload concurrency & upload nonce saturation
         n_dl = "fix70c_download_nonce_01"
-        s_dl = Account.sign_message(encode_defunct(text=gw.build_siwe_auth_message(CHAIN_ID, REG, 1, CID_PRIV, BUYER.address, now_box[0], n_dl)), BUYER.key).signature.hex()
+        s_dl = Account.sign_message(encode_defunct(text=gw.build_siwe_auth_message(CHAIN_ID, REG, 1, CID_PRIV, BUYER.address, now_box[0], n_dl, domain=SIWE_DOM, uri=DL_URI)), BUYER.key).signature.hex()
         cdl = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
         cdl.request("GET", f"/ipfs/{CID_PRIV}", headers={
             "X-GenoChain-Data-Id": "1",
@@ -694,6 +699,8 @@ with tempfile.TemporaryDirectory() as td:
             "X-GenoChain-Timestamp": str(now_box[0]),
             "X-GenoChain-Nonce": n_dl,
             "X-GenoChain-Signature": "0x" + s_dl if not s_dl.startswith("0x") else s_dl,
+            "X-GenoChain-Domain": SIWE_DOM,
+            "X-GenoChain-Uri": DL_URI,
         })
         rdl = cdl.getresponse(); rdl.read(); cdl.close()
         assert rdl.status == 200 and nonces.count("download") == 1
@@ -707,7 +714,7 @@ with tempfile.TemporaryDirectory() as td:
 
         def do_parallel_upload(i):
             ni = f"fix70c_par_nonce_00000{i}"
-            si = Account.sign_message(encode_defunct(text=gw.build_siwe_upload_message(CHAIN_ID, REG, sha_60k, DONOR.address, now_box[0], ni)), DONOR.key).signature.hex()
+            si = Account.sign_message(encode_defunct(text=gw.build_siwe_upload_message(CHAIN_ID, REG, sha_60k, DONOR.address, now_box[0], ni, domain=SIWE_DOM, uri=UP_URI)), DONOR.key).signature.hex()
             barrier.wait()
             cp = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
             cp.request("POST", "/api/v0/upload", body=payload_60k, headers={
@@ -717,6 +724,8 @@ with tempfile.TemporaryDirectory() as td:
                 "X-GenoChain-Nonce": ni,
                 "X-GenoChain-Signature": si,
                 "X-GenoChain-Content-Sha256": sha_60k,
+                "X-GenoChain-Domain": SIWE_DOM,
+                "X-GenoChain-Uri": UP_URI,
             })
             rp = cp.getresponse(); rp.read(); cp.close()
             results.append(rp.status)
@@ -730,7 +739,7 @@ with tempfile.TemporaryDirectory() as td:
         # 5. Chunked upload strict hex rejection (0x10 -> 400) AND incremental chunk quota abort (>40 KB remaining -> 429 BEFORE full spool)
         for bad_hex in (b"0x10", b"+10", b"1_0"):
             nb = f"fix70c_badhex_{bad_hex.decode().replace('+','p')}_0001"
-            sb = Account.sign_message(encode_defunct(text=gw.build_siwe_upload_message(CHAIN_ID, REG, sha_small, DONOR.address, now_box[0], nb)), DONOR.key).signature.hex()
+            sb = Account.sign_message(encode_defunct(text=gw.build_siwe_upload_message(CHAIN_ID, REG, sha_small, DONOR.address, now_box[0], nb, domain=SIWE_DOM, uri=UP_URI)), DONOR.key).signature.hex()
             cb = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
             cb.putrequest("POST", "/api/v0/upload")
             cb.putheader("Transfer-Encoding", "chunked")
@@ -739,6 +748,8 @@ with tempfile.TemporaryDirectory() as td:
             cb.putheader("X-GenoChain-Nonce", nb)
             cb.putheader("X-GenoChain-Signature", sb)
             cb.putheader("X-GenoChain-Content-Sha256", sha_small)
+            cb.putheader("X-GenoChain-Domain", SIWE_DOM)
+            cb.putheader("X-GenoChain-Uri", UP_URI)
             cb.endheaders()
             cb.send(bad_hex + b"\\r\\n" + b"0" * 16 + b"\\r\\n0\\r\\n\\r\\n")
             rb = cb.getresponse(); rb.read(); cb.close()
@@ -746,7 +757,7 @@ with tempfile.TemporaryDirectory() as td:
 
         # Remaining quota for DONOR is 40,000 B; declare a 50,000 B chunk -> must abort 429 BEFORE even sending the chunk body!
         ncq = "fix70c_chunk_quota_00001"
-        scq = Account.sign_message(encode_defunct(text=gw.build_siwe_upload_message(CHAIN_ID, REG, sha_60k, DONOR.address, now_box[0], ncq)), DONOR.key).signature.hex()
+        scq = Account.sign_message(encode_defunct(text=gw.build_siwe_upload_message(CHAIN_ID, REG, sha_60k, DONOR.address, now_box[0], ncq, domain=SIWE_DOM, uri=UP_URI)), DONOR.key).signature.hex()
         ccq = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
         ccq.putrequest("POST", "/api/v0/upload")
         ccq.putheader("Transfer-Encoding", "chunked")
@@ -755,6 +766,8 @@ with tempfile.TemporaryDirectory() as td:
         ccq.putheader("X-GenoChain-Nonce", ncq)
         ccq.putheader("X-GenoChain-Signature", scq)
         ccq.putheader("X-GenoChain-Content-Sha256", sha_60k)
+        ccq.putheader("X-GenoChain-Domain", SIWE_DOM)
+        ccq.putheader("X-GenoChain-Uri", UP_URI)
         ccq.endheaders()
         ccq.send(f"{50_000:x}\\r\\n".encode())
         rcq = ccq.getresponse(); rcq.read(); ccq.close()
@@ -763,7 +776,7 @@ with tempfile.TemporaryDirectory() as td:
         # 6. Upload NonceStore saturation (upload_max_entries=2): 2nd small upload succeeds (200), 3rd returns 429 WITHOUT evicting download nonce!
         for idx, exp_status in ((2, 200), (3, 429)):
             ns = f"fix70c_sat_nonce_00000{idx}"
-            ss = Account.sign_message(encode_defunct(text=gw.build_siwe_upload_message(CHAIN_ID, REG, sha_small, DONOR.address, now_box[0], ns)), DONOR.key).signature.hex()
+            ss = Account.sign_message(encode_defunct(text=gw.build_siwe_upload_message(CHAIN_ID, REG, sha_small, DONOR.address, now_box[0], ns, domain=SIWE_DOM, uri=UP_URI)), DONOR.key).signature.hex()
             csat = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
             csat.request("POST", "/api/v0/upload", body=payload_small, headers={
                 "Content-Type": "application/octet-stream",
@@ -772,6 +785,8 @@ with tempfile.TemporaryDirectory() as td:
                 "X-GenoChain-Nonce": ns,
                 "X-GenoChain-Signature": ss,
                 "X-GenoChain-Content-Sha256": sha_small,
+                "X-GenoChain-Domain": SIWE_DOM,
+                "X-GenoChain-Uri": UP_URI,
             })
             rsat = csat.getresponse(); rsat.read(); csat.close()
             assert rsat.status == exp_status, f"Upload saturation step #{idx} expected {exp_status}, got {rsat.status}"
@@ -1034,10 +1049,12 @@ class StubKubo:
     def health_check(self): return True
     def cat_cid(self, cid): return b"SECRET_VICTIM_GENOME"
 
+SIWE_DOM1 = "gateway.genochain.example"
 reg1 = CooldownAttackReg()
 srv1 = gw.create_gateway_server(
     host="127.0.0.1", port=0, chain_id=CHAIN_ID, registry_address=REG,
     registry_adapter=reg1, kubo_adapter=StubKubo(), min_forced_refresh_sec=5.0,
+    expected_siwe_domain=SIWE_DOM1,
 )
 threading.Thread(target=srv1.serve_forever, daemon=True).start()
 p1 = srv1.server_address[1]
@@ -1050,7 +1067,8 @@ try:
     reg1.datasets.append({"dataId": 2, "currentOwner": ATTACKER.address, "rawCid": CID_V1_DAGPB, "summaryCid": "", "metadataCid": CID_META, "status": 0})
     now = int(time.time())
     nonce = "fix70f_cooldown_bypass_1"
-    msg = gw.build_siwe_auth_message(CHAIN_ID, REG, 2, CID_V1_DAGPB, ATTACKER.address, now, nonce)
+    uri1 = f"https://{SIWE_DOM1}/ipfs/{CID_V1_DAGPB}"
+    msg = gw.build_siwe_auth_message(CHAIN_ID, REG, 2, CID_V1_DAGPB, ATTACKER.address, now, nonce, domain=SIWE_DOM1, uri=uri1)
     sig = Account.sign_message(encode_defunct(text=msg), ATTACKER.key).signature.hex()
     c = http.client.HTTPConnection("127.0.0.1", p1, timeout=5)
     c.request("GET", f"/ipfs/{CID_V1_DAGPB}", headers={
@@ -1059,6 +1077,8 @@ try:
         "X-GenoChain-Timestamp": str(now),
         "X-GenoChain-Nonce": nonce,
         "X-GenoChain-Signature": "0x" + sig if not sig.startswith("0x") else sig,
+        "X-GenoChain-Domain": SIWE_DOM1,
+        "X-GenoChain-Uri": uri1,
     })
     r = c.getresponse(); body = r.read(); c.close()
     assert r.status == 403 and b"earlier dataset #1" in body, f"Cooldown bypass leaked! {r.status} {body}"
@@ -1104,25 +1124,29 @@ with tempfile.TemporaryDirectory() as td:
     db2 = os.path.join(td, "fix70f_pins.sqlite")
     reg2 = PinCapReg()
     kubo2 = PinCapKubo()
+    LOCAL_CHAIN_ID = 31337
     srv2 = gw.create_gateway_server(
-        host="127.0.0.1", port=0, chain_id=CHAIN_ID, registry_address=REG,
+        host="127.0.0.1", port=0, chain_id=LOCAL_CHAIN_ID, registry_address=REG,
         registry_adapter=reg2, kubo_adapter=kubo2, state_db_path=db2,
         max_upload_bytes_per_hour=500_000, max_global_upload_bytes_per_hour=500_000,
         max_total_pinned_bytes=100_000, upload_policy="open-dev",
     )
     threading.Thread(target=srv2.serve_forever, daemon=True).start()
     p2 = srv2.server_address[1]
+    dom2 = f"127.0.0.1:{p2}"
+    uri2 = f"http://{dom2}/api/v0/upload"
     rec2 = gw.GdprErasureReconciler(reg2, kubo2, start_block=95, db_path=db2, orphan_pin_ttl_sec=3600)
     try:
         payload = b"P" * 80_000
         sha = hashlib.sha256(payload).hexdigest()
         now = int(time.time())
         n1 = "fix70f_pincap_nonce_0001"
-        s1 = Account.sign_message(encode_defunct(text=gw.build_siwe_upload_message(CHAIN_ID, REG, sha, ATTACKER.address, now, n1)), ATTACKER.key).signature.hex()
+        s1 = Account.sign_message(encode_defunct(text=gw.build_siwe_upload_message(LOCAL_CHAIN_ID, REG, sha, ATTACKER.address, now, n1, domain=dom2, uri=uri2)), ATTACKER.key).signature.hex()
         c = http.client.HTTPConnection("127.0.0.1", p2, timeout=5)
         c.request("POST", "/api/v0/upload", body=payload, headers={
             "X-GenoChain-Address": ATTACKER.address, "X-GenoChain-Timestamp": str(now),
             "X-GenoChain-Nonce": n1, "X-GenoChain-Signature": s1, "X-GenoChain-Content-Sha256": sha,
+            "X-GenoChain-Domain": dom2, "X-GenoChain-Uri": uri2,
         })
         r1 = c.getresponse(); j1 = json.loads(r1.read().decode()); c.close()
         assert r1.status == 200
@@ -1130,11 +1154,12 @@ with tempfile.TemporaryDirectory() as td:
         rec2.reconcile_once()
 
         n2 = "fix70f_pincap_nonce_0002"
-        s2 = Account.sign_message(encode_defunct(text=gw.build_siwe_upload_message(CHAIN_ID, REG, sha, ATTACKER.address, now, n2)), ATTACKER.key).signature.hex()
+        s2 = Account.sign_message(encode_defunct(text=gw.build_siwe_upload_message(LOCAL_CHAIN_ID, REG, sha, ATTACKER.address, now, n2, domain=dom2, uri=uri2)), ATTACKER.key).signature.hex()
         c = http.client.HTTPConnection("127.0.0.1", p2, timeout=5)
         c.request("POST", "/api/v0/upload", body=payload, headers={
             "X-GenoChain-Address": ATTACKER.address, "X-GenoChain-Timestamp": str(now),
             "X-GenoChain-Nonce": n2, "X-GenoChain-Signature": s2, "X-GenoChain-Content-Sha256": sha,
+            "X-GenoChain-Domain": dom2, "X-GenoChain-Uri": uri2,
         })
         r2 = c.getresponse(); r2.read(); c.close()
         assert r2.status == 429, f"Anchored pinned cap bypassed! status={r2.status}"
@@ -1143,11 +1168,12 @@ with tempfile.TemporaryDirectory() as td:
         reg2.events.append({"dataId": 1, "newStatus": 2, "blockNumber": 100})
         rec2.reconcile_once()
         n3 = "fix70f_pincap_nonce_0003"
-        s3 = Account.sign_message(encode_defunct(text=gw.build_siwe_upload_message(CHAIN_ID, REG, sha, ATTACKER.address, now, n3)), ATTACKER.key).signature.hex()
+        s3 = Account.sign_message(encode_defunct(text=gw.build_siwe_upload_message(LOCAL_CHAIN_ID, REG, sha, ATTACKER.address, now, n3, domain=dom2, uri=uri2)), ATTACKER.key).signature.hex()
         c = http.client.HTTPConnection("127.0.0.1", p2, timeout=5)
         c.request("POST", "/api/v0/upload", body=payload, headers={
             "X-GenoChain-Address": ATTACKER.address, "X-GenoChain-Timestamp": str(now),
             "X-GenoChain-Nonce": n3, "X-GenoChain-Signature": s3, "X-GenoChain-Content-Sha256": sha,
+            "X-GenoChain-Domain": dom2, "X-GenoChain-Uri": uri2,
         })
         r3 = c.getresponse(); r3.read(); c.close()
         assert r3.status == 200, f"Post-erasure upload expected 200, got {r3.status}"
@@ -1155,7 +1181,7 @@ with tempfile.TemporaryDirectory() as td:
         small = b"HELLO_GENO"
         small_sha = hashlib.sha256(small).hexdigest()
         n_te = "fix70f_bad_te_nonce_0001"
-        s_te = Account.sign_message(encode_defunct(text=gw.build_siwe_upload_message(CHAIN_ID, REG, small_sha, ATTACKER.address, now, n_te)), ATTACKER.key).signature.hex()
+        s_te = Account.sign_message(encode_defunct(text=gw.build_siwe_upload_message(LOCAL_CHAIN_ID, REG, small_sha, ATTACKER.address, now, n_te, domain=dom2, uri=uri2)), ATTACKER.key).signature.hex()
         ct = http.client.HTTPConnection("127.0.0.1", p2, timeout=5)
         ct.putrequest("POST", "/api/v0/upload")
         ct.putheader("Transfer-Encoding", "gzip, chunked")
@@ -1164,17 +1190,20 @@ with tempfile.TemporaryDirectory() as td:
         ct.putheader("X-GenoChain-Nonce", n_te)
         ct.putheader("X-GenoChain-Signature", s_te)
         ct.putheader("X-GenoChain-Content-Sha256", small_sha)
+        ct.putheader("X-GenoChain-Domain", dom2)
+        ct.putheader("X-GenoChain-Uri", uri2)
         ct.endheaders()
         rt = ct.getresponse(); rt.read(); ct.close()
         assert rt.status == 501, f"Unsupported TE expected 501, got {rt.status}"
 
         n_cl = "fix70f_dup_cl_nonce_0001"
-        s_cl = Account.sign_message(encode_defunct(text=gw.build_siwe_upload_message(CHAIN_ID, REG, small_sha, ATTACKER.address, now, n_cl)), ATTACKER.key).signature.hex()
+        s_cl = Account.sign_message(encode_defunct(text=gw.build_siwe_upload_message(LOCAL_CHAIN_ID, REG, small_sha, ATTACKER.address, now, n_cl, domain=dom2, uri=uri2)), ATTACKER.key).signature.hex()
         raw_req = (
             f"POST /api/v0/upload HTTP/1.1\\r\\nHost: 127.0.0.1:{p2}\\r\\n"
             f"Content-Length: 10\\r\\nContent-Length: 10\\r\\n"
             f"X-GenoChain-Address: {ATTACKER.address}\\r\\nX-GenoChain-Timestamp: {now}\\r\\n"
             f"X-GenoChain-Nonce: {n_cl}\\r\\nX-GenoChain-Signature: {s_cl}\\r\\nX-GenoChain-Content-Sha256: {small_sha}\\r\\n"
+            f"X-GenoChain-Domain: {dom2}\\r\\nX-GenoChain-Uri: {uri2}\\r\\n"
             f"Connection: close\\r\\n\\r\\nHELLO_GENO"
         ).encode()
         sk = socket.create_connection(("127.0.0.1", p2), timeout=5)
@@ -1230,9 +1259,10 @@ print("FIX70F_REVIEW_PY_OK")
 
     const origFetch = globalThis.fetch;
     const seenFilenames = [];
+    const expectedCid1234 = await computeIpfsCidV0(new Uint8Array([1, 2, 3, 4]));
     globalThis.fetch = async (_url, init) => {
       seenFilenames.push(init?.headers?.["X-GenoChain-Filename"]);
-      return new Response(JSON.stringify({ cid: CID_A, size: 4 }), {
+      return new Response(JSON.stringify({ cid: expectedCid1234, size: 4 }), {
         status: 200,
         headers: { "content-type": "application/json" },
       });
@@ -5259,7 +5289,7 @@ print("R18_06R_GATEWAY_CONCURRENCY_OK")
       delete process.env.KUBO_GATEWAY;
       delete process.env.IPFS_RPC;
       delete process.env.KUBO_RPC;
-      const CID_TEST = "QmYwAPJzv5CZsnA625s3Xf2nemtYgPpHdWEz79ojWnPbdG";
+      const CID_TEST = await computeIpfsCidV0(new Uint8Array([1, 2, 3]));
 
       for (const mode of ["env-sepolia", "compile-flag"]) {
         if (mode === "env-sepolia") {
@@ -7392,11 +7422,23 @@ print("R18_08B_OK")
         const chunks = [];
         for await (const ch of req) chunks.push(ch);
         const bodyBuf = Buffer.concat(chunks);
+        let filePayload = bodyBuf;
+        const ctHeader = String(req.headers["content-type"] || "");
+        const bMatch = ctHeader.match(/boundary=(?:"([^"]+)"|([^;]+))/i);
+        if (bMatch) {
+          const boundaryStr = (bMatch[1] || bMatch[2] || "").trim();
+          const hdrEnd = bodyBuf.indexOf(Buffer.from("\r\n\r\n"));
+          const tailMarker = Buffer.from(`\r\n--${boundaryStr}`);
+          const tailStart = hdrEnd >= 0 ? bodyBuf.indexOf(tailMarker, hdrEnd + 4) : -1;
+          if (hdrEnd >= 0 && tailStart >= hdrEnd + 4) {
+            filePayload = bodyBuf.subarray(hdrEnd + 4, tailStart);
+          }
+        }
         uploadCalls += 1;
-        const cid = await computeIpfsCidV0(new Uint8Array(bodyBuf));
-        pinnedBlobs.set(cid, bodyBuf);
+        const cid = await computeIpfsCidV0(new Uint8Array(filePayload));
+        pinnedBlobs.set(cid, filePayload);
         res.writeHead(200, { "Content-Type": "application/json" });
-        res.end(JSON.stringify({ Name: "file", Hash: cid, Size: String(bodyBuf.length) }));
+        res.end(JSON.stringify({ Name: "file", Hash: cid, Size: String(filePayload.length) }));
         return;
       }
       res.writeHead(404);
@@ -7813,9 +7855,12 @@ class C01Kubo:
     def health_check(self): return True
     def cat_cid(self, cid): return b"ENCRYPTED_GENOMIC_CIPHERTEXT_C01"
 
+SIWE_DOM_C01 = "gateway.genochain.example"
+
 def sign_get(acct, cid, data_id, nonce, ts=None, bad_sig=False):
     ts = int(time.time()) if ts is None else int(ts)
-    msg = gw.build_siwe_auth_message(CHAIN_ID, REG, data_id, cid, acct.address, ts, nonce)
+    uri = f"https://{SIWE_DOM_C01}/ipfs/{cid}"
+    msg = gw.build_siwe_auth_message(CHAIN_ID, REG, data_id, cid, acct.address, ts, nonce, domain=SIWE_DOM_C01, uri=uri)
     sig = "0x" + ("11" * 64) + "1b" if bad_sig else Account.sign_message(encode_defunct(text=msg), acct.key).signature.hex()
     return {
         "X-GenoChain-Address": acct.address,
@@ -7823,6 +7868,8 @@ def sign_get(acct, cid, data_id, nonce, ts=None, bad_sig=False):
         "X-GenoChain-Nonce": nonce,
         "X-GenoChain-Signature": sig,
         "X-GenoChain-Data-Id": str(data_id),
+        "X-GenoChain-Domain": SIWE_DOM_C01,
+        "X-GenoChain-Uri": uri,
     }
 
 def do_get(port, cid, headers, xff=None):
@@ -7848,6 +7895,7 @@ with tempfile.TemporaryDirectory() as td:
         trusted_proxy_cidrs=["127.0.0.0/8"],
         auth_get_rate_per_min=2,
         auth_get_ip_rate_per_min=6,
+        expected_siwe_domain=SIWE_DOM_C01,
     )
     port = srv.server_address[1]
     t = threading.Thread(target=srv.serve_forever, daemon=True)
@@ -7920,7 +7968,8 @@ with tempfile.TemporaryDirectory() as td:
             r_up = nonces.consume_checked(SAT_WALLET.address.lower(), f"c01-up-seed-n-{idx:04d}", now_ts=now_box[0], namespace="upload")
             assert r_up == "ok", f"Expected ok seeding upload nonce {idx}, got {r_up}"
         def do_post_signed(acct, nonce_val, xff_ip):
-            msg = gw.build_siwe_upload_message(CHAIN_ID, REG, up_sha, acct.address, now_box[0], nonce_val)
+            up_uri = f"https://{SIWE_DOM_C01}/api/v0/upload"
+            msg = gw.build_siwe_upload_message(CHAIN_ID, REG, up_sha, acct.address, now_box[0], nonce_val, domain=SIWE_DOM_C01, uri=up_uri)
             sig_hex = Account.sign_message(encode_defunct(text=msg), acct.key).signature.hex()
             conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
             conn.request("POST", "/api/v0/upload", body=up_body, headers={
@@ -7929,6 +7978,8 @@ with tempfile.TemporaryDirectory() as td:
                 "X-GenoChain-Nonce": nonce_val,
                 "X-GenoChain-Signature": sig_hex,
                 "X-GenoChain-Content-Sha256": up_sha,
+                "X-GenoChain-Domain": SIWE_DOM_C01,
+                "X-GenoChain-Uri": up_uri,
                 "X-Forwarded-For": xff_ip,
             })
             resp = conn.getresponse()
@@ -7946,7 +7997,7 @@ with tempfile.TemporaryDirectory() as td:
         srv8 = gw.create_gateway_server(
             host="127.0.0.1", port=0, chain_id=CHAIN_ID, registry_address=REG,
             registry_adapter=reg, kubo_adapter=C01Kubo(), state_db_path=os.path.join(td, "stalled8.sqlite"),
-            max_workers=8,
+            max_workers=8, expected_siwe_domain=SIWE_DOM_C01,
         )
         port8 = srv8.server_address[1]
         t8 = threading.Thread(target=srv8.serve_forever, daemon=True)

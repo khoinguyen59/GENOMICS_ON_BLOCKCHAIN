@@ -39,12 +39,12 @@ flowchart TD
     Reg -->|"Transfer / SafeERC20"| Token["GenomicToken $GENO (5,626 B)"]
     Reg -->|"Ủy quyền trạng thái metadata & blind tags"| Meta["GenomicsMetadataStore (11,519 B)\nonlyRegistry"]
     Reg -->|"Ủy quyền sổ cái escrow & grant"| Escrow["GenomicsEscrowEngine (12,168 B)\nonlyRegistry"]
-    Meta -->|"Kiểm tra bằng chứng Groth16"| ZK["GenomicZkVerifier (19,639 B)"]
+    Meta -->|"Kiểm tra bằng chứng Groth16"| ZK["GenomicZkVerifier (21,050 B)"]
 ```
 
 - **`GenomicsMetadataStore` (11,519 B):** Lưu bản ghi metadata gọn, hash tài liệu (PDF + JSON), khóa công khai nhà nghiên cứu (kiểm soát ASCII in được `0x20..0x7E` + khoảng trắng hợp lệ chống tiêm `0xff`), blind tags và cam kết commit-reveal. Mọi hàm ghi đều gắn `onlyRegistry`.
 - **`GenomicsEscrowEngine` (12,168 B):** Quản lý bảng ghi ký quỹ `EscrowDeposit`, thời hạn `accessGrants`, máy trạng thái `PauseState` phẳng `O(1)` tuân thủ đặc tả đóng băng [`07_escrow_pause_state_machine_spec.md`](../specs/07_escrow_pause_state_machine_spec.md) (`E1`–`E8`, `T1`–`T3`) với `REPAUSE_COOLDOWN = 15m` (`PauseCooldownActive()`), kiểm chứng bởi fuzzer [`test/EscrowPauseInvariantFuzz.test.js`](../../test/EscrowPauseInvariantFuzz.test.js) và guard ngân sách [`scripts/audit/check_architecture_budget.py`](../../scripts/audit/check_architecture_budget.py), và kho chứa `buyerCapsules`. Hợp đồng này **không giữ bất kỳ đồng `$GENO` nào** — toàn bộ việc chuyển tiền nằm ở `GenomicsRegistry`.
-- **Lợi ích:** Tổng headroom còn lại của `GenomicsRegistry` là **`1,472 bytes`** dưới ngưỡng EIP-170 và **`735 bytes`** raw initcode / **`639 bytes`** live Cancun deploy (`48,417 B` raw / `48,513 B` +96 B constructor args trên ngưỡng EIP-3860 `49,152 B`; `GenomicNFT` còn **`5,914 bytes`**, `GenomicZkVerifier` còn **`4,937 bytes`**, `GenomicsMetadataStore` còn **`13,057 bytes`**, `GenomicsEscrowEngine` còn **`12,408 bytes`**), đồng thời giảm thiểu diện tích tấn công tài chính về duy nhất một hợp đồng lưu ký.
+- **Lợi ích:** Tổng headroom còn lại của `GenomicsRegistry` là **`1,472 bytes`** dưới ngưỡng EIP-170 và **`735 bytes`** raw initcode / **`639 bytes`** live Cancun deploy (`48,417 B` raw / `48,513 B` +96 B constructor args trên ngưỡng EIP-3860 `49,152 B`; `GenomicNFT` còn **`5,914 bytes`**, `GenomicZkVerifier` còn **`3,526 bytes`**, `GenomicsMetadataStore` còn **`13,057 bytes`**, `GenomicsEscrowEngine` còn **`12,408 bytes`**), đồng thời giảm thiểu diện tích tấn công tài chính về duy nhất một hợp đồng lưu ký.
 
 ---
 
@@ -122,15 +122,17 @@ flowchart TD
 
 ---
 
-## 5. Kết Quả Kiểm Định Thực Tế Trên Workspace
+## 5. Kết Quả Kiểm Định Thực Tế Sau Hoàn Tất C1–C12 (`UNC-05`)
 
-Tất cả công cụ dưới đây được chạy trực tiếp trên mã nguồn hiện tại sau khi hoàn tất Waves 1–9:
+Tất cả công cụ dưới đây được chạy trực tiếp trên mã nguồn hiện tại sau khi hoàn tất toàn bộ các cụm sửa đổi C1–C12 (không dùng ước lượng điểm chủ quan, chỉ liệt kê số đo thực nghiệm tái lập được):
 
 | Công cụ / Bộ kiểm thử | Lệnh thực thi | Kết quả thực tế | Trạng thái |
 | :--- | :--- | :--- | :---: |
 | **Solhint Linter** | `npm run lint:sol` (`--max-warnings 0`) | `0` errors, `0` warnings trên toàn bộ `contracts/**/*.sol` | **PASS** |
-| **EIP-170 & EIP-3860 Size** | `python scripts/audit/check_eip170.py` | 7/7 hợp đồng đạt chuẩn (`GenomicsRegistry`: `23,104 / 24,576 B`, dư `1,472 B`, init `48,417 B` / deploy +96 B args `48,513 / 49,152 B` dư `639 B`; `GenomicNFT`: `18,662 / 24,576 B`, dư `5,914 B`; `GenomicZkVerifier`: `19,639 / 24,576 B`, dư `4,937 B`; `GenomicsMetadataStore`: `11,519 / 24,576 B`, dư `13,057 B`; `GenomicsEscrowEngine`: `12,168 / 24,576 B`, dư `12,408 B`, init `12,442 / 49,152 B`) | **PASS** |
-| **Slither Static Analysis** | `python scripts/audit/parse_slither.py docs/reports/slither_latest.json` | `0` High, `0` Medium trong toàn bộ `contracts/` sản xuất (`100` raw detectors: `80` prod `0H/0M/44L/36I`, `20` excluded mocks) | **PASS** |
-| **Post-Deploy Verification** | `npx hardhat run scripts/deploy/verify_deployment.js --network localhost` | Kiểm tra node local (`chainId=31337`): `failures=0, warnings=0` | **PASS** |
-| **Rubric & Security Audit Tests** | `npx hardhat test test/RubricAndSecurityAudit.test.js` | `13 passing` (bao phủ trọn Nhóm 1–5) | **PASS** |
-| **Full Hardhat Test Suite** | `npm test` | **`642 passing`** (`44` tệp kiểm thử: `56` test hồi quy trong `RemediationRegression.test.js` cùng `Wave1..Wave9RemediationVerification.test.js`, `EscrowPauseInvariantFuzz.test.js` [`FUZZ_SEEDS=48` mặc định / `500` soak] & `13` test đối chiếu đề bài) | **PASS** |
+| **EIP-170 & EIP-3860 Size** | `python scripts/audit/check_eip170.py` | 7/7 hợp đồng đạt chuẩn (`GenomicsRegistry`: `23,104 / 24,576 B`, dư `1,472 B`, init `48,417 B` / deploy +96 B args `48,513 / 49,152 B` dư `639 B`; `GenomicNFT`: `18,662 / 24,576 B`, dư `5,914 B`; `GenomicZkVerifier`: `21,050 / 24,576 B`, dư `3,526 B`; `GenomicsMetadataStore`: `11,519 / 24,576 B`, dư `13,057 B`; `GenomicsEscrowEngine`: `12,168 / 24,576 B`, dư `12,408 B`, init `12,442 / 49,152 B`) | **PASS** |
+| **Slither Static Analysis (`UNC-01`)** | `python scripts/audit/parse_slither.py docs/reports/slither_latest.json` | `0` High, `0` Medium trong toàn bộ `contracts/` sản xuất (`105` raw detectors: `84` prod `0H/0M/44L/40I`, `21` excluded mocks) | **PASS** |
+| **Post-Deploy Verification** | `npx hardhat run scripts/deploy/verify_deployment.js --network localhost` | Kiểm tra node local (`chainId=31337`): `failures=0, warnings=0` (kiểm `verificationKeyHash()`, `maxBountyDuration`, `TREASURY_ADDRESS`) | **PASS** |
+| **Rubric, RBAC & Cluster C2–C10 Suites** | `npx hardhat test test/RubricAndSecurityAudit.test.js test/RbacAccessControlMatrix.test.js` | `13 + 4 passing` cùng đầy đủ bộ kiểm thử chuyên biệt `ClusterC3..ClusterC10` | **PASS** |
+| **Full Hardhat Test Suite (`DOC-03`)** | `npm test` | **`678 passing, 0 failing`** (`54` tệp kiểm thử: gồm `EscrowPauseInvariantFuzz.test.js`, `RbacAccessControlMatrix.test.js`, `ClusterC3..ClusterC10*.test.js`, `RemediationRegression.test.js` & `Wave1..Wave9RemediationVerification.test.js`) | **PASS** |
+| **Live End-to-End `web3_demo.py` (`C11`)** | `python scripts/demo/web3_demo.py` (trên Hardhat `:8545` + Kubo PNET `:5001`) | **PASS 100%** (ký raw tx `eth-account`, kiểm SHA-256 trước giải mã cho cả raw VCF & PDF, bọc khóa bằng PEM đọc từ chain, chia royalty thứ cấp `90%/10%`, Groth16 BN254 thật qua `zk_prover_cli.mjs`) | **PASS** |
+| **Hồ sơ Triển khai Testnet (`SC-16`)** | [`docs/deployments/README.md`](../deployments/README.md) | Đã tách riêng quy trình & manifest mẫu Sepolia / Base Sepolia không ghi đè localhost (cần khóa ví testnet & RPC ngoài kho khi triển khai công khai) | **READY** |

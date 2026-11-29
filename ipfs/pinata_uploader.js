@@ -397,7 +397,10 @@ export async function retrieveFromIpfs(cid, gatewayUrl = "https://gateway.pinata
         }
       }
     } catch (err) {
-      if (err?.tampered) throw err;
+      if (err?.tampered || String(err?.message || "").includes("Cryptographic tamper detected")) {
+        err.tampered = true;
+        throw err;
+      }
     }
   }
 

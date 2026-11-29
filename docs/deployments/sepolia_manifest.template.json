@@ -1,0 +1,30 @@
+{
+  "status": "TEMPLATE_AWAITING_EXTERNAL_TESTNET_CREDENTIALS",
+  "network": "sepolia",
+  "chainId": 11155111,
+  "explorerBaseUrl": "https://sepolia.etherscan.io",
+  "deployedAt": null,
+  "deployedBlock": null,
+  "contracts": {
+    "GenomicToken": null,
+    "GenomicNFT": null,
+    "GenomicsRegistry": null,
+    "GenomicsMetadataStore": null,
+    "GenomicsEscrowEngine": null,
+    "GenomicZkVerifier": null,
+    "GenomicTimelock": null
+  },
+  "verificationKeyHash": "0x58def4da0f0b911935a00233b1062c60411f09a937ad4d2204d0f232a7847ffd",
+  "postDeployVerification": {
+    "script": "npx hardhat run scripts/deploy/verify_deployment.js --network sepolia",
+    "failures": null,
+    "warnings": null
+  },
+  "sampleLifecycleTransactions": {
+    "registerDatasetTx": null,
+    "escrowPurchaseTx": null,
+    "capsuleDeliveryTx": null,
+    "escrowSettlementTx": null,
+    "groth16ZkClaimTx": null
+  }
+}

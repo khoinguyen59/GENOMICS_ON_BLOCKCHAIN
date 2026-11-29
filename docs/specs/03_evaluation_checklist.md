@@ -141,13 +141,13 @@
 
 ---
 
-### 2.5. Proxy Re-Encryption & Khóa Bất Đối Xứng (Asymmetric Key Encapsulation)
+### 2.5. Bọc Khóa Lai Bất Đối Xứng (Hybrid Asymmetric Key Wrapping: `AES-256-GCM + RSA-OAEP-2048`)
 | Mục | Quy chuẩn kỹ thuật |
 | :--- | :--- |
 | **Input** | - Cặp khóa bất đối xứng RSA-OAEP 2048-bit của Researcher<br>- Khóa đối xứng AES-256 dùng để mã hóa file dữ liệu gene |
 | **Action** | 1. Researcher gọi `registerResearcherPublicKey()` đăng ký Public Key trên blockchain<br>2. Data Owner hoặc Capsule Dispatcher gọi `packageKeyCapsule()` gói khóa AES bằng Public Key của Researcher<br>3. Gọi `storeTransformedCapsule()` lưu capsule lên chain<br>4. Researcher gọi `getTransformedCapsule()` và giải mã bằng Private Key của mình |
 | **Expected Output** | - Chỉ đúng Researcher sở hữu Private Key tương ứng mới giải mã được Capsule để lấy khóa AES<br>- Kẻ tấn công hoặc ví khác không thể giải mã Capsule<br>- Không bao giờ truyền plaintext khóa đối xứng trên mạng |
-| **How to Verify** | `npx hardhat test` (Test cases mục 5: Asymmetric keypair & PRE capsule verification) |
+| **How to Verify** | `npx hardhat test` (Test cases mục 5: Hybrid Asymmetric Key Wrapping & RSA-OAEP capsule verification) |
 | **Trạng thái** | [PASS] ĐÃ ĐẠT |
 
 ---
@@ -350,7 +350,7 @@
 | 10 | **2.2** | Client-Side Encryption | AES-256-GCM ngay tại trình duyệt, 0 bytes rò rỉ | **PASS (100%)** |
 | 11 | **2.3** | Researcher Marketplace | Lọc theo nhóm máu, vùng địa lý, bệnh lý không lộ dữ liệu thô | **PASS (100%)** |
 | 12 | **2.4** | Web3.py Script Execution | Chạy `scripts/demo/web3_demo.py` tương tác 100% EVM thật | **PASS (100%)** |
-| 13 | **2.5** | PRE & Asymmetric Capsule | Mã hóa khóa bằng Public Key người nhận & giải mã an toàn | **PASS (100%)** |
+| 13 | **2.5** | Hybrid Asymmetric Key Wrapping (`RSA-OAEP-2048`) | Mã hóa khóa AES bằng Public Key người nhận & giải mã an toàn | **PASS (100%)** |
 | 14 | **3.1** | Upload File Thô Mã Hóa | CID IPFS hợp lệ, dữ liệu nhị phân không đọc hiểu được | **PASS (100%)** |
 | 15 | **3.2** | Upload Báo Cáo PDF | Cấu trúc PDF-1.4 chuẩn ISO 32000, mã hóa hoàn toàn | **PASS (100%)** |
 | 16 | **3.3** | Upload Metadata JSON | Chuẩn GA4GH Phenopacket v2, không chứa chuỗi nucleotide | **PASS (100%)** |

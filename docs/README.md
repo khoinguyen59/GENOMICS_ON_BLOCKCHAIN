@@ -18,6 +18,9 @@ This index links strictly to verified documents and artifacts currently present 
 | **05. Technical Architecture & Stack** | Layered architecture & component technology rationale | [`05_technical_architecture_and_stack_selection.md`](specs/05_technical_architecture_and_stack_selection.md) |
 | **06. Enterprise Production Readiness Rubric (Scale B /40)** | 4-pillar (`40/40`) engineering & security readiness rubric with bespoke per-defect deductions | [`06_production_readiness_rubric.md`](specs/06_production_readiness_rubric.md) |
 | **07. Escrow Pause State Machine Spec (Frozen)** | Normative `E1`–`E8` invariants, `T1`–`T3` trade-offs & `REPAUSE_COOLDOWN = 15m` spec | [`07_escrow_pause_state_machine_spec.md`](specs/07_escrow_pause_state_machine_spec.md) |
+| **08. RBAC Access Control Matrix** | Full role-based access control matrix across all 7 contracts & SIWE Gateway | [`08_rbac_access_control_matrix.md`](specs/08_rbac_access_control_matrix.md) |
+| **Oral Defense One-Pager (10–15m)** | 1-page summary of 3 actors, 3 workflows, 2 constraints, RBAC & sequence diagram | [`DEFENSE_ONE_PAGER.md`](DEFENSE_ONE_PAGER.md) |
+| **Public Testnet Deployment Guide (`SC-16`)** | Non-destructive Sepolia / Base Sepolia deployment workflow & manifest template | [`deployments/README.md`](deployments/README.md) |
 
 ---
 

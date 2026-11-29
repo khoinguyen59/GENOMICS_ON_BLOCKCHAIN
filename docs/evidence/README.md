@@ -45,6 +45,9 @@ Captured directly from Chromium during **Gate 11 (Online Axe-Core WCAG 2.2 AA, 5
 | 20 | [`mobile_light_vi_provider_mint.png`](live_screenshots/mobile_light_vi_provider_mint.png) | 110,355 B | `e8be05cb9719c501` | Mobile `390x844` Light VI — Responsive Donor Minting Studio |
 | 21 | [`mobile_light_vi_provider_vault.png`](live_screenshots/mobile_light_vi_provider_vault.png) | 52,360 B | `325fa7f34f8ceb8e` | Mobile `390x844` Light VI — Responsive Sovereign Vault |
 | 22 | [`mobile_dark_vi_admin.png`](live_screenshots/mobile_dark_vi_admin.png) | 61,645 B | `934732bc2339b987` | Mobile `390x844` Dark VI — Responsive Admin Portal |
+| 23 | [`navbar_vi_connected_1280x800.png`](c10_navbar_desktop/navbar_vi_connected_1280x800.png) | 15,757 B | `158e61ed6afcae38` | Desktop `1280x800` Connected VI Navbar (`0px` overflow, `ADD-03a`) |
+| 24 | [`navbar_vi_connected_1366x768.png`](c10_navbar_desktop/navbar_vi_connected_1366x768.png) | 15,936 B | `184c7c2e870401ee` | Desktop `1366x768` Connected VI Navbar (`0px` overflow, `ADD-03a`) |
+| 25 | [`navbar_vi_connected_1440x900.png`](c10_navbar_desktop/navbar_vi_connected_1440x900.png) | 16,106 B | `0660ac2c7c6660ab` | Desktop `1440x900` Connected VI Navbar (`0px` overflow, `ADD-03a`) |
 
 ---
 

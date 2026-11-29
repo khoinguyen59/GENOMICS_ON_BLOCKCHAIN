@@ -1550,7 +1550,12 @@ def verify_single_artifact_stream(
         wipe_bytearray(mono_buf)
         raise ArtifactDecryptionError(f"Truncated {role_label} monolithic AES-GCM payload ({len(mono_buf)} B < 28 B).")
     try:
-        pt_mono = bytearray(aesgcm.decrypt(bytes(mono_buf[:12]), bytes(mono_buf[12:]), None))
+        iv_bytes = bytes(mono_buf[:12])
+        ct_bytes = bytes(mono_buf[12:])
+        try:
+            pt_mono = bytearray(aesgcm.decrypt(iv_bytes, ct_bytes, b"GENOCHAIN-AES256GCM-SINGLE-V1"))
+        except Exception:
+            pt_mono = bytearray(aesgcm.decrypt(iv_bytes, ct_bytes, None))
         plain_len = len(pt_mono)
         wipe_bytearray(pt_mono)
     except Exception as gcm_exc:

@@ -89,7 +89,7 @@ abstract contract GenomicsRegistryStorage is Ownable2Step, IGenomicsRegistryWork
     /// @notice Raw ciphertext SHA-256 hash => true once registered (anti-clone guard).
     mapping(bytes32 => bool) public registeredRawDataHashes;
 
-    /// @notice Global authorized proxy re-encryption capsule dispatcher address (address(0) by default).
+    /// @notice Global authorized custodial RSA-OAEP capsule dispatcher address (address(0) by default).
     address public capsuleDispatcher;
 
     /// @notice Dataset ID => true if the dataset owner opted out of global capsuleDispatcher authority.

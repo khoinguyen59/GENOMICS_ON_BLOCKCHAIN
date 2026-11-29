@@ -84,10 +84,10 @@
 #### B. Cơ chế mã hóa nâng cao:
 - *Câu từ đề bài:* *"Mã hóa: Đây là phần cực kỳ quan trọng trong Genomics. Sinh viên phải demo được việc mã hóa dữ liệu bằng Public Key của người nhận hoặc sử dụng cơ chế Proxy Re-encryption (nếu có thể) để đảm bảo dữ liệu không bị lộ trên đường truyền."*
 - *Phân tích kỹ thuật:*
-  + Áp dụng cơ chế **Gói Khóa Bất Đối Xứng (Asymmetric Key Encapsulation)** kết hợp **Proxy Re-encryption Capsule**:
+  + Áp dụng cơ chế **Bọc Khóa Lai Bất Đối Xứng (Hybrid Asymmetric Key Wrapping: `AES-256-GCM + RSA-OAEP-2048`)** đúng theo phương án mã hóa bằng Public Key người nhận của đề bài *(lưu ý trung thực: đây là bọc khóa trực tiếp theo khóa công khai của từng người mua, không phải Proxy Re-Encryption biến đổi đại số qua nút trung gian)*:
   + Researcher sinh cặp khóa bất đối xứng RSA-OAEP 2048-bit trên trình duyệt (được bảo vệ với thuộc tính `extractable: false`).
   + Public Key của Researcher được đăng ký trên blockchain qua hàm `registerResearcherPublicKey()`.
-  + Khi giao dịch mua hoàn tất, Data Owner hoặc Capsule Dispatcher đóng gói khóa đối xứng AES vào một **Key Capsule** mã hóa bằng Public Key của Researcher và lưu trữ on-chain (`storeTransformedCapsule`).
+  + Khi giao dịch mua hoàn tất, Data Owner (hoặc dịch vụ tùy chọn Custodial Capsule Dispatcher đối với dữ liệu mẫu/ủy quyền) đóng gói khóa đối xứng AES vào một **Key Capsule** mã hóa bằng Public Key của Researcher và lưu trữ on-chain (`storeTransformedCapsule`).
   + Chỉ duy nhất Researcher nắm giữ Private Key tương ứng mới có thể giải mã Capsule để lấy khóa AES phục hồi file di truyền.
 
 #### C. Kịch bản Web3.py (`scripts/demo/web3_demo.py`):

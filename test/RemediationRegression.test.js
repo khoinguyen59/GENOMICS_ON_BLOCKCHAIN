@@ -549,8 +549,10 @@ describe("Remediation Regression Suite (Rounds 1..18, R18-01..R18-06 & FIX-70c..
     });
     expect(restored.restoredCount).to.be.gte(1);
 
-    // 4. GA4GH Phenopacket v2 schema validation & INVARIANT-11 (zero PATHOGENIC / CAUSATIVE values)
-    for (const dir of ["data/diverse_real_datasets", "frontend/public/datasets"]) {
+    // 4. GA4GH Phenopacket v2 schema validation & INVARIANT-11 + FE-01 (zero PATHOGENIC / CAUSATIVE values, zero raw seed files in frontend/public/)
+    expect(fs.existsSync("frontend/public/datasets")).to.equal(false);
+    expect(fs.existsSync("frontend/public/samples")).to.equal(false);
+    for (const dir of ["data/diverse_real_datasets"]) {
       const files = fs.readdirSync(dir).filter((f) => f.startsWith("GA4GH_Phenopacket_") && f.endsWith(".json"));
       expect(files.length).to.be.gte(3);
       for (const f of files) {

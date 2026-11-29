@@ -11,6 +11,8 @@ import {
   generateClinicalPdfReport,
   importSovereignKeyVault,
   loadCohortBlindSaltPersistent,
+  getAllCohortBlindSaltsPersistent,
+  persistCohortBlindSaltAsync,
   packageCohortSearchKeyEnvelope,
   packageKeyCapsule,
   savePersistentKeyPair,
@@ -25,6 +27,7 @@ import {
 } from "../ipfs/phenopacket_builder.js";
 import { computeIpfsCidV0, setKuboGatewayEndpoint, setPinataJwt } from "../ipfs/pinata_uploader.js";
 import {
+  buildResearcherCohortSearchEnvelope,
   decryptSummaryReport,
   fetchPhenopacketMetadata,
   publishGenomicDataset,
@@ -393,6 +396,186 @@ describe("Cluster C7 — Two-Layer Phenopacket Privacy, Ontology Accuracy, Hones
       kubo.server.close();
       if (prevKuboRpc === undefined) delete process.env.KUBO_RPC;
       else process.env.KUBO_RPC = prevKuboRpc;
+    }
+  });
+
+  it("PRIV-03 IndexedDB v2 reload survival + on-chain researcher envelope auto-unwrap + Gate 22 boundary fuzz", async function () {
+    const { ethers } = await hre.network.create();
+    const [deployer, donor, researcher] = await ethers.getSigners();
+    const TokenF = await ethers.getContractFactory("GenomicToken");
+    const token = await TokenF.deploy(deployer.address);
+    await token.waitForDeployment();
+    const NftF = await ethers.getContractFactory("GenomicNFT");
+    const nft = await NftF.deploy(deployer.address, 1000);
+    await nft.waitForDeployment();
+    const RegF = await ethers.getContractFactory("GenomicsRegistry");
+    const registry = await RegF.deploy(token.target, nft.target, deployer.address);
+    await registry.waitForDeployment();
+    await (await nft.connect(deployer).setRegistryContract(registry.target)).wait();
+
+    // Install minimal IndexedDB v2 shim to simulate real browser tab reload (wiping RAM while preserving IDB)
+    const idbStores = { keypairs: new Map(), vault_capsules: new Map() };
+    const prevIdb = globalThis.indexedDB;
+    globalThis.indexedDB = {
+      open(_name, _ver) {
+        const openReq = { result: null, error: null, onupgradeneeded: null, onsuccess: null, onerror: null };
+        queueMicrotask(() => {
+          const db = {
+            objectStoreNames: { contains: (n) => Boolean(idbStores[n]) },
+            createObjectStore: (n) => {
+              if (!idbStores[n]) idbStores[n] = new Map();
+            },
+            close: () => {},
+            transaction: (storeName, _mode) => {
+              const storeMap = idbStores[storeName];
+              const tx = {
+                error: null,
+                onerror: null,
+                onabort: null,
+                oncomplete: null,
+                objectStore: () => ({
+                  put: (val, key) => {
+                    const r = { result: key, error: null, onsuccess: null, onerror: null };
+                    storeMap.set(key, val);
+                    queueMicrotask(() => {
+                      r.onsuccess?.();
+                      tx.oncomplete?.();
+                    });
+                    return r;
+                  },
+                  get: (key) => {
+                    const r = { result: storeMap.get(key), error: null, onsuccess: null, onerror: null };
+                    queueMicrotask(() => {
+                      r.onsuccess?.();
+                      tx.oncomplete?.();
+                    });
+                    return r;
+                  },
+                  openCursor: () => {
+                    const entries = Array.from(storeMap.entries());
+                    let idx = 0;
+                    const r = { result: null, error: null, onsuccess: null, onerror: null };
+                    const step = () => {
+                      if (idx < entries.length) {
+                        const [k, v] = entries[idx++];
+                        const cursor = { key: k, value: v, continue: () => queueMicrotask(step) };
+                        r.result = cursor;
+                        r.onsuccess?.({ target: { result: cursor } });
+                      } else {
+                        r.result = null;
+                        r.onsuccess?.({ target: { result: null } });
+                        tx.oncomplete?.();
+                      }
+                    };
+                    queueMicrotask(step);
+                    return r;
+                  },
+                }),
+              };
+              return tx;
+            },
+          };
+          openReq.result = db;
+          openReq.onsuccess?.();
+        });
+        return openReq;
+      },
+    };
+
+    try {
+      clearVaultMemoryCache();
+      const donorKp = await generateAsymmetricKeyPair();
+      const researcherKp = await generateAsymmetricKeyPair();
+      await savePersistentKeyPair(donor.address, donorKp);
+      await savePersistentKeyPair(researcher.address, researcherKp);
+
+      const researcherPubJwk = await exportPublicKey(researcherKp.publicKey);
+      await (
+        await registry.connect(researcher).registerResearcherPublicKey(researcherPubJwk)
+      ).wait();
+
+      const secretSalt = "PRIVATE_RELOAD_SURVIVAL_SALT_998877";
+      await persistCohortBlindSaltAsync(donor.address, "1", secretSalt, [{ key: "gene", value: "ALDH2" }]);
+
+      // Verify IndexedDB stored RSA-OAEP + AES-GCM ciphertext (ZERO plaintext salt or gene in raw IDB value!)
+      const rawIdbVal = idbStores.vault_capsules.get(`cohort_salt:${donor.address.toLowerCase()}:1`);
+      expect(rawIdbVal).to.be.a("string");
+      expect(rawIdbVal).to.include("GENOCHAIN_IDB_COHORT_SALT_V2");
+      expect(rawIdbVal).to.not.include(secretSalt);
+      expect(rawIdbVal).to.not.include("ALDH2");
+
+      // Simulate browser F5 tab reload: wipe 100% of JS RAM!
+      clearVaultMemoryCache();
+      expect(loadCohortBlindSaltPersistent(donor.address, "1")).to.equal(null);
+
+      // Session B hydrates directly from IndexedDB v2 AND includes it in Vault V2 export!
+      const hydrated = await getAllCohortBlindSaltsPersistent(donor.address);
+      expect(hydrated).to.have.lengthOf(1);
+      expect(hydrated[0].salt).to.equal(secretSalt);
+      expect(hydrated[0].entries).to.deep.equal([{ key: "gene", value: "ALDH2" }]);
+
+      // Build on-chain researcher envelope & auto-unwrap inside searchDatasetsByBlindTag
+      const envJson = await buildResearcherCohortSearchEnvelope({
+        cohortSalt: secretSalt,
+        cohortId: 1,
+        researcherAddress: researcher.address,
+        contracts: { registry },
+      });
+      expect(envJson).to.include("GENO-COHORT-SEARCH-KEY-v1");
+      expect(envJson).to.not.include(secretSalt);
+
+      const tagHash = ethers.keccak256(
+        ethers.AbiCoder.defaultAbiCoder().encode(
+          ["string", "string", "string", "bytes32"],
+          ["GENOCHAIN_BLIND_TAG_V1", "gene", "ALDH2", ethers.id(secretSalt)]
+        )
+      );
+      const cidA = "QmYwAPJzv5CZsnA625s3Xf2nemtYgPpHdWEz79ojWnPbdG";
+      const cidB = "QmZ4tDuvesekSs4qM5ZBKpXiZGun7S2CYtEZRB3DYXkjGx";
+      const cidC = "QmPZ9qBzzyAtRaQQQUZr6xHS6wVfETRR249s63UME18znJ";
+      await (
+        await registry
+          .connect(donor)
+          .registerGenomicDataBundle(
+            [ethers.id("raw-p03"), ethers.id("sum-p03"), ethers.id("meta-p03")],
+            [cidA, cidB, cidC, `ipfs://${cidC}`],
+            ethers.parseEther("50"),
+            86400,
+            1000,
+            [tagHash]
+          )
+      ).wait();
+
+      const resSearch = await searchDatasetsByBlindTag({
+        traitKey: "gene",
+        traitValue: "ALDH2",
+        datasetSalt: envJson,
+        datasets: [{ dataId: 1 }],
+        contracts: { registry },
+        account: researcher.address,
+      });
+      expect(resSearch.matchingIds).to.deep.equal([1]);
+
+      // Gate 22 boundary fuzz on newly exported async helpers
+      for (const badAcct of [null, undefined, "", "   ", 123, {}, true]) {
+        let threwGet = false;
+        try {
+          await getAllCohortBlindSaltsPersistent(badAcct);
+        } catch {
+          threwGet = true;
+        }
+        expect(threwGet).to.equal(true);
+        let threwSave = false;
+        try {
+          await persistCohortBlindSaltAsync(badAcct, "1", "salt");
+        } catch {
+          threwSave = true;
+        }
+        expect(threwSave).to.equal(true);
+      }
+    } finally {
+      globalThis.indexedDB = prevIdb;
+      clearVaultMemoryCache();
     }
   });
 });

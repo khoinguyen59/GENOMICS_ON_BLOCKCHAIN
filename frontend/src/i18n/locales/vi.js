@@ -442,7 +442,7 @@ export const vi = {
   revokePhysicalLimitDisclosure: "Lưu ý Giới hạn Thu hồi Vật lý: Thu hồi quyền chặn tức thì việc đọc viên khóa trên chuỗi và tải tệp qua SIWE Private Gateway (xóa theo GDPR Điều 17), nhưng không thể thu hồi ngược bản rõ hoặc khóa DEK đã được giải mã cục bộ trước thời điểm thu hồi. Hãy mã hóa lại bằng khóa DEK mới khi phát hành phiên bản kế tiếp.",
   postMintBackupRequiredTitle: "Cần Thực Hiện Ngay: Tải Bản Sao Lưu Két Khóa Mã Hóa V2",
   postMintBackupRequiredDesc: "Khóa giải mã AES-256-GCM của bộ dữ liệu hiện CHỈ nằm trong IndexedDB của trình duyệt này. Nếu xóa dữ liệu trình duyệt khi chưa tải bản sao lưu Két Khóa V2 mã hóa PBKDF2, bạn sẽ mất vĩnh viễn khả năng giao khóa cho người mua mới.",
-  postMintBackupDownloadBtn: "Mã Hóa & Tải Két V2 (.json)", postMintBackupDismissBtn: "Tôi Đã Hiểu, Sao Lưu Sau Tại Két",
+  postMintBackupDownloadBtn: "Mã Hóa & Tải Két V2 (.json)", postMintBackupDismissBtn: "Tôi Đã Hiểu, Sao Lưu Sau Tại Két", cohortSearchShareLabel: "Chia Sẻ Khóa Tìm Kiếm Nhóm Kín Cho Nhà Nghiên Cứu (0x...)", cohortSearchShareBtn: "Đóng Gói Khóa RSA", cohortSearchEnvelopeCopied: "Đã sao chép gói Khóa Tìm Kiếm Nhóm RSA-OAEP — nhà nghiên cứu có thể dán thẳng vào ô Muối!",
 };
 
 export default vi;

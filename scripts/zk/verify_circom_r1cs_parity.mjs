@@ -11,6 +11,7 @@
  *                   frontend/public/zk/verification_key.json, plus live Groth16 proof + 3-input tamper rejection.
  */
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { execFileSync } from "node:child_process";
@@ -420,12 +421,33 @@ async function main() {
   }
 
   const circomBin = detectCircomBinary();
+  let circomCompiledStatus = "absent (verified via independent mathematical parser + binary R1CS + Groth16 proof)";
+  if (circomBin) {
+    const tmpOut = fs.mkdtempSync(path.join(os.tmpdir(), "genochain-circom-parity-"));
+    try {
+      execFileSync("circom", [circomPath, "--r1cs", "--O0", "-o", tmpOut], {
+        stdio: ["ignore", "pipe", "pipe"],
+        timeout: 30000,
+      });
+      const compiledR1csPath = path.join(tmpOut, "genomic_variant_proof.r1cs");
+      const compiledR1cs = parseR1csBinary(fs.readFileSync(compiledR1csPath));
+      assert(
+        compiledR1cs.mConstraints === r1cs.mConstraints && compiledR1cs.nWires === r1cs.nWires,
+        `circom CLI R1CS mismatch: got (${compiledR1cs.mConstraints} constraints, ${compiledR1cs.nWires} wires), expected (${r1cs.mConstraints}, ${r1cs.nWires})`
+      );
+      circomCompiledStatus = `${circomBin} -> compiled ${compiledR1cs.mConstraints}/366 R1CS constraints (${compiledR1cs.nWires} wires) exact match`;
+    } finally {
+      try {
+        fs.rmSync(tmpOut, { recursive: true, force: true });
+      } catch {}
+    }
+  }
   console.log("[PASS] .circom <-> .r1cs <-> .zkey <-> verification_key.json independent parity verified:");
   console.log(`  - .circom constants & algebraic gates : ${spec.rounds} MiMC-7 rounds, 3 public inputs, 0 slack`);
   console.log(`  - .r1cs binary constraint parity      : ${r1cs.mConstraints} / 366 exact wire+coeff matches (${r1cs.nWires} wires)`);
   console.log(`  - Witness + negative tamper vectors   : ${vectors.length} valid vectors passed; 12/12 tampered wires rejected`);
   console.log(`  - .zkey <-> verification_key.json     : exact export match (IC=${exportedVk.IC.length}), VK_HASH=${computedVkHash}, authentic proof verified, 3/3 tamper rejected`);
-  console.log(`  - circom CLI binary on PATH           : ${circomBin ? circomBin : "absent (verified via independent mathematical parser + binary R1CS + Groth16 proof)"}`);
+  console.log(`  - circom CLI binary on PATH           : ${circomCompiledStatus}`);
 }
 
 main()

@@ -8,14 +8,12 @@ ctx = ssl.create_default_context()
 
 base_dir = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 DATA_DIR = os.path.join(base_dir, "data", "diverse_real_datasets")
-FRONTEND_DIR = os.path.join(base_dir, "frontend", "public", "datasets")
 os.makedirs(DATA_DIR, exist_ok=True)
-os.makedirs(FRONTEND_DIR, exist_ok=True)
 
-# INV-11 (Non-Pathological Payload Policy):
+# INV-11 (Non-Pathological Payload Policy) & FE-01 (Zero Plaintext Seed Files in frontend/public/):
 # Clinical/pathological Phenopackets (ABCA4, ADA, FBN1, CFTR, TP53) are intentionally
 # excluded. Benign GA4GH Phenopacket v2 molecular trait fixtures (ALDH2, ACTN3, TAS2R38)
-# are maintained locally under data/diverse_real_datasets/ and frontend/public/datasets/.
+# are maintained strictly under data/diverse_real_datasets/ (never inside frontend/public/).
 pheno_targets = []
 
 # 3. Add SAMtools / BCFtools authentic VCFs (tracked in local catalog; F47 removed 3 absent upstream targets)
@@ -71,7 +69,6 @@ failed_downloads = []
 
 for item in all_downloads:
     out_data_path = os.path.join(DATA_DIR, item["name"])
-    out_pub_path = os.path.join(FRONTEND_DIR, item["name"])
     print(f"Downloading {item['name']}...")
     try:
         req = urllib.request.Request(item["url"], headers={"User-Agent": "GenoChain-Researcher/1.0"})
@@ -79,15 +76,13 @@ for item in all_downloads:
             content = resp.read()
             with open(out_data_path, "wb") as f:
                 f.write(content)
-            with open(out_pub_path, "wb") as f:
-                f.write(content)
             print(f"  [SAVED] {len(content)} bytes -> {item['name']}")
             catalog.append({
                 "name": item["name"],
                 "size": len(content),
                 "category": item["category"],
                 "gene": item["gene"],
-                "url": f"/datasets/{item['name']}"
+                "path": f"data/diverse_real_datasets/{item['name']}"
             })
     except Exception as e:
         failed_downloads.append((item["name"], str(e)))
@@ -97,18 +92,16 @@ for item in all_downloads:
 fastq_name = "Illumina_NGS_reads_sample.fastq"
 with open(os.path.join(DATA_DIR, fastq_name), "w", encoding="utf-8") as f:
     f.write(fastq_sample_content)
-with open(os.path.join(FRONTEND_DIR, fastq_name), "w", encoding="utf-8") as f:
-    f.write(fastq_sample_content)
 catalog.append({
     "name": fastq_name,
     "size": len(fastq_sample_content.encode("utf-8")),
     "category": "FASTQ Raw Sequencing Reads (Illumina NGS)",
     "gene": "SRR001666 Whole Exome Reads",
-    "url": f"/datasets/{fastq_name}"
+    "path": f"data/diverse_real_datasets/{fastq_name}"
 })
 print(f"  [SAVED] {len(fastq_sample_content)} bytes -> {fastq_name}")
 
-# Also copy previously downloaded samples into frontend/public/datasets
+# Also copy previously downloaded samples into data/diverse_real_datasets/
 old_samples = [
     "NA12878_chr20_sample.vcf",
     "SAMtools_bcftools_view.vcf",
@@ -119,18 +112,18 @@ old_samples = [
     "BCFtools_af_dist.vcf"
 ]
 for s in old_samples:
-    old_p = os.path.join("data", "downloaded_real_samples", s)
+    old_p = os.path.join(base_dir, "data", "downloaded_real_samples", s)
     if os.path.exists(old_p):
         with open(old_p, "rb") as f:
             c = f.read()
-        with open(os.path.join(FRONTEND_DIR, s), "wb") as f:
+        with open(os.path.join(DATA_DIR, s), "wb") as f:
             f.write(c)
         catalog.append({
             "name": s,
             "size": len(c),
             "category": "Variant Call Format v4.2 (GATK / SAMtools Standard)",
             "gene": s.split("_")[0],
-            "url": f"/datasets/{s}"
+            "path": f"data/diverse_real_datasets/{s}"
         })
 
 # Preserve locally maintained benign GA4GH Phenopacket v2 & pure molecular cohorts in catalog (F47)
@@ -148,18 +141,18 @@ local_curated_entries = [
 ]
 seen_names = {entry["name"] for entry in catalog}
 for fname, category, gene in local_curated_entries:
-    pub_path = os.path.join(FRONTEND_DIR, fname)
-    if fname not in seen_names and os.path.exists(pub_path):
+    curated_path = os.path.join(DATA_DIR, fname)
+    if fname not in seen_names and os.path.exists(curated_path):
         catalog.append({
             "name": fname,
-            "size": os.path.getsize(pub_path),
+            "size": os.path.getsize(curated_path),
             "category": category,
             "gene": gene,
-            "url": f"/datasets/{fname}"
+            "path": f"data/diverse_real_datasets/{fname}"
         })
         seen_names.add(fname)
 
-# Write catalog JSON to data/diverse_real_datasets/ only (frontend reads presetCatalog.js + /datasets/*)
+# Write catalog JSON strictly to data/diverse_real_datasets/ (frontend uses in-memory presetSyntheticSamples.js)
 with open(os.path.join(DATA_DIR, "datasets_catalog.json"), "w", encoding="utf-8") as f:
     json.dump(catalog, f, indent=2)
 

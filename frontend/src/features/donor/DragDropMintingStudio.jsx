@@ -420,13 +420,17 @@ export default function DragDropMintingStudio({ onPublishSuccess }) {
     if (!preset) return;
     const seq = ++uploadSeqRef.current;
 
-    if (preset.url) {
+    if (!preset.sampleContent && preset.url) {
       try {
         const resp = await fetch(preset.url);
-        if (!resp.ok) {
-          throw new Error(`HTTP ${resp.status}`);
+        const respContentType = String(resp.headers?.get?.("content-type") || "").toLowerCase();
+        if (!resp.ok || respContentType.includes("text/html")) {
+          throw new Error(`HTTP ${resp.status} (${respContentType || "invalid content-type"})`);
         }
         const text = await resp.text();
+        if (/^\s*<!doctype\s+html\b|^\s*<html\b/i.test(text)) {
+          throw new Error("Rejected SPA index.html fallback when loading genomic preset.");
+        }
         if (uploadSeqRef.current !== seq) return;
         const fileSize = new TextEncoder().encode(text).length;
         setIsChunkedMode(false);
@@ -469,11 +473,9 @@ export default function DragDropMintingStudio({ onPublishSuccess }) {
         );
         return;
       } catch (err) {
-        if (!preset.sampleContent) {
-          console.warn("Preset fetch error:", err);
-          showToast(`${t("presetLoadErrorPrefix")}${preset.file}: ${err.message}`, "error");
-          return;
-        }
+        console.warn("Preset fetch error:", err);
+        showToast(`${t("presetLoadErrorPrefix")}${preset.file}: ${err.message}`, "error");
+        return;
       }
     }
 

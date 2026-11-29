@@ -29,7 +29,10 @@ import {
   releaseEscrow as releaseEscrowSvc,
   setDatasetDispatcherOptOut,
   queryFilterChunked,
-  getDeploymentStartBlock
+  getDeploymentStartBlock,
+  buildResearcherCohortSearchEnvelope,
+  getAllCohortBlindSaltsPersistent,
+  persistCohortBlindSaltAsync
 } from "../../services/datasetService";
 import { useModalFocusTrap } from "../../hooks/useModalFocusTrap";
 import { runWithConcurrency } from "../../utils/asyncResilience";
@@ -80,8 +83,13 @@ export default function PatientSovereignVault({
   activeAccountRef.current = account;
 
   const [savedTagsByDataId, setSavedTagsByDataId] = useState(() => loadBlindTagsFromSession(account));
+  const [shareResearcherAddr, setShareResearcherAddr] = useState("");
+  const [sharedSearchEnvelope, setSharedSearchEnvelope] = useState("");
   useEffect(() => {
-    setSavedTagsByDataId(loadBlindTagsFromSession(account));
+    const initialMem = loadBlindTagsFromSession(account);
+    setSavedTagsByDataId(initialMem);
+    setShareResearcherAddr("");
+    setSharedSearchEnvelope("");
     setTagsModalData(null);
     setGrantModalData(null);
     setDispatchModalData(null);
@@ -99,6 +107,34 @@ export default function PatientSovereignVault({
     setTagSaltInput(DEFAULT_PUBLIC_COHORT_SALT);
     setShowPassphraseInput(false);
     setVaultFeedback(null);
+
+    if (account) {
+      const targetAcct = account;
+      void getAllCohortBlindSaltsPersistent(targetAcct)
+        .then((persistedRows) => {
+          if (
+            !Array.isArray(persistedRows) ||
+            persistedRows.length === 0 ||
+            !activeAccountRef.current ||
+            activeAccountRef.current.toLowerCase() !== targetAcct.toLowerCase()
+          ) {
+            return;
+          }
+          const mergedMap = { ...loadBlindTagsFromSession(targetAcct) };
+          for (const row of persistedRows) {
+            if (row && row.scopeId && typeof row.salt === "string" && row.salt.trim()) {
+              mergedMap[row.scopeId] = {
+                entries: Array.isArray(row.entries) ? row.entries : [],
+                salt: row.salt.trim(),
+                customSaltUsed: row.salt.trim() !== DEFAULT_PUBLIC_COHORT_SALT,
+              };
+            }
+          }
+          saveBlindTagsToSession(targetAcct, mergedMap);
+          setSavedTagsByDataId(mergedMap);
+        })
+        .catch(() => {});
+    }
   }, [account]);
   const [dispatcherDisabledMap, setDispatcherDisabledMap] = useState({});
   const [busyDispatcherId, setBusyDispatcherId] = useState(null);
@@ -1673,7 +1709,7 @@ export default function PatientSovereignVault({
                   value={tagSaltInput}
                   onChange={(e) => setTagSaltInput(e.target.value)}
                 />
-                {(!tagSaltInput.trim() || tagSaltInput.trim() === DEFAULT_PUBLIC_COHORT_SALT) && (
+                {(!tagSaltInput.trim() || tagSaltInput.trim() === DEFAULT_PUBLIC_COHORT_SALT) ? (
                   <p
                     id="blind-salt-public-warning"
                     style={{
@@ -1685,6 +1721,61 @@ export default function PatientSovereignVault({
                   >
                     {t("blindSaltPublicWarning")}
                   </p>
+                ) : (
+                  <div style={{ marginTop: "8px" }}>
+                    <label htmlFor="input-share-cohort-researcher" className="field-label" style={{ fontSize: "11px", marginBottom: "4px" }}>
+                      {t("cohortSearchShareLabel")}
+                    </label>
+                    <div style={{ display: "flex", gap: "6px", alignItems: "center" }}>
+                      <input
+                        id="input-share-cohort-researcher"
+                        type="text"
+                        className="field-input"
+                        style={{ flex: 1, height: "32px", fontSize: "11.5px", fontFamily: "var(--font-mono)" }}
+                        placeholder="0x..."
+                        aria-label={t("cohortSearchShareLabel")}
+                        value={shareResearcherAddr}
+                        onChange={(e) => setShareResearcherAddr(e.target.value)}
+                      />
+                      <button
+                        id="btn-wrap-cohort-search-key"
+                        type="button"
+                        className="btn-terminal btn-terminal-ghost"
+                        style={{ height: "32px", padding: "0 10px", fontSize: "11px", whiteSpace: "nowrap" }}
+                        onClick={async () => {
+                          try {
+                            const envJson = await buildResearcherCohortSearchEnvelope({
+                              cohortSalt: tagSaltInput.trim(),
+                              cohortId: tagsModalData.dataId,
+                              researcherAddress: shareResearcherAddr.trim(),
+                              contracts
+                            });
+                            setSharedSearchEnvelope(envJson);
+                            try {
+                              await navigator?.clipboard?.writeText?.(envJson);
+                            } catch {}
+                            showToast?.(t("cohortSearchEnvelopeCopied"), "success");
+                          } catch (err) {
+                            showToast?.(err?.shortMessage || err?.message || String(err), "error");
+                          }
+                        }}
+                      >
+                        <span>{t("cohortSearchShareBtn")}</span>
+                      </button>
+                    </div>
+                    {sharedSearchEnvelope && (
+                      <input
+                        id="output-cohort-search-envelope"
+                        type="text"
+                        readOnly
+                        className="field-input"
+                        aria-label={t("cohortSearchShareBtn")}
+                        style={{ marginTop: "6px", height: "30px", fontSize: "10.5px", fontFamily: "var(--font-mono)" }}
+                        value={sharedSearchEnvelope}
+                        onFocus={(e) => e.target.select()}
+                      />
+                    )}
+                  </div>
                 )}
               </div>
             </div>
@@ -1693,7 +1784,10 @@ export default function PatientSovereignVault({
                 type="button"
                 className="btn-terminal btn-terminal-ghost"
                 title={t("cancel")}
-                onClick={() => setTagsModalData(null)}
+                onClick={() => {
+                  setSharedSearchEnvelope("");
+                  setTagsModalData(null);
+                }}
               >
                 {t("cancel")}
               </button>
@@ -1748,6 +1842,8 @@ export default function PatientSovereignVault({
                       };
                       saveBlindTagsToSession(submitAccount, nextSessionMap);
                       setSavedTagsByDataId((prev) => ({ ...prev, [targetDataId]: savedRecord }));
+                      void persistCohortBlindSaltAsync(submitAccount, String(targetDataId), submitSalt, dedupedEntries);
+                      setSharedSearchEnvelope("");
                       setTagsModalData(null);
                     }
                   }

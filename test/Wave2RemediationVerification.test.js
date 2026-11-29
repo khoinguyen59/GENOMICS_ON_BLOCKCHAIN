@@ -1115,11 +1115,15 @@ print(json.dumps({
   // F47: FASTQ Read Integrity (81==81), 21/21 Catalog Parity & 13/13 Seed-Preset Sync
   // =========================================================================
   describe("F47: FASTQ sequence/quality parity, 21/21 datasets_catalog parity & 13/13 seedMetadata-presetCatalog sync", function () {
-    it("verifies all 3 Illumina_WGS_reads_sample.fastq copies (seq=81==qual=81) and both Illumina_NGS_reads_sample.fastq copies (73==73)", function () {
+    // FE-01 / INV-01 stricter security invariant (plan v5 §2 C10 FE-01):
+    // Raw genomic seed files are strictly isolated in data/diverse_real_datasets/ & data/seed_samples/
+    // (zero plaintext genomic files under frontend/public/{datasets,samples,downloaded}).
+    it("verifies Illumina_WGS_reads_sample.fastq (seq=81==qual=81), Illumina_NGS_reads_sample.fastq (73==73), and zero raw genomic files in frontend/public/", function () {
+      expect(fs.existsSync(path.resolve("frontend/public/datasets"))).to.equal(false);
+      expect(fs.existsSync(path.resolve("frontend/public/samples"))).to.equal(false);
+      expect(fs.existsSync(path.resolve("frontend/public/downloaded"))).to.equal(false);
       const wgsCopies = [
         "data/diverse_real_datasets/Illumina_WGS_reads_sample.fastq",
-        "frontend/public/datasets/Illumina_WGS_reads_sample.fastq",
-        "frontend/public/samples/Illumina_WGS_reads_sample.fastq",
       ];
       for (const rel of wgsCopies) {
         const lines = fs.readFileSync(path.resolve(rel), "utf8").trim().split(/\r?\n/);
@@ -1134,7 +1138,6 @@ print(json.dumps({
 
       for (const rel of [
         "data/diverse_real_datasets/Illumina_NGS_reads_sample.fastq",
-        "frontend/public/datasets/Illumina_NGS_reads_sample.fastq",
       ]) {
         const lines = fs.readFileSync(path.resolve(rel), "utf8").trim().split(/\r?\n/);
         expect(lines.length).to.equal(12);
@@ -1146,13 +1149,13 @@ print(json.dumps({
       }
     });
 
-    it("verifies datasets_catalog.json matches 21/21 files & exact byte sizes in frontend/public/datasets/ and 13/13 seedMetadata <-> presetCatalog sync", function () {
+    it("verifies datasets_catalog.json matches 21/21 files & exact byte sizes in data/diverse_real_datasets/ and 13/13 seedMetadata <-> presetCatalog sync", function () {
       const catalog = JSON.parse(fs.readFileSync(path.resolve("data/diverse_real_datasets/datasets_catalog.json"), "utf8"));
-      const diskFiles = fs.readdirSync(path.resolve("frontend/public/datasets")).sort();
+      const diskFiles = fs.readdirSync(path.resolve("data/diverse_real_datasets")).filter((f) => f !== "datasets_catalog.json").sort();
       expect(catalog.map((c) => c.name).sort()).to.deep.equal(diskFiles);
       expect(catalog.length).to.equal(21);
       for (const item of catalog) {
-        const stat = fs.statSync(path.resolve("frontend/public/datasets", item.name));
+        const stat = fs.statSync(path.resolve("data/diverse_real_datasets", item.name));
         expect(item.size, `Size mismatch for ${item.name}`).to.equal(stat.size);
       }
 
@@ -1687,7 +1690,7 @@ with tempfile.TemporaryDirectory() as td:
 
       // GA4GH JSON dataset parses to exact <select> values accepted by DragDropMintingStudio.jsx
       const ga4ghJson = fs.readFileSync(
-        path.resolve("frontend/public/datasets/GA4GH_Phenopacket_ALDH2_rs671_KHV.json"),
+        path.resolve("data/diverse_real_datasets/GA4GH_Phenopacket_ALDH2_rs671_KHV.json"),
         "utf8"
       );
       const parsedJson = parseVcfMetadata(ga4ghJson, "GA4GH_Phenopacket_ALDH2_rs671_KHV.json", "en");

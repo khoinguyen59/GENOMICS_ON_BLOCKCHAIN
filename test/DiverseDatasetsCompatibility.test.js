@@ -21,7 +21,7 @@ describe("Diverse Genomic Datasets EVM & Cryptographic Compatibility (GA4GH, GAT
   const DATASET_TESTS = [
     {
       name: "GA4GH Phenopacket v2 (ALDH2 rs671 Acetaldehyde Metabolism Trait JSON)",
-      filePath: "frontend/public/datasets/GA4GH_Phenopacket_ALDH2_rs671_KHV.json",
+      filePath: "data/diverse_real_datasets/GA4GH_Phenopacket_ALDH2_rs671_KHV.json",
       rawCid: "QmYwAPJzv5CZsnA625s3Xf2nemtYgPpHdWEz79ojWnPbdG",
       summaryCid: "QmZ4tDuvesekSs4qM5ZBKpXiZGun7S2CYtEZRB3DYXkjGx",
       metadataCid: "QmPZ9qBzzyAtRaQQQUZr6xHS6wVfETRR249s63UME18znJ",
@@ -30,7 +30,7 @@ describe("Diverse Genomic Datasets EVM & Cryptographic Compatibility (GA4GH, GAT
     },
     {
       name: "Broad Institute GATK / GIAB Benchmark VCF (NA12878 Chr20)",
-      filePath: "frontend/public/datasets/NA12878_chr20_sample.vcf",
+      filePath: "data/diverse_real_datasets/NA12878_chr20_sample.vcf",
       rawCid: "QmXoypizjW3WknFiJnKLwHCnL72vedxjQkDDP1mXWo6uco",
       summaryCid: "QmZ4tDuvesekSs4qM5ZBKpXiZGun7S2CYtEZRB3DYXkjGx",
       metadataCid: "QmPZ9qBzzyAtRaQQQUZr6xHS6wVfETRR249s63UME18znJ",
@@ -39,7 +39,7 @@ describe("Diverse Genomic Datasets EVM & Cryptographic Compatibility (GA4GH, GAT
     },
     {
       name: "Illumina NGS Short Reads (FASTQ Quality Callset)",
-      filePath: "frontend/public/datasets/Illumina_NGS_reads_sample.fastq",
+      filePath: "data/diverse_real_datasets/Illumina_NGS_reads_sample.fastq",
       rawCid: "QmbWqxBEKC3P8tqsKc98xmWNzrzDtRLMiMPL8wBuTGsMnR",
       summaryCid: "QmZ4tDuvesekSs4qM5ZBKpXiZGun7S2CYtEZRB3DYXkjGx",
       metadataCid: "QmPZ9qBzzyAtRaQQQUZr6xHS6wVfETRR249s63UME18znJ",
@@ -48,7 +48,7 @@ describe("Diverse Genomic Datasets EVM & Cryptographic Compatibility (GA4GH, GAT
     },
     {
       name: "1000 Genomes Project Vietnamese Kinh WGS (KHV Cohort)",
-      filePath: "frontend/public/datasets/KHV_chr12_1000genomes.vcf",
+      filePath: "data/diverse_real_datasets/KHV_chr12_1000genomes.vcf",
       rawCid: "Qmcd84psf3UdzpsG8zCZmMTE59mUc8EoVzyQX78SfX7JqC",
       summaryCid: "QmUCJSaRWoQq5Gr9Pvm5ugpSn5HUhTrcAaBvARzNHqpK7v",
       metadataCid: "QmNu4foFDACBK9sZh1jUndGWKiywdZRQuqHF5iYbmDmXsm",
@@ -57,7 +57,7 @@ describe("Diverse Genomic Datasets EVM & Cryptographic Compatibility (GA4GH, GAT
     },
     {
       name: "HTSLIB Genomic Reference Contig (FASTA Sequence)",
-      filePath: "frontend/public/datasets/HTSLIB_reference_c1.fa",
+      filePath: "data/diverse_real_datasets/HTSLIB_reference_c1.fa",
       rawCid: "QmNnooDu7bfjPFoTZYxMNLWUQJyrVwtbZg5gBMjTezGAJN",
       summaryCid: "QmZ4tDuvesekSs4qM5ZBKpXiZGun7S2CYtEZRB3DYXkjGx",
       metadataCid: "QmPZ9qBzzyAtRaQQQUZr6xHS6wVfETRR249s63UME18znJ",

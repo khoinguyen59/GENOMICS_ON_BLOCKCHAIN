@@ -57,8 +57,13 @@ jobs:
           python scripts/audit/check_architecture_budget.py --selftest
           python scripts/audit/check_architecture_budget.py
 
-      - name: Verify Independent Groth16 Circom <-> R1CS <-> ZKey/VK Parity
-        run: node scripts/zk/verify_circom_r1cs_parity.mjs
+      - name: Verify Independent Groth16 Circom <-> R1CS <-> ZKey/VK Parity (with Official Circom CLI)
+        run: |
+          set -euo pipefail
+          curl -fsSL -o /usr/local/bin/circom https://github.com/iden3/circom/releases/download/v2.1.9/circom-linux-amd64
+          chmod +x /usr/local/bin/circom
+          circom --version
+          node scripts/zk/verify_circom_r1cs_parity.mjs
 
       - name: Solhint Static Lint Gate (0 Errors, 0 Warnings)
         run: npm run lint:sol
@@ -72,6 +77,7 @@ jobs:
           npm run test:stress
           node scripts/audit/test_diverse_datasets_e2e.mjs
           node scripts/audit/test_chunked_fuzz.mjs
+          node scripts/audit/test_ipfs_cid.mjs
 
       - name: Slither Security Scan (0 High / 0 Medium - Runs After Hardhat Tests)
         run: npm run audit:slither

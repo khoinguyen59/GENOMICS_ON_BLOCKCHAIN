@@ -21,6 +21,7 @@ import { PRESET_CATALOG } from "../frontend/src/services/vcf/presetCatalog.js";
 import { KHV_1000G_MULTI_LOCUS_VCF } from "../frontend/src/services/vcf/presetSyntheticSamples.js";
 import { parseVcfMetadata } from "../frontend/src/services/vcf/vcfParser.js";
 import { encryptGenomicData, encryptGenomicDataChunked } from "../crypto/client_crypto.js";
+import { buildSiweGatewayHeaders } from "../ipfs/kubo_client.js";
 
 describe("Cluster C10 — Frontend Behavioral Unit Suite (FE-01..06, ADD-03a..e, TEST-05)", function () {
   this.timeout(60_000);
@@ -77,8 +78,10 @@ describe("Cluster C10 — Frontend Behavioral Unit Suite (FE-01..06, ADD-03a..e,
     expect(seed11.ancestry).to.not.include("Illumina");
   });
 
-  it("FE-01, ADD-03b & ADD-03d: all 13 presets carry valid synthetic sampleContent, KHV_1000G matches default multi-locus VCF, BAM/GNC2 labels align, and public/downloaded is clean", function () {
+  it("FE-01, ADD-03b, ADD-03d & GW-03: 0/40 raw seed files in frontend/public/, 13 presets use in-memory sampleContent (rejecting SPA HTML fallbacks), BAM/GNC2 labels align, and SIWE strips trailing /ipfs", async function () {
     expect(fs.existsSync(path.resolve("frontend/public/downloaded"))).to.equal(false);
+    expect(fs.existsSync(path.resolve("frontend/public/datasets"))).to.equal(false);
+    expect(fs.existsSync(path.resolve("frontend/public/samples"))).to.equal(false);
 
     const dlPy = fs.readFileSync(path.resolve("scripts/datasets/download_real_sample.py"), "utf8");
     expect(dlPy).to.not.include("frontend");
@@ -88,13 +91,41 @@ describe("Cluster C10 — Frontend Behavioral Unit Suite (FE-01..06, ADD-03a..e,
     expect(deployJs).to.not.include("frontend/public/samples");
     expect(deployJs).to.include("data/seed_samples/");
 
+    const studioJsx = fs.readFileSync(path.resolve("frontend/src/features/donor/DragDropMintingStudio.jsx"), "utf8");
+    expect(studioJsx).to.include("if (!preset.sampleContent && preset.url)");
+    expect(studioJsx).to.include('respContentType.includes("text/html")');
+
     const presetEntries = Object.values(PRESET_CATALOG);
     expect(presetEntries.length).to.equal(13);
     for (const p of presetEntries) {
+      expect(p.url, `Preset ${p.id} must not point to public /datasets or /samples`).to.equal(undefined);
       expect(p.sampleContent, `Missing sampleContent on ${p.id}`).to.be.a("string").and.not.empty;
       const parsed = parseVcfMetadata(p.sampleContent, p.file, "en");
       expect(parsed.detectedFormat).to.be.a("string").and.not.equal("UNSPECIFIED");
     }
+
+    // GW-03 reverse-proxy /gateway/ipfs & /v1/ipfs URI normalization check
+    let capturedSiweMsg = "";
+    const mockSigner = {
+      getAddress: async () => "0x70997970C51812dc3A010C7d01b50e0d17dc79C8",
+      signMessage: async (m) => {
+        capturedSiweMsg = m;
+        return "0x" + "11".repeat(64) + "1b";
+      },
+    };
+    const cidSample = "QmYwAPJzv5CZsnA625s3Xf2nemtYgPpHdWEz79ojWnPbdG";
+    const hdrs = await buildSiweGatewayHeaders({
+      signer: mockSigner,
+      cid: cidSample,
+      dataId: 1,
+      chainId: 84532,
+      registryAddress: "0x5FbDB2315678afecb367f032d93F642f64180aa3",
+      action: "fetch",
+      gatewayUrl: "https://gateway.genochain.org/gateway/v1/ipfs/",
+    });
+    expect(hdrs["X-GenoChain-Domain"]).to.equal("gateway.genochain.org");
+    expect(hdrs["X-GenoChain-Uri"]).to.equal(`https://gateway.genochain.org/gateway/ipfs/${cidSample}`);
+    expect(capturedSiweMsg).to.include(`URI: https://gateway.genochain.org/gateway/ipfs/${cidSample}`);
 
     // Default KHV_1000G multi-locus content matches KHV_chr12_1000genomes.vcf (3 variants: ALDH2 + ADH1B)
     const diskKhv = fs.readFileSync(path.resolve("data/diverse_real_datasets/KHV_chr12_1000genomes.vcf"), "utf8").trim();

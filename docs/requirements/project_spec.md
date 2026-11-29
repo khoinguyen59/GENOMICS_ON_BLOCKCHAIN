@@ -73,8 +73,8 @@
 13. `SAMTOOLS_REF_PANEL`: Bộ Biến Dị Đối Chứng Đa Mẫu Nhiễm Sắc Thể (SAMtools/BCFtools Panel, 95 GENO).
 
 ### 4.3 Thư mục lưu trữ tệp dữ liệu trong Repository
-* Tệp VCF / FASTQ / FASTA mẫu: `data/`, `frontend/public/samples/` (4 URL preset / 12 tệp trên đĩa) và `frontend/public/datasets/` (9 URL preset / 21 tệp đối chứng & đa định dạng trên đĩa)
-* Tệp cấu hình Preset Frontend: `frontend/src/services/vcf/presetCatalog.js`
+* Tệp VCF / FASTQ / FASTA đối chứng & seed cách ly ngoài web root: `data/diverse_real_datasets/` (`21` tệp đối chứng & đa định dạng trên đĩa) và `data/seed_samples/` (`4` tệp seed biến thể đơn lẻ; `0` tệp sinh học dạng rõ trong `frontend/public/`)
+* Tệp cấu hình Preset Frontend (mẫu tổng hợp trong RAM): `frontend/src/services/vcf/presetCatalog.js` & `frontend/src/services/vcf/presetSyntheticSamples.js`
 * Tệp Seed Metadata khởi tạo: `frontend/src/contracts/seedMetadata.json`
 
 ---

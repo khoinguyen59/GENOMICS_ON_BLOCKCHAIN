@@ -33,7 +33,9 @@ import {
   hasConfirmedVaultBackup,
   markVaultBackupConfirmed,
   saveCohortBlindSaltPersistent,
+  persistCohortBlindSaltAsync,
   loadCohortBlindSaltPersistent,
+  getAllCohortBlindSaltsPersistent,
   packageCohortSearchKeyEnvelope,
   unwrapCohortSearchKeyEnvelope
 } from "../../../crypto/client_crypto.js";
@@ -938,7 +940,7 @@ export async function publishGenomicDataset({
   const mintedDataId = persistMintedBlindTagsToSession(mintReceipt);
   if (account) {
     try {
-      saveCohortBlindSaltPersistent(
+      await persistCohortBlindSaltAsync(
         account,
         mintedDataId !== null && mintedDataId !== undefined ? String(mintedDataId) : rawCid,
         effectiveBlindTagSalt,
@@ -1926,6 +1928,24 @@ export async function updateDatasetBlindTags({ dataId, blindTags, account, signe
 /**
  * Query datasets matching a privacy-preserving blinded Keccak-256 trait tag on-chain
  */
+export async function buildResearcherCohortSearchEnvelope({
+  cohortSalt,
+  cohortId = "",
+  researcherAddress,
+  contracts,
+}) {
+  if (!contracts?.registry) throw new Error("Registry contract not initialized.");
+  if (!ethers.isAddress(String(researcherAddress || "").trim())) {
+    throw new Error("Valid researcher EVM address is required.");
+  }
+  const cleanAddr = String(researcherAddress).trim();
+  const onChainPubKey = await contracts.registry.researcherPublicKeys(cleanAddr);
+  if (!onChainPubKey || typeof onChainPubKey !== "string" || !onChainPubKey.trim()) {
+    throw new Error("Target researcher has not registered an RSA-OAEP public key on-chain.");
+  }
+  return await packageCohortSearchKeyEnvelope(cohortSalt, onChainPubKey.trim(), { cohortId });
+}
+
 export async function searchDatasetsByBlindTag({
   traitKey,
   traitValue,
@@ -1934,12 +1954,23 @@ export async function searchDatasetsByBlindTag({
   value,
   salt,
   datasets = [],
-  contracts
+  contracts,
+  account = "",
+  researcherKeyPair = null,
 }) {
   if (!contracts?.registry) throw new Error("Registry contract not initialized.");
   const effectiveKey = traitKey ?? key;
   const effectiveValue = traitValue ?? value;
-  const effectiveSalt = datasetSalt ?? salt ?? "GENOCHAIN_COHORT_SALT_V1";
+  const rawSaltInput = String(datasetSalt ?? salt ?? "GENOCHAIN_COHORT_SALT_V1").trim();
+  let effectiveSalt = rawSaltInput || "GENOCHAIN_COHORT_SALT_V1";
+  if (effectiveSalt.startsWith("{") && effectiveSalt.includes("GENO-COHORT-SEARCH-KEY-v1")) {
+    const kp = researcherKeyPair || (account ? await loadPersistentKeyPair(account) : null);
+    if (!kp?.privateKey) {
+      throw new Error("Researcher RSA-OAEP private key in IndexedDB is required to unwrap Cohort Search Key Envelope.");
+    }
+    const unwrapped = await unwrapCohortSearchKeyEnvelope(effectiveSalt, kp.privateKey);
+    effectiveSalt = unwrapped.cohortSalt;
+  }
   const blindTag = computeBlindTagHex(effectiveKey, effectiveValue, effectiveSalt);
   const checks = await runWithConcurrency(
     datasets || [],
@@ -2607,7 +2638,9 @@ export {
   hasConfirmedVaultBackup,
   markVaultBackupConfirmed,
   saveCohortBlindSaltPersistent,
+  persistCohortBlindSaltAsync,
   loadCohortBlindSaltPersistent,
+  getAllCohortBlindSaltsPersistent,
   packageCohortSearchKeyEnvelope,
   unwrapCohortSearchKeyEnvelope
 };

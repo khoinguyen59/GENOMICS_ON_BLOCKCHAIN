@@ -442,7 +442,7 @@ export const en = {
   revokePhysicalLimitDisclosure: "Forward-Only Revocation Notice: Revoking a dataset immediately blocks on-chain capsule reads and SIWE Private Gateway downloads (GDPR Art. 17 erasure), but cannot retroactively erase plaintext or DEKs already decrypted locally before revocation. Re-encrypt with a fresh DEK when publishing updated cohorts.",
   postMintBackupRequiredTitle: "Action Required: Download Your Encrypted Sovereign Key Vault V2 Backup",
   postMintBackupRequiredDesc: "Your dataset's AES-256-GCM decryption key currently exists ONLY inside this browser's IndexedDB. Clearing browser site data without a PBKDF2-encrypted Vault V2 backup will permanently prevent future buyer capsule delivery.",
-  postMintBackupDownloadBtn: "Encrypt & Download Vault V2 (.json)", postMintBackupDismissBtn: "I Understand, Backup Later in Vault",
+  postMintBackupDownloadBtn: "Encrypt & Download Vault V2 (.json)", postMintBackupDismissBtn: "I Understand, Backup Later in Vault", cohortSearchShareLabel: "Share Private Search Key with Licensed Researcher (0x...)", cohortSearchShareBtn: "Wrap RSA Search Key", cohortSearchEnvelopeCopied: "Encrypted Cohort Search Key Envelope copied — researcher can paste into Blind Tag Salt!",
 };
 
 export default en;

@@ -6,12 +6,8 @@ if hasattr(sys.stdout, "reconfigure"):
 
 base_dir = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 DATA_DIR = os.path.join(base_dir, "data", "diverse_real_datasets")
-FRONTEND_DATA_DIR = os.path.join(base_dir, "frontend", "public", "datasets")
-FRONTEND_SAMPLES_DIR = os.path.join(base_dir, "frontend", "public", "samples")
 
 os.makedirs(DATA_DIR, exist_ok=True)
-os.makedirs(FRONTEND_DATA_DIR, exist_ok=True)
-os.makedirs(FRONTEND_SAMPLES_DIR, exist_ok=True)
 
 # 1. 1000 Genomes Project KHV (Kinh in Ho Chi Minh City, Vietnam) WGS Callset
 khv_1000g_content = """##fileformat=VCFv4.2
@@ -164,15 +160,9 @@ print("GENERATING PURE GENOMIC & POPULATION TRAIT DATASETS (ZERO PATHOLOGY)")
 print("=" * 75)
 
 for fname, content in pure_genomic_files:
-    # Save to data/
+    # FE-01: Save strictly to data/diverse_real_datasets/ (never inside frontend/public/)
     with open(os.path.join(DATA_DIR, fname), "w", encoding="utf-8") as f:
-        f.write(content)
-    # Save to frontend/public/datasets/
-    with open(os.path.join(FRONTEND_DATA_DIR, fname), "w", encoding="utf-8") as f:
-        f.write(content)
-    # Save to frontend/public/samples/
-    with open(os.path.join(FRONTEND_SAMPLES_DIR, fname), "w", encoding="utf-8") as f:
         f.write(content)
     print(f"  [SAVED] {fname} ({len(content.encode('utf-8'))} bytes)")
 
-print("\nSUCCESS: All Pure Genomic Datasets generated and deployed to public directories!")
+print("\nSUCCESS: All Pure Genomic Datasets generated in data/diverse_real_datasets/!")

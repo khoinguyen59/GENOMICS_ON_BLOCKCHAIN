@@ -579,6 +579,50 @@ try:
     cp_b_data = json.load(open(cp_budget, "r", encoding="utf-8"))
     assert "cumulative_gas_budget_exceeded" in cp_b_data["pendingOrders"][f"1:{buyer_addr.lower()}"]["reason"]
 
+    # G2. Docker VPS Split-Host EIP-4361 SIWE Regression (expected_siwe_domain="gateway.genochain.org",
+    #     gateway_base_path="/gateway" while connecting via internal HTTP http://127.0.0.1:<port>)
+    gw_vps = gw.create_gateway_server(
+        host="127.0.0.1",
+        port=0,
+        chain_id=31337,
+        registry_address=Web3.to_checksum_address(reg_addr),
+        registry_adapter=gw.Web3RegistryAdapter(w3, reg_addr, reg_abi),
+        kubo_adapter=gw.KuboHttpAdapter(kubo_url),
+        state_db_path=os.path.join(td, "gw_vps_state.sqlite"),
+        expected_siwe_domain="gateway.genochain.org",
+        gateway_base_path="/gateway",
+        max_workers=8,
+    )
+    threading.Thread(target=gw_vps.serve_forever, daemon=True).start()
+    try:
+        gw_vps_url = f"http://127.0.0.1:{gw_vps.server_address[1]}"
+        old_bp = os.environ.get("GATEWAY_BASE_PATH")
+        os.environ["GATEWAY_BASE_PATH"] = "/gateway"
+        try:
+            vps_verified = cd.verify_dataset_artifacts_before_delivery(
+                registry=reg,
+                registry_abi=reg_abi,
+                data_id=1,
+                data_fields={},
+                data_item=reg.functions.getGenomicData(1).call(),
+                raw_dek_buf=good_raw_key,
+                summary_dek_buf=good_sum_key,
+                chain_id=31337,
+                registry_address=reg_addr,
+                ipfs_gateway_url=gw_vps_url,
+                siwe_domain="gateway.genochain.org",
+                private_key=disp_pk,
+            )
+            assert vps_verified["raw"]["format"] == "GNC2" and vps_verified["raw"]["chunks"] >= 2
+            assert vps_verified["summary"]["format"] == "AES-256-GCM"
+        finally:
+            if old_bp is None:
+                os.environ.pop("GATEWAY_BASE_PATH", None)
+            else:
+                os.environ["GATEWAY_BASE_PATH"] = old_bp
+    finally:
+        gw_vps.shutdown(); gw_vps.server_close()
+
     # H. LIVE FULL SUCCESS (Both raw GNC2 & summary AES-GCM match hashes + DEKs via Gateway EIP-4361 SIWE + --confirmations 2):
     #    Mine an extra confirmation block asynchronously once the tx lands so --confirmations 2 completes cleanly!
     def _mine_second_conf():

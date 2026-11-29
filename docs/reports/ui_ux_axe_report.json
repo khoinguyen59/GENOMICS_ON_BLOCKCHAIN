@@ -80,28 +80,28 @@
   "navbar_diagnostics": {
     "navHeight": "56px",
     "brandFontSize": "19px",
-    "balanceFontSize": "13px",
-    "addressFontSize": "13px",
-    "faucetFontSize": "12.5px",
-    "langGroupWidth": "64.6875px",
+    "balanceFontSize": "12px",
+    "addressFontSize": "12px",
+    "faucetFontSize": "12px",
+    "langGroupWidth": "58.2188px",
     "roleBtns": [
       {
         "id": "navbar-role-researcher",
         "text": "Nhà Nghiên Cứu",
-        "fontSize": "12.5px",
-        "padding": "0px 11px"
+        "fontSize": "12px",
+        "padding": "0px 8px"
       },
       {
         "id": "navbar-role-donor",
         "text": "Nhà Cung Cấp",
-        "fontSize": "12.5px",
-        "padding": "0px 11px"
+        "fontSize": "12px",
+        "padding": "0px 8px"
       },
       {
         "id": "navbar-role-admin",
         "text": "Quản Trị",
-        "fontSize": "12.5px",
-        "padding": "0px 11px"
+        "fontSize": "12px",
+        "padding": "0px 8px"
       }
     ]
   },

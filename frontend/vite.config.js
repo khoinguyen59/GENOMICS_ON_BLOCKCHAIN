@@ -66,12 +66,12 @@ export function isAllowedViteProxyRequest(req, configuredPort = 3000) {
   return true;
 }
 
-const stripBrowserOriginHeaders = (proxy) => {
+const makeStripBrowserOriginHeaders = (configuredPort = 3000) => (proxy) => {
   // F72 & IPFS-02: Validate same-origin loopback request FIRST, then strip browser Origin/Referer/Sec-Fetch-*
   // headers and normalize User-Agent so Kubo 0.32.1's RPC CSRF middleware accepts legitimate local requests
   // while cross-origin CSRF attempts are rejected with 403 Forbidden before reaching Kubo.
   proxy.on("proxyReq", (proxyReq, req, res) => {
-    if (req && !isAllowedViteProxyRequest(req, 3000)) {
+    if (req && !isAllowedViteProxyRequest(req, configuredPort)) {
       try {
         proxyReq.destroy();
       } catch {}
@@ -92,6 +92,7 @@ const stripBrowserOriginHeaders = (proxy) => {
 };
 
 function createIpfsProxyConfig(configuredPort = 3000) {
+  const stripBrowserOriginHeaders = makeStripBrowserOriginHeaders(configuredPort);
   const enforceSameOriginBypass = (req, res) => {
     if (!isAllowedViteProxyRequest(req, configuredPort)) {
       res.statusCode = 403;

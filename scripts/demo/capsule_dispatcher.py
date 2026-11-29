@@ -1587,8 +1587,19 @@ def _open_dispatcher_artifact_stream(
         acct = Account.from_key(private_key)
         parsed = urllib.parse.urlsplit(gw_base)
         eff_dom = str(siwe_domain or parsed.netloc).strip().lower()
-        base_path = parsed.path.rstrip("/")
-        full_uri = f"{parsed.scheme}://{parsed.netloc}{base_path}/ipfs/{urllib.parse.quote(clean_cid, safe='')}"
+        base_path = re.sub(r"/(?:v1/)?ipfs$", "", parsed.path.rstrip("/"), flags=re.IGNORECASE)
+        env_gw_base_path = str(os.getenv("GATEWAY_BASE_PATH", "")).strip().rstrip("/")
+        if env_gw_base_path and not env_gw_base_path.startswith("/"):
+            env_gw_base_path = "/" + env_gw_base_path
+        uri_base_path = base_path or env_gw_base_path
+        uri_scheme = (
+            parsed.scheme
+            if eff_dom == parsed.netloc.lower()
+            else ("http" if eff_dom.startswith(("127.0.0.1", "localhost", "[::1]")) else "https")
+        )
+        encoded_cid = urllib.parse.quote(clean_cid, safe="")
+        full_uri = f"{uri_scheme}://{eff_dom}{uri_base_path}/ipfs/{encoded_cid}"
+        req_url = f"{parsed.scheme}://{parsed.netloc}{base_path}/ipfs/{encoded_cid}"
         ts_now = int(time.time())
         nonce = f"disp-{os.urandom(12).hex()}"
         issued = datetime.fromtimestamp(ts_now, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -1617,7 +1628,7 @@ def _open_dispatcher_artifact_stream(
         if not sig_hex.startswith("0x"):
             sig_hex = "0x" + sig_hex
         req = urllib.request.Request(
-            f"{gw_base}/ipfs/{urllib.parse.quote(clean_cid, safe='')}",
+            req_url,
             method="GET",
             headers={
                 "Host": eff_dom,
@@ -3413,7 +3424,7 @@ def main():
     )
     parser.add_argument(
         "--ipfs-gateway",
-        default=os.getenv("DISPATCHER_IPFS_GATEWAY") or os.getenv("IPFS_ACCESS_GATEWAY_URL", ""),
+        default=os.getenv("DISPATCHER_IPFS_GATEWAY") or os.getenv("IPFS_GATEWAY_URL") or os.getenv("IPFS_ACCESS_GATEWAY_URL", ""),
         help="URL Private IPFS Access Gateway de tai va xac minh ciphertext qua EIP-4361 SIWE truoc khi giao khoa",
     )
     parser.add_argument(

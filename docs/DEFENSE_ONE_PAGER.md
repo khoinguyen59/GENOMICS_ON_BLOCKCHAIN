@@ -32,9 +32,9 @@
 ### 2.2. Hai ràng buộc bảo mật bắt buộc & Ma trận 30 ngày tranh chấp
 - **Ràng buộc 1 — Quyền sở hữu trực tiếp (`onlyDataOwner` / `onlyMutableDataOwner`):** Đối chiếu trực tiếp `GenomicNFT.ownerOf(tokenId) == msg.sender`; người lạ hoặc chủ cũ sau khi bán NFT gọi cập nhật giá/trạng thái/cấp quyền lập tức revert `NotDataOwner()`.
 - **Ràng buộc 2 — Kiểm định thanh toán chặt (`_validatePurchase` + `SafeERC20`):** Chặn tự mua (`OwnerCannotBuyOwnData`), chặn dữ liệu không hoạt động (`DataNotActive`), chặn trượt giá (`PriceExceedsMax`), và revert nếu thiếu số dư hoặc `allowance` `$GENO`.
-- **Ma trận biên thời gian trọng tài 30 ngày (`DISPUTE_ARBITRATION_TIMEOUT = 30 days` kể từ `disputedAt = T0`):**
-  - `block.timestamp <= T0 + 30 days` (gồm đúng mốc biên `== T0 + 30 days`): Trọng tài xử lý được qua `resolveEscrowDispute`; người mua chưa được tự rút (`DisputeTimeoutNotReached`).
-  - `block.timestamp > T0 + 30 days` (`>= T0 + 30 days + 1s`): Mở `claimDisputeTimeoutRefund` cho người mua rút lại `100% $GENO` và khóa trễ hạn của trọng tài (`DisputeArbitrationExpired`) chống chi tiêu kép.
+- **Ma trận biên thời gian trọng tài 30 ngày (`DISPUTE_ARBITRATION_TIMEOUT = 30 days` kể từ `escrowDisputedAt = T0`):**
+  - `block.timestamp < T0 + 30 days`: Trọng tài phân xử qua `resolveEscrowDispute`; người mua chưa được tự rút hoàn tiền (revert `DisputeArbitrationActive()`).
+  - `block.timestamp >= T0 + 30 days` (gồm đúng mốc biên `== T0 + 30 days`): Mở `claimDisputeTimeoutRefund` cho người mua rút lại `100% $GENO`; khi ký quỹ còn mở, giao dịch tất toán hợp lệ nào (`claimDisputeTimeoutRefund` hoặc `resolveEscrowDispute`) khớp lệnh trước sẽ chốt bất biến `E6: released XOR refunded`, giao dịch sau tự động revert `EscrowNotActive()` chống chi tiêu kép.
 
 ---
 

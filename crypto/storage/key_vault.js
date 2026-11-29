@@ -9,6 +9,8 @@ import {
   importPrivateKey,
   packageKeyCapsule,
   decryptKeyCapsule,
+  packageCohortSearchKeyEnvelope,
+  unwrapCohortSearchKeyEnvelope,
   assertStrongRsaPublicKey,
   assertStrongRsaPrivateKey,
 } from "../core/asymmetric.js";
@@ -29,6 +31,7 @@ export const MIN_VAULT_PASSPHRASE_LENGTH = 12;
 const LEGACY_PBKDF2_ITERATIONS = 100_000;
 const WALLET_BACKUP_PBKDF2_ITERATIONS = 100_000;
 const BUYER_SCOPE_PREFIX = "buyer:";
+const COHORT_SALT_SCOPE_PREFIX = "cohort_salt:";
 const VAULT_BACKUP_CONFIRMED_PREFIX = "GENO_VAULT_BACKUP_CONFIRMED_V2:";
 const WEAK_PASSPHRASE_ROOTS = new Set([
   "password",
@@ -133,9 +136,78 @@ export function clearVaultMemoryCache() {
   activeVaultAccount = "";
 }
 
+async function deriveCohortEntriesAesKey(cleanSalt, usage) {
+  const matBytes = new TextEncoder().encode(`GENOCHAIN_COHORT_ENTRIES_KEY_V1:${cleanSalt}`);
+  let digestView = null;
+  try {
+    const digestBuf = await cryptoObj.subtle.digest("SHA-256", matBytes);
+    digestView = new Uint8Array(digestBuf);
+    return await cryptoObj.subtle.importKey(
+      "raw",
+      digestView,
+      { name: "AES-GCM", length: 256 },
+      false,
+      [usage]
+    );
+  } finally {
+    matBytes.fill(0);
+    if (digestView) digestView.fill(0);
+  }
+}
+
+async function persistCohortSaltRecordToIdb(norm, cleanScope, record) {
+  const idbPresent =
+    (typeof window !== "undefined" && Boolean(window.indexedDB)) ||
+    typeof indexedDB !== "undefined";
+  if (!idbPresent) return false;
+  const scopedKey = `${COHORT_SALT_SCOPE_PREFIX}${norm}:${cleanScope}`;
+  let serializedValue = "";
+  try {
+    const kp = await loadPersistentKeyPair(norm);
+    if (kp?.publicKey && record.salt.length <= 190) {
+      const rsaEnvJson = await packageCohortSearchKeyEnvelope(record.salt, kp.publicKey, {
+        cohortId: cleanScope,
+      });
+      const entriesIv = cryptoObj.getRandomValues(new Uint8Array(12));
+      const entriesPlain = new TextEncoder().encode(JSON.stringify(record.entries || []));
+      let entriesCipherHex = "";
+      try {
+        const entriesKey = await deriveCohortEntriesAesKey(record.salt, "encrypt");
+        const encBuf = await cryptoObj.subtle.encrypt(
+          { name: "AES-GCM", iv: entriesIv },
+          entriesKey,
+          entriesPlain
+        );
+        entriesCipherHex = toHex(new Uint8Array(encBuf));
+      } finally {
+        entriesPlain.fill(0);
+      }
+      serializedValue = JSON.stringify({
+        format: "GENOCHAIN_IDB_COHORT_SALT_V2",
+        scopeId: cleanScope,
+        rsaEnvelope: rsaEnvJson,
+        entriesIvHex: toHex(entriesIv),
+        entriesCipherHex,
+      });
+    } else {
+      serializedValue = JSON.stringify({
+        format: "GENOCHAIN_IDB_COHORT_SALT_PLAIN_V1",
+        scopeId: cleanScope,
+        salt: record.salt,
+        entries: record.entries || [],
+      });
+    }
+    await withStore("vault_capsules", "readwrite", (s) => s.put(serializedValue, scopedKey));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 /**
  * PRIV-03: Persist a cohort blind-tag search salt (and optional tag descriptors) scoped to `account`
- * so private cohort salts survive across browser sessions via Sovereign Key Vault V2 backups.
+ * in both memory AND IndexedDB v2 (`GenomicsKeyStoreDB` -> `vault_capsules`, RSA-OAEP + AES-GCM wrapped
+ * when account keypair exists) so private cohort salts survive across browser sessions and reloads.
  * Never mutates module-global `activeVaultAccount`.
  */
 export function saveCohortBlindSaltPersistent(account, scopeId, salt, entries = []) {
@@ -153,17 +225,34 @@ export function saveCohortBlindSaltPersistent(account, scopeId, salt, entries = 
         .filter((e) => e && typeof e.key === "string" && typeof e.value === "string")
         .map((e) => ({ key: e.key.trim(), value: e.value.trim() }))
     : [];
+  const record = { scopeId: cleanScope, salt: cleanSalt, entries: cleanEntries };
   let acctMap = memCohortSaltStore.get(norm);
   if (!acctMap) {
     acctMap = new Map();
     memCohortSaltStore.set(norm, acctMap);
   }
-  acctMap.set(cleanScope, { scopeId: cleanScope, salt: cleanSalt, entries: cleanEntries });
+  acctMap.set(cleanScope, record);
+  void persistCohortSaltRecordToIdb(norm, cleanScope, record);
   return true;
 }
 
 /**
- * PRIV-03: Load a persisted cohort blind-tag salt record for `(account, scopeId)`, or null if absent.
+ * PRIV-03: Awaitable IndexedDB + memory persistence helper for cohort blind-tag search salts.
+ * Never mutates module-global `activeVaultAccount`.
+ */
+export async function persistCohortBlindSaltAsync(account, scopeId, salt, entries = []) {
+  saveCohortBlindSaltPersistent(account, scopeId, salt, entries);
+  const norm = normalizeRequiredAccount(account, "persistCohortBlindSaltAsync");
+  const cleanScope = String(scopeId).trim();
+  const record = memCohortSaltStore.get(norm)?.get(cleanScope);
+  if (record) {
+    await persistCohortSaltRecordToIdb(norm, cleanScope, record);
+  }
+  return true;
+}
+
+/**
+ * PRIV-03: Load a persisted cohort blind-tag salt record from memory cache for `(account, scopeId)`, or null if absent.
  * Never mutates module-global `activeVaultAccount`.
  */
 export function loadCohortBlindSaltPersistent(account, scopeId) {
@@ -174,6 +263,107 @@ export function loadCohortBlindSaltPersistent(account, scopeId) {
   const acctMap = memCohortSaltStore.get(norm);
   if (!acctMap) return null;
   return acctMap.get(String(scopeId).trim()) || null;
+}
+
+/**
+ * PRIV-03: Load all persisted cohort blind-tag salt records for `account` across IndexedDB v2 + memory,
+ * unwrapping RSA-OAEP + AES-GCM records in RAM when present and hydrating the session cache.
+ * Never mutates module-global `activeVaultAccount`.
+ */
+export async function getAllCohortBlindSaltsPersistent(account) {
+  const norm = normalizeRequiredAccount(account, "getAllCohortBlindSaltsPersistent");
+  const prefix = `${COHORT_SALT_SCOPE_PREFIX}${norm}:`;
+  const rawIdbRows = [];
+  const idbPresent =
+    (typeof window !== "undefined" && Boolean(window.indexedDB)) ||
+    typeof indexedDB !== "undefined";
+  if (idbPresent) {
+    try {
+      const db = await openKeyDatabase();
+      if (db) {
+        try {
+          await new Promise((resolve, reject) => {
+            const tx = db.transaction("vault_capsules", "readonly");
+            tx.onerror = () => reject(tx.error || new Error("IndexedDB cohort salt scan failed."));
+            tx.onabort = () => reject(tx.error || new Error("IndexedDB cohort salt scan aborted."));
+            const req = tx.objectStore("vault_capsules").openCursor();
+            req.onsuccess = (e) => {
+              const c = e.target.result;
+              if (c) {
+                if (typeof c.key === "string" && c.key.startsWith(prefix) && typeof c.value === "string") {
+                  rawIdbRows.push({ scopeId: c.key.slice(prefix.length), rawValue: c.value });
+                }
+                c.continue();
+              } else {
+                resolve();
+              }
+            };
+            req.onerror = () => reject(req.error);
+          });
+        } finally {
+          try { if (typeof db.close === "function") db.close(); } catch { /* ignore */ }
+        }
+      }
+    } catch {
+      // Ignore restricted IDB read errors; fall back to memory store
+    }
+  }
+
+  let acctMap = memCohortSaltStore.get(norm);
+  if (rawIdbRows.length > 0) {
+    const kp = await loadPersistentKeyPair(norm);
+    for (const row of rawIdbRows) {
+      try {
+        const parsed = JSON.parse(row.rawValue);
+        if (parsed?.format === "GENOCHAIN_IDB_COHORT_SALT_V2" && kp?.privateKey && parsed.rsaEnvelope) {
+          const unwrapped = await unwrapCohortSearchKeyEnvelope(parsed.rsaEnvelope, kp.privateKey);
+          let restoredEntries = [];
+          if (parsed.entriesIvHex && parsed.entriesCipherHex) {
+            const entriesKey = await deriveCohortEntriesAesKey(unwrapped.cohortSalt, "decrypt");
+            const decBuf = await cryptoObj.subtle.decrypt(
+              { name: "AES-GCM", iv: fromHex(parsed.entriesIvHex) },
+              entriesKey,
+              fromHex(parsed.entriesCipherHex)
+            );
+            const decBytes = new Uint8Array(decBuf);
+            try {
+              const arr = JSON.parse(new TextDecoder().decode(decBytes));
+              if (Array.isArray(arr)) restoredEntries = arr;
+            } finally {
+              decBytes.fill(0);
+            }
+          }
+          if (!acctMap) {
+            acctMap = new Map();
+            memCohortSaltStore.set(norm, acctMap);
+          }
+          if (!acctMap.has(row.scopeId)) {
+            acctMap.set(row.scopeId, {
+              scopeId: row.scopeId,
+              salt: unwrapped.cohortSalt,
+              entries: restoredEntries,
+            });
+          }
+        } else if (parsed?.format === "GENOCHAIN_IDB_COHORT_SALT_PLAIN_V1" && typeof parsed.salt === "string") {
+          if (!acctMap) {
+            acctMap = new Map();
+            memCohortSaltStore.set(norm, acctMap);
+          }
+          if (!acctMap.has(row.scopeId)) {
+            acctMap.set(row.scopeId, {
+              scopeId: row.scopeId,
+              salt: parsed.salt,
+              entries: Array.isArray(parsed.entries) ? parsed.entries : [],
+            });
+          }
+        }
+      } catch {
+        // Ignore malformed or rotated-key IDB cohort record
+      }
+    }
+  }
+
+  return acctMap ? Array.from(acctMap.values()) : [];
 }
 
 /**
@@ -642,7 +832,13 @@ export async function getAllOwnerCapsulesPersistent(account = null) {
   // H-05: Exact scopePrefix matches ALWAYS win; fallback ONLY on legacy 'global:' or colon-less keys
   // (NEVER foreign 0x...: keys, and legacy fallback can NEVER overwrite an exact scopePrefix entry!)
   const classifyOwnerKey = (key, capStr) => {
-    if (typeof key !== "string" || key.startsWith(BUYER_SCOPE_PREFIX)) return null;
+    if (
+      typeof key !== "string" ||
+      key.startsWith(BUYER_SCOPE_PREFIX) ||
+      key.startsWith(COHORT_SALT_SCOPE_PREFIX)
+    ) {
+      return null;
+    }
     if (key.startsWith(scopePrefix)) {
       return { kind: "exact", bareCid: key.slice(scopePrefix.length) };
     }
@@ -991,9 +1187,7 @@ export async function exportSovereignKeyVault(params = {}) {
   const capsuleCount = capsules.length + buyerCapsules.length;
   const ownerCapsuleCount = capsules.length;
   const buyerCapsuleCount = buyerCapsules.length;
-  const cohortSalts = memCohortSaltStore.has(normAccount)
-    ? Array.from(memCohortSaltStore.get(normAccount).values())
-    : [];
+  const cohortSalts = await getAllCohortBlindSaltsPersistent(normAccount);
   const payloadBytes = new TextEncoder().encode(JSON.stringify({
     version: "GENOCHAIN-SOVEREIGN-VAULT-v2",
     account: normAccount,
@@ -1203,7 +1397,7 @@ export async function importSovereignKeyVault(params = {}) {
     for (const item of payload.cohortSalts) {
       if (item && item.scopeId && typeof item.salt === "string" && item.salt.trim()) {
         try {
-          saveCohortBlindSaltPersistent(norm, item.scopeId, item.salt, item.entries || []);
+          await persistCohortBlindSaltAsync(norm, item.scopeId, item.salt, item.entries || []);
         } catch {}
       }
     }

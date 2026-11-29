@@ -19,7 +19,7 @@
 
 ## 2. Quy Trình Triển Khai Sepolia / Base Sepolia Không Phá Cấu Hình Localhost
 
-`scripts/deploy/deploy.js` đã hỗ trợ tự động lưu trữ lịch sử triển khai theo mạng tại `frontend/src/contracts/deploy_history/` và cờ bảo vệ `REUSE_EXISTING_DEPLOY=1`:
+`scripts/deploy/deploy.js` đã hỗ trợ tự động lưu trữ lịch sử triển khai theo mạng tại `.local/deploy_history/` (hoặc `DEPLOY_HISTORY_DIR`) và cờ bảo vệ `REUSE_EXISTING_DEPLOY=1`:
 
 ```bash
 # Bước 1: Sao lưu cấu hình localhost hiện hành trước khi chạy deploy testnet
@@ -30,8 +30,14 @@ export SEPOLIA_RPC_URL="https://ethereum-sepolia-rpc.publicnode.com"
 export DEPLOYER_PRIVATE_KEY="0x<KHOA_RIENG_VI_TESTNET_CHI_DUNG_CHO_DEMO>"
 export TREASURY_ADDRESS="0x<DIA_CHI_VI_TREASURY_NHAN_GENO>"
 
-# Bước 3: Triển khai chế độ sản xuất an toàn (bật Commit-Reveal, tắt Faucet mở, bỏ seed mẫu nặng)
-SKIP_SEEDING=1 DISABLE_FAUCET=1 npx hardhat run scripts/deploy/deploy.js --network sepolia
+# Bước 3A (Chế độ Demo Học Thuật Testnet 1 ví EOA — tường minh bật cờ cho phép VK dev & EOA owner):
+ALLOW_EOA_OWNER_NONLOCAL=1 ALLOW_DEV_ZK_VK_ON_NONLOCAL=1 SKIP_SEEDING=1 DISABLE_FAUCET=1 \
+  npx hardhat run scripts/deploy/deploy.js --network sepolia
+
+# (Hoặc Bước 3B — Chế độ Quản Trị Sovereign Timelock chuẩn sản xuất):
+# ENABLE_TIMELOCK=1 TIMELOCK_PROPOSERS="0x..." TIMELOCK_EXECUTORS="0x..." \
+#   VERIFIED_ZK_CEREMONY_VK_PATH="path/to/ceremony_vk.json" SKIP_SEEDING=1 DISABLE_FAUCET=1 \
+#   npx hardhat run scripts/deploy/deploy.js --network sepolia
 
 # Bước 4: Chạy kiểm định hậu triển khai trên mạng Sepolia (xác nhận bytecode, VK hash, Commit-Reveal, RBAC)
 npx hardhat run scripts/deploy/verify_deployment.js --network sepolia

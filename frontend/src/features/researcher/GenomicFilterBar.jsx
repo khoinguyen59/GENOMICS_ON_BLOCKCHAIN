@@ -70,7 +70,7 @@ export default function GenomicFilterBar({ children, onPurchase }) {
     datasets
   } = useDatasets();
 
-  const { viewMode, setViewMode, contracts, showToast } = useWeb3();
+  const { viewMode, setViewMode, contracts, showToast, account, researcherKeyPair } = useWeb3();
   const { t, lang } = useLanguage();
 
   const [blindKey, setBlindKey] = useState("gene");
@@ -92,7 +92,9 @@ export default function GenomicFilterBar({ children, onPurchase }) {
         traitValue: blindVal.trim(),
         datasetSalt: blindSalt.trim() || "GENOCHAIN_COHORT_SALT_V1",
         datasets,
-        contracts
+        contracts,
+        account,
+        researcherKeyPair
       });
       setBlindMatchIds(res.matchingIds);
       setBlindTagHex(res.blindTag);

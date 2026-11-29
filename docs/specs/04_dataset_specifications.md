@@ -31,7 +31,7 @@ Hạ tầng GenoChain (Smart Contracts, WebCrypto Client-Side Encryption, IPFS S
 
 ## 3. Danh Mục 13 Bộ Dữ Liệu Mẫu (Preset Catalog)
 
-Toàn bộ 13 dataset mẫu dưới đây đều là tệp văn bản thuần (`.vcf`, `.fastq`, `.fa`; không có tệp nhị phân `.bam`/`.c4gh`/`.vcf.gz` tĩnh đóng gói sẵn trong kho) tích hợp trong hai thư mục tĩnh của Frontend — **`frontend/public/samples/`** (URL `/samples/`, 4 mẫu biến thể đơn lẻ: `ALDH2`, `LCT`, `ABCC11`, `CYP1A2`) và **`frontend/public/datasets/`** (URL `/datasets/`, 9 bộ đối chứng quần thể & giải trình tự: `KHV_1000G`, `NA12878_GIAB`, `ACTN3`, `HERC2`, `TAS2R38`, `EDAR`, `Illumina_WGS_reads_sample.fastq`, `GRCh38_chrM_mitochondrial.fa`, `SAMtools_bcftools_view.vcf`) — và ánh xạ đầy đủ qua `frontend/src/services/vcf/presetCatalog.js`:
+Toàn bộ 13 dataset mẫu dưới đây đều là tệp văn bản thuần (`.vcf`, `.fastq`, `.fa`; không có tệp nhị phân `.bam`/`.c4gh`/`.vcf.gz` tĩnh đóng gói sẵn trong kho) được cách ly ngoài `frontend/public/` (`FE-01`: lưu tệp nguồn tại **`data/seed_samples/`** gồm 4 mẫu biến thể đơn lẻ `ALDH2`, `LCT`, `ABCC11`, `CYP1A2` và **`data/diverse_real_datasets/`** gồm các bộ đối chứng quần thể & giải trình tự `KHV_1000G`, `NA12878_GIAB`, `ACTN3`, `HERC2`, `TAS2R38`, `EDAR`, `Illumina_WGS_reads_sample.fastq`, `GRCh38_chrM_mitochondrial.fa`, `SAMtools_bcftools_view.vcf`), đồng thời cấp mẫu tổng hợp trong RAM cho giao diện qua `frontend/src/services/vcf/presetSyntheticSamples.js` & `frontend/src/services/vcf/presetCatalog.js`:
 
 | ID Preset | Tên Dữ Liệu Mẫu | Gen / Locus | Biến Dị (rsId) | Phân Loại | Đường Dẫn Tĩnh | Giá ($GENO) | Thời Hạn | Quần Thể |
 | :--- | :--- | :--- | :--- | :--- | :--- | :---: | :---: | :--- |
@@ -85,18 +85,18 @@ Mỗi dataset khi đăng ký on-chain đều có một tệp metadata JSON công
     }
   ],
   "phenotypicFeatures": [
-    { "type": { "id": "SO:0000694", "label": "Population Genomic SNP Callset" }, "excluded": false },
-    { "type": { "id": "HANCESTRO:0021", "label": "Vietnamese Kinh (1000 Genomes: KHV)" }, "excluded": false }
+    { "type": { "id": "HP:0000005", "label": "Population Genomic SNP Callset" }, "excluded": false },
+    { "type": { "id": "HANCESTRO:0391", "label": "Vietnamese Kinh (1000 Genomes: KHV)" }, "excluded": false }
   ],
   "diseases": [
-    { "term": { "id": "SO:0000694", "label": "1000 Genomes Project - KHV Cohort WGS" } }
+    { "term": { "id": "HP:0000005", "label": "1000 Genomes Project - KHV Cohort WGS" } }
   ],
   "interpretations": [
     {
       "id": "interpretation-ANON_7f3a1b9c2d4e5f60",
       "progressStatus": "COMPLETED",
       "diagnosis": {
-        "disease": { "id": "SO:0000694", "label": "1000 Genomes Project - KHV Cohort WGS" },
+        "disease": { "id": "HP:0000005", "label": "1000 Genomes Project - KHV Cohort WGS" },
         "genomicInterpretations": [
           {
             "subjectOrBiosampleId": "ANON_7f3a1b9c2d4e5f60",
@@ -117,16 +117,16 @@ Mỗi dataset khi đăng ký on-chain đều có một tệp metadata JSON công
     }
   ],
   "metaData": {
-    "created": "2026-01-01T00:00:00.000Z",
+    "created": "2026-11-29T00:00:00.000Z",
     "createdBy": "GenomicsBlockchainRegistry_v2",
     "resources": [
       {
-        "id": "so",
-        "name": "Sequence Ontology",
-        "url": "http://purl.obolibrary.org/obo/so.owl",
+        "id": "hp",
+        "name": "Human Phenotype Ontology",
+        "url": "http://purl.obolibrary.org/obo/hp.owl",
         "version": "2026-01-01",
-        "namespacePrefix": "SO",
-        "iriPrefix": "http://purl.obolibrary.org/obo/SO_"
+        "namespacePrefix": "HP",
+        "iriPrefix": "http://purl.obolibrary.org/obo/HP_"
       },
       {
         "id": "hancestro",
@@ -191,7 +191,7 @@ Mỗi dataset khi đăng ký on-chain đều có một tệp metadata JSON công
 ## 5. Hướng Dẫn Sửa Đổi & Mở Rộng Dataset Sau Này
 
 Khi muốn thêm bộ dữ liệu mới hoặc thay thế dữ liệu phục vụ nghiên cứu lâm sàng / bài tập thực hành khác:
-1. **Bước 1 (Thêm tệp nguồn):** Đặt tệp dữ liệu (`.vcf`, `.vcf.gz`, `.bam`, `.c4gh`, `.fastq`, `.fa`, `.pdf`) vào thư mục `frontend/public/samples/` hoặc `frontend/public/datasets/`.
-2. **Bước 2 (Khai báo cấu hình):** Bổ sung mục cấu hình mới vào `frontend/src/services/vcf/presetCatalog.js`.
+1. **Bước 1 (Thêm tệp nguồn):** Đặt tệp dữ liệu (`.vcf`, `.vcf.gz`, `.bam`, `.c4gh`, `.fastq`, `.fa`, `.pdf`) vào thư mục cách ly ngoài web root `data/seed_samples/` hoặc `data/diverse_real_datasets/` (tuyệt đối không đặt dữ liệu gen dạng rõ trong `frontend/public/`).
+2. **Bước 2 (Khai báo cấu hình):** Bổ sung mục cấu hình và mẫu tổng hợp tương ứng vào `frontend/src/services/vcf/presetSyntheticSamples.js` & `frontend/src/services/vcf/presetCatalog.js`.
 3. **Bước 3 (Cập nhật seed metadata nếu cần):** Chạy `npx hardhat run scripts/deploy/deploy.js --network localhost` để mã hóa, ghim IPFS và đồng bộ `frontend/src/contracts/seedMetadata.json`.
 4. **Không cần chỉnh sửa Smart Contract:** Smart Contract chấp nhận bất kỳ tệp dữ liệu nào mà không đòi hỏi chỉnh sửa logic hay cấu trúc hợp đồng.

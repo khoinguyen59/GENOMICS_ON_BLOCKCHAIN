@@ -657,35 +657,89 @@ def main():
     pinned_summary_cid = kubo_sum_cid or compute_ipfs_cidv0(encrypted_summary_payload)
 
     # 2-Layer Privacy GA4GH Phenopacket v2 (public cohort shell + AES-256-GCM encrypted clinical payload)
-    clinical_meta_bytes = json.dumps(
-        {
-            "id": f"clinical-{pseudonym_subj}",
-            "subject": {"id": pseudonym_subj, "taxonomy": {"id": "NCBITaxon:9606", "label": "Homo sapiens"}},
-            "phenotypicFeatures": [{"type": {"id": "HANCESTRO:0391", "label": "Vietnamese Kinh"}}],
-            "metaData": {"created": now_iso, "phenopacketSchemaVersion": "2.0.0"},
+    ncbitaxon_res = {
+        "id": "ncbitaxon",
+        "name": "NCBI Organismal Classification",
+        "url": "http://purl.obolibrary.org/obo/ncbitaxon.owl",
+        "version": "2026-01-01",
+        "namespacePrefix": "NCBITaxon",
+        "iriPrefix": "http://purl.obolibrary.org/obo/NCBITaxon_",
+    }
+    hancestro_res = {
+        "id": "hancestro",
+        "name": "Human Ancestry Ontology",
+        "url": "http://purl.obolibrary.org/obo/hancestro.owl",
+        "version": "2026-01-01",
+        "namespacePrefix": "HANCESTRO",
+        "iriPrefix": "http://purl.obolibrary.org/obo/HANCESTRO_",
+    }
+    hp_res = {
+        "id": "hp",
+        "name": "Human Phenotype Ontology",
+        "url": "http://purl.obolibrary.org/obo/hp.owl",
+        "version": "2026-01-01",
+        "namespacePrefix": "HP",
+        "iriPrefix": "http://purl.obolibrary.org/obo/HP_",
+    }
+    clinical_meta_obj = {
+        "id": f"clinical-{pseudonym_subj}",
+        "subject": {
+            "id": pseudonym_subj,
+            "sex": "UNKNOWN_SEX",
+            "karyotypicSex": "UNKNOWN_KARYOTYPE",
+            "taxonomy": {"id": "NCBITaxon:9606", "label": "Homo sapiens"},
         },
-        separators=(",", ":"),
-    ).encode("utf-8")
+        "phenotypicFeatures": [
+            {"type": {"id": "HP:0001939", "label": "Acetaldehyde Metabolism Polymorphism"}},
+            {"type": {"id": "HANCESTRO:0391", "label": "Vietnamese Kinh"}},
+        ],
+        "diseases": [{"term": {"id": "HP:0001939", "label": "Acetaldehyde Metabolism Polymorphism"}}],
+        "metaData": {
+            "created": now_iso,
+            "createdBy": "GenomicsBlockchainRegistry_v2",
+            "resources": [ncbitaxon_res, hancestro_res, hp_res],
+            "phenopacketSchemaVersion": "2.0.0",
+        },
+    }
+    clinical_meta_bytes = json.dumps(clinical_meta_obj, separators=(",", ":")).encode("utf-8")
     pheno_iv = os.urandom(12)
-    enc_clinical_hex = (pheno_iv + AESGCM(summary_key).encrypt(pheno_iv, clinical_meta_bytes, None)).hex()
+    enc_clinical_hex = (
+        pheno_iv + AESGCM(summary_key).encrypt(pheno_iv, clinical_meta_bytes, b"GENOCHAIN-AES256GCM-SINGLE-V1")
+    ).hex()
     public_meta_bytes = json.dumps(
         {
             "id": f"public-cohort-{pseudonym_subj[:16]}",
-            "subject": {"id": pseudonym_subj, "taxonomy": {"id": "NCBITaxon:9606", "label": "Homo sapiens"}},
+            "files": [
+                {
+                    "uri": f"ipfs://{pinned_raw_cid}",
+                    "fileAttributes": {
+                        "fileFormat": "VCF v4.2",
+                        "isEncrypted": "true",
+                        "encryptionAlgorithm": "AES-256-GCM",
+                        "rawDataHash": f"0x{raw_data_hash.hex()}",
+                    },
+                },
+                {
+                    "uri": f"ipfs://{pinned_summary_cid}",
+                    "fileAttributes": {
+                        "fileFormat": "application/pdf",
+                        "isEncrypted": "true",
+                        "encryptionAlgorithm": "AES-256-GCM",
+                        "summaryDataHash": f"0x{summary_artifact_hash.hex()}",
+                    },
+                },
+            ],
+            "subject": {
+                "id": pseudonym_subj,
+                "sex": "UNKNOWN_SEX",
+                "karyotypicSex": "UNKNOWN_KARYOTYPE",
+                "taxonomy": {"id": "NCBITaxon:9606", "label": "Homo sapiens"},
+            },
             "phenotypicFeatures": [],
             "metaData": {
                 "created": now_iso,
                 "createdBy": "GenoChain Two-Layer GA4GH Pipeline",
-                "resources": [
-                    {
-                        "id": "ncbitaxon",
-                        "name": "NCBI Organismal Classification",
-                        "url": "http://purl.obolibrary.org/obo/ncbitaxon.owl",
-                        "version": "2026-01-01",
-                        "namespacePrefix": "NCBITaxon",
-                        "iriPrefix": "http://purl.obolibrary.org/obo/NCBITaxon_",
-                    }
-                ],
+                "resources": [ncbitaxon_res],
                 "phenopacketSchemaVersion": "2.0.0",
                 "externalReferences": [
                     {"id": "GENOMICS_BLOCKCHAIN_INTEGRITY", "description": f"SHA-256 rawDataHash: 0x{raw_data_hash.hex()}"},
@@ -878,6 +932,7 @@ def main():
     )
     chain_raw_cid = str(chain_data["rawCiphertextCid"])
     chain_sum_cid = str(chain_data["summaryCiphertextCid"])
+    chain_meta_cid = str(chain_data["metadataCid"])
     chain_hashes = registry_contract.functions.getArtifactHashes(target_data_id).call()
     onchain_raw_hash_bytes = bytes(chain_hashes[0])
     onchain_sum_hash_bytes = bytes(chain_hashes[1])
@@ -907,7 +962,32 @@ def main():
     print(f"[VERIFIED] Raw VCF SHA-256 khớp on-chain TRƯỚC khi giải mã: 0x{dl_raw_sha.hex()}")
     decrypted_vcf_text = AESGCM(unwrapped_raw_key).decrypt(dl_raw_ct[:12], dl_raw_ct[12:], None).decode("utf-8")
     assert decrypted_vcf_text == raw_vcf_content
-    print("[VERIFIED] Giải mã cả Raw VCF lẫn Báo cáo PDF đa dòng khớp 100% với bản gốc!")
+
+    # 7b-meta. 2-Layer GA4GH Phenopacket v2: Verify metadataCid SHA-256 against getArtifactHashes()[2] BEFORE decrypting!
+    dl_meta_bytes = fetch_from_kubo(chain_meta_cid, kubo_rpc=kubo_rpc, allow_offline=offline_allowed)
+    if dl_meta_bytes is None:
+        dl_meta_bytes = public_meta_bytes
+    dl_meta_sha = compute_raw_hash(dl_meta_bytes)
+    assert dl_meta_sha == onchain_meta_hash_bytes, "GA4GH Phenopacket metadataHash mismatch against getArtifactHashes!"
+    print(f"[VERIFIED] GA4GH Phenopacket JSON SHA-256 khớp on-chain TRƯỚC khi đọc: 0x{dl_meta_sha.hex()}")
+    parsed_public_meta = json.loads(dl_meta_bytes.decode("utf-8"))
+    enc_pheno_ref = next(
+        (
+            r["description"].split("AES-256-GCM:", 1)[1]
+            for r in parsed_public_meta.get("metaData", {}).get("externalReferences", [])
+            if r.get("id") == "GENOCHAIN_ENCRYPTED_PHENOPACKET_V2"
+        ),
+        "",
+    )
+    assert enc_pheno_ref, "Missing GENOCHAIN_ENCRYPTED_PHENOPACKET_V2 envelope in public cohort Phenopacket!"
+    enc_pheno_bytes = bytes.fromhex(enc_pheno_ref)
+    decrypted_clinical_meta = json.loads(
+        AESGCM(unwrapped_sum_key)
+        .decrypt(enc_pheno_bytes[:12], enc_pheno_bytes[12:], b"GENOCHAIN-AES256GCM-SINGLE-V1")
+        .decode("utf-8")
+    )
+    assert decrypted_clinical_meta == clinical_meta_obj
+    print("[VERIFIED] Giải mã trọn bộ 3 artifact (Raw VCF + Báo cáo PDF đa dòng + Clinical Phenopacket v2) khớp 100%!")
 
     # 7c. DEMO-04: Secondary Market Escrow Settlement (90% -> Owner 2, 10% EIP-2981 Royalty -> Original Creator Owner 1!)
     print("\n--- Step 7c: Secondary Escrow Settlement & EIP-2981 Royalty Conservation ---")

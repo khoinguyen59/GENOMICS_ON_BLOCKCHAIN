@@ -1118,7 +1118,10 @@ function resolveSiweDomainAndUri({
         const parsed = new URL(fullBase);
         if (!resolvedDomain) resolvedDomain = parsed.host.toLowerCase();
         if (!resolvedUri) {
-          const cleanPath = parsed.pathname === "/" ? "" : parsed.pathname.replace(/\/+$/, "");
+          const cleanPath =
+            parsed.pathname === "/"
+              ? ""
+              : parsed.pathname.replace(/\/+$/, "").replace(/\/(?:v1\/)?ipfs$/i, "");
           const reqPath =
             action === "upload"
               ? `${cleanPath}/api/v0/upload`

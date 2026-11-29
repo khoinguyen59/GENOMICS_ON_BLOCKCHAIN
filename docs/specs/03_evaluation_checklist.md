@@ -326,10 +326,10 @@
 ### X.4. Mẫu Dữ Liệu Di Truyền Thực Tế (Real Genomic Datasets Verification)
 | Mục | Quy chuẩn kỹ thuật |
 | :--- | :--- |
-| **Input** | - Các bộ dữ liệu di truyền người thực tế được chuẩn hóa:<br>&nbsp;&nbsp;• `NA12878_chr20_sample.vcf` (NIST GIAB NA12878 Chr20 Germline WGS Benchmark, CEPH/Utah Pedigree — `frontend/public/datasets/`)<br>&nbsp;&nbsp;• `ALDH2_alcohol_flush_rs671.vcf` (Kiểu gen ALDH2 chuyển hóa cồn - East Asian — `frontend/public/samples/`)<br>&nbsp;&nbsp;• `ABCC11_earwax_type_rs17822931.vcf` (Kiểu gen ABCC11 quy định dạng ráy tai — `frontend/public/samples/`)<br>&nbsp;&nbsp;• `CYP1A2_caffeine_metabolism_rs762551.vcf` (Dược di truyền CYP1A2 tốc độ thanh thải caffeine ở gan — `frontend/public/samples/`) |
+| **Input** | - Các bộ dữ liệu di truyền người thực tế được chuẩn hóa (cách ly ngoài `frontend/public/` theo `FE-01`):<br>&nbsp;&nbsp;• `NA12878_chr20_sample.vcf` (NIST GIAB NA12878 Chr20 Germline WGS Benchmark, CEPH/Utah Pedigree — `data/diverse_real_datasets/`)<br>&nbsp;&nbsp;• `ALDH2_alcohol_flush_rs671.vcf` (Kiểu gen ALDH2 chuyển hóa cồn - East Asian — `data/seed_samples/`)<br>&nbsp;&nbsp;• `ABCC11_earwax_type_rs17822931.vcf` (Kiểu gen ABCC11 quy định dạng ráy tai — `data/seed_samples/`)<br>&nbsp;&nbsp;• `CYP1A2_caffeine_metabolism_rs762551.vcf` (Dược di truyền CYP1A2 tốc độ thanh thải caffeine ở gan — `data/seed_samples/`) |
 | **Action** | Nạp lần lượt các file vào hệ thống và kiểm thử luồng mã hóa, đăng ký, tìm kiếm |
 | **Expected Output** | - Hệ thống nhận dạng chính xác từng file mẫu, đọc đúng thông tin kiểu hình và xử lý hoàn hảo |
-| **How to Verify** | Kiểm tra thư mục `frontend/public/samples/`, `frontend/public/datasets/` và giao diện mẫu nạp sẵn |
+| **How to Verify** | Kiểm tra thư mục `data/diverse_real_datasets/`, `data/seed_samples/` và giao diện mẫu tổng hợp nạp sẵn (`presetSyntheticSamples.js`) |
 | **Trạng thái** | [PASS] ĐÃ ĐẠT |
 
 ---

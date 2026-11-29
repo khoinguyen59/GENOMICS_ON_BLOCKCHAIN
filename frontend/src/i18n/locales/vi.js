@@ -57,7 +57,7 @@ export const vi = {
   sigPharmaco: "Dược Lý Di Truyền", sigCarrier: "Sàng Lọc Người Mang Gen",
   sigBenchmark: "Chuẩn Đối Chứng Hệ Gen", sigNgsReads: "Dữ Liệu Đọc Giải Trình Tự NGS", zygHet: "Dị Hợp Tử (0/1)",
   zygHomAlt: "Đồng Hợp Tử (1/1)", zygHomRef: "Đồng Hợp Tử Chuẩn (0/0)",
-  zygMultiRead: "Đa Đọc Thô Q30 (FASTQ)", zygHaploid: "Đơn Bội (chrM)", zygMultiSample: "Đa Mẫu (0/1, 1/1)",
+  zygMultiRead: "Đa Đọc Thô (FASTQ)", zygHaploid: "Đơn Bội (chrM)", zygMultiSample: "Đa Mẫu (0/1, 1/1)",
   consequenceMissense: "Biến dị sai nghĩa", consequenceStopGained: "Đột biến dừng",
   consequenceRegulatory: "Vùng điều hòa", consequenceIntron: "Biến dị intron",
   licensedTitle: "Dữ Liệu Đã Cấp Quyền & Giải Mã Trong Bộ Nhớ RAM",
@@ -340,7 +340,7 @@ export const vi = {
   adminBountyEmergencyCancelBtn: "Hủy Khẩn Cấp Gói Thưởng", presetLoadErrorPrefix: "Không thể nạp bộ dữ liệu mẫu ",
   vaultErrConnectWallet: "Vui lòng kết nối ví trước khi gửi giao dịch.", formClinicalSignificance: "Phạm Vi Chức Năng / Phân Loại",
   formZygosity: "Trạng Thái Hợp Tử", formBloodGroup: "Nhóm Máu",
-  formRoyaltyRate: "Bản Quyền Tác Giả (EIP-2981)", blindSaltPlaceholder: "Muối tìm kiếm tùy chọn (mặc định GENOCHAIN_COHORT_SALT_V1 nếu để trống)",
+  formRoyaltyRate: "Bản Quyền Tác Giả (EIP-2981)", blindSaltPlaceholder: "Muối nhóm kín tùy chọn (tự sinh muối CSPRNG 256-bit lưu vào Két V2 nếu để trống)",
   auditPreviewSliceBadge: "LÁT XEM TRƯỚC", auditPreviewSliceLabel: "Chỉ lát xem trước:",
   auditFullFileOnSubmitLabel: "Mã hóa toàn tệp khi gửi:", auditPreviewHashLabel: "Mã Băm SHA-256 Lát Xem Trước",
   zkExternalProofMissing: "Vui lòng dán JSON bằng chứng Groth16 hợp lệ trước.", zkWitnessRequired: "Nhập khóa bí mật witness để tạo bằng chứng Groth16.",
@@ -443,6 +443,7 @@ export const vi = {
   postMintBackupRequiredTitle: "Cần Thực Hiện Ngay: Tải Bản Sao Lưu Két Khóa Mã Hóa V2",
   postMintBackupRequiredDesc: "Khóa giải mã AES-256-GCM của bộ dữ liệu hiện CHỈ nằm trong IndexedDB của trình duyệt này. Nếu xóa dữ liệu trình duyệt khi chưa tải bản sao lưu Két Khóa V2 mã hóa PBKDF2, bạn sẽ mất vĩnh viễn khả năng giao khóa cho người mua mới.",
   postMintBackupDownloadBtn: "Mã Hóa & Tải Két V2 (.json)", postMintBackupDismissBtn: "Tôi Đã Hiểu, Sao Lưu Sau Tại Két", cohortSearchShareLabel: "Chia Sẻ Khóa Tìm Kiếm Nhóm Kín Cho Nhà Nghiên Cứu (0x...)", cohortSearchShareBtn: "Đóng Gói Khóa RSA", cohortSearchEnvelopeCopied: "Đã sao chép gói Khóa Tìm Kiếm Nhóm RSA-OAEP — nhà nghiên cứu có thể dán thẳng vào ô Muối!",
+  vaultBtnRotateRevoked: "Mã Hóa Lại & Đúc Bản Kế Tiếp", vaultBtnRotateRevokedTitle: "Mã hóa lại dữ liệu bằng khóa AES-GCM 256-bit mới và đúc phiên bản kế tiếp", modalRotateRevokedTitle: "Xoay Khóa DEK & Đúc Bản Kế Tiếp #", modalRotateRevokedDesc: "Sinh khóa AES-256-GCM DEK + IV ngẫu nhiên hoàn toàn mới để bên giữ khóa cũ bị thu hồi không thể giải mã bản kế tiếp.", modalRotateSeqTextLabel: "Dữ Liệu Trình Tự Hệ Gen (.VCF / .FASTQ / .FASTA)", modalRotateSeqTextPlaceholder: "Dán nội dung VCF/FASTQ/FASTA để mã hóa lại bằng khóa DEK mới...", btnConfirmRotateRevoked: "Mã Hóa Lại & Phát Hành", vaultRotateSuccessToast: "Đã đúc phiên bản kế tiếp bằng khóa DEK mới (#", vaultRotateSeqRequiredErr: "Vui lòng cung cấp dữ liệu trình tự (.VCF/.FASTQ/.FASTA) trước khi xoay khóa mã hóa.", ipfsGcOrphansBtn: "Dọn Tệp IPFS Cục Bộ Không Tham Chiếu", ipfsGcOrphansHint: "Chỉ gỡ ghim các khối Kubo cục bộ do ví này tải lên tạm mà có 0 tham chiếu on-chain.", ipfsGcOrphansDoneToast: "Đã dọn rác IPFS cục bộ — số khối gỡ ghim: ",
 };
 
 export default vi;

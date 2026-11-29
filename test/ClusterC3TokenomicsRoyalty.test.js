@@ -228,6 +228,7 @@ describe("Cluster C3 Verification: Tokenomics, Royalty Vault Attribution (ADD-01
           ...baseEnv,
           DEPLOY_TARGET_NETWORK: "localhost",
           OUTPUT_CONTRACTS_DIR: liveDir,
+          ENABLE_COMMIT_REVEAL: "1",
         };
         execFileSync(process.execPath, [hhCli, "run", "scripts/deploy/deploy.js", "--network", "localhost"], {
           encoding: "utf8",
@@ -264,7 +265,179 @@ describe("Cluster C3 Verification: Tokenomics, Royalty Vault Attribution (ADD-01
         expect(verifyOut).to.include("GenomicToken.faucetSigner() state consistent with voucher policy");
         expect(verifyOut).to.include("Deployer account native gas balance > 0");
         expect(verifyOut).to.include("Configured Treasury holds non-zero GENO reserve");
+        expect(verifyOut).to.include("GenomicZkVerifier.verificationKeyHash() matches expected ceremony VK_HASH");
         expect(verifyOut).to.include("failures=0, warnings=0");
+
+        // F-06: deploy.js fails fast on NaN/out-of-range MAX_BOUNTY_DURATION_SEC, and verify_deployment.js rejects constructor NUMS VK_HASH
+        let badDurFailed = false;
+        try {
+          execFileSync(process.execPath, [hhCli, "run", "scripts/deploy/deploy.js"], {
+            encoding: "utf8",
+            timeout: 30000,
+            env: { ...baseEnv, MAX_BOUNTY_DURATION_SEC: "not_a_number" },
+          });
+        } catch {
+          badDurFailed = true;
+        }
+        expect(badDurFailed).to.equal(true);
+
+        const unconfigVkDir = path.join(tmpDir, "unconfig_vk_contracts");
+        execFileSync(process.execPath, [hhCli, "run", "scripts/deploy/deploy.js", "--network", "localhost"], {
+          encoding: "utf8",
+          timeout: 60000,
+          env: { ...liveEnv, OUTPUT_CONTRACTS_DIR: unconfigVkDir, SKIP_ZK_CEREMONY: "1" },
+        });
+        let numsVkRejected = false;
+        try {
+          execFileSync(process.execPath, [hhCli, "run", "scripts/deploy/verify_deployment.js", "--network", "localhost"], {
+            encoding: "utf8",
+            timeout: 30000,
+            env: { ...liveEnv, OUTPUT_CONTRACTS_DIR: unconfigVkDir, SKIP_ZK_CEREMONY: "0" },
+          });
+        } catch {
+          numsVkRejected = true;
+        }
+        expect(numsVkRejected, "verify_deployment.js must reject uninitialized constructor NUMS VK_HASH").to.equal(true);
+
+        // F-11: Simulated non-local (Sepolia chainId=11155111 vs Base Mainnet chainId=8453) JSON-RPC proxy:
+        //       verify_deployment.js honors ALLOW_EOA_OWNER_NONLOCAL=1 with [WARN] on testnet,
+        //       but fails closed when unset OR on Mainnet even if ALLOW_EOA_OWNER_NONLOCAL=1!
+        const http = await import("node:http");
+        const { execFile } = await import("node:child_process");
+        const execFileAsync = (cmd, args, opts) =>
+          new Promise((resolve, reject) => {
+            execFile(cmd, args, opts, (err, stdout, stderr) => {
+              if (err) {
+                err.stdout = stdout;
+                err.stderr = stderr;
+                reject(err);
+              } else {
+                resolve({ stdout, stderr });
+              }
+            });
+          });
+        let simulatedChainHex = "0xaa36a7"; // 11155111 (Sepolia)
+        let simulatedNetVer = "11155111";
+        const sepoliaProxy = http.createServer((req, res) => {
+          const chunks = [];
+          req.on("data", (c) => chunks.push(c));
+          req.on("end", async () => {
+            const rawBody = Buffer.concat(chunks).toString("utf8");
+            let parsed = null;
+            try { parsed = JSON.parse(rawBody); } catch {}
+            const rewriteOne = (item) => {
+              if (item && item.method === "eth_chainId") {
+                return { jsonrpc: "2.0", id: item.id, result: simulatedChainHex };
+              }
+              if (item && item.method === "net_version") {
+                return { jsonrpc: "2.0", id: item.id, result: simulatedNetVer };
+              }
+              return null;
+            };
+            if (Array.isArray(parsed)) {
+              const fwd = await fetch("http://127.0.0.1:8545", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: rawBody,
+              });
+              const upstream = await fwd.json();
+              const patched = upstream.map((u, idx) => rewriteOne(parsed[idx]) || u);
+              res.writeHead(200, { "Content-Type": "application/json" });
+              res.end(JSON.stringify(patched));
+              return;
+            }
+            const direct = rewriteOne(parsed);
+            if (direct) {
+              res.writeHead(200, { "Content-Type": "application/json" });
+              res.end(JSON.stringify(direct));
+              return;
+            }
+            const fwd = await fetch("http://127.0.0.1:8545", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: rawBody,
+            });
+            const txt = await fwd.text();
+            res.writeHead(fwd.status, { "Content-Type": "application/json" });
+            res.end(txt);
+          });
+        });
+        await new Promise((r) => sepoliaProxy.listen(0, "127.0.0.1", r));
+        try {
+          const proxyUrl = `http://127.0.0.1:${sepoliaProxy.address().port}`;
+          const sepDir = path.join(tmpDir, "sepolia_sim_contracts");
+          fs.mkdirSync(sepDir, { recursive: true });
+          fs.writeFileSync(
+            path.join(sepDir, "contractAddresses.json"),
+            JSON.stringify({ ...liveManifestAfter, chainId: 11155111 }, null, 2)
+          );
+          const hh0Pk = "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80";
+          const sepEnv = {
+            ...baseEnv,
+            DEPLOY_TARGET_NETWORK: "sepolia",
+            SEPOLIA_RPC_URL: proxyUrl,
+            SEPOLIA_DEPLOYER_PRIVATE_KEY: hh0Pk,
+            OUTPUT_CONTRACTS_DIR: sepDir,
+          };
+
+          const { stdout: sepVerifyWarn, stderr: sepVerifyStderr } = await execFileAsync(
+            process.execPath,
+            [hhCli, "run", "scripts/deploy/verify_deployment.js", "--network", "sepolia"],
+            {
+              encoding: "utf8",
+              timeout: 30000,
+              env: { ...sepEnv, ALLOW_EOA_OWNER_NONLOCAL: "1" },
+            }
+          );
+          expect(`${sepVerifyWarn}\n${sepVerifyStderr}`).to.include("[WARN]");
+          expect(sepVerifyWarn).to.include("failures=0");
+
+          let sepNoFlagFailed = false;
+          try {
+            await execFileAsync(
+              process.execPath,
+              [hhCli, "run", "scripts/deploy/verify_deployment.js", "--network", "sepolia"],
+              {
+                encoding: "utf8",
+                timeout: 30000,
+                env: { ...sepEnv, ALLOW_EOA_OWNER_NONLOCAL: "0" },
+              }
+            );
+          } catch {
+            sepNoFlagFailed = true;
+          }
+          expect(sepNoFlagFailed, "verify_deployment.js must fail closed on testnet without ALLOW_EOA_OWNER_NONLOCAL=1").to.equal(true);
+
+          simulatedChainHex = "0x2105";
+          simulatedNetVer = "8453";
+          fs.writeFileSync(
+            path.join(sepDir, "contractAddresses.json"),
+            JSON.stringify({ ...liveManifestAfter, chainId: 8453 }, null, 2)
+          );
+          let mainnetBypassBlocked = false;
+          try {
+            await execFileAsync(
+              process.execPath,
+              [hhCli, "run", "scripts/deploy/verify_deployment.js", "--network", "base"],
+              {
+                encoding: "utf8",
+                timeout: 30000,
+                env: {
+                  ...sepEnv,
+                  DEPLOY_TARGET_NETWORK: "base",
+                  BASE_MAINNET_RPC_URL: proxyUrl,
+                  BASE_MAINNET_DEPLOYER_PRIVATE_KEY: hh0Pk,
+                  ALLOW_EOA_OWNER_NONLOCAL: "1",
+                },
+              }
+            );
+          } catch {
+            mainnetBypassBlocked = true;
+          }
+          expect(mainnetBypassBlocked, "ALLOW_EOA_OWNER_NONLOCAL=1 must NEVER bypass GenomicTimelock on Mainnet").to.equal(true);
+        } finally {
+          sepoliaProxy.close();
+        }
       } finally {
         try {
           hh8545.kill();

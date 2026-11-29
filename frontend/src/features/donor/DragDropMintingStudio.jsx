@@ -333,17 +333,26 @@ export default function DragDropMintingStudio({ onPublishSuccess }) {
         const chunk0Len = new DataView(chunkRes.payload.buffer, chunkRes.payload.byteOffset).getUint32(20, false);
         const tagBytes = chunkRes.payload.subarray(24 + chunk0Len - 16, 24 + chunk0Len);
         const tagHex = Array.from(tagBytes).map((b) => b.toString(16).padStart(2, "0")).join("");
+        const previewSliceBuf = new Uint8Array(await previewTarget.arrayBuffer());
+        let binaryTelemetry;
+        try {
+          binaryTelemetry = measureCiphertextWireTelemetry({
+            plaintextBytes: previewSliceBuf,
+            plaintextSize: file.size,
+            encryptedBytes: chunkRes.payload,
+            ivHex,
+            tagHex,
+            dataHash: chunkRes.rawDataHash,
+            encryptionFormat: `GNC2 (64KB AES-256-GCM, ${parsed.detectedFormat || "Binary"})`,
+            sessionStage: "PREVIEW_RAM"
+          });
+        } finally {
+          previewSliceBuf.fill(0);
+        }
+        if (uploadSeqRef.current !== seq) return;
         setLiveTransmissionAudit({
-          plaintextSizeInRam: file.size,
-          plaintextBytesOverWire: 0,
-          ciphertextSize: chunkRes.payload.byteLength,
-          ...(isLargeBinary ? { previewSliceBytes: previewTarget.size } : {}),
-          ivHex,
-          tagHex,
-          dataHash: chunkRes.rawDataHash,
-          status: isLargeBinary
-            ? `VERIFIED: Lossless Binary Container (${parsed.detectedFormat || "Binary"}, ${(file.size / (1024 * 1024)).toFixed(1)} MB full dataset, 256KB preview slice hashed) - 64KB Slices`
-            : `VERIFIED: Lossless Binary Container (${parsed.detectedFormat || "Binary"}) - 64KB Slices`
+          ...binaryTelemetry,
+          ...(isLargeBinary ? { previewSliceBytes: previewTarget.size } : {})
         });
       } catch (err) {
         console.warn("Binary pre-encryption preview note:", err);
@@ -1017,7 +1026,7 @@ export default function DragDropMintingStudio({ onPublishSuccess }) {
                   <option value="0/1 Heterozygous">{t("zygHet")}</option>
                   <option value="1/1 Homozygous Alt">{t("zygHomAlt")}</option>
                   <option value="0/0 Homozygous Ref">{t("zygHomRef")}</option>
-                  <option value="Multi-read Q30">{t("zygMultiRead")}</option>
+                  <option value="Multi-read (FASTQ)">{t("zygMultiRead")}</option>
                   <option value="Haploid (chrM)">{t("zygHaploid")}</option>
                   <option value="Multi-sample (0/1, 1/1)">{t("zygMultiSample")}</option>
                 </select>

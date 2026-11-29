@@ -1,11 +1,14 @@
-import React from "react";
+import React, { useState } from "react";
 import { ServerDriveIcon, CloseCrossIcon } from "../icons/GenoIcons";
 import { useWeb3 } from "../../context/Web3Context";
 import { useLanguage } from "../../context/LanguageContext";
 import { useModalFocusTrap } from "../../hooks/useModalFocusTrap";
+import { gcUnreferencedOrphanPins } from "../../services/datasetService";
 
 export default function IpfsSettingsModal() {
   const {
+    account,
+    contracts,
     showIpfsSettings,
     setShowIpfsSettings,
     pinataJwt,
@@ -24,6 +27,7 @@ export default function IpfsSettingsModal() {
     showToast
   } = useWeb3();
   const { t } = useLanguage();
+  const [busyGc, setBusyGc] = useState(false);
 
   // U-03: Route ALL 4 dismiss paths (Escape, backdrop, X, Cancel) through one handler resetting draft inputs
   const handleClose = () => {
@@ -135,6 +139,41 @@ export default function IpfsSettingsModal() {
               onChange={(e) => setKuboGatewayInput(e.target.value)}
               placeholder="https://ipfs.genochain.example.com"
             />
+          </div>
+
+          <div className="form-field" style={{ borderTop: "1px solid var(--border-subtle)", paddingTop: "12px", marginTop: "4px" }}>
+            <button
+              id="btn-ipfs-gc-orphans"
+              type="button"
+              className="btn-terminal btn-terminal-ghost"
+              disabled={busyGc || !account}
+              style={{ fontSize: "12px", minHeight: "34px", padding: "0 12px" }}
+              onClick={async () => {
+                if (!account) {
+                  showToast(t("vaultErrConnectWallet"), "error");
+                  return;
+                }
+                setBusyGc(true);
+                try {
+                  const gcRes = await gcUnreferencedOrphanPins({
+                    account,
+                    registry: contracts?.registry || null,
+                    nft: contracts?.nft || null,
+                    kuboRpc: (kuboRpcInput || kuboRpc || "").trim() || undefined
+                  });
+                  showToast(`${t("ipfsGcOrphansDoneToast")}${gcRes?.removed?.length ?? 0}`);
+                } catch (err) {
+                  showToast(err?.message || "IPFS orphan GC failed.", "error");
+                } finally {
+                  setBusyGc(false);
+                }
+              }}
+            >
+              <span>{busyGc ? "..." : t("ipfsGcOrphansBtn")}</span>
+            </button>
+            <div style={{ fontSize: "11px", color: "var(--text-secondary)", marginTop: "4px" }}>
+              {t("ipfsGcOrphansHint")}
+            </div>
           </div>
         </div>
 

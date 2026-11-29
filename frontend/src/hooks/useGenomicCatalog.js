@@ -4,7 +4,6 @@ import seedMetadata from "../contracts/seedMetadata.json";
 import contractAddresses from "../contracts/contractAddresses.json";
 import GenomicsRegistryABI from "../contracts/GenomicsRegistryABI.json";
 import { retrieveFromIpfs, evictLocalIpfsContent, verifySummaryCidIntegrity } from "../../../ipfs/pinata_uploader.js";
-import { PRESET_CATALOG } from "../services/vcfService";
 import { queryFilterChunked, getDeploymentStartBlock } from "../services/datasetService";
 import { sanitizeMetadataTree, executeSerializedTx, runWithConcurrency } from "../utils/asyncResilience";
 import {
@@ -27,14 +26,6 @@ export {
 };
 
 const sanitizeMetaTree = sanitizeMetadataTree;
-
-const PRESET_BY_DATA_ID = {
-  1: PRESET_CATALOG.KHV_1000G, 2: PRESET_CATALOG.ACTN3_PERFORMANCE, 3: PRESET_CATALOG.ALDH2_METABOLISM,
-  4: PRESET_CATALOG.LCT_LACTASE, 5: PRESET_CATALOG.CYP1A2_CAFFEINE, 6: PRESET_CATALOG.ABCC11_EARWAX,
-  7: PRESET_CATALOG.NA12878_GIAB, 8: PRESET_CATALOG.HERC2_PIGMENTATION, 9: PRESET_CATALOG.TAS2R38_TASTE,
-  10: PRESET_CATALOG.EDAR_MORPHOLOGY, 11: PRESET_CATALOG.WGS_FASTQ_READS, 12: PRESET_CATALOG.CHRM_MITOCHONDRIAL,
-  13: PRESET_CATALOG.SAMTOOLS_REF_PANEL
-};
 
 export function useGenomicCatalog({ account, getContracts, lang, chainEpoch = 0 }) {
   const [rawDatasets, setRawDatasets] = useState([]);
@@ -212,7 +203,8 @@ export function useGenomicCatalog({ account, getContracts, lang, chainEpoch = 0 
               asSafeString(s.rawDataHash).toLowerCase() === asSafeString(raw.rawDataHash).toLowerCase() &&
               s.metadataCid === raw.metadataCid
           );
-          const p = seedMatch ? (PRESET_BY_DATA_ID[Number(seedMatch.dataId)] || null) : null;
+          // PRIV-01 / F-01: Never backfill sensitive individual clinical traits from PRESET_CATALOG before purchase/decryption!
+          const p = null;
           let originalCreator = dynamicOwner;
           let royaltyBps = 1000;
           let onChainSummaryHash = null;
@@ -507,8 +499,37 @@ export function useGenomicCatalog({ account, getContracts, lang, chainEpoch = 0 
               (n.status === "Active" || (n.isOwner && n.status === "Paused")) &&
               !n.escrowInfo?.isDisputed
             ) {
+              const unlockedOverrides = p.clinicalPhenopacketUnlocked
+                ? {
+                    clinicalPhenopacketUnlocked: true,
+                    gene: p.gene,
+                    geneSymbol: p.geneSymbol,
+                    chromosome: p.chromosome,
+                    pos: p.pos,
+                    rsId: p.rsId,
+                    clinicalSignificance: p.clinicalSignificance,
+                    consequence: p.consequence,
+                    zygosity: p.zygosity,
+                    assembly: p.assembly,
+                    hpoTerm: p.hpoTerm,
+                    region: p.region,
+                    ancestry: p.ancestry,
+                    clinvarId: p.clinvarId,
+                    bloodGroup: p.bloodGroup,
+                    bloodType: p.bloodType,
+                    disease: p.disease,
+                    titleVi: p.titleVi,
+                    titleEn: p.titleEn,
+                    traitVi: p.traitVi,
+                    traitEn: p.traitEn,
+                    category: p.category,
+                    categoryVi: p.categoryVi,
+                    categoryEn: p.categoryEn,
+                  }
+                : {};
               return {
                 ...n,
+                ...unlockedOverrides,
                 decryptedContent: p.decryptedContent,
                 decryptedPdfBytes: p.decryptedPdfBytes,
                 phenopacketJson: p.phenopacketJson,

@@ -119,19 +119,22 @@ export default function AssetDetailModal({ onPurchase }) {
     account && selectedAssetModal.owner && account.toLowerCase() === selectedAssetModal.owner.toLowerCase()
   );
   const purchasedRecord = purchasedData?.find((p) => p.dataId === selectedAssetModal.dataId);
+  const activeAsset = purchasedRecord?.clinicalPhenopacketUnlocked
+    ? { ...selectedAssetModal, ...purchasedRecord }
+    : selectedAssetModal;
   const isPurchased = Boolean(purchasedRecord);
   const isEscrowDisputed = Boolean(purchasedRecord?.escrowInfo?.isDisputed);
   const isEscrowPending = Boolean(
     (purchasedRecord?.isEscrowPending || purchasedRecord?.escrowInfo?.isPending) &&
     !(purchasedRecord?.capsuleDelivered ?? purchasedRecord?.escrowInfo?.capsuleDelivered)
   );
-  const displayTokenId = selectedAssetModal.tokenId ?? selectedAssetModal.dataId;
-  const royaltyPct = Number((((selectedAssetModal.royaltyBps ?? 1000)) / 100).toFixed(2));
+  const displayTokenId = activeAsset.tokenId ?? activeAsset.dataId;
+  const royaltyPct = Number((((activeAsset.royaltyBps ?? 1000)) / 100).toFixed(2));
 
-  const displayTitle = getLocalizedTitle ? getLocalizedTitle(selectedAssetModal, lang) : selectedAssetModal.disease;
+  const displayTitle = getLocalizedTitle ? getLocalizedTitle(activeAsset, lang) : activeAsset.disease;
   const displayCategory = getLocalizedSignificance
-    ? getLocalizedSignificance(selectedAssetModal.clinicalSignificance, lang)
-    : (selectedAssetModal.clinicalSignificance || "UNSPECIFIED");
+    ? getLocalizedSignificance(activeAsset.clinicalSignificance, lang)
+    : (activeAsset.clinicalSignificance || "UNSPECIFIED");
 
   const copyText = (text, key) => {
     if (navigator.clipboard?.writeText) {
@@ -147,23 +150,23 @@ export default function AssetDetailModal({ onPurchase }) {
     }
   };
 
-  const is1000G = String(selectedAssetModal.platform || "").includes("1000") || String(selectedAssetModal.ancestry || "").includes("1000");
-  const isCrypt4gh = String(selectedAssetModal.format || "").toLowerCase().includes("c4gh") || String(selectedAssetModal.format || "").toLowerCase().includes("crypt4gh");
+  const is1000G = String(activeAsset.platform || "").includes("1000") || String(activeAsset.ancestry || "").includes("1000");
+  const isCrypt4gh = String(activeAsset.format || "").toLowerCase().includes("c4gh") || String(activeAsset.format || "").toLowerCase().includes("crypt4gh");
   const traitList = [
     {
       type: t("propertyGene") || "TARGET GENE",
-      value: selectedAssetModal.geneSymbol?.split(" ")?.[0] || selectedAssetModal.gene,
-      rarity: selectedAssetModal.chromosome || "HGNC Locus"
+      value: activeAsset.geneSymbol?.split(" ")?.[0] || activeAsset.gene,
+      rarity: activeAsset.chromosome || "HGNC Locus"
     },
     {
       type: t("propertyChrom") || "CHROMOSOME",
-      value: selectedAssetModal.chromosome || "UNSPECIFIED",
-      rarity: selectedAssetModal.assembly || "N/A"
+      value: activeAsset.chromosome || "UNSPECIFIED",
+      rarity: activeAsset.assembly || "N/A"
     },
     {
       type: t("propertyRsid") || "dbSNP rsID",
-      value: selectedAssetModal.rsId || selectedAssetModal.clinvarId || "N/A",
-      rarity: selectedAssetModal.clinvarId || "N/A"
+      value: activeAsset.rsId || activeAsset.clinvarId || "N/A",
+      rarity: activeAsset.clinvarId || "N/A"
     },
     {
       type: t("propertySignificance") || "FUNCTIONAL TRAIT",
@@ -172,22 +175,22 @@ export default function AssetDetailModal({ onPurchase }) {
     },
     {
       type: t("propertyConsequence") || "CONSEQUENCE",
-      value: getLocalizedConsequence ? getLocalizedConsequence(selectedAssetModal.consequence, lang) : (selectedAssetModal.consequence || "UNSPECIFIED"),
+      value: getLocalizedConsequence ? getLocalizedConsequence(activeAsset.consequence, lang) : (activeAsset.consequence || "UNSPECIFIED"),
       rarity: t("traitSubImpact")
     },
     {
       type: t("propertyZygosity") || "ZYGOSITY",
-      value: getLocalizedZygosity ? getLocalizedZygosity(selectedAssetModal.zygosity, lang) : (selectedAssetModal.zygosity || "UNSPECIFIED"),
+      value: getLocalizedZygosity ? getLocalizedZygosity(activeAsset.zygosity, lang) : (activeAsset.zygosity || "UNSPECIFIED"),
       rarity: t("traitSubCall")
     },
     {
       type: t("propertyAncestry") || "COHORT",
-      value: selectedAssetModal.ancestry || selectedAssetModal.region || "N/A",
-      rarity: is1000G ? t("traitSubProject") : (selectedAssetModal.platform || "N/A")
+      value: activeAsset.ancestry || activeAsset.region || "N/A",
+      rarity: is1000G ? t("traitSubProject") : (activeAsset.platform || "N/A")
     },
     {
       type: t("propertyFormat") || "FORMAT",
-      value: selectedAssetModal.format || "N/A",
+      value: activeAsset.format || "N/A",
       rarity: isCrypt4gh ? t("traitSubContainer") : "AES-256-GCM"
     }
   ];

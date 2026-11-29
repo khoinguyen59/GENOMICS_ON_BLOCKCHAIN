@@ -1801,7 +1801,7 @@ export async function gcUnreferencedOrphanPins({
     markReferenced(d?.metadataCid ?? d?.[4]);
     if (nft && typeof nft.tokenURI === "function") {
       try {
-        const uri = await nft.tokenURI(id);
+        const uri = await nft.tokenURI(d?.tokenId ?? d?.[1] ?? id);
         markReferenced(uri);
       } catch (_) {}
     }

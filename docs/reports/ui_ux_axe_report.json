@@ -466,7 +466,7 @@
     },
     {
       "scenario": "desktop_light_vi_activity_view",
-      "passes_count": 46,
+      "passes_count": 45,
       "violations_count": 0,
       "axe_violations_count": 0,
       "blocking_count": 0,
@@ -496,7 +496,7 @@
     },
     {
       "scenario": "desktop_dark_vi_activity_view",
-      "passes_count": 46,
+      "passes_count": 45,
       "violations_count": 0,
       "axe_violations_count": 0,
       "blocking_count": 0,

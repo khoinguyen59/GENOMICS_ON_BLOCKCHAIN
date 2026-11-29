@@ -68,6 +68,7 @@ class Web3RegistryAdapter:
         self._cache_lock = threading.Lock()
         self._cached_payment_token: str | None = None
         self._cached_genomic_nft: str | None = None
+        self._cached_escrow_engine: str | None = None
         self._cached_zk_verifier: tuple[str, float] | None = None
         self._zk_verifier_cache_ttl = max(1.0, float(zk_verifier_cache_ttl_sec))
         self._max_creator_cache_entries = max(100, int(max_creator_cache_entries))
@@ -107,13 +108,14 @@ class Web3RegistryAdapter:
         raise RuntimeError("No RPC provider configured.")
 
     @staticmethod
-    def _call_fn(contract_fn, block_tag: str):
+    def _call_fn(contract_fn, block_tag: str, tx_params: dict | None = None):
+        call_tx = tx_params or None
         if block_tag and block_tag != "latest":
             try:
-                return contract_fn.call(block_identifier=block_tag)
+                return contract_fn.call(call_tx, block_identifier=block_tag) if call_tx else contract_fn.call(block_identifier=block_tag)
             except TypeError:
-                return contract_fn.call()
-        return contract_fn.call()
+                return contract_fn.call(call_tx) if call_tx else contract_fn.call()
+        return contract_fn.call(call_tx) if call_tx else contract_fn.call()
 
     def is_connected(self) -> bool:
         for w3_inst, _ in self._iter_providers():
@@ -127,10 +129,13 @@ class Web3RegistryAdapter:
     def get_block_number(self) -> int:
         return int(self._call_with_fallback(lambda w3_i, _r, _t: w3_i.eth.block_number))
 
+    def _has_fn(self, fn_name: str) -> bool:
+        return any(hasattr(r.functions, fn_name) for _, r in self._iter_providers())
+
     def get_artifact_hashes(self, data_id: int) -> tuple[str, str, str] | None:
         """Query on-chain getArtifactHashes(dataId) -> normalized (rawDataHash, summaryHash, metadataHash)."""
         d_id = int(data_id)
-        if d_id <= 0 or not hasattr(self.registry.functions, "getArtifactHashes"):
+        if d_id <= 0 or not self._has_fn("getArtifactHashes"):
             return None
         raw_h, sum_h, meta_h = self._call_with_fallback(
             lambda _w3, reg_i, tag: self._call_fn(reg_i.functions.getArtifactHashes(d_id), tag)
@@ -143,7 +148,7 @@ class Web3RegistryAdapter:
 
     def _attach_artifact_hashes(self, item: dict) -> dict:
         d_id = int(item.get("dataId", 0))
-        if d_id <= 0 or not hasattr(self.registry.functions, "getArtifactHashes"):
+        if d_id <= 0 or not self._has_fn("getArtifactHashes"):
             return item
         now_m = time.monotonic()
         with self._cache_lock:
@@ -180,7 +185,7 @@ class Web3RegistryAdapter:
     def get_all_datasets(self, page_size: int = 100) -> list[dict]:
         """Paginate all on-chain GenomicData structs (getDataItemsPaginated-first, getAllDataItems fallback)."""
         items: list[dict] = []
-        if hasattr(self.registry.functions, "getDataItemsPaginated"):
+        if self._has_fn("getDataItemsPaginated"):
             safe_page = max(1, int(page_size))
             offset = 0
             total = None
@@ -197,7 +202,7 @@ class Web3RegistryAdapter:
                     items.append(self._attach_artifact_hashes(_unpack_genomic_data_tuple(raw)))
                 offset += len(page_items)
             return items
-        if hasattr(self.registry.functions, "getAllDataItems"):
+        if self._has_fn("getAllDataItems"):
             all_raw = self._call_with_fallback(
                 lambda _w3, reg_i, tag: self._call_fn(reg_i.functions.getAllDataItems(), tag)
             )
@@ -213,14 +218,25 @@ class Web3RegistryAdapter:
             )
         )
 
+    def _fetch_access_granted_window(self, reg_inst, start_blk: int, end_blk: int) -> list:
+        try:
+            return list(reg_inst.events.AccessGranted().get_logs(from_block=start_blk, to_block=end_blk))
+        except Exception as err:
+            if is_block_range_limit_error(err) and end_blk > start_blk:
+                mid = (start_blk + end_blk) // 2
+                return self._fetch_access_granted_window(reg_inst, start_blk, mid) + self._fetch_access_granted_window(reg_inst, mid + 1, end_blk)
+            raise
+
     def is_authorized_dispatcher_for_delivery(self, data_id: int, caller: str, item: dict | None = None) -> bool:
         """
-        DISP-02 (1): Verify limited ciphertext read permission for an active custodial dispatcher or
+        DISP-02 (1) & F-04: Verify limited ciphertext read permission for an active custodial dispatcher or
         per-dataset worker ONLY when:
           1. caller matches live `capsuleDispatcher` (non-zero, with `dispatcherDisabled[dataId] == False`)
              OR `isAuthorizedWorker(dataId, caller) == True` (matching GenomicsRegistry.sol:376-379), AND
-          2. `dataId` currently has an active escrow or access order (`activeEscrowCount > 0` or `accessCount > 0`).
-        Random EOAs are ALWAYS denied even when `dispatcherDisabled == False`.
+          2. `dataId` currently has an active undelivered order (`activeEscrowCount > 0`, OR a recent
+             `AccessGranted` buyer with `hasActiveAccess(dataId, buyer) == True` and empty `buyerCapsules`).
+        Historical completed sales (`accessCount > 0` with capsules already delivered or grants expired) and
+        random EOAs are ALWAYS denied.
         """
         d_id = int(data_id)
         if d_id <= 0 or not caller or not Web3.is_address(caller):
@@ -229,6 +245,10 @@ class Web3RegistryAdapter:
         caller_l = cs_caller.lower()
 
         def _check(w3_i, reg_i, tag):
+            if not hasattr(reg_i.functions, "capsuleDispatcher") and not hasattr(reg_i.functions, "isAuthorizedWorker"):
+                if self._has_fn("capsuleDispatcher") or self._has_fn("isAuthorizedWorker"):
+                    raise ConnectionError("Primary provider missing dispatcher contract interface")
+                return False
             is_role = False
             if hasattr(reg_i.functions, "capsuleDispatcher") and hasattr(reg_i.functions, "dispatcherDisabled"):
                 disp_addr = str(self._call_fn(reg_i.functions.capsuleDispatcher(), tag) or "").strip()
@@ -243,15 +263,78 @@ class Web3RegistryAdapter:
             if hasattr(reg_i.functions, "activeEscrowCount"):
                 if int(self._call_fn(reg_i.functions.activeEscrowCount(d_id), tag)) > 0:
                     return True
+            elif hasattr(reg_i.functions, "escrowEngine"):
+                with self._cache_lock:
+                    eng_addr = self._cached_escrow_engine
+                if not eng_addr:
+                    raw_eng = self._call_fn(reg_i.functions.escrowEngine(), tag)
+                    if raw_eng and int(raw_eng, 16) != 0:
+                        eng_addr = Web3.to_checksum_address(raw_eng)
+                        with self._cache_lock:
+                            self._cached_escrow_engine = eng_addr
+                if eng_addr and int(eng_addr, 16) != 0:
+                    eng = w3_i.eth.contract(
+                        address=Web3.to_checksum_address(eng_addr),
+                        abi=[
+                            {
+                                "inputs": [{"name": "dataId", "type": "uint256"}],
+                                "name": "activeEscrowCount",
+                                "outputs": [{"name": "count", "type": "uint256"}],
+                                "stateMutability": "view",
+                                "type": "function",
+                            }
+                        ],
+                    )
+                    if int(self._call_fn(eng.functions.activeEscrowCount(d_id), tag)) > 0:
+                        return True
             acc_cnt = int((item or {}).get("accessCount", 0) or 0)
-            return acc_cnt > 0
+            if acc_cnt <= 0:
+                return False
+            if not hasattr(reg_i, "events") or not hasattr(reg_i.events, "AccessGranted"):
+                return False
+            try:
+                head_blk = int(w3_i.eth.get_block(tag)["number"]) if tag and tag != "latest" else int(w3_i.eth.block_number)
+            except Exception:
+                head_blk = int(w3_i.eth.block_number)
+            chunk = max(100, int(DEFAULT_LOG_CHUNK_SIZE))
+            min_blk = max(0, head_blk - chunk * 25)
+            cur_end = head_blk
+            seen_buyers: set[str] = set()
+            while cur_end >= min_blk:
+                cur_start = max(min_blk, cur_end - chunk + 1)
+                logs = self._fetch_access_granted_window(reg_i, cur_start, cur_end)
+                for ev in reversed(logs):
+                    ev_did = int(getattr(ev.args, "dataId", 0) or 0)
+                    if ev_did != d_id:
+                        continue
+                    raw_buyer = str(getattr(ev.args, "user", "") or getattr(ev.args, "researcher", "") or getattr(ev.args, "buyer", "") or "").strip()
+                    if not raw_buyer or not Web3.is_address(raw_buyer):
+                        continue
+                    b_low = raw_buyer.lower()
+                    if b_low in seen_buyers:
+                        continue
+                    seen_buyers.add(b_low)
+                    cs_buyer = Web3.to_checksum_address(raw_buyer)
+                    if not bool(self._call_fn(reg_i.functions.hasActiveAccess(d_id, cs_buyer), tag)):
+                        continue
+                    if hasattr(reg_i.functions, "buyerCapsules"):
+                        existing_cap = str(
+                            self._call_fn(reg_i.functions.buyerCapsules(d_id, cs_buyer), tag, {"from": cs_caller}) or ""
+                        ).strip()
+                        if existing_cap:
+                            continue
+                    return True
+                if cur_start == 0:
+                    break
+                cur_end = cur_start - 1
+            return False
 
         return bool(self._call_with_fallback(_check))
 
     def get_original_creator(self, token_id: int) -> str | None:
-        """Query immutable GenomicNFT.originalCreatorOf(tokenId) with bounded permanent cache."""
+        """Query immutable GenomicNFT.originalCreatorOf(tokenId) with bounded permanent cache & fallback RPC support."""
         tid = int(token_id)
-        if tid <= 0 or not hasattr(self.registry.functions, "genomicNFT"):
+        if tid <= 0 or not any(hasattr(r.functions, "genomicNFT") for _, r in self._iter_providers()):
             return None
         with self._cache_lock:
             cached_creator = self._original_creator_cache.get(tid)
@@ -259,32 +342,39 @@ class Web3RegistryAdapter:
                 return cached_creator
             nft_addr = self._cached_genomic_nft
         try:
-            if not nft_addr:
-                raw_nft = self.registry.functions.genomicNFT().call()
-                if raw_nft and int(raw_nft, 16) != 0:
-                    nft_addr = Web3.to_checksum_address(raw_nft)
-                    with self._cache_lock:
-                        self._cached_genomic_nft = nft_addr
-            if nft_addr and int(nft_addr, 16) != 0:
-                nft = self.w3.eth.contract(
-                    address=Web3.to_checksum_address(nft_addr),
-                    abi=[
-                        {
-                            "inputs": [{"name": "tokenId", "type": "uint256"}],
-                            "name": "originalCreatorOf",
-                            "outputs": [{"name": "creator", "type": "address"}],
-                            "stateMutability": "view",
-                            "type": "function",
-                        }
-                    ],
-                )
-                creator = str(nft.functions.originalCreatorOf(tid).call() or "").strip()
-                if creator and int(creator, 16) != 0:
-                    creator_l = creator.lower()
-                    with self._cache_lock:
-                        if len(self._original_creator_cache) < self._max_creator_cache_entries:
-                            self._original_creator_cache[tid] = creator_l
-                    return creator_l
+            def _query_creator(w3_i, reg_i, tag):
+                nonlocal nft_addr
+                local_nft = nft_addr
+                if not local_nft:
+                    raw_nft = self._call_fn(reg_i.functions.genomicNFT(), tag)
+                    if raw_nft and int(raw_nft, 16) != 0:
+                        local_nft = Web3.to_checksum_address(raw_nft)
+                        with self._cache_lock:
+                            self._cached_genomic_nft = local_nft
+                        nft_addr = local_nft
+                if local_nft and int(local_nft, 16) != 0:
+                    nft = w3_i.eth.contract(
+                        address=Web3.to_checksum_address(local_nft),
+                        abi=[
+                            {
+                                "inputs": [{"name": "tokenId", "type": "uint256"}],
+                                "name": "originalCreatorOf",
+                                "outputs": [{"name": "creator", "type": "address"}],
+                                "stateMutability": "view",
+                                "type": "function",
+                            }
+                        ],
+                    )
+                    return str(self._call_fn(nft.functions.originalCreatorOf(tid), tag) or "").strip()
+                return ""
+
+            creator = self._call_with_fallback(_query_creator)
+            if creator and int(creator, 16) != 0:
+                creator_l = creator.lower()
+                with self._cache_lock:
+                    if len(self._original_creator_cache) < self._max_creator_cache_entries:
+                        self._original_creator_cache[tid] = creator_l
+                return creator_l
         except Exception:
             pass
         return None
@@ -297,78 +387,97 @@ class Web3RegistryAdapter:
         min_geno: int = DEFAULT_MIN_UPLOAD_GENO,
     ) -> tuple[bool, str, bool]:
         """
-        Check on-chain anti-Sybil upload eligibility for `address`.
+        Check on-chain anti-Sybil upload eligibility for `address` across primary + fallback RPCs.
         Returns (eligible, reason, had_rpc_error) so callers NEVER negative-cache transient RPC errors.
         """
         cs_addr = Web3.to_checksum_address(address)
         had_rpc_error = False
         if int(min_wei) > 0:
             try:
-                if int(self.w3.eth.get_balance(cs_addr)) >= int(min_wei):
+                bal_wei = int(
+                    self._call_with_fallback(
+                        lambda w3_i, _r, tag: w3_i.eth.get_balance(cs_addr, block_identifier=tag)
+                        if tag and tag != "latest"
+                        else w3_i.eth.get_balance(cs_addr)
+                    )
+                )
+                if bal_wei >= int(min_wei):
                     return True, "native_balance", False
             except Exception:
                 had_rpc_error = True
-        if int(min_geno) > 0 and hasattr(self.registry.functions, "paymentToken"):
+        if int(min_geno) > 0 and any(hasattr(r.functions, "paymentToken") for _, r in self._iter_providers()):
             try:
-                with self._cache_lock:
-                    tok_addr = self._cached_payment_token
-                if not tok_addr:
-                    raw_tok = self.registry.functions.paymentToken().call()
-                    if raw_tok and int(raw_tok, 16) != 0:
-                        tok_addr = Web3.to_checksum_address(raw_tok)
-                        with self._cache_lock:
-                            self._cached_payment_token = tok_addr
-                if tok_addr and int(tok_addr, 16) != 0:
-                    tok = self.w3.eth.contract(
-                        address=Web3.to_checksum_address(tok_addr),
-                        abi=[{"inputs": [{"name": "a", "type": "address"}], "name": "balanceOf", "outputs": [{"name": "", "type": "uint256"}], "stateMutability": "view", "type": "function"}],
-                    )
-                    if int(tok.functions.balanceOf(cs_addr).call()) >= int(min_geno):
-                        return True, "geno_balance", False
+                def _check_geno(w3_i, reg_i, tag):
+                    with self._cache_lock:
+                        tok_addr = self._cached_payment_token
+                    if not tok_addr:
+                        raw_tok = self._call_fn(reg_i.functions.paymentToken(), tag)
+                        if raw_tok and int(raw_tok, 16) != 0:
+                            tok_addr = Web3.to_checksum_address(raw_tok)
+                            with self._cache_lock:
+                                self._cached_payment_token = tok_addr
+                    if tok_addr and int(tok_addr, 16) != 0:
+                        tok = w3_i.eth.contract(
+                            address=Web3.to_checksum_address(tok_addr),
+                            abi=[{"inputs": [{"name": "a", "type": "address"}], "name": "balanceOf", "outputs": [{"name": "", "type": "uint256"}], "stateMutability": "view", "type": "function"}],
+                        )
+                        return int(self._call_fn(tok.functions.balanceOf(cs_addr), tag))
+                    return 0
+
+                if int(self._call_with_fallback(_check_geno)) >= int(min_geno):
+                    return True, "geno_balance", False
             except Exception:
                 had_rpc_error = True
-        if hasattr(self.registry.functions, "genomicNFT"):
+        if any(hasattr(r.functions, "genomicNFT") for _, r in self._iter_providers()):
             try:
-                with self._cache_lock:
-                    nft_addr = self._cached_genomic_nft
-                if not nft_addr:
-                    raw_nft = self.registry.functions.genomicNFT().call()
-                    if raw_nft and int(raw_nft, 16) != 0:
-                        nft_addr = Web3.to_checksum_address(raw_nft)
-                        with self._cache_lock:
-                            self._cached_genomic_nft = nft_addr
-                if nft_addr and int(nft_addr, 16) != 0:
-                    nft = self.w3.eth.contract(
-                        address=Web3.to_checksum_address(nft_addr),
-                        abi=[{"inputs": [{"name": "a", "type": "address"}], "name": "balanceOf", "outputs": [{"name": "", "type": "uint256"}], "stateMutability": "view", "type": "function"}],
-                    )
-                    if int(nft.functions.balanceOf(cs_addr).call()) > 0:
-                        return True, "nft_owner", False
+                def _check_nft(w3_i, reg_i, tag):
+                    with self._cache_lock:
+                        nft_addr = self._cached_genomic_nft
+                    if not nft_addr:
+                        raw_nft = self._call_fn(reg_i.functions.genomicNFT(), tag)
+                        if raw_nft and int(raw_nft, 16) != 0:
+                            nft_addr = Web3.to_checksum_address(raw_nft)
+                            with self._cache_lock:
+                                self._cached_genomic_nft = nft_addr
+                    if nft_addr and int(nft_addr, 16) != 0:
+                        nft = w3_i.eth.contract(
+                            address=Web3.to_checksum_address(nft_addr),
+                            abi=[{"inputs": [{"name": "a", "type": "address"}], "name": "balanceOf", "outputs": [{"name": "", "type": "uint256"}], "stateMutability": "view", "type": "function"}],
+                        )
+                        return int(self._call_fn(nft.functions.balanceOf(cs_addr), tag))
+                    return 0
+
+                if int(self._call_with_fallback(_check_nft)) > 0:
+                    return True, "nft_owner", False
             except Exception:
                 had_rpc_error = True
-        if hasattr(self.registry.functions, "zkVerifier"):
+        if any(hasattr(r.functions, "zkVerifier") for _, r in self._iter_providers()):
             try:
-                now_mono = time.monotonic()
-                zk_addr = None
-                with self._cache_lock:
-                    if (
-                        self._cached_zk_verifier is not None
-                        and (now_mono - self._cached_zk_verifier[1]) < self._zk_verifier_cache_ttl
-                    ):
-                        zk_addr = self._cached_zk_verifier[0]
-                if not zk_addr:
-                    raw_zk = self.registry.functions.zkVerifier().call()
-                    if raw_zk and int(raw_zk, 16) != 0:
-                        zk_addr = Web3.to_checksum_address(raw_zk)
-                        with self._cache_lock:
-                            self._cached_zk_verifier = (zk_addr, time.monotonic())
-                if zk_addr and int(zk_addr, 16) != 0:
-                    zk = self.w3.eth.contract(
-                        address=Web3.to_checksum_address(zk_addr),
-                        abi=[{"inputs": [{"name": "a", "type": "address"}], "name": "approvedLabAttestors", "outputs": [{"name": "", "type": "bool"}], "stateMutability": "view", "type": "function"}],
-                    )
-                    if bool(zk.functions.approvedLabAttestors(cs_addr).call()):
-                        return True, "approved_lab_attestor", False
+                def _check_zk(w3_i, reg_i, tag):
+                    now_mono = time.monotonic()
+                    zk_addr = None
+                    with self._cache_lock:
+                        if (
+                            self._cached_zk_verifier is not None
+                            and (now_mono - self._cached_zk_verifier[1]) < self._zk_verifier_cache_ttl
+                        ):
+                            zk_addr = self._cached_zk_verifier[0]
+                    if not zk_addr:
+                        raw_zk = self._call_fn(reg_i.functions.zkVerifier(), tag)
+                        if raw_zk and int(raw_zk, 16) != 0:
+                            zk_addr = Web3.to_checksum_address(raw_zk)
+                            with self._cache_lock:
+                                self._cached_zk_verifier = (zk_addr, time.monotonic())
+                    if zk_addr and int(zk_addr, 16) != 0:
+                        zk = w3_i.eth.contract(
+                            address=Web3.to_checksum_address(zk_addr),
+                            abi=[{"inputs": [{"name": "a", "type": "address"}], "name": "approvedLabAttestors", "outputs": [{"name": "", "type": "bool"}], "stateMutability": "view", "type": "function"}],
+                        )
+                        return bool(self._call_fn(zk.functions.approvedLabAttestors(cs_addr), tag))
+                    return False
+
+                if bool(self._call_with_fallback(_check_zk)):
+                    return True, "approved_lab_attestor", False
             except Exception:
                 had_rpc_error = True
         return (
@@ -397,16 +506,24 @@ class Web3RegistryAdapter:
         return ok, reason
 
     def _fetch_status_logs_window(self, start_blk: int, end_blk: int) -> list:
-        try:
-            return list(self.registry.events.DataStatusUpdated().get_logs(from_block=start_blk, to_block=end_blk))
-        except Exception as err:
-            if is_block_range_limit_error(err) and end_blk > start_blk:
-                mid = (start_blk + end_blk) // 2
-                return self._fetch_status_logs_window(start_blk, mid) + self._fetch_status_logs_window(mid + 1, end_blk)
-            raise
+        def _fetch_for_reg(_w3_i, reg_i, _tag):
+            def _bisect(s_b: int, e_b: int) -> list:
+                try:
+                    return list(reg_i.events.DataStatusUpdated().get_logs(from_block=s_b, to_block=e_b))
+                except Exception as err:
+                    if is_block_range_limit_error(err) and e_b > s_b:
+                        mid = (s_b + e_b) // 2
+                        return _bisect(s_b, mid) + _bisect(mid + 1, e_b)
+                    raise
+
+            return _bisect(start_blk, end_blk)
+
+        return list(self._call_with_fallback(_fetch_for_reg))
 
     def get_status_updated_events(self, from_block: int, to_block: int) -> list[dict]:
-        if from_block > to_block or not hasattr(self.registry.events, "DataStatusUpdated"):
+        if from_block > to_block or not any(
+            hasattr(r, "events") and hasattr(r.events, "DataStatusUpdated") for _, r in self._iter_providers()
+        ):
             return []
         events = []
         cur = int(from_block)

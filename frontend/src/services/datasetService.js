@@ -170,6 +170,14 @@ export function computeRegistrationCommitKey(commitHash, account) {
 }
 
 const BYTES32_HEX_RE = /^0x[0-9a-fA-F]{64}$/;
+const PUBLIC_BLIND_TRAIT_KEYS = new Set(["format", "platform"]);
+
+function generatePrivateCohortSaltHex() {
+  const cryptoApi = typeof window !== "undefined" && window.crypto ? window.crypto : globalThis.crypto;
+  const bytes = new Uint8Array(32);
+  cryptoApi.getRandomValues(bytes);
+  return "0x" + Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+}
 
 /**
  * Compute a deterministic local SHA-256 fingerprint of raw plaintext upload input BEFORE
@@ -432,7 +440,7 @@ export async function publishGenomicDataset({
   priceGeno,
   durationDays,
   royaltyBps = 1000,
-  blindTagSalt = "GENOCHAIN_COHORT_SALT_V1",
+  blindTagSalt = "",
   blindTraits = null,
   account,
   signer,
@@ -492,7 +500,15 @@ export async function publishGenomicDataset({
   const safeHpoStr = typeof hpoCode === "string" ? hpoCode.trim() : "";
   const safeAncestryStr = typeof ancestryRegion === "string" ? ancestryRegion.trim() : "";
 
-  // Build deduplicated blinded trait tags across all 6 canonical keys (up to MAX_BLIND_TAGS_PER_DATASET = 16)
+  const resolvedClinicalSig = String(clinicalSignificance || "").trim() || "UNSPECIFIED";
+  const resolvedZygosity = String(zygosity || "").trim() || "UNSPECIFIED";
+  const normalizedBloodGroup = bloodGroup && bloodGroup !== "N/A" ? String(bloodGroup).trim() : "";
+  const resolvedFileFormat = String(fileFormat || format || "").trim() || "UNSPECIFIED";
+
+  // Build deduplicated blinded trait tags across canonical keys (up to MAX_BLIND_TAGS_PER_DATASET = 16).
+  // PRIV-03 / F-09: Reserve public "GENOCHAIN_COHORT_SALT_V1" strictly for non-sensitive public attributes
+  // (format, platform). When blindTagSalt is omitted/blank, auto-generate a 256-bit CSPRNG private cohort salt
+  // for all private clinical/genomic traits so on-chain datasetBlindTags cannot be dictionary-reversed!
   const cleanGeneSym = safeGeneStr.split(/[\s(/,:]/)[0];
   const rsIdMatch =
     safeGeneStr.match(/\b(rs\d+)\b/i) ||
@@ -508,10 +524,11 @@ export async function publishGenomicDataset({
     ["hpo", cleanHpo],
     ["ancestry", safeAncestryStr],
     ["rsid", rsIdMatch ? rsIdMatch[1] : ""],
+    ...(resolvedFileFormat && resolvedFileFormat !== "UNSPECIFIED" ? [["format", resolvedFileFormat]] : []),
     ...(Array.isArray(blindTraits) ? blindTraits.map((item) => [item?.key, item?.value]) : [])
   ];
-  const effectiveBlindTagSalt =
-    String(blindTagSalt || "GENOCHAIN_COHORT_SALT_V1").trim() || "GENOCHAIN_COHORT_SALT_V1";
+  const userProvidedSalt = String(blindTagSalt ?? "").trim();
+  const effectiveBlindTagSalt = userProvidedSalt || generatePrivateCohortSaltHex();
   const blindTagEntries = [];
   const seenBlindPair = new Set();
   const blindTagSet = new Set();
@@ -524,12 +541,14 @@ export async function publishGenomicDataset({
         seenBlindPair.add(pairKey);
         blindTagEntries.push({ key: cleanK, value: cleanV });
       }
-      blindTagSet.add(computeBlindTagHex(cleanK, cleanV, effectiveBlindTagSalt));
+      const isPublicKey = PUBLIC_BLIND_TRAIT_KEYS.has(cleanK.toLowerCase());
+      const traitSalt = isPublicKey && !userProvidedSalt ? "GENOCHAIN_COHORT_SALT_V1" : effectiveBlindTagSalt;
+      blindTagSet.add(computeBlindTagHex(cleanK, cleanV, traitSalt));
     }
   }
   const blindTags = Array.from(blindTagSet);
 
-  const persistMintedBlindTagsToSession = (receipt) => {
+  const persistMintedBlindTagsToSession = (receipt, saltOverride = effectiveBlindTagSalt) => {
     let mintedDataId = null;
     try {
       const logs = receipt?.logs || [];
@@ -549,22 +568,17 @@ export async function publishGenomicDataset({
     if (account && mintedDataId && Number.isSafeInteger(mintedDataId) && mintedDataId > 0) {
       recordMintedBlindTagsInMemory(account, mintedDataId, {
         entries: blindTagEntries.slice(0, 16),
-        salt: effectiveBlindTagSalt,
-        customSaltUsed: effectiveBlindTagSalt !== "GENOCHAIN_COHORT_SALT_V1",
+        salt: saltOverride,
+        customSaltUsed: saltOverride !== "GENOCHAIN_COHORT_SALT_V1",
       });
     }
     return mintedDataId;
   };
 
-  const resolvedClinicalSig = String(clinicalSignificance || "").trim() || "UNSPECIFIED";
-  const resolvedZygosity = String(zygosity || "").trim() || "UNSPECIFIED";
-  const normalizedBloodGroup = bloodGroup && bloodGroup !== "N/A" ? String(bloodGroup).trim() : "";
-  const resolvedFileFormat = String(fileFormat || format || "").trim() || "UNSPECIFIED";
-
   // R2-M2 / L-FE-04: Compute deterministic plaintextFingerprint & metadataFingerprint BEFORE Step 1 encryption so
   // UI retry/reload resumes an already-mined commit-reveal session WITHOUT re-encrypting or re-uploading 3 IPFS
   // artifacts (and invalidates stale metadata if the donor explicitly edited form fields before retrying),
-  // while storing ZERO plaintext DNA, ZERO PII, and ZERO raw AES secret keys in sessionStorage!
+  // while storing ZERO plaintext DNA, ZERO PII, ZERO private cohort salts, and ZERO raw AES secret keys in sessionStorage!
   const plaintextFingerprint = await computePlaintextFingerprint(rawFileBlob, rawFileText);
   const metadataFingerprint = await computeDataHash(
     new TextEncoder().encode(
@@ -579,7 +593,8 @@ export async function publishGenomicDataset({
         clinicalSignificance: resolvedClinicalSig,
         zygosity: resolvedZygosity,
         fileFormat: resolvedFileFormat,
-        blindTags,
+        blindTagEntries,
+        explicitBlindTagSalt: userProvidedSalt,
       })
     )
   );
@@ -617,6 +632,22 @@ export async function publishGenomicDataset({
         const resumedHashesBundle = [resumed.rawDataHash, resumed.summaryHash, resumed.metadataHash];
         const resumedCidsBundle = [resumed.rawCid, resumed.summaryCid, resumed.metadataCid, resumed.tokenURI];
         const resumedBlindTags = resumed.blindTags.length > 0 ? resumed.blindTags : blindTags;
+        let recoveredCohortSalt = userProvidedSalt;
+        if (!recoveredCohortSalt && account) {
+          const memRec = loadCohortBlindSaltPersistent(account, resumed.rawCid);
+          if (memRec?.salt) {
+            recoveredCohortSalt = memRec.salt;
+          } else {
+            try {
+              const allRows = await getAllCohortBlindSaltsPersistent(account);
+              const matchRow = Array.isArray(allRows)
+                ? allRows.find((r) => r && r.scopeId === resumed.rawCid)
+                : null;
+              if (matchRow?.salt) recoveredCohortSalt = matchRow.salt;
+            } catch {}
+          }
+        }
+        const finalResumedSalt = recoveredCohortSalt || effectiveBlindTagSalt;
         let resumedReceipt = null;
         await executeSerializedTx(account, async () => {
           await waitForCommitRevealNextBlock(signer.provider, resumed.commitBlock);
@@ -634,7 +665,16 @@ export async function publishGenomicDataset({
             sessionStore.removeItem(resumed.commitStorageKey);
           } catch {}
         });
-        const mintedDataId = persistMintedBlindTagsToSession(resumedReceipt);
+        clearStagedOrphanUpload(account, [resumed.rawCid, resumed.summaryCid, resumed.metadataCid]);
+        const mintedDataId = persistMintedBlindTagsToSession(resumedReceipt, finalResumedSalt);
+        if (account) {
+          const scopeKey =
+            mintedDataId !== null && mintedDataId !== undefined ? String(mintedDataId) : resumed.rawCid;
+          saveCohortBlindSaltPersistent(account, scopeKey, finalResumedSalt, blindTagEntries);
+          try {
+            await persistCohortBlindSaltAsync(account, scopeKey, finalResumedSalt, blindTagEntries);
+          } catch {}
+        }
         return {
           dataId: mintedDataId,
           rawDataHash: resumed.rawDataHash,
@@ -832,6 +872,10 @@ export async function publishGenomicDataset({
       { summaryKeyHex }
     );
     await saveOwnerCapsulePersistent(rawCid, ownerCapsule, account);
+    saveCohortBlindSaltPersistent(account, rawCid, effectiveBlindTagSalt, blindTagEntries);
+    try {
+      await persistCohortBlindSaltAsync(account, rawCid, effectiveBlindTagSalt, blindTagEntries);
+    } catch {}
   } catch (e) {
     throw new Error(
       `Không thể lưu bản sao khóa AES của chủ sở hữu vào IndexedDB; đã hủy giao dịch đúc on-chain để tránh mất khóa / Failed to persist owner AES capsule in IndexedDB; aborted on-chain mint: ${e?.message || e}`
@@ -939,10 +983,13 @@ export async function publishGenomicDataset({
 
   const mintedDataId = persistMintedBlindTagsToSession(mintReceipt);
   if (account) {
+    const scopeKey =
+      mintedDataId !== null && mintedDataId !== undefined ? String(mintedDataId) : rawCid;
+    saveCohortBlindSaltPersistent(account, scopeKey, effectiveBlindTagSalt, blindTagEntries);
     try {
       await persistCohortBlindSaltAsync(
         account,
-        mintedDataId !== null && mintedDataId !== undefined ? String(mintedDataId) : rawCid,
+        scopeKey,
         effectiveBlindTagSalt,
         blindTagEntries
       );
@@ -1593,7 +1640,15 @@ export function isBinaryGenomicPayload(bytes) {
  * Preserves 100% raw byte fidelity for binary genomic formats (.vcf.gz, .bam, .c4gh) while decoding UTF-8 text formats
  * in a single pass and zeroing intermediate plaintext buffers in RAM (M-02 / INV-04).
  */
-export async function decryptDatasetPayload({ dataset, account, contracts, signer = null, researcherKeyPair, onProgress }) {
+export async function decryptDatasetPayload({
+  dataset,
+  account,
+  contracts,
+  signer = null,
+  researcherKeyPair,
+  onProgress,
+  allowLegacyGnc1 = false
+}) {
   if (!researcherKeyPair) {
     throw new Error("Decryption keypair not initialized.");
   }
@@ -1624,7 +1679,7 @@ export async function decryptDatasetPayload({ dataset, account, contracts, signe
     asString: false,
     expectedRawDataHash: dataset.rawDataHash,
     requireExpectedRawDataHash: true,
-    allowLegacyGnc1: false
+    allowLegacyGnc1: Boolean(allowLegacyGnc1)
   });
   let returnRawBytes = false;
   try {
@@ -2551,7 +2606,7 @@ export async function rotateRevokedDatasetEncryption({
   priceGeno,
   durationDays,
   royaltyBps = 1000,
-  blindTagSalt = "GENOCHAIN_COHORT_SALT_V1",
+  blindTagSalt = "",
   blindTraits = null,
   account,
   signer,

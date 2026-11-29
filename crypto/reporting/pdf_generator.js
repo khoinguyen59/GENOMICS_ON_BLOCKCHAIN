@@ -188,18 +188,18 @@ function resolveCohortInterpretationBullets(rawInfo = {}) {
       "3. Sequencing data is client-side encrypted with AES-256-GCM and pinned to private IPFS.",
     ];
   }
-  if (/\b(na12878|giab|samtools|bcftools|multi-sample|benchmark|callset)\b/.test(context)) {
-    return [
-      "1. Multi-locus germline reference benchmark callset (NIST GIAB / SAMtools / 1000 Genomes).",
-      "2. Standard truth-set variants for bioinformatics pipeline validation and benchmarking.",
-      "3. Variant callset is client-side encrypted with AES-256-GCM and pinned to private IPFS.",
-    ];
-  }
   if (/\b(aldh2|adh1b|rs671|lct|mcm6|rs4988235|cyp1a2|rs762551|cyp2c19|alcohol|lactase|caffeine)\b/.test(context)) {
     return [
       "1. Non-pathological molecular variant catalogued in 1000 Genomes Project & dbSNP benchmark.",
       "2. Functional metabolic / pharmacogenomic polymorphism associated with enzyme activity.",
       "3. Sequencing data is client-side encrypted with AES-256-GCM and pinned to private IPFS.",
+    ];
+  }
+  if (/\b(na12878|giab|samtools|bcftools|multi-sample|benchmark|callset)\b/.test(context)) {
+    return [
+      "1. Multi-locus germline reference benchmark callset (NIST GIAB / SAMtools / 1000 Genomes).",
+      "2. Standard truth-set variants for bioinformatics pipeline validation and benchmarking.",
+      "3. Variant callset is client-side encrypted with AES-256-GCM and pinned to private IPFS.",
     ];
   }
   return [

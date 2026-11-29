@@ -4,6 +4,11 @@ import {
   decryptSummaryReport,
   fetchPhenopacketMetadata
 } from "../services/datasetService.js";
+import {
+  asSafeString,
+  extractSafePhenopacketFields,
+  resolveCatalogDisplayFields
+} from "../utils/phenopacketSafeParser.js";
 
 export function useDatasetDecryption({
   datasets = [],
@@ -169,6 +174,50 @@ export function useDatasetDecryption({
 
         const partialWarning = partialWarnings.length > 0 ? partialWarnings.join(" | ") : null;
 
+        // PRIV-01 / F-01: When post-purchase decryption unwraps the full clinical Phenopacket (`GENOCHAIN_ENCRYPTED_PHENOPACKET_V2`),
+        // project its unlocked clinical/genomic attributes onto the licensed dataset entry in volatile RAM!
+        let unlockedTraits = {};
+        if (
+          phenopacketJson &&
+          typeof phenopacketJson === "object" &&
+          (Array.isArray(phenopacketJson.interpretations) || Array.isArray(phenopacketJson.diseases))
+        ) {
+          const extUnlocked = extractSafePhenopacketFields({
+            ipfsMeta: phenopacketJson,
+            raw: { rawCiphertextCid: ds.rawCid, summaryCiphertextCid: ds.summaryCid },
+            dId: ds.dataId,
+          });
+          const dispUnlocked = resolveCatalogDisplayFields({
+            ipfsMeta: phenopacketJson,
+            extracted: extUnlocked,
+            dId: ds.dataId,
+          });
+          unlockedTraits = {
+            clinicalPhenopacketUnlocked: true,
+            ...dispUnlocked,
+            gene: extUnlocked.geneInfo,
+            geneSymbol: extUnlocked.geneSym,
+            chromosome: extUnlocked.chrom,
+            pos: extUnlocked.posVal,
+            rsId: extUnlocked.cleanRsId,
+            clinicalSignificance: extUnlocked.sig,
+            consequence: extUnlocked.cons,
+            zygosity: extUnlocked.zyg,
+            assembly: extUnlocked.refAssembly,
+            format: extUnlocked.dataFormat || ds.format,
+            platform: extUnlocked.seqPlatform || ds.platform,
+            hpoTerm: asSafeString(extUnlocked.firstPhenoLabel) || ds.hpoTerm || "N/A",
+            region: extUnlocked.hancestroLabel || extUnlocked.subjectAncestry || ds.region || "N/A",
+            ancestry: extUnlocked.hancestroLabel || extUnlocked.subjectAncestry || ds.ancestry || "N/A",
+            clinvarId:
+              (extUnlocked.cleanRsId && extUnlocked.cleanRsId !== "N/A" ? `dbSNP:${extUnlocked.cleanRsId}` : "") ||
+              ds.clinvarId ||
+              "N/A",
+            bloodGroup: extUnlocked.bloodGrp,
+            bloodType: extUnlocked.bloodGrp,
+          };
+        }
+
         if (setPurchasedData) {
           const prevEntry = decryptedBuffersRef.current.get(dataId);
           if (prevEntry) {
@@ -188,6 +237,7 @@ export function useDatasetDecryption({
               p.dataId === dataId
                 ? {
                     ...p,
+                    ...unlockedTraits,
                     decryptedContent: decryptedPlaintext,
                     decryptedPdfBytes: decryptedPdfBytes,
                     phenopacketJson: phenopacketJson,

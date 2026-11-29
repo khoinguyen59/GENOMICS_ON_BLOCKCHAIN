@@ -80,7 +80,8 @@ export default function AdminPortal() {
     isZkTimelock: false,
     timelockAddress: "",
     splitOwnershipDetected: false,
-    timelockMinDelay: 0
+    timelockMinDelay: 0,
+    maxBountyDurationSec: 90 * 86400
   });
   const [rpcError, setRpcError] = useState(null);
   const [bounties, setBounties] = useState([]);
@@ -194,19 +195,27 @@ export default function AdminPortal() {
       let bCount = 0;
       let reqLabAtt = false;
       let bountyPaused = false;
+      let maxBountyDurSec = 90 * 86400;
       const bountyList = [];
       if (activeZkAddr && activeZkAddr !== ethers.ZeroAddress && provider) {
         const zk = new ethers.Contract(activeZkAddr, GenomicZkVerifierABI, provider);
-        const [rawBCount, rawReqLabAtt, rawZkOwner, rawBountyPaused] = await Promise.all([
+        const [rawBCount, rawReqLabAtt, rawZkOwner, rawBountyPaused, rawMaxDur, rawDefProdDur] = await Promise.all([
           zk.bountyCount(),
           zk.requireLabAttestation?.().catch(() => false),
           zk.owner?.().catch(() => ""),
-          zk.bountyCreationPaused?.().catch(() => false)
+          zk.bountyCreationPaused?.().catch(() => false),
+          zk.maxBountyDuration?.().catch(() => null),
+          zk.DEFAULT_PROD_MAX_BOUNTY_DURATION?.().catch(() => null)
         ]);
         zkOwner = rawZkOwner || "";
         bCount = Number(rawBCount);
         reqLabAtt = Boolean(rawReqLabAtt);
         bountyPaused = Boolean(rawBountyPaused);
+        const fallbackProdDur = rawDefProdDur !== null && rawDefProdDur !== undefined ? Number(rawDefProdDur) : 90 * 86400;
+        maxBountyDurSec =
+          rawMaxDur !== null && rawMaxDur !== undefined && Number(rawMaxDur) >= 3600
+            ? Number(rawMaxDur)
+            : fallbackProdDur;
         const bountyIds = Array.from({ length: bCount }, (_, idx) => idx + 1);
         const fetchedBounties = await runWithConcurrency(
           bountyIds,
@@ -300,6 +309,7 @@ export default function AdminPortal() {
         faucetSigner: fSigner && fSigner !== ethers.ZeroAddress ? fSigner : "",
         requireLabAttestation: reqLabAtt,
         bountyCreationPaused: bountyPaused,
+        maxBountyDurationSec: maxBountyDurSec,
         metadataStoreAddress: metaStoreAddr && metaStoreAddr !== ethers.ZeroAddress ? metaStoreAddr : "",
         escrowEngineAddress: escrowEngAddr && escrowEngAddr !== ethers.ZeroAddress ? escrowEngAddr : "",
         chainNowSec,
@@ -597,8 +607,14 @@ export default function AdminPortal() {
         throw new Error(lang === "vi" ? "Mức thưởng mỗi lượt phải >= 10 $GENO (MIN_BOUNTY_REWARD)." : "Reward per claim must be >= 10 $GENO (MIN_BOUNTY_REWARD).");
       }
       if (!Number.isSafeInteger(maxClaims) || maxClaims < 1) throw new Error(lang === "vi" ? "Số lượt tối đa phải là số nguyên >= 1." : "Max claims must be an integer >= 1.");
-      if (!Number.isSafeInteger(dur) || dur < 3600 || dur > 31536000) {
-        throw new Error(lang === "vi" ? "Thời hạn phải là số nguyên từ 3600 đến 31536000 giây (1 giờ - 365 ngày)." : "Duration must be an integer between 3600 and 31536000 seconds (1h - 365d).");
+      const precheckMaxDurSec = Number(telemetry.maxBountyDurationSec) >= 3600 ? Number(telemetry.maxBountyDurationSec) : 90 * 86400;
+      if (!Number.isSafeInteger(dur) || dur < 3600 || dur > precheckMaxDurSec) {
+        const maxDays = Math.floor(precheckMaxDurSec / 86400);
+        throw new Error(
+          lang === "vi"
+            ? `Thời hạn phải là số nguyên từ 3600 đến ${precheckMaxDurSec} giây (1 giờ - ${maxDays} ngày theo maxBountyDuration hiện hành).`
+            : `Duration must be an integer between 3600 and ${precheckMaxDurSec} seconds (1h - ${maxDays}d per active maxBountyDuration).`
+        );
       }
 
       const trimmedAttestor = bountyAttestorInput.trim();
@@ -621,7 +637,24 @@ export default function AdminPortal() {
           : contractAddresses.GenomicZkVerifier;
       const zk = new ethers.Contract(targetZkAddr, GenomicZkVerifierABI, s);
 
-      const liveRequireLab = await zk.requireLabAttestation().catch(() => Boolean(telemetry.requireLabAttestation));
+      const [liveRequireLab, rawLiveMaxDur, rawDefProdDur] = await Promise.all([
+        zk.requireLabAttestation().catch(() => Boolean(telemetry.requireLabAttestation)),
+        zk.maxBountyDuration?.().catch(() => null) ?? Promise.resolve(null),
+        zk.DEFAULT_PROD_MAX_BOUNTY_DURATION?.().catch(() => null) ?? Promise.resolve(null)
+      ]);
+      const fallbackProdDurSec = rawDefProdDur !== null && rawDefProdDur !== undefined ? Number(rawDefProdDur) : 90 * 86400;
+      const liveMaxDurSec =
+        rawLiveMaxDur !== null && rawLiveMaxDur !== undefined && Number(rawLiveMaxDur) >= 3600
+          ? Number(rawLiveMaxDur)
+          : (Number(telemetry.maxBountyDurationSec) >= 3600 ? Number(telemetry.maxBountyDurationSec) : fallbackProdDurSec);
+      if (dur > liveMaxDurSec) {
+        const liveMaxDays = Math.floor(liveMaxDurSec / 86400);
+        throw new Error(
+          lang === "vi"
+            ? `Thời hạn vượt quá trần maxBountyDuration trên chuỗi (${liveMaxDurSec} giây / ${liveMaxDays} ngày).`
+            : `Duration exceeds active on-chain maxBountyDuration (${liveMaxDurSec} seconds / ${liveMaxDays} days).`
+        );
+      }
       if (!trimmedAttestor && liveRequireLab) {
         throw new Error(
           lang === "vi"

@@ -1,6 +1,7 @@
 import { expect } from "chai";
 import hre from "hardhat";
 import fs from "node:fs";
+import http from "node:http";
 import path from "node:path";
 import {
   clearVaultMemoryCache,
@@ -12,16 +13,25 @@ import {
   exportPublicKey,
   exportSovereignKeyVault,
   generateAsymmetricKeyPair,
+  getAllCohortBlindSaltsPersistent,
   hasConfirmedVaultBackup,
   importSovereignKeyVault,
   loadOwnerCapsulePersistent,
   markVaultBackupConfirmed,
   packageKeyCapsule,
+  persistCohortBlindSaltAsync,
   restoreWalletKeyBackup,
+  saveBuyerCapsulePersistent,
   saveOwnerCapsulePersistent,
   savePersistentKeyPair,
   validateVaultPassphrase,
 } from "../crypto/client_crypto.js";
+import { computeIpfsCidV0, setKuboGatewayEndpoint, setKuboRpcEndpoint } from "../ipfs/pinata_uploader.js";
+import {
+  decryptDatasetPayload,
+  publishGenomicDataset,
+  rotateRevokedDatasetEncryption,
+} from "../frontend/src/services/datasetService.js";
 
 const cryptoObj = globalThis.crypto;
 
@@ -298,7 +308,297 @@ describe("Cluster C6 — Client Cryptography, Passphrase Policy, Legacy Recovery
     // CRY-06 hygiene verification
     const streamingSrc = fs.readFileSync(path.resolve("crypto/core/streaming.js"), "utf8");
     const serviceSrc = fs.readFileSync(path.resolve("frontend/src/services/datasetService.js"), "utf8");
+    const keyVaultSrc = fs.readFileSync(path.resolve("crypto/storage/key_vault.js"), "utf8");
+    const vaultUiSrc = fs.readFileSync(path.resolve("frontend/src/features/donor/PatientSovereignVault.jsx"), "utf8");
     expect(streamingSrc).to.not.include("FIPS 140-3");
     expect(serviceSrc).to.not.include("GENO_DATA_KEY_");
+    expect(keyVaultSrc).to.not.include("GENOCHAIN_IDB_COHORT_SALT_PLAIN_V1");
+    expect(vaultUiSrc).to.include("rotateRevokedDatasetEncryption");
+    expect(vaultUiSrc).to.include("btn-vault-rotate-");
+  });
+
+  it("F-07 & F-12: executes rotateRevokedDatasetEncryption end-to-end, enforces allowLegacyGnc1 in decryptDatasetPayload, and encrypts >500-char cohort salts in IndexedDB without PLAIN_V1 or activeVaultAccount mutation", async function () {
+    const { ethers } = await hre.network.create();
+    const [admin, donor, buyer, walletOther] = await ethers.getSigners();
+
+    const TokenF = await ethers.getContractFactory("GenomicToken");
+    const token = await TokenF.deploy(admin.address);
+    await token.waitForDeployment();
+    const NftF = await ethers.getContractFactory("GenomicNFT");
+    const nft = await NftF.deploy(admin.address, 1000);
+    await nft.waitForDeployment();
+    const RegF = await ethers.getContractFactory("GenomicsRegistry");
+    const registry = await RegF.deploy(token.target, nft.target, admin.address);
+    await registry.waitForDeployment();
+    await (await nft.connect(admin).setRegistryContract(registry.target)).wait();
+    await (await token.connect(admin).transfer(buyer.address, ethers.parseEther("500"))).wait();
+    await (await token.connect(buyer).approve(registry.target, ethers.MaxUint256)).wait();
+
+    // Spin up in-process Kubo HTTP stub for end-to-end publishGenomicDataset + rotateRevokedDatasetEncryption + decryptDatasetPayload
+    const kuboBlobs = new Map();
+    const kuboStub = http.createServer(async (req, res) => {
+      const url = new URL(req.url, "http://127.0.0.1");
+      if (req.method === "POST" && url.pathname === "/api/v0/add") {
+        const chunks = [];
+        for await (const c of req) chunks.push(c);
+        const rawBody = Buffer.concat(chunks);
+        const marker = Buffer.from("\r\n\r\n");
+        const headerEnd = rawBody.indexOf(marker);
+        const trailingBoundary = rawBody.lastIndexOf(Buffer.from("\r\n--"));
+        const fileBytes =
+          headerEnd !== -1 && trailingBoundary > headerEnd + 4
+            ? new Uint8Array(rawBody.subarray(headerEnd + 4, trailingBoundary))
+            : new Uint8Array(rawBody);
+        const cid = await computeIpfsCidV0(fileBytes);
+        kuboBlobs.set(cid, fileBytes);
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ Name: "blob", Hash: cid, Size: String(fileBytes.byteLength) }));
+        return;
+      }
+      if (req.method === "POST" && url.pathname === "/api/v0/cat") {
+        const cid = url.searchParams.get("arg") || "";
+        const b = kuboBlobs.get(cid);
+        if (!b) {
+          res.writeHead(404);
+          res.end("not found");
+          return;
+        }
+        res.writeHead(200, { "Content-Type": "application/octet-stream" });
+        res.end(Buffer.from(b));
+        return;
+      }
+      if (req.method === "GET" && url.pathname.startsWith("/ipfs/")) {
+        const cid = url.pathname.replace(/^\/ipfs\//, "").split("/")[0];
+        const b = kuboBlobs.get(cid);
+        if (!b) {
+          res.writeHead(404);
+          res.end("not found");
+          return;
+        }
+        res.writeHead(200, { "Content-Type": "application/octet-stream" });
+        res.end(Buffer.from(b));
+        return;
+      }
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ Version: "0.32.1", Bootstrap: [], Routing: { Type: "none" }, Peers: [] }));
+    });
+    await new Promise((r) => kuboStub.listen(0, "127.0.0.1", r));
+    const kuboUrl = `http://127.0.0.1:${kuboStub.address().port}`;
+    const prevIpfsRpc = process.env.IPFS_RPC;
+    process.env.IPFS_RPC = kuboUrl;
+    setKuboRpcEndpoint(kuboUrl);
+    setKuboGatewayEndpoint(kuboUrl);
+
+    const prevIdb = globalThis.indexedDB;
+    const idbStores = { keypairs: new Map(), vault_capsules: new Map() };
+    globalThis.indexedDB = {
+      open: () => {
+        const openReq = { result: null, error: null, onupgradeneeded: null, onsuccess: null, onerror: null };
+        queueMicrotask(() => {
+          const db = {
+            objectStoreNames: { contains: (n) => Boolean(idbStores[n]) },
+            createObjectStore: (n) => {
+              idbStores[n] = new Map();
+              return {};
+            },
+            close: () => {},
+            transaction: (storeName) => {
+              const storeMap = idbStores[storeName] || (idbStores[storeName] = new Map());
+              const tx = {
+                oncomplete: null,
+                onerror: null,
+                onabort: null,
+                objectStore: () => ({
+                  put: (val, key) => {
+                    storeMap.set(key, val);
+                    const r = { result: key, error: null, onsuccess: null, onerror: null };
+                    queueMicrotask(() => {
+                      r.onsuccess?.();
+                      tx.oncomplete?.();
+                    });
+                    return r;
+                  },
+                  get: (key) => {
+                    const r = { result: storeMap.get(key), error: null, onsuccess: null, onerror: null };
+                    queueMicrotask(() => {
+                      r.onsuccess?.();
+                      tx.oncomplete?.();
+                    });
+                    return r;
+                  },
+                  openCursor: () => {
+                    const entries = Array.from(storeMap.entries());
+                    let idx = 0;
+                    const r = { result: null, error: null, onsuccess: null, onerror: null };
+                    const step = () => {
+                      if (idx < entries.length) {
+                        const [k, v] = entries[idx++];
+                        const cursor = { key: k, value: v, continue: () => queueMicrotask(step) };
+                        r.result = cursor;
+                        r.onsuccess?.({ target: { result: cursor } });
+                      } else {
+                        r.result = null;
+                        r.onsuccess?.({ target: { result: null } });
+                        tx.oncomplete?.();
+                      }
+                    };
+                    queueMicrotask(step);
+                    return r;
+                  },
+                }),
+              };
+              return tx;
+            },
+          };
+          openReq.result = db;
+          openReq.onsuccess?.();
+        });
+        return openReq;
+      },
+    };
+
+    try {
+      const donorKp = await generateAsymmetricKeyPair(false);
+      await savePersistentKeyPair(donor.address, donorKp);
+      await (await registry.connect(donor).registerResearcherPublicKey(await exportPublicKey(donorKp.publicKey))).wait();
+
+      const buyerKp = await generateAsymmetricKeyPair(false);
+      const buyerPubJwk = await exportPublicKey(buyerKp.publicKey);
+      await savePersistentKeyPair(buyer.address, buyerKp);
+      await (await registry.connect(buyer).registerResearcherPublicKey(buyerPubJwk)).wait();
+
+      const vcfPayload = "##fileformat=VCFv4.2\n#CHROM\tPOS\tID\tREF\tALT\nchr12\t111803962\trs671\tG\tA\n";
+      const v1 = await publishGenomicDataset({
+        rawFileText: vcfPayload,
+        subjectId: "DONOR_ROT_E2E_01",
+        disease: "ALDH2 Metabolism Study",
+        geneSymbol: "ALDH2",
+        hpoCode: "HP:0001939",
+        format: "VCF v4.2",
+        ancestryRegion: "Vietnamese Kinh",
+        priceGeno: "40",
+        durationDays: "30",
+        royaltyBps: 1000,
+        account: donor.address,
+        signer: donor,
+        registryAddress: registry.target,
+      });
+      expect(v1.dataId).to.equal(1);
+
+      // Rotate directly via rotateRevokedDatasetEncryption (autoRevokeIfNeeded=true revokes #1 -> status=2 and mints #2!)
+      const rot = await rotateRevokedDatasetEncryption({
+        revokedDataId: 1,
+        autoRevokeIfNeeded: true,
+        rawFileText: vcfPayload,
+        subjectId: "DONOR_ROT_E2E_02",
+        disease: "ALDH2 Metabolism Study",
+        geneSymbol: "ALDH2",
+        hpoCode: "HP:0001939",
+        format: "VCF v4.2",
+        ancestryRegion: "Vietnamese Kinh",
+        priceGeno: "40",
+        durationDays: "30",
+        royaltyBps: 1000,
+        account: donor.address,
+        signer: donor,
+        registryAddress: registry.target,
+      });
+
+      expect(rot.revokedDataId).to.equal(1);
+      expect(rot.rotatedDataId).to.equal(2);
+      expect(rot.rotatedRawCid).to.not.equal(v1.rawCid);
+      expect(rot.rotatedSummaryCid).to.not.equal(v1.summaryCid);
+      expect(rot.rotatedRawDataHash).to.not.equal(v1.rawDataHash);
+
+      const rec1 = await registry.getGenomicData(1n);
+      const rec2 = await registry.getGenomicData(2n);
+      expect(Number(rec1.status)).to.equal(2); // Revoked untouched!
+      expect(Number(rec2.status)).to.equal(0); // Active successor!
+
+      // F-07: decryptDatasetPayload rejects GNC1 by default, succeeds when allowLegacyGnc1: true
+      const rawKeyBytes = cryptoObj.getRandomValues(new Uint8Array(32));
+      const keyHex = Array.from(rawKeyBytes).map((b) => b.toString(16).padStart(2, "0")).join("");
+      const gnc1Bytes = await buildLegacyGnc1Payload(new TextEncoder().encode(vcfPayload), rawKeyBytes);
+      const gnc1Hash = await computeDataHash(gnc1Bytes);
+      const gnc1Cid = await computeIpfsCidV0(gnc1Bytes);
+      kuboBlobs.set(gnc1Cid, gnc1Bytes);
+      await (
+        await registry
+          .connect(donor)
+          .registerGenomicData(gnc1Hash, gnc1Cid, rot.rotatedSummaryCid, rot.rotatedMetadataCid, `ipfs://${rot.rotatedMetadataCid}`, ethers.parseEther("25"), 86400, 1000)
+      ).wait();
+      await (await registry.connect(buyer).grantAccess(3n, ethers.parseEther("25"))).wait();
+      const gnc1Capsule = await packageKeyCapsule(keyHex, buyerPubJwk, buyer.address, donor.address);
+      await (await registry.connect(donor).storeTransformedCapsule(3n, buyer.address, gnc1Capsule)).wait();
+      await saveBuyerCapsulePersistent(gnc1Cid, gnc1Capsule, buyer.address, 3);
+
+      const gnc1Dataset = {
+        dataId: 3,
+        rawCid: gnc1Cid,
+        rawDataHash: gnc1Hash,
+        currentOwner: donor.address,
+      };
+      let defaultServiceGnc1Rejected = false;
+      try {
+        await decryptDatasetPayload({
+          dataset: gnc1Dataset,
+          account: buyer.address,
+          contracts: { registry },
+          signer: buyer,
+          researcherKeyPair: buyerKp,
+        });
+      } catch (err) {
+        defaultServiceGnc1Rejected = /Legacy GNC1 chunked payload rejected by default/i.test(err.message);
+      }
+      expect(defaultServiceGnc1Rejected).to.equal(true);
+
+      const recoveredFromService = await decryptDatasetPayload({
+        dataset: gnc1Dataset,
+        account: buyer.address,
+        contracts: { registry },
+        signer: buyer,
+        researcherKeyPair: buyerKp,
+        allowLegacyGnc1: true,
+      });
+      expect(recoveredFromService).to.equal(vcfPayload);
+
+      // F-07: >500-char cohort salt + entries encrypted via RSA-OAEP + ephemeral AES-256-GCM in IndexedDB (0 PLAIN_V1, 0 activeVaultAccount mutation)
+      await saveOwnerCapsulePersistent("QmActiveAnchorForDonor1111111111111111111111111", '{"anchor":true}', donor.address);
+      const hugeSalt = "PRIVATE_LONG_SALT_" + "9f8e7d6c5b4a".repeat(55); // > 650 chars (> RSA-OAEP 190B block limit!)
+      const entries = [
+        { key: "gene", value: "ALDH2" },
+        { key: "ancestry", value: "HANCESTRO:0391" },
+      ];
+      // Note: walletOther has NO pre-initialized RSA keypair yet — persistCohortBlindSaltAsync auto-generates one with preserveActiveAccount=true!
+      await persistCohortBlindSaltAsync(walletOther.address, "77", hugeSalt, entries);
+
+      // Active vault account MUST still be donor.address!
+      expect(await loadOwnerCapsulePersistent("QmActiveAnchorForDonor1111111111111111111111111")).to.equal('{"anchor":true}');
+
+      const idbRaw = idbStores.vault_capsules.get(`cohort_salt:${walletOther.address.toLowerCase()}:77`);
+      expect(idbRaw).to.be.a("string");
+      expect(idbRaw).to.include("GENOCHAIN_IDB_COHORT_SALT_V2");
+      expect(idbRaw).to.include("rsa-oaep-aes256gcm-v2");
+      expect(idbRaw).to.not.include("PLAIN_V1");
+      expect(idbRaw).to.not.include(hugeSalt);
+      expect(idbRaw).to.not.include("ALDH2");
+
+      // Wipe RAM and verify clean IndexedDB decryption of the >650-char salt
+      const keypairBackupInIdb = idbStores.keypairs.get(walletOther.address.toLowerCase());
+      expect(keypairBackupInIdb).to.exist;
+      clearVaultMemoryCache();
+      const hydrated = await getAllCohortBlindSaltsPersistent(walletOther.address);
+      expect(hydrated).to.have.lengthOf(1);
+      expect(hydrated[0].scopeId).to.equal("77");
+      expect(hydrated[0].salt).to.equal(hugeSalt);
+      expect(hydrated[0].entries).to.deep.equal(entries);
+    } finally {
+      globalThis.indexedDB = prevIdb;
+      if (prevIpfsRpc === undefined) delete process.env.IPFS_RPC;
+      else process.env.IPFS_RPC = prevIpfsRpc;
+      setKuboRpcEndpoint("http://127.0.0.1:5001");
+      setKuboGatewayEndpoint("http://127.0.0.1:8080");
+      await new Promise((r) => kuboStub.close(r));
+    }
   });
 });

@@ -1216,7 +1216,7 @@ async def run_audit():
         "navbar_diagnostics": navbar_info,
         "scenarios": all_scenarios,
     }
-    with open(report_path, "w", encoding="utf-8") as rf:
+    with open(report_path, "w", encoding="utf-8", newline="\n") as rf:
         json.dump(summary_report, rf, indent=2, ensure_ascii=False)
 
     print(f"\n[*] Detailed multi-viewport axe-core report saved to {report_path}")

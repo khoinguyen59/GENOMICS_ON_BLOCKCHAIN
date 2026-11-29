@@ -402,26 +402,105 @@ class DeadW3:
 
 class LiveEth:
     block_number = 999
+    def get_balance(self, addr, block_identifier="latest"):
+        observed_tags.append(f"bal:{block_identifier}")
+        return 10**18
+    def get_block(self, tag):
+        return {"number": 999}
     def contract(self, address=None, abi=None):
         class LiveContract:
             class functions:
                 @staticmethod
                 def hasActiveAccess(did, b):
                     class _C:
-                        def call(self, block_identifier="latest"):
+                        def call(self, tx=None, block_identifier="latest"):
                             observed_tags.append(block_identifier)
                             return True
                     return _C()
+                @staticmethod
+                def genomicNFT():
+                    class _C:
+                        def call(self, tx=None, block_identifier="latest"):
+                            return owner_addr
+                    return _C()
+                @staticmethod
+                def originalCreatorOf(tid):
+                    class _C:
+                        def call(self, tx=None, block_identifier="latest"):
+                            observed_tags.append(f"creator:{block_identifier}")
+                            return owner_addr
+                    return _C()
+                @staticmethod
+                def capsuleDispatcher():
+                    class _C:
+                        def call(self, tx=None, block_identifier="latest"):
+                            return disp_addr
+                    return _C()
+                @staticmethod
+                def dispatcherDisabled(did):
+                    class _C:
+                        def call(self, tx=None, block_identifier="latest"):
+                            return False
+                    return _C()
+                @staticmethod
+                def activeEscrowCount(did):
+                    class _C:
+                        def call(self, tx=None, block_identifier="latest"):
+                            return 0
+                    return _C()
+                @staticmethod
+                def buyerCapsules(did, b):
+                    class _C:
+                        def call(self, tx=None, block_identifier="latest"):
+                            return delivered_state["cap"]
+                    return _C()
+            class events:
+                class DataStatusUpdated:
+                    @staticmethod
+                    def get_logs(from_block=0, to_block=0):
+                        class _Ev:
+                            class args:
+                                dataId = 1
+                                newStatus = 2
+                            blockNumber = 995
+                        return [_Ev()]
+                class AccessGranted:
+                    @staticmethod
+                    def get_logs(from_block=0, to_block=0):
+                        class _Ev:
+                            class args:
+                                dataId = 1
+                                user = buyer_addr
+                            blockNumber = 990
+                        return [_Ev()]
         return LiveContract()
 class LiveW3:
     eth = LiveEth()
     def is_connected(self): return True
 
-adapter = Web3RegistryAdapter(DeadW3(), reg_addr, [], fallback_w3_list=[LiveW3()], block_identifier="safe")
+delivered_state = {"cap": ""}
+full_stub_abi = [
+    {"type": "function", "name": "genomicNFT", "inputs": [], "outputs": [{"type": "address"}]},
+    {"type": "function", "name": "capsuleDispatcher", "inputs": [], "outputs": [{"type": "address"}]},
+    {"type": "function", "name": "dispatcherDisabled", "inputs": [{"type": "uint256"}], "outputs": [{"type": "bool"}]},
+    {"type": "function", "name": "activeEscrowCount", "inputs": [{"type": "uint256"}], "outputs": [{"type": "uint256"}]},
+    {"type": "function", "name": "hasActiveAccess", "inputs": [{"type": "uint256"}, {"type": "address"}], "outputs": [{"type": "bool"}]},
+    {"type": "function", "name": "buyerCapsules", "inputs": [{"type": "uint256"}, {"type": "address"}], "outputs": [{"type": "string"}]},
+    {"type": "event", "name": "DataStatusUpdated", "inputs": []},
+    {"type": "event", "name": "AccessGranted", "inputs": []},
+]
+adapter = Web3RegistryAdapter(DeadW3(), reg_addr, full_stub_abi, fallback_w3_list=[LiveW3()], block_identifier="safe")
 assert adapter.is_connected() is True
 assert adapter.get_block_number() == 999
 assert adapter.has_active_access(1, buyer_addr) is True
-assert observed_tags == ["safe"], f"Expected safe block tag, got {observed_tags}"
+assert adapter.get_original_creator(1) == owner_addr.lower()
+assert adapter.check_uploader_eligibility_with_status(buyer_addr) == (True, "native_balance", False)
+assert len(adapter.get_status_updated_events(990, 999)) == 1
+# F-04: Undelivered active direct-access order -> dispatcher authorized (True); once capsule delivered -> denied (False) despite accessCount=1!
+assert adapter.is_authorized_dispatcher_for_delivery(1, disp_addr, {"accessCount": 1}) is True
+delivered_state["cap"] = '{"version":2,"keyCipher":"delivered"}'
+assert adapter.is_authorized_dispatcher_for_delivery(1, disp_addr, {"accessCount": 1}) is False
+assert "safe" in observed_tags and "creator:safe" in observed_tags, f"Expected safe block tag, got {observed_tags}"
 
 # F. Limited Dispatcher ACL in authorize_cid_access (401/403 vs 200 authorized_dispatcher)
 class AclReg:
@@ -455,5 +534,14 @@ print("GW03_GW04_ACL_OK")
     );
     expect(run.status, `GW-03/04 failed:\nSTDOUT:\n${run.stdout}\nSTDERR:\n${run.stderr}`).to.equal(0);
     expect(run.stdout).to.include("GW03_GW04_ACL_OK");
+
+    // F-05: Verify Caddy static IP 172.29.240.10, narrowed 172.29.240.10/32 trusted proxy CIDR, and 3-way SIWE_DOMAIN alignment
+    const envExSrc = fs.readFileSync(path.resolve("deploy/.env.production.example"), "utf8");
+    expect(composeSrc).to.include("ipv4_address: ${CADDY_EGRESS_IP:-172.29.240.10}");
+    expect(composeSrc).to.include("${GATEWAY_TRUSTED_PROXY_CIDRS:-172.29.240.10/32}");
+    expect(composeSrc).to.not.include("GATEWAY_TRUSTED_PROXY_CIDRS:-172.29.240.0/28");
+    const siweDefaultMatches = composeSrc.match(/\$\{SIWE_DOMAIN:-\$\{GATEWAY_DOMAIN:-ipfs\.genochain\.example\.com\}\}/g) || [];
+    expect(siweDefaultMatches.length).to.equal(3);
+    expect(envExSrc).to.include("GATEWAY_TRUSTED_PROXY_CIDRS=172.29.240.10/32");
   });
 });

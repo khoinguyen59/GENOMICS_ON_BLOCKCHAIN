@@ -41,7 +41,7 @@ DAO_MODULE = "provenance_store.py"
 EXPECTED_GATEWAY_MODULES = {
     "__init__.py", "_common.py", "cid.py", "netutil.py", "provenance_store.py", "upload_limiter.py",
     "siwe.py", "registry_adapter.py", "catalog_index.py", "kubo_adapter.py", "authz.py",
-    "gdpr_reconciler.py", "server.py", "cli.py",
+    "gdpr_reconciler.py", "download_guard.py", "server.py", "cli.py",
 }
 DEADLINE_EXTRA_FUNCS = {"_effectiveGrantExpiry", "_requireStuckPausedEligible"}
 MIN_DEADLINE_FUNCS = 4

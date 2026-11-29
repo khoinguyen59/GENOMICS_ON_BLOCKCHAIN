@@ -32,7 +32,8 @@ import {
   getDeploymentStartBlock,
   buildResearcherCohortSearchEnvelope,
   getAllCohortBlindSaltsPersistent,
-  persistCohortBlindSaltAsync
+  persistCohortBlindSaltAsync,
+  rotateRevokedDatasetEncryption
 } from "../../services/datasetService";
 import { useModalFocusTrap } from "../../hooks/useModalFocusTrap";
 import { runWithConcurrency } from "../../utils/asyncResilience";
@@ -94,6 +95,8 @@ export default function PatientSovereignVault({
     setGrantModalData(null);
     setDispatchModalData(null);
     setHandoffModalData(null);
+    setRotateModalData(null);
+    setRotateSeqTextInput("");
     setWorkerModalData(null);
     setEscrowModalData(null);
     // L-06: Immediately clear sensitive donor secrets/inputs on wallet switch or disconnect
@@ -151,6 +154,9 @@ export default function PatientSovereignVault({
   const [handoffModalData, setHandoffModalData] = useState(null);
   const [handoffNextOwnerInput, setHandoffNextOwnerInput] = useState("");
   const [busyHandoff, setBusyHandoff] = useState(false);
+  const [rotateModalData, setRotateModalData] = useState(null);
+  const [rotateSeqTextInput, setRotateSeqTextInput] = useState("");
+  const [busyRotate, setBusyRotate] = useState(false);
   const [workerModalData, setWorkerModalData] = useState(null);
   const [workerAddressInput, setWorkerAddressInput] = useState("");
   const [tagsModalData, setTagsModalData] = useState(null);
@@ -323,6 +329,7 @@ export default function PatientSovereignVault({
   const grantModalRef = useModalFocusTrap(Boolean(grantModalData), () => setGrantModalData(null));
   const dispatchModalRef = useModalFocusTrap(Boolean(dispatchModalData), () => setDispatchModalData(null));
   const handoffModalRef = useModalFocusTrap(Boolean(handoffModalData), () => setHandoffModalData(null));
+  const rotateModalRef = useModalFocusTrap(Boolean(rotateModalData), () => setRotateModalData(null));
   const workerModalRef = useModalFocusTrap(Boolean(workerModalData), () => setWorkerModalData(null));
   const tagsModalRef = useModalFocusTrap(Boolean(tagsModalData), () => setTagsModalData(null));
   const escrowModalRef = useModalFocusTrap(Boolean(escrowModalData), () => setEscrowModalData(null));
@@ -1357,9 +1364,25 @@ export default function PatientSovereignVault({
                       </>
                     )}
                     {d.status === "Revoked" && (
-                      <span style={{ fontSize: "12px", color: "var(--text-disabled)", fontStyle: "italic" }}>
-                        {t("statusRevoked")}
-                      </span>
+                      <>
+                        <span style={{ fontSize: "12px", color: "var(--text-disabled)", fontStyle: "italic" }}>
+                          {t("statusRevoked")}
+                        </span>
+                        <button
+                          id={`btn-vault-rotate-${d.dataId}`}
+                          type="button"
+                          className="btn-terminal btn-terminal-primary"
+                          title={t("vaultBtnRotateRevokedTitle")}
+                          style={{ fontSize: "12px", height: "30px" }}
+                          onClick={() => {
+                            setRotateSeqTextInput("");
+                            setRotateModalData(d);
+                          }}
+                        >
+                          <RefreshSpinIcon size={12} />
+                          <span>{t("vaultBtnRotateRevoked")}</span>
+                        </button>
+                      </>
                     )}
                   </div>
                   )}
@@ -2081,6 +2104,123 @@ export default function PatientSovereignVault({
                 }}
               >
                 <span>{busyHandoff ? "..." : t("btnConfirmOwnerHandoff")}</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+      {/* Modal: Post-Revocation DEK Rotation & Successor Mint (PRIV-04 / F-12) */}
+      {rotateModalData && (
+        <div className="terminal-modal-backdrop" onClick={() => setRotateModalData(null)}>
+          <div
+            id="modal-rotate-revoked"
+            ref={rotateModalRef}
+            tabIndex={-1}
+            className="terminal-modal-window"
+            role="dialog"
+            aria-modal="true"
+            aria-label={`${t("modalRotateRevokedTitle")}${rotateModalData.dataId}`}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="modal-header-bar">
+              <div className="modal-title-left">
+                <RefreshSpinIcon size={16} color="var(--accent-cyan)" />
+                <span>{t("modalRotateRevokedTitle")}{rotateModalData.dataId}</span>
+              </div>
+              <button
+                type="button"
+                className="modal-close-btn"
+                title={t("close")}
+                aria-label={t("close")}
+                onClick={() => setRotateModalData(null)}
+              >
+                <CloseCrossIcon size={16} color="var(--text-secondary)" />
+              </button>
+            </div>
+            <div className="modal-body" style={{ display: "flex", flexDirection: "column", gap: "12px" }}>
+              <p style={{ fontSize: "12px", color: "var(--text-secondary)", lineHeight: "1.5", margin: 0 }}>
+                {t("modalRotateRevokedDesc")}
+              </p>
+              <div
+                style={{
+                  fontSize: "11px",
+                  lineHeight: "1.45",
+                  color: "var(--accent-amber-text)",
+                  padding: "8px 10px",
+                  borderRadius: "6px",
+                  border: "1px solid var(--border-subtle)",
+                  background: "var(--bg-input)"
+                }}
+              >
+                {t("revokePhysicalLimitDisclosure")}
+              </div>
+              <div>
+                <label htmlFor="input-rotate-seq-text" className="field-label">
+                  {t("modalRotateSeqTextLabel")}
+                </label>
+                <textarea
+                  id="input-rotate-seq-text"
+                  className="field-input"
+                  rows={5}
+                  placeholder={t("modalRotateSeqTextPlaceholder")}
+                  aria-label={t("modalRotateSeqTextLabel")}
+                  value={rotateSeqTextInput}
+                  onChange={(e) => setRotateSeqTextInput(e.target.value)}
+                  style={{ fontFamily: "var(--font-mono)", fontSize: "11px", resize: "vertical" }}
+                />
+              </div>
+            </div>
+            <div className="modal-footer-bar">
+              <button
+                type="button"
+                className="btn-terminal btn-terminal-ghost"
+                onClick={() => setRotateModalData(null)}
+              >
+                {t("cancel")}
+              </button>
+              <button
+                id={`btn-confirm-rotate-${rotateModalData.dataId}`}
+                type="button"
+                className="btn-terminal btn-terminal-primary"
+                disabled={busyRotate}
+                onClick={async () => {
+                  const seqText = String(rotateSeqTextInput || "").trim();
+                  if (!seqText) {
+                    showToast(t("vaultRotateSeqRequiredErr"), "error");
+                    return;
+                  }
+                  setBusyRotate(true);
+                  try {
+                    const activeSigner = signer || (await getProviderAndSigner?.())?.signer;
+                    const rotRes = await rotateRevokedDatasetEncryption({
+                      revokedDataId: rotateModalData.dataId,
+                      autoRevokeIfNeeded: false,
+                      rawFileText: seqText,
+                      subjectId: `DONOR_ROT_${rotateModalData.dataId}`,
+                      disease: rotateModalData.disease || rotateModalData.traitEn || "Genomic Cohort",
+                      geneSymbol: rotateModalData.geneSymbol || rotateModalData.gene || "COHORT",
+                      hpoCode: rotateModalData.hpoTerm || "HP:0000005",
+                      format: rotateModalData.format || "VCF v4.2",
+                      ancestryRegion: rotateModalData.ancestry || rotateModalData.region || "Global Cohort",
+                      priceGeno: String(rotateModalData.priceFormatted || rotateModalData.price || "50"),
+                      durationDays: String(rotateModalData.durationDays || 30),
+                      royaltyBps: Number(rotateModalData.royaltyBps ?? 1000),
+                      account,
+                      signer: activeSigner,
+                      registryAddress: contracts?.registry?.target || contractAddresses.GenomicsRegistry
+                    });
+                    showToast(`${t("vaultRotateSuccessToast")}${rotRes.rotatedDataId})`);
+                    setRotateModalData(null);
+                    setRotateSeqTextInput("");
+                    await fetchOnChainDatasets?.(account);
+                  } catch (err) {
+                    showToast(err?.shortMessage || err?.message || "Key rotation failed.", "error");
+                  } finally {
+                    setBusyRotate(false);
+                  }
+                }}
+              >
+                <span>{busyRotate ? "..." : t("btnConfirmRotateRevoked")}</span>
               </button>
             </div>
           </div>

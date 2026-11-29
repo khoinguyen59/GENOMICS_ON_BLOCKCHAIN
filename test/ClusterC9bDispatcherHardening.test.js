@@ -623,30 +623,124 @@ try:
     finally:
         gw_vps.shutdown(); gw_vps.server_close()
 
-    # H. LIVE FULL SUCCESS (Both raw GNC2 & summary AES-GCM match hashes + DEKs via Gateway EIP-4361 SIWE + --confirmations 2):
-    #    Mine an extra confirmation block asynchronously once the tx lands so --confirmations 2 completes cleanly!
-    def _mine_second_conf():
-        start_b = w3.eth.block_number
-        deadline = time.time() + 20
-        while time.time() < deadline:
-            if w3.eth.block_number > start_b:
-                w3.provider.make_request("evm_mine", [])
-                return
-            time.sleep(0.15)
-    threading.Thread(target=_mine_second_conf, daemon=True).start()
+    # G3. F-04 Shared-DEK summaryCiphertextCid Verification (summary_dek_buf=None falls back to raw_dek_buf)
+    shared_sum_WrongErr = False
+    try:
+        # sum_cid was encrypted with good_sum_key != good_raw_key, so passing summary_dek_buf=None MUST verify sum_cid with good_raw_key and catch InvalidTag!
+        cd.verify_dataset_artifacts_before_delivery(
+            registry=reg,
+            registry_abi=reg_abi,
+            data_id=1,
+            data_fields={},
+            data_item=reg.functions.getGenomicData(1).call(),
+            raw_dek_buf=good_raw_key,
+            summary_dek_buf=None,
+            chain_id=31337,
+            registry_address=reg_addr,
+            ipfs_gateway_url=gw_url,
+            private_key=disp_pk,
+        )
+    except cd.ArtifactVerificationError:
+        shared_sum_WrongErr = True
+    assert shared_sum_WrongErr is True, "F-04 FAIL: summary_dek_buf=None skipped summaryCiphertextCid verification!"
 
-    cp_ok = os.path.join(td, "cp_ok.json")
-    r_ok = subprocess.run(
-        [
-            sys.executable, "scripts/demo/capsule_dispatcher.py",
-            "--rpc-url", rpc_url, "--private-key-file", pk_file,
-            "--addresses-file", addr_file, "--vault-file", vault_good,
-            "--checkpoint", cp_ok, "--ipfs-gateway", gw_url,
-            "--verify-ipfs-artifacts", "--confirmations", "2",
-        ],
-        capture_output=True, text=True, timeout=45,
-        env={**os.environ, "DISPATCHER_VAULT_KEY_FILE": vkey_file},
-    )
+    # G4. F-02 Gateway 'safe' Finality Lag (HTTP 403 -> pendingOrders defer -> 200 recovery + bounded budget quarantine)
+    lag_state = {"deny": True}
+    gw_host_port = f"127.0.0.1:{gw_srv.server_address[1]}"
+    class SafeLagHandler(BaseHTTPRequestHandler):
+        def log_message(self, fmt, *a): pass
+        def do_GET(self):
+            if lag_state["deny"]:
+                self.send_response(403)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(b'{"error":"safe block lags latest"}')
+                return
+            fwd_hdrs = {k: v for k, v in self.headers.items() if k.lower() != "host"}
+            fwd_hdrs["Host"] = gw_host_port
+            req_f = urllib.request.Request(f"{gw_url}{self.path}", headers=fwd_hdrs)
+            with urllib.request.urlopen(req_f, timeout=10) as up:
+                body = up.read()
+                self.send_response(up.status)
+                self.send_header("Content-Type", "application/octet-stream")
+                self.end_headers()
+                self.wfile.write(body)
+
+    lag_srv = ThreadingHTTPServer(("127.0.0.1", 0), SafeLagHandler)
+    threading.Thread(target=lag_srv.serve_forever, daemon=True).start()
+    try:
+        lag_gw_url = f"http://127.0.0.1:{lag_srv.server_address[1]}"
+        order_k = f"1:{buyer_addr.lower()}"
+
+        # (i) Bounded budget exhaustion check (--gateway-finality-max-retries 1): Cycle 1 defers, Cycle 2 quarantines!
+        cp_fin_exhaust = os.path.join(td, "cp_fin_exhaust.json")
+        for cyc in (1, 2):
+            r_ex = subprocess.run(
+                [
+                    sys.executable, "scripts/demo/capsule_dispatcher.py",
+                    "--rpc-url", rpc_url, "--private-key-file", pk_file,
+                    "--addresses-file", addr_file, "--vault-file", vault_good,
+                    "--checkpoint", cp_fin_exhaust, "--ipfs-gateway", lag_gw_url,
+                    "--siwe-domain", gw_host_port,
+                    "--gateway-finality-max-retries", "1", "--gateway-finality-backoff-sec", "0",
+                ],
+                capture_output=True, text=True, timeout=30,
+                env={**os.environ, "DISPATCHER_VAULT_KEY_FILE": vkey_file},
+            )
+            assert r_ex.returncode == 0, f"Finality exhaust cycle {cyc} failed: {r_ex.stderr}"
+            cp_ex_data = json.load(open(cp_fin_exhaust, "r", encoding="utf-8"))
+            if cyc == 1:
+                assert order_k in cp_ex_data["pendingOrders"], "F-02 FAIL: Cycle 1 403 did not defer into pendingOrders!"
+                assert order_k not in cp_ex_data["quarantined"], "F-02 FAIL: Cycle 1 403 prematurely quarantined active escrow!"
+            else:
+                assert order_k in cp_ex_data["quarantined"], "F-02 FAIL: Exhausted finality budget did not quarantine!"
+                assert "gateway_finality_budget_exhausted_http_403" in cp_ex_data["quarantined"][order_k]["reason"]
+
+        # (ii) Safe-lag 403 -> 200 recovery: Cycle 1 hits 403 (deferred), then safe catches up (deny=False) -> Cycle 2 delivers!
+        cp_ok = os.path.join(td, "cp_ok.json")
+        r_lag1 = subprocess.run(
+            [
+                sys.executable, "scripts/demo/capsule_dispatcher.py",
+                "--rpc-url", rpc_url, "--private-key-file", pk_file,
+                "--addresses-file", addr_file, "--vault-file", vault_good,
+                "--checkpoint", cp_ok, "--ipfs-gateway", lag_gw_url,
+                "--siwe-domain", gw_host_port,
+                "--gateway-finality-max-retries", "5", "--gateway-finality-backoff-sec", "0",
+            ],
+            capture_output=True, text=True, timeout=30,
+            env={**os.environ, "DISPATCHER_VAULT_KEY_FILE": vkey_file},
+        )
+        assert r_lag1.returncode == 0
+        assert_not_delivered("Safe-lag Cycle 1 (403 deferred)")
+        cp_lag1_data = json.load(open(cp_ok, "r", encoding="utf-8"))
+        assert order_k in cp_lag1_data["pendingOrders"] and order_k not in cp_lag1_data["quarantined"]
+
+        # Now 'safe' catches up to 'latest' ('HTTP 200') + default verify_ipfs_artifacts=True (no --verify-ipfs-artifacts flag needed!)
+        lag_state["deny"] = False
+        def _mine_second_conf():
+            start_b = w3.eth.block_number
+            deadline = time.time() + 20
+            while time.time() < deadline:
+                if w3.eth.block_number > start_b:
+                    w3.provider.make_request("evm_mine", [])
+                    return
+                time.sleep(0.15)
+        threading.Thread(target=_mine_second_conf, daemon=True).start()
+
+        r_ok = subprocess.run(
+            [
+                sys.executable, "scripts/demo/capsule_dispatcher.py",
+                "--rpc-url", rpc_url, "--private-key-file", pk_file,
+                "--addresses-file", addr_file, "--vault-file", vault_good,
+                "--checkpoint", cp_ok, "--ipfs-gateway", lag_gw_url,
+                "--siwe-domain", gw_host_port,
+                "--confirmations", "2",
+            ],
+            capture_output=True, text=True, timeout=45,
+            env={**os.environ, "DISPATCHER_VAULT_KEY_FILE": vkey_file},
+        )
+    finally:
+        lag_srv.shutdown(); lag_srv.server_close()
     assert r_ok.returncode == 0, f"Live delivery failed: {r_ok.stdout}\\n{r_ok.stderr}"
     dep_ok = cd.unpack_abi_outputs(reg_abi, "escrowDeposits", reg.functions.escrowDeposits(1, buyer_cs).call())
     assert dep_ok["capsuleDelivered"] is True

@@ -295,6 +295,174 @@ function evaluateIndependentWitness(spec, witnessSecret, donorTraitBind, domainH
   return w;
 }
 
+export function parseCircomSymMap(symText) {
+  const wireByName = new Map();
+  if (typeof symText !== "string" || !symText.trim()) return wireByName;
+  for (const rawLine of symText.trim().split(/\r?\n/)) {
+    const parts = rawLine.split(",");
+    if (parts.length < 4) continue;
+    const wireIdx = Number(parts[1]);
+    const name = parts.slice(3).join(",").trim();
+    if (Number.isInteger(wireIdx) && wireIdx >= 0 && name) {
+      wireByName.set(name, wireIdx);
+    }
+  }
+  return wireByName;
+}
+
+export function buildWitnessForCompiledR1cs(spec, witnessSecret, donorTraitBind, domainHash, options = {}) {
+  const { rounds, constants } = spec;
+  const nWires = Number(options.nWires || 370);
+  const wireByName =
+    options.wireByName instanceof Map
+      ? options.wireByName
+      : typeof options.symText === "string" && options.symText.trim()
+        ? parseCircomSymMap(options.symText)
+        : null;
+  const layout = options.layout || (wireByName && wireByName.size > 0 ? "sym" : "interleaved");
+
+  const s = frMod(witnessSecret);
+  assert(s !== 0n, "witnessSecret must be non-zero");
+  const sInv = frPow(s, R_MOD - 2n);
+  const dtb = frMod(donorTraitBind);
+  const dh = frMod(domainHash);
+
+  if (layout === "interleaved" && nWires === 370) {
+    return evaluateIndependentWitness(spec, witnessSecret, donorTraitBind, domainHash);
+  }
+
+  const w = new Array(nWires).fill(0n);
+  w[0] = 1n;
+  const setSignal = (sigName, fallbackIdx, val) => {
+    const idx = wireByName && wireByName.has(sigName) ? wireByName.get(sigName) : fallbackIdx;
+    if (Number.isInteger(idx) && idx >= 0 && idx < nWires) {
+      w[idx] = val;
+    }
+  };
+
+  setSignal("main.donorTraitBind", 2, dtb);
+  setSignal("main.domainHash", 3, dh);
+  setSignal("main.witnessSecret", 4, s);
+  setSignal("main.witnessSecretInv", 5, sInv);
+
+  let curX = frMod(s + dtb);
+  if (wireByName && wireByName.has("main.x[0]")) {
+    w[wireByName.get("main.x[0]")] = curX;
+  }
+  for (let i = 0; i < rounds; i++) {
+    const u = frMod(curX + s + constants[i]);
+    const t2 = frMod(u * u);
+    const t4 = frMod(t2 * t2);
+    const t6 = frMod(t4 * t2);
+    const xNext = frMod(t6 * u);
+    // Default Circom --O2 array-grouped layout: t2[0..90]=6..96, t4[0..90]=97..187, t6[0..90]=188..278, x[1..90]=279..368, domainBind=369
+    setSignal(`main.t2[${i}]`, 6 + i, t2);
+    setSignal(`main.t4[${i}]`, 6 + rounds + i, t4);
+    setSignal(`main.t6[${i}]`, 6 + 2 * rounds + i, t6);
+    if (i < rounds - 1) {
+      setSignal(`main.x[${i + 1}]`, 6 + 3 * rounds + i, xNext);
+    }
+    curX = xNext;
+  }
+  setSignal("main.variantCommitment", 1, frMod(curX + dtb + s));
+  setSignal("main.domainBind", nWires - 1, frMod(dh * s));
+  return w;
+}
+
+/**
+ * Evaluate both valid witness satisfaction (`A(w)*B(w) === C(w)` mod R_MOD across all constraints)
+ * AND negative tamper rejection across `compiledR1cs.constraints` (F-14 / INV-12).
+ */
+export function verifyCompiledR1csWitnessParity(compiledR1cs, spec, vectors, options = {}) {
+  const expectedMConstraints = Number(options.expectedMConstraints ?? 366);
+  const expectedNWires = Number(options.expectedNWires ?? 370);
+  assert(
+    compiledR1cs &&
+      Array.isArray(compiledR1cs.constraints) &&
+      compiledR1cs.mConstraints === expectedMConstraints &&
+      compiledR1cs.nWires === expectedNWires &&
+      compiledR1cs.constraints.length === expectedMConstraints,
+    `circom CLI R1CS header/count mismatch: got (${compiledR1cs?.mConstraints} constraints, ${compiledR1cs?.nWires} wires), expected (${expectedMConstraints}, ${expectedNWires})`
+  );
+  if (compiledR1cs.prime !== undefined) {
+    assert(compiledR1cs.prime === R_MOD, "compiledR1cs prime != BN254 Fr R_MOD");
+  }
+  if (compiledR1cs.nPubIn !== undefined) {
+    assert(compiledR1cs.nPubIn === 3 && compiledR1cs.nPubOut === 0 && compiledR1cs.nPrvIn === 2, "compiledR1cs I/O wire counts mismatch");
+  }
+
+  const satisfiesAll = (witnessVec) => {
+    for (let i = 0; i < compiledR1cs.constraints.length; i++) {
+      const [A, B, C] = compiledR1cs.constraints[i];
+      if ((evalLc(A, witnessVec) * evalLc(B, witnessVec)) % R_MOD !== evalLc(C, witnessVec)) {
+        return { ok: false, failedIndex: i };
+      }
+    }
+    return { ok: true, failedIndex: -1 };
+  };
+
+  const wireByName =
+    options.wireByName instanceof Map
+      ? options.wireByName
+      : typeof options.symText === "string" && options.symText.trim()
+        ? parseCircomSymMap(options.symText)
+        : null;
+
+  let validPassed = 0;
+  let tamperRejected = 0;
+  for (const [s, dtb, dh] of vectors) {
+    let w = buildWitnessForCompiledR1cs(spec, s, dtb, dh, {
+      nWires: compiledR1cs.nWires,
+      wireByName,
+      layout: options.layout || (wireByName && wireByName.size > 0 ? "sym" : "interleaved"),
+    });
+    let checkRes = satisfiesAll(w);
+    // Auto-detect Circom --O2 array-grouped layout when synthetic compiledR1cs omits .sym
+    if (!checkRes.ok && !wireByName && !options.layout) {
+      const groupedW = buildWitnessForCompiledR1cs(spec, s, dtb, dh, {
+        nWires: compiledR1cs.nWires,
+        layout: "circom-o2",
+      });
+      const groupedRes = satisfiesAll(groupedW);
+      if (groupedRes.ok) {
+        w = groupedW;
+        checkRes = groupedRes;
+      }
+    }
+    assert(
+      checkRes.ok,
+      `Valid witness vector failed compiledR1cs constraint #${checkRes.failedIndex}`
+    );
+    validPassed += 1;
+
+    const tamperWireIndices = [1, 2, 3, 4, 5, compiledR1cs.nWires - 1];
+    for (const wireIdx of tamperWireIndices) {
+      const badW = [...w];
+      badW[wireIdx] = (badW[wireIdx] + 1n) % R_MOD;
+      const badRes = satisfiesAll(badW);
+      assert(
+        !badRes.ok,
+        `Tampering wire ${wireIdx} unexpectedly satisfied all ${compiledR1cs.constraints.length} compiledR1cs constraints!`
+      );
+      tamperRejected += 1;
+    }
+
+    // Zero witnessSecret (`w[4] = 0, w[5] = 0`) MUST violate non-zero inverse gate (`w[4] * w[5] === 1`)
+    const zeroSecretW = [...w];
+    zeroSecretW[4] = 0n;
+    zeroSecretW[5] = 0n;
+    assert(
+      !satisfiesAll(zeroSecretW).ok,
+      "Zero witnessSecret unexpectedly satisfied compiledR1cs constraints!"
+    );
+    tamperRejected += 1;
+  }
+
+  return { validPassed, tamperRejected, mConstraints: compiledR1cs.mConstraints, nWires: compiledR1cs.nWires };
+}
+
+export { parseCircomSpec, buildExpectedR1csFromCircom, parseR1csBinary, evaluateIndependentWitness };
+
 function detectCircomBinary() {
   try {
     const out = execFileSync("circom", ["--version"], { stdio: ["ignore", "pipe", "pipe"], timeout: 3000 })
@@ -425,17 +593,20 @@ async function main() {
   if (circomBin) {
     const tmpOut = fs.mkdtempSync(path.join(os.tmpdir(), "genochain-circom-parity-"));
     try {
-      execFileSync("circom", [circomPath, "--r1cs", "--O0", "-o", tmpOut], {
+      execFileSync("circom", [circomPath, "--r1cs", "--sym", "--O2", "-o", tmpOut], {
         stdio: ["ignore", "pipe", "pipe"],
         timeout: 30000,
       });
       const compiledR1csPath = path.join(tmpOut, "genomic_variant_proof.r1cs");
+      const compiledSymPath = path.join(tmpOut, "genomic_variant_proof.sym");
       const compiledR1cs = parseR1csBinary(fs.readFileSync(compiledR1csPath));
-      assert(
-        compiledR1cs.mConstraints === r1cs.mConstraints && compiledR1cs.nWires === r1cs.nWires,
-        `circom CLI R1CS mismatch: got (${compiledR1cs.mConstraints} constraints, ${compiledR1cs.nWires} wires), expected (${r1cs.mConstraints}, ${r1cs.nWires})`
-      );
-      circomCompiledStatus = `${circomBin} -> compiled ${compiledR1cs.mConstraints}/366 R1CS constraints (${compiledR1cs.nWires} wires) exact match`;
+      const compiledSymText = fs.existsSync(compiledSymPath) ? fs.readFileSync(compiledSymPath, "utf8") : "";
+      const evalStats = verifyCompiledR1csWitnessParity(compiledR1cs, spec, vectors, {
+        symText: compiledSymText,
+        expectedMConstraints: r1cs.mConstraints,
+        expectedNWires: r1cs.nWires,
+      });
+      circomCompiledStatus = `${circomBin} -> compiled ${compiledR1cs.mConstraints}/366 R1CS constraints (${compiledR1cs.nWires} wires), ${evalStats.validPassed}/${vectors.length} valid witness vectors & ${evalStats.tamperRejected} tamper checks verified`;
     } finally {
       try {
         fs.rmSync(tmpOut, { recursive: true, force: true });
@@ -450,9 +621,13 @@ async function main() {
   console.log(`  - circom CLI binary on PATH           : ${circomCompiledStatus}`);
 }
 
-main()
-  .then(() => process.exit(0))
-  .catch((err) => {
-    console.error("[FAIL]", err?.message || err);
-    process.exit(1);
-  });
+const isDirectCli =
+  process.argv[1] && path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
+if (isDirectCli) {
+  main()
+    .then(() => process.exit(0))
+    .catch((err) => {
+      console.error("[FAIL]", err?.message || err);
+      process.exit(1);
+    });
+}

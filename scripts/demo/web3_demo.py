@@ -202,6 +202,43 @@ def _sanitize_kubo_filename(filename: str) -> str:
     return cleaned[:128] or "payload.enc"
 
 
+def verify_kubo_pnet_isolation(
+    kubo_rpc: str = "http://127.0.0.1:5001",
+    *,
+    allow_offline: bool = False,
+) -> dict:
+    """IPFS-03 / F-03: Enforce Private Kubo Network isolation (Bootstrap == [], Routing.Type == 'none', Peers == 0)."""
+    base = kubo_rpc.rstrip("/")
+    try:
+        cfg_req = urllib.request.Request(f"{base}/api/v0/config/show", method="POST")
+        with urllib.request.urlopen(cfg_req, timeout=10) as resp:
+            cfg = json.loads(resp.read().decode("utf-8"))
+        peers_req = urllib.request.Request(f"{base}/api/v0/swarm/peers", method="POST")
+        with urllib.request.urlopen(peers_req, timeout=10) as resp:
+            peers_obj = json.loads(resp.read().decode("utf-8"))
+    except Exception as exc:
+        if allow_offline:
+            return {"isolated": False, "offline": True}
+        raise RuntimeError(
+            f"[IPFS-03] Không thể xác minh cấu hình Kubo Private Network tại {base}: {exc}"
+        ) from exc
+
+    bootstrap = cfg.get("Bootstrap") or []
+    routing_type = str((cfg.get("Routing") or {}).get("Type", "") or "").strip().lower()
+    peers_list = peers_obj.get("Peers") or []
+    if bootstrap or routing_type != "none" or len(peers_list) > 0:
+        raise RuntimeError(
+            f"[IPFS-03] Phát hiện Kubo không cô lập PNET (Bootstrap={len(bootstrap)}, Routing.Type={routing_type!r}, Peers={len(peers_list)}). "
+            "Yêu cầu LIBP2P_FORCE_PNET=1, Bootstrap=[], Routing.Type='none', Peers=0!"
+        )
+    return {
+        "isolated": True,
+        "bootstrapCount": 0,
+        "routingType": routing_type,
+        "peersCount": 0,
+    }
+
+
 def upload_to_kubo(
     data_bytes: bytes,
     filename: str = "payload.enc",
@@ -405,13 +442,35 @@ def load_json(filepath: str):
 
 
 def resolve_node_binary() -> str:
-    nvm_candidate = r"C:\Users\Nguyen Trong Khoi\AppData\Local\nvm\v22.15.0\node.exe"
-    if os.name == "nt" and os.path.exists(nvm_candidate):
-        return nvm_candidate
+    env_node = str(os.environ.get("NODE_BIN") or "").strip()
+    if env_node and os.path.isfile(env_node):
+        return env_node
     found = shutil.which("node")
-    if not found:
-        raise RuntimeError("Node.js binary not found on PATH for zk_prover_cli.mjs execution.")
-    return found
+    if found:
+        return found
+    if os.name == "nt":
+        for nvm_base in (
+            str(os.environ.get("NVM_SYMLINK") or "").strip(),
+            str(os.environ.get("NVM_HOME") or "").strip(),
+            os.path.join(str(os.environ.get("LOCALAPPDATA") or ""), "nvm"),
+        ):
+            if not nvm_base or not os.path.isdir(nvm_base):
+                continue
+            direct_exe = os.path.join(nvm_base, "node.exe")
+            if os.path.isfile(direct_exe):
+                return direct_exe
+            try:
+                v22_dirs = sorted(
+                    (d for d in os.listdir(nvm_base) if d.lower().startswith("v22.")),
+                    reverse=True,
+                )
+                for vd in v22_dirs:
+                    cand = os.path.join(nvm_base, vd, "node.exe")
+                    if os.path.isfile(cand):
+                        return cand
+            except OSError:
+                continue
+    raise RuntimeError("Node.js binary not found via NODE_BIN, PATH, or NVM_HOME/NVM_SYMLINK for zk_prover_cli.mjs execution.")
 
 
 def main():
@@ -544,6 +603,11 @@ def main():
         return
 
     chain_id = int(w3.eth.chain_id)
+    pnet_status = verify_kubo_pnet_isolation(kubo_rpc, allow_offline=offline_allowed)
+    if pnet_status.get("isolated"):
+        print(
+            f"[+] Đã xác minh Kubo Private Network cô lập 100% (Bootstrap=0, Routing.Type={pnet_status['routingType']!r}, Peers={pnet_status['peersCount']})"
+        )
     roles = resolve_demo_role_keys(chain_id, args)
     deployer, deployer_pk = roles["deployer"]
     data_owner, owner1_pk = roles["owner1"]
@@ -661,7 +725,7 @@ def main():
         "id": "ncbitaxon",
         "name": "NCBI Organismal Classification",
         "url": "http://purl.obolibrary.org/obo/ncbitaxon.owl",
-        "version": "2026-01-01",
+        "version": "2024-04",
         "namespacePrefix": "NCBITaxon",
         "iriPrefix": "http://purl.obolibrary.org/obo/NCBITaxon_",
     }
@@ -669,7 +733,7 @@ def main():
         "id": "hancestro",
         "name": "Human Ancestry Ontology",
         "url": "http://purl.obolibrary.org/obo/hancestro.owl",
-        "version": "2026-01-01",
+        "version": "2024-03",
         "namespacePrefix": "HANCESTRO",
         "iriPrefix": "http://purl.obolibrary.org/obo/HANCESTRO_",
     }
@@ -677,7 +741,7 @@ def main():
         "id": "hp",
         "name": "Human Phenotype Ontology",
         "url": "http://purl.obolibrary.org/obo/hp.owl",
-        "version": "2026-01-01",
+        "version": "2024-04-26",
         "namespacePrefix": "HP",
         "iriPrefix": "http://purl.obolibrary.org/obo/HP_",
     }
@@ -823,7 +887,10 @@ def main():
                 send_signed_tx(w3, deployer_pk, registry_contract.functions.setCommitRevealRequired(False))
             if orig_leg:
                 send_signed_tx(w3, deployer_pk, registry_contract.functions.setLegacyRegistrationDisabled(False))
-            direct_enc = os.urandom(12) + AESGCM(aes_session_key).encrypt(os.urandom(12), raw_vcf_bytes + b"\n#direct", None)
+            direct_iv = os.urandom(12)
+            direct_plain = raw_vcf_bytes + b"\n#direct"
+            direct_enc = direct_iv + AESGCM(aes_session_key).encrypt(direct_iv, direct_plain, None)
+            assert AESGCM(aes_session_key).decrypt(direct_enc[:12], direct_enc[12:], None) == direct_plain
             direct_hash = compute_raw_hash(direct_enc)
             direct_cid = upload_to_kubo(direct_enc, "direct_rubric.enc", kubo_rpc=kubo_rpc, allow_offline=offline_allowed) or compute_ipfs_cidv0(direct_enc)
             send_signed_tx(

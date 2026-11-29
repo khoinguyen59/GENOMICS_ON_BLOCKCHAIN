@@ -75,7 +75,8 @@ describe("Cluster C10 — Frontend Behavioral Unit Suite (FE-01..06, ADD-03a..e,
     const seedMeta = JSON.parse(fs.readFileSync(path.resolve("frontend/src/contracts/seedMetadata.json"), "utf8"));
     const seed11 = seedMeta.seeds.find((s) => Number(s.dataId) === 11);
     expect(seed11.platform).to.equal("Illumina NovaSeq");
-    expect(seed11.ancestry).to.not.include("Illumina");
+    // PRIV-01 / F-01: Public seedMetadata.json carries 0 sensitive individual attributes (including ancestry)
+    expect(seed11).to.not.have.property("ancestry");
   });
 
   it("FE-01, ADD-03b, ADD-03d & GW-03: 0/40 raw seed files in frontend/public/, 13 presets use in-memory sampleContent (rejecting SPA HTML fallbacks), BAM/GNC2 labels align, and SIWE strips trailing /ipfs", async function () {

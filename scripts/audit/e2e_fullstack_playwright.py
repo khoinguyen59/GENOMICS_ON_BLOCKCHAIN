@@ -489,6 +489,10 @@ async def run_e2e(base_url: str, rpc_url: str, ipfs_api: str, timeout_ms: int):
 
             decrypt_btn = page.locator("#btn-decrypt-dataset-1")
             await decrypt_btn.wait_for(state="visible", timeout=timeout_ms)
+            pre_decrypt_card_text = await page.locator(".vault-card", has=decrypt_btn).inner_text()
+            assert "rs671" not in pre_decrypt_card_text, (
+                f"PRIV-01 FAILURE: Sensitive clinical rsId leaked before decryption: {pre_decrypt_card_text!r}"
+            )
             await decrypt_btn.click()
 
             pre_loc = page.locator("pre").first
@@ -496,7 +500,11 @@ async def run_e2e(base_url: str, rpc_url: str, ipfs_api: str, timeout_ms: int):
             decrypted_text = await pre_loc.inner_text()
             assert "##fileformat=VCFv4.2" in decrypted_text, f"Expected VCF header in decrypted <pre>, got: {decrypted_text[:200]!r}"
             assert "#CHROM" in decrypted_text, f"Expected #CHROM VCF table in decrypted <pre>, got: {decrypted_text[:200]!r}"
-            print(f"  [PASS] Full F5 reload + IndexedDB private key unwrap + IPFS fetch + AES-256-GCM decrypt succeeded ({len(decrypted_text)} chars rendered)")
+            post_decrypt_body = await page.evaluate("() => document.body.innerText")
+            assert "ALDH2" in post_decrypt_body and "Vietnamese Kinh" in post_decrypt_body, (
+                "PRIV-01 FAILURE: Post-purchase decryption did not unlock full clinical Phenopacket traits in UI!"
+            )
+            print(f"  [PASS] Full F5 reload + IndexedDB private key unwrap + IPFS fetch + AES-256-GCM decrypt + PRIV-01 clinical Phenopacket unlock succeeded ({len(decrypted_text)} chars rendered)")
 
             # =====================================================================
             # FLOW 4 (MED-02): Wallet Switch Zero-Leakage Isolation (#2 -> #1)

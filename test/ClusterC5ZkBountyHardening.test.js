@@ -326,4 +326,72 @@ describe("Cluster C5 — ZK Groth16 Verification Key Pinning, Dataset Attestatio
       expect(threwControlled, `Expected controlled Error for input ${String(bad)}`).to.equal(true);
     }
   });
+
+  it("F-14: verifyCompiledR1csWitnessParity evaluates A(w)*B(w) === C(w) and rejects tampered witnesses & corrupted synthetic compiledR1cs even without circom CLI", async function () {
+    const {
+      parseCircomSpec,
+      buildExpectedR1csFromCircom,
+      verifyCompiledR1csWitnessParity,
+    } = await import("../scripts/zk/verify_circom_r1cs_parity.mjs");
+
+    const circomSrc = fs.readFileSync(path.resolve("circuits/genomic_variant_proof.circom"), "utf8");
+    const spec = parseCircomSpec(circomSrc);
+    const interleavedConstraints = buildExpectedR1csFromCircom(spec);
+
+    // 1. Synthetic interleaved compiledR1cs: passes valid vectors & rejects all tampered wires
+    const syntheticInterleaved = {
+      n8: 32,
+      prime: 21888242871839275222246405745257275088548364400416034343698204186575808495617n,
+      nWires: 370,
+      nPubOut: 0,
+      nPubIn: 3,
+      nPrvIn: 2,
+      mConstraints: interleavedConstraints.length,
+      constraints: interleavedConstraints,
+    };
+    const vectors = [
+      [123456789n, 987654321n, 555555555n],
+      [999999937n, 314159265n, 271828182n],
+    ];
+    const stats = verifyCompiledR1csWitnessParity(syntheticInterleaved, spec, vectors);
+    expect(stats.validPassed).to.equal(2);
+    expect(stats.tamperRejected).to.equal(14);
+
+    // 2. Synthetic Circom --O2 array-grouped wire permutation (`t2[0..90]=6..96`, `t4=97..187`, `t6=188..278`, `x=279..368`, `domainBind=369`)
+    const remapWire = (w) => {
+      if (w < 6) return w;
+      if (w === 369) return 369;
+      const round = Math.floor((w - 6) / 4);
+      const slot = (w - 6) % 4;
+      if (slot === 0) return 6 + round;
+      if (slot === 1) return 6 + 91 + round;
+      if (slot === 2) return 6 + 182 + round;
+      return 6 + 273 + round;
+    };
+    const o2Constraints = interleavedConstraints.map(([A, B, C]) => [
+      A.map(([wi, co]) => [remapWire(wi), co]),
+      B.map(([wi, co]) => [remapWire(wi), co]),
+      C.map(([wi, co]) => [remapWire(wi), co]),
+    ]);
+    const syntheticO2 = { ...syntheticInterleaved, constraints: o2Constraints };
+    const statsO2 = verifyCompiledR1csWitnessParity(syntheticO2, spec, vectors);
+    expect(statsO2.validPassed).to.equal(2);
+    expect(statsO2.tamperRejected).to.equal(14);
+
+    // 3. Corrupted constraint in compiledR1cs (same mConstraints=366 & nWires=370!) MUST fail witness check
+    const corruptedConstraints = interleavedConstraints.map(([A, B, C], idx) =>
+      idx === 10 ? [A, B, C.map(([wi, co]) => [wi, co + 1n])] : [A, B, C]
+    );
+    expect(() =>
+      verifyCompiledR1csWitnessParity({ ...syntheticInterleaved, constraints: corruptedConstraints }, spec, vectors)
+    ).to.throw(/Valid witness vector failed compiledR1cs constraint #10/);
+
+    // 4. Slack/vacuous gate dropping public input `domainHash` binding (0*0 === 0 at last gate) MUST fail tamper check on wire 3
+    const vacuousDomainConstraints = interleavedConstraints.map((c, idx) =>
+      idx === interleavedConstraints.length - 1 ? [[], [], []] : c
+    );
+    expect(() =>
+      verifyCompiledR1csWitnessParity({ ...syntheticInterleaved, constraints: vacuousDomainConstraints }, spec, vectors)
+    ).to.throw(/Tampering wire 3 unexpectedly satisfied/);
+  });
 });

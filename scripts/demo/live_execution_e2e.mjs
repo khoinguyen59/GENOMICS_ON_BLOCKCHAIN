@@ -33,7 +33,12 @@ import {
   computeDataHash,
 } from "../../crypto/client_crypto.js";
 import { computeIpfsCidV0 } from "../../ipfs/pinata_uploader.js";
-import { buildPhenopacket } from "../../ipfs/phenopacket_builder.js";
+import {
+  buildPhenopacket,
+  buildPublicCohortPhenopacket,
+  extractEncryptedPhenopacketHex,
+  validatePhenopacketSchema,
+} from "../../ipfs/phenopacket_builder.js";
 import {
   pinFileToKubo,
   pinJsonToKubo,
@@ -233,8 +238,8 @@ async function main() {
     false
   );
 
-  // Generate & pin authentic GA4GH Phenopackets v2 JSON metadata
-  const phenoDoc = buildPhenopacket({
+  // Generate & pin 2-layer GA4GH Phenopackets v2 JSON metadata (PRIV-01: public envelope + encrypted clinical payload)
+  const fullPhenoDoc = buildPhenopacket({
     subjectId: "SAMPLE_1000G_KHV01",
     disease: "1000 Genomes Project KHV Benign Population Reference Cohort",
     clinicalSignificance: "Population Genetics",
@@ -254,8 +259,21 @@ async function main() {
     summaryCid,
     summaryDataHash: encSummary.rawDataHash,
     fileSize: Buffer.byteLength(sampleVcf, "utf8"),
-    phenotypes: [{ id: "SO:0000694", label: "Population SNP Callset" }],
+    phenotypes: [{ id: "HP:0000005", label: "Population SNP Callset" }],
     variants: [{ gene: "ALDH2", chrom: "chr12", pos: 111803962, rsId: "rs671", hgvs: "c.1510G>A", zygosity: "heterozygous" }],
+  });
+  const encClinPheno = await encryptGenomicData(Buffer.from(JSON.stringify(fullPhenoDoc), "utf8"), summaryKeyHex);
+  const phenoDoc = buildPublicCohortPhenopacket({
+    cohortId: "SAMPLE_1000G_KHV01",
+    fileFormat: "VCF v4.2",
+    format: "VCF v4.2",
+    fileSize: Buffer.byteLength(sampleVcf, "utf8"),
+    platform: "1000 Genomes WGS",
+    rawDataHash: encResult.rawDataHash,
+    rawCid,
+    summaryCid,
+    summaryDataHash: encSummary.rawDataHash,
+    encryptedClinicalEnvelopeHex: Buffer.from(encClinPheno.payload).toString("hex"),
   });
   const phenoJsonStr = JSON.stringify(phenoDoc, null, 2);
   const metadataHash = await computeDataHash(new TextEncoder().encode(phenoJsonStr));
@@ -417,6 +435,28 @@ async function main() {
   }
   console.log("    [OK] All 3 live Kubo blobs matched on-chain SHA-256 anchors BEFORE decryption!");
 
+  const publicMetaStr = new TextDecoder("utf-8").decode(fetchedMetaBytes);
+  if (publicMetaStr.includes("ALDH2") || publicMetaStr.includes("rs671") || publicMetaStr.includes("HANCESTRO")) {
+    throw new Error("PRIV-01 VIOLATION: Public metadataCid leaked sensitive individual traits in plaintext!");
+  }
+  const publicMetaObj = JSON.parse(publicMetaStr);
+  const pubSchemaRes = validatePhenopacketSchema(publicMetaObj);
+  if (!pubSchemaRes.valid) {
+    throw new Error(`Public Phenopacket failed GA4GH schema validation: ${pubSchemaRes.errors.join("; ")}`);
+  }
+  const encPhenoHex = extractEncryptedPhenopacketHex(publicMetaObj);
+  if (!encPhenoHex) {
+    throw new Error("Missing GENOCHAIN_ENCRYPTED_PHENOPACKET_V2 envelope in public Phenopacket!");
+  }
+  const decryptedClinJson = JSON.parse(
+    await decryptGenomicPayload(Buffer.from(encPhenoHex, "hex"), unwrapped.summaryKeyHex)
+  );
+  const clinSchemaRes = validatePhenopacketSchema(decryptedClinJson);
+  if (!clinSchemaRes.valid || !JSON.stringify(decryptedClinJson).includes("ALDH2")) {
+    throw new Error("Post-purchase decrypted clinical Phenopacket failed validation!");
+  }
+  console.log("    [OK] PRIV-01 2-Layer Phenopacket Verified (0 public trait leaks + full clinical Phenopacket decrypted)");
+
   const decryptedPlaintext = await decryptGenomicPayload(fetchedRawBytes, unwrapped.keyHex);
   const isMatch = decryptedPlaintext === sampleVcf;
   if (!isMatch) {
@@ -449,7 +489,8 @@ async function main() {
     gene: "ACTN3 (chr11:66560624)",
     variant: "rs1815739",
   });
-  const encPdf2 = await encryptGenomicData(pdfBytes2, crypto.randomBytes(32).toString("hex"));
+  const summaryKeyHex2 = crypto.randomBytes(32).toString("hex");
+  const encPdf2 = await encryptGenomicData(pdfBytes2, summaryKeyHex2);
   const summaryCid2 = await pinAndVerifyKuboArtifact(
     encPdf2.payload,
     "actn3_escrow_e2e_summary.enc",
@@ -457,7 +498,7 @@ async function main() {
     kuboRpc,
     false
   );
-  const phenoDoc2 = buildPhenopacket({
+  const fullPhenoDoc2 = buildPhenopacket({
     subjectId: "SAMPLE_ACTN3_ESCROW_02",
     disease: "ACTN3 R577X Fast-Twitch Muscle Fiber Benign Polymorphism",
     clinicalSignificance: "Physical Traits & Performance",
@@ -477,8 +518,21 @@ async function main() {
     summaryCid: summaryCid2,
     summaryDataHash: encPdf2.rawDataHash,
     fileSize: Buffer.byteLength(sampleVcf2, "utf8"),
-    phenotypes: [{ id: "SO:0001587", label: "Fast-twitch muscle fiber trait" }],
+    phenotypes: [{ id: "HP:0003011", label: "Fast-twitch muscle fiber trait" }],
     variants: [{ gene: "ACTN3", chrom: "chr11", pos: 66560624, rsId: "rs1815739", hgvs: "c.1729C>T", zygosity: "heterozygous" }],
+  });
+  const encClinPheno2 = await encryptGenomicData(Buffer.from(JSON.stringify(fullPhenoDoc2), "utf8"), summaryKeyHex2);
+  const phenoDoc2 = buildPublicCohortPhenopacket({
+    cohortId: "SAMPLE_ACTN3_ESCROW_02",
+    fileFormat: "VCF v4.2",
+    format: "VCF v4.2",
+    fileSize: Buffer.byteLength(sampleVcf2, "utf8"),
+    platform: "Illumina NovaSeq",
+    rawDataHash: enc2.rawDataHash,
+    rawCid: rawCid2,
+    summaryCid: summaryCid2,
+    summaryDataHash: encPdf2.rawDataHash,
+    encryptedClinicalEnvelopeHex: Buffer.from(encClinPheno2.payload).toString("hex"),
   });
   const metaHash2 = await computeDataHash(new TextEncoder().encode(JSON.stringify(phenoDoc2, null, 2)));
   const metadataCid2 = await pinAndVerifyKuboArtifact(
@@ -563,8 +617,14 @@ async function main() {
   }
   console.log(`    [OK] Verified 3 Genuine SHA-256 Anchors: raw=${anchoredHashes[0].slice(0, 12)}..., sum=${anchoredHashes[1].slice(0, 12)}..., meta=${anchoredHashes[2].slice(0, 12)}...`);
 
-  const cohortSalt = ethers.id("GENOCHAIN_COHORT_SALT_V1");
-  const blindTag = await registryContract.computeBlindTag("gene", "ALDH2", cohortSalt);
+  // PRIV-03 / F-09: Compute blinded trait tag client-side with a 256-bit CSPRNG private cohort salt (0 RPC computeBlindTag calls!)
+  const cohortSalt = "0x" + crypto.randomBytes(32).toString("hex");
+  const blindTag = ethers.keccak256(
+    ethers.AbiCoder.defaultAbiCoder().encode(
+      ["string", "string", "string", "bytes32"],
+      ["GENOCHAIN_BLIND_TAG_V1", "gene", "ALDH2", cohortSalt]
+    )
+  );
   await trackTx(
     "setDatasetBlindTags",
     registryContract.connect(dataOwner).setDatasetBlindTags(currentDataId, [blindTag])

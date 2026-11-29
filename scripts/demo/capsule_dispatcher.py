@@ -234,7 +234,7 @@ def build_vault_envelope_aad(
     if d_id <= 0:
         raise ValueError(f"Invalid dataId for vault envelope AAD binding: {data_id!r}")
     role = str(key_role or "raw").strip().lower()
-    if role not in ("raw", "summary"):
+    if role not in ("raw", "summary", "cohort_salt"):
         raise ValueError(f"Invalid keyRole for vault envelope AAD binding: {key_role!r}")
     ver = int(vault_version)
     return f"{domain}|dataId={d_id}|role={role}|vaultVersion={ver}".encode("utf-8")
@@ -456,7 +456,7 @@ def kms_encrypt_seed_key(
         if d_id <= 0:
             raise ValueError(f"Invalid data_id for KMS envelope encryption: {data_id!r}")
         role = str(key_role or "raw").strip().lower()
-        if role not in ("raw", "summary"):
+        if role not in ("raw", "summary", "cohort_salt"):
             raise ValueError(f"Invalid key_role for KMS envelope encryption: {key_role!r}")
         ctx["dataId"] = str(d_id)
         ctx["keyRole"] = role
@@ -1712,7 +1712,8 @@ def verify_dataset_artifacts_before_delivery(
         )
 
     sum_info = None
-    if summary_dek_buf is not None and len(summary_dek_buf) > 0 and sum_cid:
+    eff_sum_dek = summary_dek_buf if (summary_dek_buf is not None and len(summary_dek_buf) > 0) else raw_dek_buf
+    if sum_cid and eff_sum_dek is not None and len(eff_sum_dek) > 0:
         with _open_dispatcher_artifact_stream(
             sum_cid,
             data_id=data_id,
@@ -1725,7 +1726,7 @@ def verify_dataset_artifacts_before_delivery(
         ) as sum_stream:
             sum_info = verify_single_artifact_stream(
                 sum_stream,
-                dek_bytes=summary_dek_buf,
+                dek_bytes=eff_sum_dek,
                 expected_sha256_hex=expected_sum_sha,
                 role_label="summary",
             )
@@ -2376,8 +2377,68 @@ def mark_pending_order(
         for field in INFLIGHT_FIELDS:
             if field in existing:
                 entry[field] = existing[field]
+    if isinstance(existing, dict):
+        for fin_field in ("gatewayFinalityRetries", "gatewayFinalityFirstAt", "nextRetryAfter"):
+            if fin_field in existing:
+                entry[fin_field] = existing[fin_field]
     cp_pending[key] = entry
     return entry
+
+
+DEFAULT_GATEWAY_FINALITY_MAX_RETRIES = 25
+DEFAULT_GATEWAY_FINALITY_MAX_WINDOW_SEC = 1200
+DEFAULT_GATEWAY_FINALITY_BACKOFF_BASE_SEC = 6
+
+
+def _check_order_still_open_at_latest(
+    registry,
+    registry_abi: list,
+    data_id: int,
+    buyer: str,
+    caller_address: str,
+) -> tuple[bool, str]:
+    """
+    F-02: Re-check live on-chain state at `latest` when Private Gateway (`GATEWAY_RPC_BLOCK_TAG=safe`)
+    returns HTTP 401/403/404 due to finality lag (`safe < latest`) or minor clock skew.
+    Returns `(still_open, state_label)`:
+      - `(True, "active_escrow" | "active_direct_access" | "rpc_transient")` -> eligible for bounded finality retry!
+      - `(False, "dataset_terminal" | "already_delivered" | "order_closed")` -> terminal!
+    """
+    try:
+        d_id = int(data_id)
+        cs_buyer = Web3.to_checksum_address(buyer)
+        cs_caller = Web3.to_checksum_address(caller_address)
+        item_raw = registry.functions.getGenomicData(d_id).call(block_identifier="latest")
+        item_fields = unpack_abi_outputs(registry_abi, "getGenomicData", item_raw)
+        if int(item_fields.get("status", 0)) != 0:
+            return False, "dataset_terminal"
+        dep_raw = registry.functions.escrowDeposits(d_id, cs_buyer).call(block_identifier="latest")
+        dep_f = unpack_abi_outputs(registry_abi, "escrowDeposits", dep_raw)
+        escrow_open = (
+            int(dep_f.get("amount", 0)) > 0
+            and not bool(dep_f.get("released"))
+            and not bool(dep_f.get("refunded"))
+            and not bool(dep_f.get("capsuleDelivered"))
+        )
+        if escrow_open:
+            return True, "active_escrow"
+        has_grant = bool(registry.functions.hasActiveAccess(d_id, cs_buyer).call(block_identifier="latest"))
+        if not has_grant:
+            return False, "order_closed"
+        if hasattr(registry.functions, "buyerCapsules"):
+            cap_str = str(
+                registry.functions.buyerCapsules(d_id, cs_buyer).call(
+                    {"from": cs_caller}, block_identifier="latest"
+                )
+                or ""
+            ).strip()
+            if cap_str:
+                return False, "already_delivered"
+        return True, "active_direct_access"
+    except Exception as exc:
+        if _is_contract_revert_error(exc):
+            return False, "dataset_terminal"
+        return True, "rpc_transient"
 
 
 def record_inflight_tx(
@@ -3437,11 +3498,38 @@ def main():
         default=os.getenv("IPFS_RPC", "http://127.0.0.1:5001"),
         help="Endpoint Kubo RPC cuc bo khi xac minh artifact truc tiep (mac dinh: http://127.0.0.1:5001)",
     )
+    _verify_env_raw = str(os.getenv("DISPATCHER_VERIFY_IPFS_ARTIFACTS", "1")).strip().lower()
+    _default_verify_artifacts = _verify_env_raw not in ("0", "false", "no", "off")
     parser.add_argument(
         "--verify-ipfs-artifacts",
+        dest="verify_ipfs_artifacts",
         action="store_true",
-        default=str(os.getenv("DISPATCHER_VERIFY_IPFS_ARTIFACTS", "")).strip().lower() in ("1", "true", "yes"),
-        help="Bat buoc stream kiem SHA-256 toan tep va giai ma thu AES-GCM/GNC2 cho raw & summary truoc khi giao capsule",
+        default=_default_verify_artifacts,
+        help="Bat buoc stream kiem SHA-256 toan tep va giai ma thu AES-GCM/GNC2 cho raw & summary truoc khi giao capsule (mac dinh: BAT)",
+    )
+    parser.add_argument(
+        "--no-verify-ipfs-artifacts",
+        dest="verify_ipfs_artifacts",
+        action="store_false",
+        help="Tat kiem tra artifact IPFS truoc giao capsule (chi dung cho moi truong unit test ngoai tuyen khong co Kubo/Gateway)",
+    )
+    parser.add_argument(
+        "--gateway-finality-max-retries",
+        type=int,
+        default=int(os.getenv("DISPATCHER_GATEWAY_FINALITY_MAX_RETRIES", str(DEFAULT_GATEWAY_FINALITY_MAX_RETRIES))),
+        help=f"So lan thu lai toi da khi Gateway tra 401/403/404 do do tre safe < latest (mac dinh: {DEFAULT_GATEWAY_FINALITY_MAX_RETRIES})",
+    )
+    parser.add_argument(
+        "--gateway-finality-window-sec",
+        type=int,
+        default=int(os.getenv("DISPATCHER_GATEWAY_FINALITY_MAX_WINDOW_SEC", str(DEFAULT_GATEWAY_FINALITY_MAX_WINDOW_SEC))),
+        help=f"Cua so thoi gian toi da (giay) cho Gateway bat kip block safe (mac dinh: {DEFAULT_GATEWAY_FINALITY_MAX_WINDOW_SEC}s)",
+    )
+    parser.add_argument(
+        "--gateway-finality-backoff-sec",
+        type=float,
+        default=float(os.getenv("DISPATCHER_GATEWAY_FINALITY_BACKOFF_BASE_SEC", str(DEFAULT_GATEWAY_FINALITY_BACKOFF_BASE_SEC))),
+        help=f"Thoi gian backoff co so (giay) giua cac lan cho finality Gateway (mac dinh: {DEFAULT_GATEWAY_FINALITY_BACKOFF_BASE_SEC}s)",
     )
     parser.add_argument(
         "--max-cumulative-gas-eth",
@@ -3483,10 +3571,10 @@ def main():
     ipfs_gateway_url = str(args.ipfs_gateway or "").strip()
     siwe_domain = str(args.siwe_domain or "").strip()
     kubo_rpc_url = str(args.kubo_rpc or "http://127.0.0.1:5001").strip()
-    explicit_kubo_flag = any(arg == "--kubo-rpc" or arg.startswith("--kubo-rpc=") for arg in sys.argv[1:]) or bool(
-        str(os.getenv("IPFS_RPC", "")).strip()
-    )
-    verify_ipfs_artifacts = bool(args.verify_ipfs_artifacts or ipfs_gateway_url or explicit_kubo_flag)
+    verify_ipfs_artifacts = bool(args.verify_ipfs_artifacts)
+    gateway_finality_max_retries = max(0, int(args.gateway_finality_max_retries))
+    gateway_finality_window_sec = max(0, int(args.gateway_finality_window_sec))
+    gateway_finality_backoff_sec = max(0.0, float(args.gateway_finality_backoff_sec))
     max_cumulative_gas_eth = float(args.max_cumulative_gas_eth)
     max_cumulative_gas_wei = (
         int(Web3.to_wei(max_cumulative_gas_eth, "ether")) if max_cumulative_gas_eth > 0 else 0
@@ -4743,6 +4831,14 @@ def main():
                             buyer=buyer,
                         )
 
+                    # F-02: Respect exponential backoff timestamp when waiting for Gateway `safe` finality catch-up
+                    existing_pending_rec = pending_orders.get(order_key)
+                    if isinstance(existing_pending_rec, dict):
+                        retry_after_ts = _parse_optional_int(existing_pending_rec.get("nextRetryAfter"), min_value=1)
+                        if retry_after_ts is not None and time.time() < retry_after_ts:
+                            skipped_count += 1
+                            continue
+
                     # DISP-01 & DISP-02: Unwrap DEK(s) on-demand into zeroable buffers, stream-verify full-file
                     # SHA-256 + AES-GCM/GNC2 decryption for BOTH raw and summary BEFORE wrapping or sending TX!
                     try:
@@ -4792,14 +4888,73 @@ def main():
                         )
                         continue
                     except urllib.error.HTTPError as http_err:
-                        if int(getattr(http_err, "code", 0) or 0) in (401, 403, 404):
+                        http_code = int(getattr(http_err, "code", 0) or 0)
+                        if http_code in (401, 403, 404):
+                            still_open, latest_state = _check_order_still_open_at_latest(
+                                registry, registry_abi, data_id, buyer, worker_account
+                            )
+                            if latest_state == "already_delivered":
+                                pending_orders.pop(order_key, None)
+                                skipped_count += 1
+                                continue
+                            now_fin_ts = int(time.time())
+                            prev_p = pending_orders.get(order_key) if isinstance(pending_orders.get(order_key), dict) else {}
+                            prev_fin_retries = _parse_optional_int(prev_p.get("gatewayFinalityRetries"), min_value=0) or 0
+                            first_fin_at = _parse_optional_int(prev_p.get("gatewayFinalityFirstAt"), min_value=1) or now_fin_ts
+                            fin_age_sec = max(0, now_fin_ts - first_fin_at)
+                            next_fin_retries = prev_fin_retries + 1
+                            within_budget = (
+                                still_open
+                                and next_fin_retries <= gateway_finality_max_retries
+                                and fin_age_sec <= gateway_finality_window_sec
+                            )
+                            if within_budget:
+                                backoff_delay = (
+                                    int(min(60.0, gateway_finality_backoff_sec * (2 ** min(prev_fin_retries, 4))))
+                                    if gateway_finality_backoff_sec > 0
+                                    else 0
+                                )
+                                deferred_entry = mark_pending_order(
+                                    pending_orders,
+                                    order_key,
+                                    data_id,
+                                    buyer,
+                                    is_pending_escrow,
+                                    redact_sensitive_url_text(
+                                        f"gateway_finality_lag_http_{http_code} ({next_fin_retries}/{gateway_finality_max_retries}, state={latest_state}): {http_err}"
+                                    ),
+                                )
+                                deferred_entry["gatewayFinalityRetries"] = next_fin_retries
+                                deferred_entry["gatewayFinalityFirstAt"] = first_fin_at
+                                if backoff_delay > 0:
+                                    deferred_entry["nextRetryAfter"] = now_fin_ts + backoff_delay
+                                else:
+                                    deferred_entry.pop("nextRetryAfter", None)
+                                skipped_count += 1
+                                emit_log(
+                                    json_logs,
+                                    "warn",
+                                    "gateway_finality_lag_deferred",
+                                    f"    [FINALITY-WAIT] Gateway HTTP {http_code} khi don van mo o latest ({latest_state}, thu {next_fin_retries}/{gateway_finality_max_retries}) -> luu pendingOrders (0 gas).",
+                                    dataId=data_id,
+                                    buyer=buyer,
+                                    statusCode=http_code,
+                                    retry=next_fin_retries,
+                                    maxRetries=gateway_finality_max_retries,
+                                )
+                                continue
+                            quarantine_prefix = (
+                                f"gateway_finality_budget_exhausted_http_{http_code}"
+                                if still_open
+                                else f"gateway_artifact_access_denied_http_{http_code}"
+                            )
                             quarantined[order_key] = {
                                 "dataId": data_id,
                                 "buyer": buyer,
                                 "isEscrow": bool(is_pending_escrow or task.get("isEscrow", False)),
                                 "pubkeyHash": pubkey_hash,
-                                "reason": f"gateway_artifact_access_denied_http_{http_err.code}: {redact_sensitive_url_text(http_err)}"[:240],
-                                "timestamp": int(time.time()),
+                                "reason": f"{quarantine_prefix} ({latest_state}): {redact_sensitive_url_text(http_err)}"[:240],
+                                "timestamp": now_fin_ts,
                             }
                             pending_orders.pop(order_key, None)
                             quarantined_count += 1
@@ -4807,10 +4962,11 @@ def main():
                                 json_logs,
                                 "error",
                                 "gateway_artifact_access_denied",
-                                f"    [HALT] Gateway tu choi doc artifact HTTP {http_err.code} cho dataId={data_id}, buyer={buyer[:10]}... (0 gas).",
+                                f"    [HALT] Gateway tu choi doc artifact HTTP {http_code} ({quarantine_prefix}, {latest_state}) cho dataId={data_id}, buyer={buyer[:10]}... (0 gas).",
                                 dataId=data_id,
                                 buyer=buyer,
-                                statusCode=int(http_err.code),
+                                statusCode=http_code,
+                                state=latest_state,
                             )
                             continue
                         mark_pending_order(

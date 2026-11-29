@@ -33,7 +33,27 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
 ORDER = ["_common", "cid", "provenance_store", "netutil", "upload_limiter", "siwe", "registry_adapter",
-         "catalog_index", "kubo_adapter", "authz", "gdpr_reconciler", "server", "cli"]
+         "catalog_index", "kubo_adapter", "authz", "gdpr_reconciler", "download_guard", "server", "cli"]
+
+# Explicitly audited post-split symbol additions permitted ONLY under `--allow-delta` (Wave 10 DAO + Cluster C9a):
+# maps symbol -> expected defining submodule so undeclared symbols or wrong-module placements still fail hard.
+ALLOWED_DELTA_SYMBOL_MODULES = {
+    "ProvenanceStore": "provenance_store",
+    "DEFAULT_MAX_NONCES_PER_SUBNET": "_common",
+    "DEFAULT_UPLOAD_MAX_NONCES_PER_SUBNET": "_common",
+    "DEFAULT_MIN_DOWNLOAD_BYTES_PER_SEC": "_common",
+    "DEFAULT_SLOW_READ_GRACE_SEC": "_common",
+    "VALID_BLOCK_TAGS": "registry_adapter",
+    "normalize_rate_limit_ip_key": "netutil",
+    "normalize_subnet_quota_key": "netutil",
+    "_LOCAL_DEV_DOMAIN_STATE": "siwe",
+    "_set_active_local_dev_domain": "siwe",
+    "_get_active_local_dev_domain": "siwe",
+    "_format_eip4361_iso8601": "siwe",
+    "_resolve_eip4361_domain_and_uri": "siwe",
+    "compute_default_global_download_cap": "download_guard",
+    "DownloadStreamGuard": "download_guard",
+}
 
 # (symbol, exact source substring in the original, replacement, justification)
 INTENTIONAL_DELTAS = [
@@ -208,14 +228,18 @@ def main(argv=None) -> int:
     extra = sorted(set(a_defs) - set(b_defs))
     if missing:
         failures.append(f"missing symbols after split: {missing}")
-    # Phase 3b+ may ONLY add new symbols inside the provenance DAO module.
-    dao_extra = [k for k in extra if args.allow_delta and a_defs[k][0] == "provenance_store"]
-    other_extra = [k for k in extra if k not in dao_extra]
-    if dao_extra:
-        notes.append(f"new DAO symbols in provenance_store (allowed with --allow-delta): {dao_extra}")
+    # Phase 3b+ / Cluster C9a: under `--allow-delta`, ONLY explicitly declared DAO & C9a symbols in their exact
+    # expected module are permitted; any undeclared symbol or strict mode (`--allow-delta` omitted) fails hard.
+    allowed_extra = [
+        k for k in extra
+        if args.allow_delta and ALLOWED_DELTA_SYMBOL_MODULES.get(k) == a_defs[k][0]
+    ]
+    other_extra = [k for k in extra if k not in allowed_extra]
+    if allowed_extra:
+        notes.append(f"declared post-split symbols (allowed with --allow-delta): {allowed_extra}")
     if other_extra:
         failures.append(f"new symbols introduced by split: {other_extra}")
-    original_globals |= set(dao_extra)
+    original_globals |= set(allowed_extra)
 
     identical, changed = 0, []
     b_nodes = a_nodes = 0

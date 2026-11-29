@@ -22,8 +22,8 @@
     },
     {
       "type": {
-        "id": "SO:0001583",
-        "label": "missense_variant"
+        "id": "HP:0001939",
+        "label": "Abnormality of metabolism/homeostasis"
       },
       "excluded": false
     },
@@ -79,7 +79,13 @@
                 "allelicState": {
                   "id": "GENO:0000135",
                   "label": "heterozygous"
-                }
+                },
+                "molecularConsequences": [
+                  {
+                    "id": "SO:0001583",
+                    "label": "missense_variant"
+                  }
+                ]
               }
             }
           }
@@ -96,7 +102,7 @@
         "id": "hp",
         "name": "Human Phenotype Ontology",
         "url": "http://purl.obolibrary.org/obo/hp.owl",
-        "version": "2026-01-01",
+        "version": "2024-04-26",
         "namespacePrefix": "HP",
         "iriPrefix": "http://purl.obolibrary.org/obo/HP_"
       },
@@ -104,7 +110,7 @@
         "id": "mondo",
         "name": "Mondo Disease Ontology",
         "url": "http://purl.obolibrary.org/obo/mondo.owl",
-        "version": "2026-01-01",
+        "version": "2024-05-07",
         "namespacePrefix": "MONDO",
         "iriPrefix": "http://purl.obolibrary.org/obo/MONDO_"
       },
@@ -112,7 +118,7 @@
         "id": "hancestro",
         "name": "Human Ancestry Ontology",
         "url": "http://purl.obolibrary.org/obo/hancestro.owl",
-        "version": "2026-01-01",
+        "version": "2024-03",
         "namespacePrefix": "HANCESTRO",
         "iriPrefix": "http://purl.obolibrary.org/obo/HANCESTRO_"
       },
@@ -120,7 +126,7 @@
         "id": "so",
         "name": "Sequence Ontology",
         "url": "http://purl.obolibrary.org/obo/so.owl",
-        "version": "2026-01-01",
+        "version": "2024-06-06",
         "namespacePrefix": "SO",
         "iriPrefix": "http://purl.obolibrary.org/obo/SO_"
       },
@@ -128,7 +134,7 @@
         "id": "geno",
         "name": "Genotype Ontology",
         "url": "http://purl.obolibrary.org/obo/geno.owl",
-        "version": "2026-01-01",
+        "version": "2023-10-08",
         "namespacePrefix": "GENO",
         "iriPrefix": "http://purl.obolibrary.org/obo/GENO_"
       },
@@ -136,7 +142,7 @@
         "id": "ncbitaxon",
         "name": "NCBI Organismal Classification",
         "url": "http://purl.obolibrary.org/obo/ncbitaxon.owl",
-        "version": "2026-01-01",
+        "version": "2024-04",
         "namespacePrefix": "NCBITaxon",
         "iriPrefix": "http://purl.obolibrary.org/obo/NCBITaxon_"
       },
@@ -144,7 +150,7 @@
         "id": "hgnc",
         "name": "HUGO Gene Nomenclature Committee",
         "url": "https://www.genenames.org",
-        "version": "2026-01-01",
+        "version": "2024-04",
         "namespacePrefix": "HGNC",
         "iriPrefix": "https://www.genenames.org/data/gene-symbol-report/#!/hgnc_id/HGNC:"
       }

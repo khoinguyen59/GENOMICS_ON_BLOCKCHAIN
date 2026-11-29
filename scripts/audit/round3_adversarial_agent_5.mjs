@@ -157,7 +157,7 @@ async function runRound3Audit() {
     const seeds = JSON.parse(fs.readFileSync(seedMetadataPath, "utf-8")).seeds || [];
     seedCount = seeds.length;
     for (const s of seeds) {
-      if (/cancer|ung thư|bệnh án|carcinoma/i.test(s.disease)) {
+      if (/cancer|ung thư|bệnh án|carcinoma/i.test(String(s.disease || ""))) {
         seedClean = false;
         break;
       }

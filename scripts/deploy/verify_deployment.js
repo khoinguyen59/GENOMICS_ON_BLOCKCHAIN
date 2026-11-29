@@ -1,6 +1,29 @@
 import hre from "hardhat";
 import fs from "node:fs";
 import path from "node:path";
+import { EXPECTED_VK_HASH, computeVerificationKeyHash } from "../../crypto/zk/groth16_prover.js";
+
+const MAINNET_CHAIN_IDS = new Set([1n, 8453n, 10n, 42161n, 137n]);
+const CONSTRUCTOR_NUMS_VK_HASH = "0x498bf8643ad48416407ffa46c39e1e6eece8df25d65bff6dbd4bc14e6dac7182";
+
+function parseEnvFlag(name) {
+  const val = String(process.env[name] || "").trim().toLowerCase();
+  return val === "1" || val === "true" || val === "yes";
+}
+
+function resolveExpectedVkHash() {
+  const ceremonyVkPath = String(process.env.VERIFIED_ZK_CEREMONY_VK_PATH || "").trim();
+  if (ceremonyVkPath) {
+    const resolvedPath = path.resolve(ceremonyVkPath);
+    const parsedVk = JSON.parse(fs.readFileSync(resolvedPath, "utf8"));
+    return computeVerificationKeyHash(parsedVk);
+  }
+  const explicitExpected = String(process.env.EXPECTED_VK_HASH || "").trim();
+  if (/^0x[0-9a-fA-F]{64}$/.test(explicitExpected)) {
+    return explicitExpected.toLowerCase();
+  }
+  return EXPECTED_VK_HASH.toLowerCase();
+}
 
 /**
  * Post-deployment health, wiring, tokenomics, ZK verification key, and governance verification script.
@@ -22,11 +45,10 @@ async function main() {
   const addresses = JSON.parse(fs.readFileSync(addrPath, "utf8"));
   const networkInfo = await ethers.provider.getNetwork();
   const actualChainId = BigInt(networkInfo.chainId);
+  const isMainnet = MAINNET_CHAIN_IDS.has(actualChainId);
+  const allowEoaOwnerNonLocal = parseEnvFlag("ALLOW_EOA_OWNER_NONLOCAL");
   const allowUnconfiguredVk =
-    process.env.ALLOW_UNCONFIGURED_VK === "1" ||
-    process.env.ALLOW_UNCONFIGURED_VK === "true" ||
-    process.env.SKIP_ZK_CEREMONY === "1" ||
-    process.env.SKIP_ZK_CEREMONY === "true";
+    parseEnvFlag("ALLOW_UNCONFIGURED_VK") || parseEnvFlag("SKIP_ZK_CEREMONY");
 
   let failures = 0;
   let warnings = 0;
@@ -80,11 +102,18 @@ async function main() {
     const timelockCode = await ethers.provider.getCode(addresses.GenomicTimelock);
     check("GenomicTimelock has on-chain bytecode", timelockCode && timelockCode !== "0x", addresses.GenomicTimelock);
   } else if (actualChainId !== 31337n) {
-    check(
-      "Non-local deployment has GenomicTimelock configured",
-      false,
-      `chainId=${actualChainId.toString()}; sovereign Timelock governance is required on non-local chains`
-    );
+    if (!isMainnet && allowEoaOwnerNonLocal) {
+      warn(
+        "Non-mainnet testnet deployment omits GenomicTimelock under ALLOW_EOA_OWNER_NONLOCAL=1",
+        `chainId=${actualChainId.toString()}`
+      );
+    } else {
+      check(
+        "Non-local deployment has GenomicTimelock configured",
+        false,
+        `chainId=${actualChainId.toString()}; sovereign Timelock governance is required on non-local chains`
+      );
+    }
   } else {
     console.log("[INFO] GenomicTimelock not configured in contractAddresses.json (optional on local dev).");
   }
@@ -233,11 +262,18 @@ async function main() {
       `[INFO] ${name} owner=${ownerAddr}${timelockOwned ? " (GenomicTimelock)" : ""}, pendingOwner=${pendingOwnerAddr}`
     );
     if (actualChainId !== 31337n) {
-      check(
-        `${name} is owned by GenomicTimelock on non-local chain`,
-        timelockOwned,
-        `owner=${ownerAddr}, timelock=${addresses.GenomicTimelock || "missing"}`
-      );
+      if (!timelockOwned && !isMainnet && allowEoaOwnerNonLocal) {
+        warn(
+          `${name} is owned by EOA on non-mainnet testnet under ALLOW_EOA_OWNER_NONLOCAL=1`,
+          `owner=${ownerAddr}`
+        );
+      } else {
+        check(
+          `${name} is owned by GenomicTimelock on non-local chain`,
+          timelockOwned,
+          `owner=${ownerAddr}, timelock=${addresses.GenomicTimelock || "missing"}`
+        );
+      }
       check(
         `${name}.pendingOwner() == address(0) on non-local chain (no unfinished Ownable2Step handoff)`,
         pendingOwnerAddr === ethers.ZeroAddress,
@@ -272,15 +308,35 @@ async function main() {
   }
 
   console.log("\n--- 4. Dataset & ZK Verification Key (Groth16 V2) Sanity ---");
-  const [dataCount, vkEpoch, ic2, ic3, requireLabAttestation] = await Promise.all([
+  const [
+    dataCount,
+    vkEpoch,
+    ic2,
+    ic3,
+    requireLabAttestation,
+    maxBountyDuration,
+    minBountyDuration,
+    hardMaxBountyDuration,
+    defaultProdMaxDuration,
+  ] = await Promise.all([
     registry.dataCount(),
     zkVerifier.vkEpoch(),
     zkVerifier.ic2(),
     zkVerifier.ic3(),
     zkVerifier.requireLabAttestation(),
+    zkVerifier.maxBountyDuration(),
+    zkVerifier.MIN_BOUNTY_DURATION(),
+    zkVerifier.MAX_BOUNTY_DURATION(),
+    zkVerifier.DEFAULT_PROD_MAX_BOUNTY_DURATION(),
   ]);
   console.log(
-    `[INFO] GenomicsRegistry.dataCount=${dataCount.toString()}, GenomicZkVerifier.vkEpoch=${vkEpoch.toString()}, requireLabAttestation=${requireLabAttestation}`
+    `[INFO] GenomicsRegistry.dataCount=${dataCount.toString()}, GenomicZkVerifier.vkEpoch=${vkEpoch.toString()}, requireLabAttestation=${requireLabAttestation}, maxBountyDuration=${maxBountyDuration.toString()}s (defaultProd=${defaultProdMaxDuration.toString()}s)`
+  );
+  check(
+    "GenomicZkVerifier.maxBountyDuration() within [MIN_BOUNTY_DURATION, MAX_BOUNTY_DURATION]",
+    BigInt(maxBountyDuration) >= BigInt(minBountyDuration) &&
+      BigInt(maxBountyDuration) <= BigInt(hardMaxBountyDuration),
+    `maxBountyDuration=${maxBountyDuration.toString()}s`
   );
   if (actualChainId !== 31337n) {
     check(
@@ -291,17 +347,30 @@ async function main() {
   } else if (!requireLabAttestation) {
     warn("GenomicZkVerifier.requireLabAttestation() is false on localhost");
   }
+  const pinnedVkHash = await zkVerifier.verificationKeyHash();
   if (!allowUnconfiguredVk) {
+    let expectedVkHash = "";
+    try {
+      expectedVkHash = resolveExpectedVkHash();
+    } catch (vkErr) {
+      check(
+        "Expected Groth16 VK_HASH resolved cleanly",
+        false,
+        vkErr?.message || String(vkErr)
+      );
+    }
     check(
       "GenomicZkVerifier.vkEpoch > 0 (Groth16 VK configured)",
       BigInt(vkEpoch) > 0n,
       `vkEpoch=${vkEpoch.toString()}`
     );
-    const pinnedVkHash = await zkVerifier.verificationKeyHash();
     check(
-      "GenomicZkVerifier.verificationKeyHash() is non-zero (VK_HASH pinned)",
-      pinnedVkHash !== ethers.ZeroHash,
-      `VK_HASH=${pinnedVkHash}`
+      "GenomicZkVerifier.verificationKeyHash() matches expected ceremony VK_HASH (and is not constructor NUMS placeholder)",
+      Boolean(expectedVkHash) &&
+        pinnedVkHash !== ethers.ZeroHash &&
+        pinnedVkHash.toLowerCase() !== CONSTRUCTOR_NUMS_VK_HASH &&
+        pinnedVkHash.toLowerCase() === expectedVkHash.toLowerCase(),
+      `actual=${pinnedVkHash}, expected=${expectedVkHash || "unresolvable"}`
     );
     check(
       "GenomicZkVerifier V2 3-input Groth16 IC points configured (ic2.x != 0 && ic3.x != 0)",
@@ -309,7 +378,9 @@ async function main() {
       `ic2.x=${(ic2.x ?? ic2[0] ?? 0n).toString().slice(0, 12)}..., ic3.x=${(ic3.x ?? ic3[0] ?? 0n).toString().slice(0, 12)}...`
     );
   } else {
-    console.log("[INFO] Skipping Groth16 VK enforcement because ALLOW_UNCONFIGURED_VK=1 / SKIP_ZK_CEREMONY=1.");
+    console.log(
+      `[INFO] Skipping Groth16 VK enforcement because ALLOW_UNCONFIGURED_VK=1 / SKIP_ZK_CEREMONY=1 (vkEpoch=${vkEpoch.toString()}, VK_HASH=${pinnedVkHash}${pinnedVkHash.toLowerCase() === CONSTRUCTOR_NUMS_VK_HASH ? " [constructor NUMS placeholder]" : ""}).`
+    );
   }
 
   if (dataCount > 0n) {

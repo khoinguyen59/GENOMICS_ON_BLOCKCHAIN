@@ -2,7 +2,7 @@
 
 > **Phạm vi kiểm toán:** Toàn bộ mã nguồn repository **GenoChain** bao gồm:
 > 1. **Smart Contracts & ZK-SNARKs:** `contracts/` (7 hợp đồng chính + interfaces + mocks), `circuits/`, `scripts/deploy/`, `scripts/zk/`
-> 2. **Backend Python & Hạ tầng Triển khai:** `deploy/ipfs_access_gateway.py` (facade 152 dòng) + `deploy/genochain_gateway/` (gói 13 module & DAO `ProvenanceStore`), `scripts/demo/capsule_dispatcher.py`, `scripts/demo/web3_demo.py`, `deploy/docker-compose.vps.yml`, `deploy/Caddyfile.example`, `deploy/Dockerfile.*`, `deploy/kubo-private-init.sh`, `deploy/generate_swarm_key.py`
+> 2. **Backend Python & Hạ tầng Triển khai:** `deploy/ipfs_access_gateway.py` (facade 161 dòng) + `deploy/genochain_gateway/` (gói 15 tệp Python: `__init__.py` + 14 module gồm `download_guard.py` & DAO `ProvenanceStore`), `scripts/demo/capsule_dispatcher.py`, `scripts/demo/web3_demo.py`, `deploy/docker-compose.vps.yml`, `deploy/Caddyfile.example`, `deploy/Dockerfile.*`, `deploy/kubo-private-init.sh`, `deploy/generate_swarm_key.py`
 > 3. **Client Crypto, IPFS & Frontend React/Web3:** `crypto/`, `ipfs/`, `frontend/src/`, `frontend/index.html`, `frontend/vite.config.js`
 >
 > **Phương pháp:** Đọc kiểm chứng trực tiếp mã nguồn từng dòng, đối chiếu chéo giữa các tầng (Contract <-> Python <-> Frontend), và chạy bộ kiểm tra tĩnh cục bộ (Slither report, `py_compile`, `i18n_parity.mjs`, `ui_ux_adversarial_suite.mjs`, `academic_hygiene_toolkit.py`).

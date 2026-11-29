@@ -25,9 +25,15 @@ import {
   resolveNonVariantPhenotypeCurie,
   validatePhenopacketSchema,
 } from "../ipfs/phenopacket_builder.js";
-import { computeIpfsCidV0, setKuboGatewayEndpoint, setPinataJwt } from "../ipfs/pinata_uploader.js";
+import {
+  computeIpfsCidV0,
+  getStagedOrphanUploads,
+  setKuboGatewayEndpoint,
+  setPinataJwt,
+} from "../ipfs/pinata_uploader.js";
 import {
   buildResearcherCohortSearchEnvelope,
+  computeBlindTagHex,
   decryptSummaryReport,
   fetchPhenopacketMetadata,
   publishGenomicDataset,
@@ -109,6 +115,24 @@ describe("Cluster C7 — Two-Layer Phenopacket Privacy, Ontology Accuracy, Hones
     expect(resolveNonVariantPhenotypeCurie("SO:0001583", "ALDH2 Alcohol Metabolism")).to.equal("HP:0001939");
     expect(resolveNonVariantPhenotypeCurie("SO:0000694", "Population Cohort")).to.equal("HP:0000005");
     expect(resolveNonVariantPhenotypeCurie("HP:0001000", "Iris Pigmentation")).to.equal("HP:0001000");
+
+    // F-01: buildPhenopacket maps SO: out of phenotypicFeatures/diseases, validatePhenopacketSchema rejects SO: there, and 0 "2026-01-01" fabrications exist
+    const pktSoMapped = buildPhenopacket({
+      subjectId: "DONOR_SO_MAP_01",
+      disease: "ALDH2 Alcohol Metabolism",
+      diseaseCurie: "SO:0001583",
+      phenotypes: [{ id: "SO:0001583", label: "missense_variant" }],
+      variants: [{ gene: "ALDH2", rsId: "rs671" }],
+    });
+    expect(pktSoMapped.phenotypicFeatures.some((f) => String(f.type?.id || "").startsWith("SO:"))).to.equal(false);
+    expect(pktSoMapped.diseases.some((d) => String(d.term?.id || "").startsWith("SO:"))).to.equal(false);
+    expect(JSON.stringify(pktSoMapped)).to.not.include("2026-01-01");
+    expect(validatePhenopacketSchema(pktSoMapped).valid).to.equal(true);
+    const tamperedSoPkt = structuredClone(pktSoMapped);
+    tamperedSoPkt.phenotypicFeatures[0].type.id = "SO:0001583";
+    expect(validatePhenopacketSchema(tamperedSoPkt).valid).to.equal(false);
+    const pubCohortPkt = buildPublicCohortPhenopacket({ cohortId: "SEED_01", rawCid: "QmYwAPJzv5CZsnA625s3Xf2nemtYgPpHdWEz79ojWnPbdG" });
+    expect(JSON.stringify(pubCohortPkt)).to.not.include("2026-01-01");
 
     // PRIV-02: Missing sex -> UNKNOWN_SEX / UNKNOWN_KARYOTYPE; missing ACMG -> NOT_PROVIDED; unrecognized ACMG -> UNCERTAIN_SIGNIFICANCE; real timestamp
     const pktMissing = buildPhenopacket({
@@ -576,6 +600,143 @@ describe("Cluster C7 — Two-Layer Phenopacket Privacy, Ontology Accuracy, Hones
     } finally {
       globalThis.indexedDB = prevIdb;
       clearVaultMemoryCache();
+    }
+  });
+
+  it("F-09: blank blindTagSalt auto-generates 256-bit CSPRNG private cohort salt (blocking GENOCHAIN_COHORT_SALT_V1 dictionary attacks) and preserves salt across Commit-Reveal resume", async function () {
+    const { ethers } = await hre.network.create();
+    const [admin, donor] = await ethers.getSigners();
+    const TokenF = await ethers.getContractFactory("GenomicToken");
+    const token = await TokenF.deploy(admin.address);
+    await token.waitForDeployment();
+    const NftF = await ethers.getContractFactory("GenomicNFT");
+    const nft = await NftF.deploy(admin.address, 1000);
+    await nft.waitForDeployment();
+    const RegF = await ethers.getContractFactory("GenomicsRegistry");
+    const registry = await RegF.deploy(token.target, nft.target, admin.address);
+    await registry.waitForDeployment();
+    await (await nft.connect(admin).setRegistryContract(registry.target)).wait();
+    await (await registry.connect(admin).setCommitRevealRequired(true)).wait();
+
+    const kubo = await startInMemoryKuboServer();
+    const prevKubo = process.env.KUBO_RPC;
+    setPinataJwt("");
+    setKuboGatewayEndpoint("");
+    process.env.KUBO_RPC = `http://127.0.0.1:${kubo.port}`;
+
+    const memSession = new Map();
+    const fakeSessionStore = {
+      getItem: (k) => (memSession.has(k) ? memSession.get(k) : null),
+      setItem: (k, v) => memSession.set(k, String(v)),
+      removeItem: (k) => memSession.delete(k),
+    };
+
+    try {
+      const donorKp = await generateAsymmetricKeyPair();
+      await savePersistentKeyPair(donor.address, donorKp);
+      await (await registry.connect(donor).registerResearcherPublicKey(await exportPublicKey(donorKp.publicKey))).wait();
+
+      let failRevealOnce = true;
+      const origSend = donor.sendTransaction.bind(donor);
+      const revealSelector = registry.interface.getFunction("revealAndRegisterGenomicDataBundle").selector.toLowerCase();
+      const proxiedDonor = new Proxy(donor, {
+        get(target, prop, receiver) {
+          if (prop === "sendTransaction") {
+            return async (txReq) => {
+              const dataHex = String(txReq?.data || "").toLowerCase();
+              if (failRevealOnce && dataHex.startsWith(revealSelector)) {
+                failRevealOnce = false;
+                throw new Error("Simulated reveal interruption before reload");
+              }
+              return origSend(txReq);
+            };
+          }
+          const val = Reflect.get(target, prop, receiver);
+          return typeof val === "function" ? val.bind(target) : val;
+        },
+      });
+
+      const sampleVcf = "##fileformat=VCFv4.2\n#CHROM\tPOS\tID\tREF\tALT\nchr12\t111803962\trs671\tG\tA\n";
+
+      // Attempt #1 with blank blindTagSalt (""): commits with CSPRNG private salt, then fails before reveal
+      let interrupted = false;
+      try {
+        await publishGenomicDataset({
+          rawFileText: sampleVcf,
+          subjectId: "DONOR_F09_BLANK_SALT",
+          disease: "ALDH2 Metabolic Cohort",
+          geneSymbol: "ALDH2",
+          hpoCode: "HP:0001939 - Metabolism",
+          ancestryRegion: "Vietnamese Kinh",
+          fileFormat: "VCF v4.2",
+          priceGeno: "60",
+          durationDays: 30,
+          royaltyBps: 1000,
+          blindTagSalt: "",
+          account: donor.address,
+          signer: proxiedDonor,
+          registryAddress: registry.target,
+          sessionStore: fakeSessionStore,
+        });
+      } catch (err) {
+        interrupted = /Simulated reveal interruption/i.test(err.message);
+      }
+      expect(interrupted).to.equal(true);
+      expect(getStagedOrphanUploads(donor.address).length).to.equal(3);
+
+      // Verify sessionStorage NEVER contains any private cohort salt
+      for (const sessionVal of memSession.values()) {
+        expect(sessionVal).to.not.include("effectiveBlindTagSalt");
+      }
+
+      // Attempt #2 with blank blindTagSalt (""): MUST resume (resumed: true), clear staged orphans, and persist exact CSPRNG salt under dataId=1!
+      const resumedPub = await publishGenomicDataset({
+        rawFileText: sampleVcf,
+        subjectId: "DONOR_F09_BLANK_SALT",
+        disease: "ALDH2 Metabolic Cohort",
+        geneSymbol: "ALDH2",
+        hpoCode: "HP:0001939 - Metabolism",
+        ancestryRegion: "Vietnamese Kinh",
+        fileFormat: "VCF v4.2",
+        priceGeno: "60",
+        durationDays: 30,
+        royaltyBps: 1000,
+        blindTagSalt: "",
+        account: donor.address,
+        signer: proxiedDonor,
+        registryAddress: registry.target,
+        sessionStore: fakeSessionStore,
+      });
+      expect(resumedPub.resumed).to.equal(true);
+      expect(resumedPub.dataId).to.equal(1);
+      expect(getStagedOrphanUploads(donor.address)).to.deep.equal([]);
+
+      const persistedSaltRec = loadCohortBlindSaltPersistent(donor.address, "1");
+      expect(persistedSaltRec).to.exist;
+      expect(persistedSaltRec.salt).to.match(/^0x[0-9a-f]{64}$/i);
+      expect(persistedSaltRec.salt).to.not.equal("GENOCHAIN_COHORT_SALT_V1");
+
+      // Dictionary attack with public "GENOCHAIN_COHORT_SALT_V1" MUST FAIL on all private traits!
+      for (const [privK, privV] of [
+        ["gene", "ALDH2"],
+        ["disease", "ALDH2 Metabolic Cohort"],
+        ["hpo", "HP:0001939"],
+        ["ancestry", "Vietnamese Kinh"],
+        ["rsid", "rs671"],
+      ]) {
+        const dictTag = computeBlindTagHex(privK, privV, "GENOCHAIN_COHORT_SALT_V1");
+        expect(await registry.matchesBlindTag(1n, dictTag), `Public dictionary salt leaked ${privK}=${privV}!`).to.equal(false);
+        const authTag = computeBlindTagHex(privK, privV, persistedSaltRec.salt);
+        expect(await registry.matchesBlindTag(1n, authTag), `Authorized private cohort salt missed ${privK}=${privV}!`).to.equal(true);
+      }
+
+      // Allowed public attribute ("format") still matches under "GENOCHAIN_COHORT_SALT_V1"
+      const publicFormatTag = computeBlindTagHex("format", "VCF v4.2", "GENOCHAIN_COHORT_SALT_V1");
+      expect(await registry.matchesBlindTag(1n, publicFormatTag)).to.equal(true);
+    } finally {
+      if (prevKubo === undefined) delete process.env.KUBO_RPC;
+      else process.env.KUBO_RPC = prevKubo;
+      await new Promise((r) => kubo.server.close(r));
     }
   });
 });

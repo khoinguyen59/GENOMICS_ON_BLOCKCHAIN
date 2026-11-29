@@ -4,7 +4,7 @@
 #   - genochain_egress (bridge): Outbound RPC/KMS + inbound Caddy TLS only. kubo is NEVER attached here.
 #   - kubo (ipfs/kubo:v0.32.1): True private IPFS node (LIBP2P_FORCE_PNET=1, swarm.key PSK, Routing.Type=none,
 #     bootstrap/mDNS/Relay/AutoNAT disabled via kubo-private-init.sh, ports 5001/8080 NEVER published).
-#   - ipfs-access-gateway: Immutable non-root container enforcing public Active metadataCid reads, EIP-191 SIWE
+#   - ipfs-access-gateway: Immutable non-root container enforcing public Active metadataCid reads, EIP-4361 SIWE
 #     + on-chain license checks for private ciphertext, SIWE-authenticated /api/v0/upload, SQLite state persistence,
 #     trusted-proxy client-IP resolution, per-wallet/IP DoS isolation, and ref-counted GDPR Art. 17 pin/rm + repo/gc.
 #   - capsule-dispatcher (opt-in profile: custodial-dispatcher): Immutable non-root worker reading signing & vault
@@ -90,7 +90,7 @@ services:
       - --upload-policy
       - "${GATEWAY_UPLOAD_POLICY:-onchain-eligible}"
       - --trusted-proxy-cidrs
-      - "${GATEWAY_TRUSTED_PROXY_CIDRS:-172.29.240.0/28}"
+      - "${GATEWAY_TRUSTED_PROXY_CIDRS:-172.29.240.10/32}"
       - --auth-get-ip-rate-per-min
       - "${GATEWAY_AUTH_GET_IP_RATE_PER_MIN:-300}"
       - --fallback-rpc-urls
@@ -108,7 +108,7 @@ services:
       - KUBO_RPC_URL=http://kubo:5001
       - GATEWAY_BIND_HOST=0.0.0.0
       - GATEWAY_PORT=8090
-      - SIWE_DOMAIN=${SIWE_DOMAIN:-${GATEWAY_DOMAIN:-}}
+      - SIWE_DOMAIN=${SIWE_DOMAIN:-${GATEWAY_DOMAIN:-ipfs.genochain.example.com}}
       - CORS_ALLOWED_ORIGIN=${CORS_ALLOWED_ORIGIN:-https://genochain.example.com}
       - GDPR_POLL_SEC=${GDPR_POLL_SEC:-30}
       - KUBO_GC_TIMEOUT_SEC=${KUBO_GC_TIMEOUT_SEC:-180}
@@ -123,7 +123,7 @@ services:
       - GATEWAY_MIN_UPLOAD_WEI=${GATEWAY_MIN_UPLOAD_WEI:-1000000000000000}
       - GATEWAY_MIN_UPLOAD_GENO=${GATEWAY_MIN_UPLOAD_GENO:-1000000000000000000}
       - GATEWAY_ORPHAN_PIN_TTL_SEC=${GATEWAY_ORPHAN_PIN_TTL_SEC:-3600}
-      - GATEWAY_TRUSTED_PROXY_CIDRS=${GATEWAY_TRUSTED_PROXY_CIDRS:-172.29.240.0/28}
+      - GATEWAY_TRUSTED_PROXY_CIDRS=${GATEWAY_TRUSTED_PROXY_CIDRS:-172.29.240.10/32}
       - GATEWAY_AUTH_GET_IP_RATE_PER_MIN=${GATEWAY_AUTH_GET_IP_RATE_PER_MIN:-300}
     ports:
       # Loopback-only binding for host-local Prometheus / Uptime Kuma scraping (never exposed publicly)
@@ -192,7 +192,7 @@ services:
       - --ipfs-gateway
       - "http://ipfs-access-gateway:8090"
       - --siwe-domain
-      - "${SIWE_DOMAIN:-${GATEWAY_DOMAIN:-}}"
+      - "${SIWE_DOMAIN:-${GATEWAY_DOMAIN:-ipfs.genochain.example.com}}"
       - --verify-ipfs-artifacts
       - --json-logs
       - --health-host
@@ -216,7 +216,7 @@ services:
       - DISPATCHER_MAX_CUMULATIVE_GAS_ETH=${DISPATCHER_MAX_CUMULATIVE_GAS_ETH:-0.5}
       - DISPATCHER_CONFIRMATIONS=${DISPATCHER_CONFIRMATIONS:-2}
       - IPFS_GATEWAY_URL=http://ipfs-access-gateway:8090
-      - SIWE_DOMAIN=${SIWE_DOMAIN:-${GATEWAY_DOMAIN:-}}
+      - SIWE_DOMAIN=${SIWE_DOMAIN:-${GATEWAY_DOMAIN:-ipfs.genochain.example.com}}
       - AWS_REGION=${AWS_REGION:-}
       - AWS_KMS_KEY_ID=${AWS_KMS_KEY_ID:-}
       - AWS_ACCESS_KEY_ID=${AWS_ACCESS_KEY_ID:-}
@@ -270,7 +270,8 @@ services:
       ipfs-access-gateway:
         condition: service_healthy
     networks:
-      - genochain_egress
+      genochain_egress:
+        ipv4_address: ${CADDY_EGRESS_IP:-172.29.240.10}
     cap_drop:
       - ALL
     security_opt:

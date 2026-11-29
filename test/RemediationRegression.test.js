@@ -50,6 +50,7 @@ import {
 } from "../ipfs/pinata_uploader.js";
 import {
   buildPhenopacket,
+  extractEncryptedPhenopacketHex,
   validatePhenopacketSchema,
   pseudonymizeSubjectId,
 } from "../ipfs/phenopacket_builder.js";
@@ -1606,19 +1607,20 @@ print("FIX70F_REVIEW_PY_OK")
     await (await zkVerifier.connect(seller).claimZkBounty(1n, proofEp2.proof, commitment)).wait();
     expect(await zkVerifier.hasVerifiedTraitVariant(traitId, commitment, seller.address)).to.equal(true);
 
-    // buildPhenopacket deduplicates HANCESTRO when caller also passes it in phenotypes[]
+    // buildPhenopacket deduplicates HANCESTRO:0391 (Vietnamese Kinh, UNC-03) and maps SO: out of phenotypicFeatures (PRIV-05)
     const pp = buildPhenopacket({
       subjectId: "ANON_DEDUP_TEST_01",
       disease: "Benign ALDH2 Polymorphism",
       ancestry: "Vietnamese Kinh (KHV)",
       phenotypes: [
         { id: "SO:0001583", label: "missense_variant" },
-        { id: "HANCESTRO:0021", label: "Vietnamese Kinh (KHV)" },
+        { id: "HANCESTRO:0391", label: "Vietnamese Kinh (KHV)" },
       ],
       variants: [{ gene: "ALDH2", rsId: "rs671", chrom: "chr12", pos: 111803962, zygosity: "0/1 Heterozygous" }],
     });
-    const hancestroCount = pp.phenotypicFeatures.filter((f) => f.type?.id === "HANCESTRO:0021").length;
+    const hancestroCount = pp.phenotypicFeatures.filter((f) => f.type?.id === "HANCESTRO:0391").length;
     expect(hancestroCount).to.equal(1);
+    expect(pp.phenotypicFeatures.some((f) => String(f.type?.id || "").startsWith("SO:"))).to.equal(false);
     expect(validatePhenopacketSchema(pp).valid).to.equal(true);
   });
 
@@ -3131,6 +3133,7 @@ try:
                     "--unlocked-local-signer", "--rpc-url", rpc_url,
                     "--registry-address", reg.address, "--deployed-block", "1",
                     "--vault-file", vault_file, "--checkpoint", cp_file,
+                    "--no-verify-ipfs-artifacts",
                 ],
                 capture_output=True, text=True, timeout=30,
             )
@@ -4714,6 +4717,7 @@ try:
                     "--unlocked-local-signer", "--rpc-url", rpc_url,
                     "--registry-address", reg.address, "--deployed-block", "1",
                     "--vault-file", vault_file, "--checkpoint", cp_file,
+                    "--no-verify-ipfs-artifacts",
                 ],
                 capture_output=True, text=True, timeout=30,
             )
@@ -8432,12 +8436,17 @@ print("C02_U04_U05_GATE21_ALL_PASS")
     expect(seedMeta.seeds.length).to.equal(13);
     expect(Object.keys(PRESET_CATALOG).length).to.equal(13);
     let checkedSeeds = 0;
+    const forbiddenSeedTraits = ["gene", "geneSymbol", "rsId", "chromosome", "pos", "zygosity", "bloodGroup", "ancestry", "disease"];
     for (const seedRec of seedMeta.seeds) {
       const presetKey = PRESET_KEY_BY_DATA_ID[Number(seedRec.dataId)];
       expect(presetKey, `Missing preset mapping for dataId=${seedRec.dataId}`).to.be.a("string");
       const preset = PRESET_CATALOG[presetKey];
       expect(preset.format, `Missing format on preset #${seedRec.dataId}`).to.equal(seedRec.format);
-      expect(preset.bloodGroup, `BloodGroup mismatch on preset #${seedRec.dataId}`).to.equal(seedRec.bloodGroup);
+      expect(validatePhenopacketSchema(seedRec.phenopacket).valid, `Invalid public Phenopacket on seed #${seedRec.dataId}`).to.equal(true);
+      expect(extractEncryptedPhenopacketHex(seedRec.phenopacket), `Missing PRIV-01 encrypted envelope on seed #${seedRec.dataId}`).to.match(/^[0-9a-f]{64,}$/i);
+      for (const fk of forbiddenSeedTraits) {
+        expect(seedRec, `PRIV-01 leak on seed #${seedRec.dataId}: ${fk}`).to.not.have.property(fk);
+      }
       checkedSeeds += 1;
     }
     expect(checkedSeeds).to.equal(13);
@@ -9492,29 +9501,36 @@ print("R2_04_OK")
     const seedMeta = JSON.parse(fs.readFileSync(path.resolve("frontend/src/contracts/seedMetadata.json"), "utf8"));
     const VIET_DIACRITICS_RE = /[àáảãạăằắẳẵặâầấẩẫậđèéẻẽẹêềếểễệìíỉĩịòóỏõọôồốổỗộơờớởỡợùúủũụưừứửữựỳýỷỹỵ]/i;
 
-    // (i) ALL 13 seeded cohorts with live IPFS matching deploy.js Vietnamese disease & HPO ID -> English titleEn/traitEn, Vietnamese titleVi!
+    // (i) ALL 13 seeded cohorts with unlocked live Phenopacket matching preset Vietnamese genomicTrait & HPO ID -> English titleEn/traitEn, Vietnamese titleVi!
     for (const seedRec of seedMeta.seeds) {
       const preset = PRESET_CATALOG[PRESET_KEY_BY_DATA_ID[Number(seedRec.dataId)]];
-      const seedHpoId = String(seedRec.hpoTerm || "SO:0000694").split(/\s+/)[0];
+      const seedHpoId = "HP:0000005";
+      const seedFixture = {
+        ...seedRec,
+        disease: preset.genomicTrait,
+        hpoTerm: `${seedHpoId} (${preset.traitEn})`,
+        phenotypeLabel: preset.traitEn,
+        clinicalSignificance: preset.clinicalSignificance,
+      };
       const liveSeedPheno = {
         id: `pheno-seed-${seedRec.dataId}`,
-        diseases: [{ term: { id: seedHpoId, label: seedRec.disease } }],
-        phenotypicFeatures: [{ type: { id: seedHpoId, label: "Seed Trait Label" } }],
+        diseases: [{ term: { id: "MONDO:0000001", label: seedFixture.disease } }],
+        phenotypicFeatures: [{ type: { id: seedHpoId, label: preset.traitEn } }],
         metaData: {
-          externalReferences: [{ id: "GENOCHAIN_CLINICAL_SIGNIFICANCE", description: seedRec.clinicalSignificance }],
+          externalReferences: [{ id: "GENOCHAIN_CLINICAL_SIGNIFICANCE", description: seedFixture.clinicalSignificance }],
         },
         files: [{ uri: `ipfs://${seedRec.rawCid}` }],
       };
       const extracted = extractSafePhenopacketFields({
         ipfsMeta: liveSeedPheno,
         raw: { rawCiphertextCid: seedRec.rawCid, summaryCiphertextCid: seedRec.summaryCid },
-        seedMatch: seedRec,
+        seedMatch: seedFixture,
         preset,
       });
       const disp = resolveCatalogDisplayFields({
         ipfsMeta: liveSeedPheno,
         extracted,
-        fallbackSeed: seedRec,
+        fallbackSeed: seedFixture,
         fallbackPreset: preset,
         dId: seedRec.dataId,
       });
@@ -9526,12 +9542,18 @@ print("R2_04_OK")
     }
 
     // (ii) Genuinely modified live Phenopacket overrides titleEn/titleVi AND live category overrides categoryEn/categoryVi
-    const seed1 = seedMeta.seeds[0];
     const preset1 = PRESET_CATALOG.KHV_1000G;
+    const seed1 = {
+      ...seedMeta.seeds[0],
+      disease: preset1.genomicTrait,
+      hpoTerm: "HP:0000005 (Population SNP Callset)",
+      phenotypeLabel: "Population SNP Callset",
+      clinicalSignificance: preset1.clinicalSignificance,
+    };
     const editedLive = {
       id: "pheno-edited-live",
-      diseases: [{ term: { id: "SO:0001583", label: "Custom Edited Live Cohort" } }],
-      phenotypicFeatures: [{ type: { id: "SO:0001583", label: "Custom Edited Phenotype" } }],
+      diseases: [{ term: { id: "MONDO:0000001", label: "Custom Edited Live Cohort" } }],
+      phenotypicFeatures: [{ type: { id: "HP:0000005", label: "Custom Edited Phenotype" } }],
       categoryEn: "Custom Live Category EN",
       categoryVi: "Danh Muc Live Tuy Chinh",
       metaData: { externalReferences: [{ id: "GENOCHAIN_CLINICAL_SIGNIFICANCE", description: "Pharmacogenomics" }] },
@@ -9548,7 +9570,7 @@ print("R2_04_OK")
     // (ii-b) Live Phenopacket keeping seed disease but EDITING phenotypicFeatures -> live phenotype MUST win over preset.traitEn/Vi!
     const editedPhenoOnly = {
       id: "pheno-edited-trait-only",
-      diseases: [{ term: { id: "SO:0000694", label: seed1.disease } }],
+      diseases: [{ term: { id: "MONDO:0000001", label: seed1.disease } }],
       phenotypicFeatures: [{ type: { id: "HP:0009999", label: "Custom Live Phenotype Trait" } }],
       files: [{ uri: `ipfs://${seed1.rawCid}` }],
     };
@@ -9561,7 +9583,7 @@ print("R2_04_OK")
     // (ii-c) Partial live Phenopacket keeping seed disease while OMITTING phenotypicFeatures -> ZERO static preset.traitEn backfill!
     const noPhenoPartial = {
       id: "pheno-no-pheno",
-      diseases: [{ term: { id: "SO:0000694", label: seed1.disease } }],
+      diseases: [{ term: { id: "MONDO:0000001", label: seed1.disease } }],
       files: [{ uri: `ipfs://${seed1.rawCid}` }],
     };
     const extNoPheno = extractSafePhenopacketFields({ ipfsMeta: noPhenoPartial, raw: { rawCiphertextCid: seed1.rawCid }, seedMatch: seed1, preset: preset1 });
@@ -10101,6 +10123,7 @@ try:
             "--deployed-block", "1",
             "--from-block", "1",
             "--max-cycles", "1",
+            "--no-verify-ipfs-artifacts",
             "--json-logs",
         ]
         # Cycle 1: survives 0xff log + 0xff pubkey, quarantines poisoned buyer, delivers innocent buyer!
@@ -10355,13 +10378,18 @@ print("R3_03_OK")
     expect(coverSrc).to.include("useLanguage()");
 
     // R2-L5: Standalone edited-label & empty-hpoTerm guard on resolveCatalogDisplayFields
-    const seed1 = seedMeta.seeds[0];
     const preset1 = PRESET_CATALOG.KHV_1000G;
-    // (a) Same disease & same SO:0000694 ID, but EDITED phenotype label -> live edited label MUST win!
+    const seed1 = {
+      ...seedMeta.seeds[0],
+      disease: preset1.genomicTrait,
+      hpoTerm: "HP:0000005 (Population SNP Callset)",
+      phenotypeLabel: "Population SNP Callset",
+    };
+    // (a) Same disease & same HP:0000005 ID, but EDITED phenotype label -> live edited label MUST win!
     const editedSameId = {
       id: "pheno-edited-same-id",
-      diseases: [{ term: { id: "SO:0000694", label: seed1.disease } }],
-      phenotypicFeatures: [{ type: { id: "SO:0000694", label: "Custom Edited Standalone Phenotype" } }],
+      diseases: [{ term: { id: "MONDO:0000001", label: seed1.disease } }],
+      phenotypicFeatures: [{ type: { id: "HP:0000005", label: "Custom Edited Standalone Phenotype" } }],
       files: [{ uri: `ipfs://${seed1.rawCid}` }],
     };
     const extSameId = extractSafePhenopacketFields({ ipfsMeta: editedSameId, raw: { rawCiphertextCid: seed1.rawCid }, seedMatch: seed1, preset: preset1 });
@@ -10382,8 +10410,8 @@ print("R3_03_OK")
     // (c) Unmodified seeded phenotype label (matches seed.phenotypeLabel / hpoTerm paren label) -> localized EN/VI preset trait!
     const unmodifiedSeed1 = {
       id: "pheno-unmod-1",
-      diseases: [{ term: { id: "SO:0000694", label: seed1.disease } }],
-      phenotypicFeatures: [{ type: { id: "SO:0000694", label: "Population SNP Callset" } }],
+      diseases: [{ term: { id: "MONDO:0000001", label: seed1.disease } }],
+      phenotypicFeatures: [{ type: { id: "HP:0000005", label: "Population SNP Callset" } }],
       files: [{ uri: `ipfs://${seed1.rawCid}` }],
     };
     const extUnmod1 = extractSafePhenopacketFields({ ipfsMeta: unmodifiedSeed1, raw: { rawCiphertextCid: seed1.rawCid }, seedMatch: seed1, preset: preset1 });
@@ -10828,6 +10856,7 @@ try:
                 "--deployed-block", "1",
                 "--from-block", "1",
                 "--max-cycles", "1",
+                "--no-verify-ipfs-artifacts",
             ],
             env=env, capture_output=True, text=True, timeout=30,
         )
@@ -10857,6 +10886,7 @@ try:
                 "--checkpoint", cp_path,
                 "--deployed-block", "1",
                 "--max-cycles", "1",
+                "--no-verify-ipfs-artifacts",
             ],
             env=env, capture_output=True, text=True, timeout=30,
         )
@@ -10878,6 +10908,7 @@ try:
                 "--checkpoint", cp_path,
                 "--deployed-block", "1",
                 "--max-cycles", "1",
+                "--no-verify-ipfs-artifacts",
             ],
             env=env, capture_output=True, text=True, timeout=30,
         )

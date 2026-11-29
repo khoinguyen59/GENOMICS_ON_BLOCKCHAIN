@@ -951,7 +951,7 @@ try:
             "--rpc-url", f"http://127.0.0.1:{rpc_port}",
             "--vault-file", vp, "--checkpoint", cp_path,
             "--registry-address", REG_ADDR, "--expected-chain-id", "31337",
-            "--deployed-block", "1", "--from-block", "20", "--max-cycles", "1",
+            "--deployed-block", "1", "--from-block", "20", "--max-cycles", "1", "--no-verify-ipfs-artifacts",
         ], capture_output=True, text=True, timeout=30, env={**os.environ, "DISPATCHER_PRIVATE_KEY": WORKER_ACCT.key.hex()})
         assert p_oo.returncode == 0, f"opted_out cycle failed: {p_oo.stdout}\n{p_oo.stderr}"
         with open(cp_path, "r", encoding="utf-8") as cf:

@@ -30,8 +30,8 @@
   "phenotypicFeatures": [
     {
       "type": {
-        "id": "SO:0001583",
-        "label": "missense_variant"
+        "id": "HP:0001939",
+        "label": "Acetaldehyde metabolic clearance trait"
       },
       "excluded": false
     },
@@ -46,7 +46,7 @@
   "diseases": [
     {
       "term": {
-        "id": "SO:0001583",
+        "id": "MONDO:0012454",
         "label": "Acetaldehyde & Alcohol Metabolic Clearance Trait (ALDH2 rs671)"
       }
     }
@@ -57,7 +57,7 @@
       "progressStatus": "COMPLETED",
       "diagnosis": {
         "disease": {
-          "id": "SO:0001583",
+          "id": "MONDO:0012454",
           "label": "Acetaldehyde & Alcohol Metabolic Clearance Trait (ALDH2 rs671)"
         },
         "genomicInterpretations": [
@@ -87,7 +87,13 @@
                 "allelicState": {
                   "id": "GENO:0000135",
                   "label": "0/1 Heterozygous"
-                }
+                },
+                "molecularConsequences": [
+                  {
+                    "id": "SO:0001583",
+                    "label": "missense_variant"
+                  }
+                ]
               }
             }
           }
@@ -96,14 +102,14 @@
     }
   ],
   "metaData": {
-    "created": "2026-01-01T00:00:00.000Z",
+    "created": "2026-10-29T12:20:00.000Z",
     "createdBy": "GenomicsBlockchainRegistry_v2",
     "resources": [
       {
         "id": "hp",
         "name": "Human Phenotype Ontology",
         "url": "http://purl.obolibrary.org/obo/hp.owl",
-        "version": "2026-01-01",
+        "version": "2024-04-26",
         "namespacePrefix": "HP",
         "iriPrefix": "http://purl.obolibrary.org/obo/HP_"
       },
@@ -111,7 +117,7 @@
         "id": "mondo",
         "name": "Mondo Disease Ontology",
         "url": "http://purl.obolibrary.org/obo/mondo.owl",
-        "version": "2026-01-01",
+        "version": "2024-05-07",
         "namespacePrefix": "MONDO",
         "iriPrefix": "http://purl.obolibrary.org/obo/MONDO_"
       },
@@ -119,7 +125,7 @@
         "id": "hancestro",
         "name": "Human Ancestry Ontology",
         "url": "http://purl.obolibrary.org/obo/hancestro.owl",
-        "version": "2026-01-01",
+        "version": "2024-03",
         "namespacePrefix": "HANCESTRO",
         "iriPrefix": "http://purl.obolibrary.org/obo/HANCESTRO_"
       },
@@ -135,7 +141,7 @@
         "id": "snomed",
         "name": "SNOMED Clinical Terms",
         "url": "https://www.snomed.org",
-        "version": "2026-01-01",
+        "version": "2024-03-01",
         "namespacePrefix": "SNOMED",
         "iriPrefix": "http://snomed.info/id/"
       },
@@ -143,7 +149,7 @@
         "id": "ncbitaxon",
         "name": "NCBI Organismal Classification",
         "url": "http://purl.obolibrary.org/obo/ncbitaxon.owl",
-        "version": "2026-01-01",
+        "version": "2024-04",
         "namespacePrefix": "NCBITaxon",
         "iriPrefix": "http://purl.obolibrary.org/obo/NCBITaxon_"
       },
@@ -151,7 +157,7 @@
         "id": "hgnc",
         "name": "HUGO Gene Nomenclature Committee",
         "url": "https://www.genenames.org",
-        "version": "2026-01-01",
+        "version": "2024-04",
         "namespacePrefix": "HGNC",
         "iriPrefix": "https://www.genenames.org/data/gene-symbol-report/#!/hgnc_id/HGNC:"
       },
@@ -159,7 +165,7 @@
         "id": "so",
         "name": "Sequence Ontology",
         "url": "http://purl.obolibrary.org/obo/so.owl",
-        "version": "2026-01-01",
+        "version": "2024-06-06",
         "namespacePrefix": "SO",
         "iriPrefix": "http://purl.obolibrary.org/obo/SO_"
       },
@@ -167,7 +173,7 @@
         "id": "geno",
         "name": "Genotype Ontology",
         "url": "http://purl.obolibrary.org/obo/geno.owl",
-        "version": "2026-01-01",
+        "version": "2023-10-08",
         "namespacePrefix": "GENO",
         "iriPrefix": "http://purl.obolibrary.org/obo/GENO_"
       }

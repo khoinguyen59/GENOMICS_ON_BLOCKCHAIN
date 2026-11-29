@@ -48,7 +48,16 @@ jobs:
           python scripts/audit/check_architecture_budget.py
 
       - name: Verify Independent Groth16 Circom <-> R1CS <-> ZKey/VK Parity
-        run: node scripts/zk/verify_circom_r1cs_parity.mjs
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/bin"
+          curl -fsSL -o "$RUNNER_TEMP/bin/circom" https://github.com/iden3/circom/releases/download/v2.1.9/circom-linux-amd64
+          echo "e5575829252d763b7818049df9de2ef9304df834697de77fa63ce7babc23c967  $RUNNER_TEMP/bin/circom" | sha256sum -c -
+          chmod +x "$RUNNER_TEMP/bin/circom"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+          export PATH="$RUNNER_TEMP/bin:$PATH"
+          circom --version
+          node scripts/zk/verify_circom_r1cs_parity.mjs
 
       - name: Run Hardhat Smart Contract & Cryptographic Verification Suite
         run: npm test

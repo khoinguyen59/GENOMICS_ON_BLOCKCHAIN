@@ -39,7 +39,8 @@ export function isAllowedViteProxyRequest(req, configuredPort = 3000) {
     try {
       const parsed = new URL(val);
       if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return false;
-      if (!isLoopbackHost(parsed.hostname)) return false;
+      const host = String(parsed.hostname || "").trim().toLowerCase();
+      if (host !== "localhost" && host !== "127.0.0.1" && host !== "[::1]") return false;
       const originPort = parsed.port ? Number(parsed.port) : (parsed.protocol === "https:" ? 443 : 80);
       return originPort === activePort;
     } catch {

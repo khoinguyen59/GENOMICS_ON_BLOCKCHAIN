@@ -166,11 +166,11 @@ export function parseVcfMetadata(content, filename = "", lang = "vi") {
       detectedTrait: isVi
         ? "Giải Trình Tự Toàn Bộ Hệ Gen Người Đọc Thô 30x (Illumina NovaSeq FASTQ)"
         : "Human Whole Genome 30x Raw Sequencing Reads (Illumina NovaSeq FASTQ)",
-      detectedVariantClass: "SO:0001483 - snv_sequencing_read (Q30 Quality)",
+      detectedVariantClass: "SO:0001483 - snv_sequencing_read",
       detectedRegion: "Illumina Sequencing Platform",
       detectedSubject: "RUN_FASTQ_LOCAL_01",
       detectedClinicalSignificance: "NGS Sequencing Reads",
-      detectedZygosity: "Multi-read Q30"
+      detectedZygosity: "Multi-read (FASTQ)"
     });
   }
 

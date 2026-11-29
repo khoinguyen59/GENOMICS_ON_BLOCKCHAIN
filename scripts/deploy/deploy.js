@@ -12,7 +12,10 @@ import {
   packageKeyCapsule,
   computeDataHash,
 } from "../../crypto/client_crypto.js";
-import { buildPhenopacket } from "../../ipfs/phenopacket_builder.js";
+import {
+  buildPhenopacket,
+  buildPublicCohortPhenopacket,
+} from "../../ipfs/phenopacket_builder.js";
 import { computeIpfsCidV0 } from "../../ipfs/pinata_uploader.js";
 import { pinFileToKubo, pinJsonToKubo, getKuboRpcEndpoint, verifyKuboPrivateNetworkConfig } from "../../ipfs/kubo_client.js";
 import { runLocalGroth16Ceremony } from "../demo/zk_ceremony_helper.mjs";
@@ -115,7 +118,7 @@ function buildVaultEnvelopeAad(dataId, keyRole = "raw", vaultVersion = 3) {
     throw new Error(`[VAULT] Invalid dataId for AES-GCM AAD binding: ${dataId}`);
   }
   const role = String(keyRole || "raw").trim().toLowerCase();
-  if (role !== "raw" && role !== "summary") {
+  if (role !== "raw" && role !== "summary" && role !== "cohort_salt") {
     throw new Error(`[VAULT] Invalid keyRole for AES-GCM AAD binding: ${keyRole}`);
   }
   return Buffer.from(`${VAULT_AAD_DOMAIN}|dataId=${numericId}|role=${role}|vaultVersion=${Number(vaultVersion)}`, "utf8");
@@ -641,12 +644,39 @@ async function main() {
     console.log("[PROD] SKIP_SEEDING=1 & INITIAL_LAB_ATTESTOR unset -> zero initial lab attestors approved (deployer least-privilege).");
   }
   await (await zkVerifier.connect(deployer).setRequireLabAttestation(true)).wait();
-  const configuredMaxBountyDurSec = Number(process.env.MAX_BOUNTY_DURATION_SEC || 90 * 86400);
-  if (Number.isSafeInteger(configuredMaxBountyDurSec) && configuredMaxBountyDurSec >= 3600 && configuredMaxBountyDurSec <= 365 * 86400) {
-    await (await zkVerifier.connect(deployer).setMaxBountyDuration(configuredMaxBountyDurSec)).wait();
+  const defaultProdMaxDurSec = Number(await zkVerifier.DEFAULT_PROD_MAX_BOUNTY_DURATION());
+  const rawMaxBountyDurEnv = String(process.env.MAX_BOUNTY_DURATION_SEC ?? "").trim();
+  let configuredMaxBountyDurSec = defaultProdMaxDurSec;
+  if (rawMaxBountyDurEnv !== "") {
+    if (!/^\d+$/.test(rawMaxBountyDurEnv)) {
+      throw new Error(
+        `[ZK] Invalid MAX_BOUNTY_DURATION_SEC="${rawMaxBountyDurEnv}": expected integer seconds within [3600, ${365 * 86400}].`
+      );
+    }
+    configuredMaxBountyDurSec = Number(rawMaxBountyDurEnv);
+    if (
+      !Number.isSafeInteger(configuredMaxBountyDurSec) ||
+      configuredMaxBountyDurSec < 3600 ||
+      configuredMaxBountyDurSec > 365 * 86400
+    ) {
+      throw new Error(
+        `[ZK] Out-of-range MAX_BOUNTY_DURATION_SEC=${configuredMaxBountyDurSec}: must be within [3600, ${365 * 86400}] seconds.`
+      );
+    }
   }
-  const pinnedVkHash = await zkVerifier.verificationKeyHash();
-  console.log(`[OK] requireLabAttestation=true, maxBountyDuration=${configuredMaxBountyDurSec}s, VK_HASH=${pinnedVkHash} enforced on GenomicZkVerifier.`);
+  await (await zkVerifier.connect(deployer).setMaxBountyDuration(configuredMaxBountyDurSec)).wait();
+  const [actualMaxBountyDur, actualVkEpoch, pinnedVkHash] = await Promise.all([
+    zkVerifier.maxBountyDuration(),
+    zkVerifier.vkEpoch(),
+    zkVerifier.verificationKeyHash(),
+  ]);
+  const vkStatusNote =
+    BigInt(actualVkEpoch) === 0n
+      ? `VK_HASH=${pinnedVkHash} (constructor NUMS placeholder; vkEpoch=0, SKIP_ZK_CEREMONY=1)`
+      : `VK_HASH=${pinnedVkHash} (vkEpoch=${actualVkEpoch.toString()})`;
+  console.log(
+    `[OK] requireLabAttestation=true, maxBountyDuration=${actualMaxBountyDur.toString()}s, ${vkStatusNote} enforced on GenomicZkVerifier.`
+  );
 
   const publicSeeds = [];
   const secretSeeds = [];
@@ -743,7 +773,7 @@ async function main() {
       zygosity: "0/1 Heterozygous",
       assembly: "GRCh38",
       ancestry: "Vietnamese Kinh (1000 Genomes: KHV, HANCESTRO:0391)",
-      hpoTerm: "SO:0000694 (Population SNP Callset)",
+      hpoTerm: "HP:0000005 (Population SNP Callset)",
       region: "Vietnamese (Kinh)",
       bloodGroup: "O+",
       clinvarId: "1000G:KHV",
@@ -752,7 +782,7 @@ async function main() {
       priceGeno: "100",
       durationDays: 45,
       vcfContent: khvVcf,
-      phenotypes: [{ id: "SO:0000694", label: "Population SNP Callset" }],
+      phenotypes: [{ id: "HP:0000005", label: "Population SNP Callset" }],
       variants: [{ gene: "ALDH2", chrom: "chr12", pos: 111803962, rsId: "rs671", hgvs: "c.1510G>A", zygosity: "heterozygous" }],
     },
     {
@@ -768,7 +798,7 @@ async function main() {
       zygosity: "0/1 Heterozygous",
       assembly: "GRCh38",
       ancestry: "Global Multi-ethnic Cohort (HANCESTRO:0004)",
-      hpoTerm: "SO:0001587 (Stop-gained)",
+      hpoTerm: "HP:0003011 (Fast-twitch muscle fiber trait)",
       region: "Global",
       bloodGroup: "O+",
       clinvarId: "dbSNP:rs1815739",
@@ -777,7 +807,7 @@ async function main() {
       priceGeno: "85",
       durationDays: 30,
       vcfContent: actn3Vcf,
-      phenotypes: [{ id: "SO:0001587", label: "Fast-twitch muscle fiber trait" }],
+      phenotypes: [{ id: "HP:0003011", label: "Fast-twitch muscle fiber trait" }],
       variants: [{ gene: "ACTN3", chrom: "chr11", pos: 66560624, rsId: "rs1815739", hgvs: "c.1729C>T", zygosity: "heterozygous" }],
     },
     {
@@ -793,7 +823,7 @@ async function main() {
       zygosity: "0/1 Heterozygous",
       assembly: "GRCh38",
       ancestry: "Vietnamese Kinh / East Asian (HANCESTRO:0391)",
-      hpoTerm: "SO:0001583 (Missense)",
+      hpoTerm: "HP:0001939 (Acetaldehyde metabolism trait)",
       region: "East Asian",
       bloodGroup: "A+",
       clinvarId: "dbSNP:rs671",
@@ -803,8 +833,8 @@ async function main() {
       durationDays: 30,
       vcfContent: aldh2Vcf,
       phenotypes: [
-        { id: "SO:0001583", label: "Alcohol dehydrogenase variant" },
-        { id: "SO:0001818", label: "Protein altering variant" },
+        { id: "HP:0001939", label: "Alcohol dehydrogenase metabolic trait" },
+        { id: "HP:0031284", label: "Acetaldehyde sensitivity trait" },
       ],
       variants: [{ gene: "ALDH2", chrom: "chr12", pos: 111803962, rsId: "rs671", hgvs: "c.1510G>A", zygosity: "heterozygous" }],
     },
@@ -821,7 +851,7 @@ async function main() {
       zygosity: "1/1 Homozygous Alt",
       assembly: "GRCh38",
       ancestry: "Vietnamese / Southeast Asian (HANCESTRO:0391)",
-      hpoTerm: "SO:0001627 (Regulatory)",
+      hpoTerm: "HP:0004789 (Lactase persistence locus)",
       region: "Southeast Asian",
       bloodGroup: "AB+",
       clinvarId: "dbSNP:rs4988235",
@@ -831,7 +861,7 @@ async function main() {
       durationDays: 30,
       vcfContent: lctVcf,
       phenotypes: [
-        { id: "SO:0001627", label: "Lactase persistence locus" },
+        { id: "HP:0004789", label: "Lactase persistence locus" },
       ],
       variants: [{ gene: "LCT", chrom: "chr2", pos: 135851076, rsId: "rs4988235", hgvs: "c.-13910C>T", zygosity: "homozygous" }],
     },
@@ -848,7 +878,7 @@ async function main() {
       zygosity: "0/1 Heterozygous",
       assembly: "GRCh38",
       ancestry: "East Asian (HANCESTRO:0009)",
-      hpoTerm: "SO:0001627 (Regulatory)",
+      hpoTerm: "HP:0001939 (Caffeine clearance speed)",
       region: "East Asian",
       bloodGroup: "O-",
       clinvarId: "dbSNP:rs762551",
@@ -857,7 +887,7 @@ async function main() {
       priceGeno: "90",
       durationDays: 45,
       vcfContent: cyp1a2Vcf,
-      phenotypes: [{ id: "SO:0001627", label: "Caffeine clearance speed" }],
+      phenotypes: [{ id: "HP:0001939", label: "Caffeine clearance speed" }],
       variants: [{ gene: "CYP1A2", chrom: "chr15", pos: 74749576, rsId: "rs762551", hgvs: "c.-163A>C", zygosity: "heterozygous" }],
     },
     {
@@ -873,7 +903,7 @@ async function main() {
       zygosity: "1/1 Homozygous Alt",
       assembly: "GRCh38",
       ancestry: "Vietnamese / East Asian (HANCESTRO:0391)",
-      hpoTerm: "SO:0001583 (Missense)",
+      hpoTerm: "HP:0031426 (Cerumen apocrine phenotype)",
       region: "East Asian",
       bloodGroup: "B-",
       clinvarId: "dbSNP:rs17822931",
@@ -882,7 +912,7 @@ async function main() {
       priceGeno: "60",
       durationDays: 30,
       vcfContent: abcc11Vcf,
-      phenotypes: [{ id: "SO:0001583", label: "Cerumen apocrine phenotype" }],
+      phenotypes: [{ id: "HP:0031426", label: "Cerumen apocrine phenotype" }],
       variants: [{ gene: "ABCC11", chrom: "chr16", pos: 48224287, rsId: "rs17822931", hgvs: "c.538G>A", zygosity: "homozygous" }],
     },
     {
@@ -898,7 +928,7 @@ async function main() {
       zygosity: "0/1 Heterozygous",
       assembly: "GRCh37",
       ancestry: "European CEPH / Utah Pedigree 1463 (HANCESTRO:0005)",
-      hpoTerm: "SO:0001483 (Benchmark Truth)",
+      hpoTerm: "HP:0000005 (Benchmark Reference Callset)",
       region: "Global / CEU",
       bloodGroup: "O+",
       clinvarId: "GIAB:NA12878",
@@ -907,7 +937,7 @@ async function main() {
       priceGeno: "110",
       durationDays: 90,
       vcfContent: na12878RealVcf,
-      phenotypes: [{ id: "SO:0001483", label: "Reference standard" }],
+      phenotypes: [{ id: "HP:0000005", label: "Reference standard" }],
       variants: [{ gene: "ZNF343", chrom: "chr20", pos: 14370, rsId: "GIAB-NA12878", genomeAssembly: "GRCh37", hgvs: "c.14370G>A", zygosity: "heterozygous" }],
     },
     {
@@ -923,7 +953,7 @@ async function main() {
       zygosity: "0/1 Heterozygous",
       assembly: "GRCh38",
       ancestry: "European & Global Reference Panel (HANCESTRO:0005)",
-      hpoTerm: "SO:0001627 (Regulatory)",
+      hpoTerm: "HP:0001000 (Iris pigmentation trait)",
       region: "Global",
       bloodGroup: "A-",
       clinvarId: "dbSNP:rs12913832",
@@ -932,7 +962,7 @@ async function main() {
       priceGeno: "70",
       durationDays: 30,
       vcfContent: herc2Vcf,
-      phenotypes: [{ id: "SO:0001627", label: "Human eye color pigmentation" }],
+      phenotypes: [{ id: "HP:0001000", label: "Human eye color pigmentation" }],
       variants: [{ gene: "HERC2", chrom: "chr15", pos: 28120472, rsId: "rs12913832", hgvs: "c.72+208A>G", zygosity: "heterozygous" }],
     },
     {
@@ -948,7 +978,7 @@ async function main() {
       zygosity: "0/1 Heterozygous",
       assembly: "GRCh38",
       ancestry: "East Asian & Southeast Asian (HANCESTRO:0022)",
-      hpoTerm: "SO:0001583 (Missense)",
+      hpoTerm: "HP:0000223 (Bitter taste perception)",
       region: "Southeast Asian",
       bloodGroup: "B+",
       clinvarId: "dbSNP:rs713598",
@@ -957,7 +987,7 @@ async function main() {
       priceGeno: "65",
       durationDays: 30,
       vcfContent: tas2r38Vcf,
-      phenotypes: [{ id: "SO:0001583", label: "Bitter taste perception" }],
+      phenotypes: [{ id: "HP:0000223", label: "Bitter taste perception" }],
       variants: [{ gene: "TAS2R38", chrom: "chr7", pos: 141972804, rsId: "rs713598", hgvs: "c.145G>C", zygosity: "heterozygous" }],
     },
     {
@@ -973,7 +1003,7 @@ async function main() {
       zygosity: "1/1 Homozygous Alt",
       assembly: "GRCh38",
       ancestry: "Vietnamese / East Asian (HANCESTRO:0391)",
-      hpoTerm: "SO:0001583 (Missense)",
+      hpoTerm: "HP:0001597 (Hair thickness and morphology)",
       region: "Southeast Asian",
       bloodGroup: "AB-",
       clinvarId: "dbSNP:rs3827760",
@@ -982,7 +1012,7 @@ async function main() {
       priceGeno: "75",
       durationDays: 30,
       vcfContent: edarVcf,
-      phenotypes: [{ id: "SO:0001583", label: "Hair thickness and morphology" }],
+      phenotypes: [{ id: "HP:0001597", label: "Hair thickness and morphology" }],
       variants: [{ gene: "EDAR", chrom: "chr2", pos: 108898064, rsId: "rs3827760", hgvs: "c.1109T>C", zygosity: "homozygous" }],
     },
     {
@@ -995,10 +1025,10 @@ async function main() {
       disease: "Giải Trình Tự Toàn Bộ Hệ Gen Người Đọc Thô 30x (Illumina NovaSeq WGS Reads)",
       clinicalSignificance: "NGS Sequencing Reads",
       consequence: "snv_sequencing_read",
-      zygosity: "Multi-read Q30",
+      zygosity: "Multi-read (FASTQ)",
       assembly: "GRCh38",
       ancestry: "Global Reference Benchmark (HANCESTRO:0004)",
-      hpoTerm: "SO:0001483 (snv_sequencing_read FASTQ Q30)",
+      hpoTerm: "HP:0000005 (NGS Sequencing Read Cohort)",
       region: "Global Sequencing Benchmark",
       bloodGroup: "O+",
       clinvarId: "SRA:NovaSeq30x",
@@ -1007,7 +1037,7 @@ async function main() {
       priceGeno: "120",
       durationDays: 30,
       vcfContent: wgsFastq,
-      phenotypes: [{ id: "SO:0001483", label: "Human Whole Genome 30x Reads" }],
+      phenotypes: [{ id: "HP:0000005", label: "Human Whole Genome 30x Reads" }],
       variants: [{ gene: "FASTQ", chrom: "WGS", pos: 1000, rsId: "NovaSeq-WGS-30x", hgvs: "WGS_READ_SET", zygosity: "heterozygous" }],
     },
     {
@@ -1023,7 +1053,7 @@ async function main() {
       zygosity: "Haploid (chrM)",
       assembly: "rCRS",
       ancestry: "GRCh38 / NC_012920.1 Reference (HANCESTRO:0004)",
-      hpoTerm: "SO:0000340 (Circular Chromosome Contig)",
+      hpoTerm: "HP:0000005 (Circular Mitochondrial Reference)",
       region: "Global Reference",
       bloodGroup: "O+",
       clinvarId: "RefSeq:NC_012920.1",
@@ -1032,7 +1062,7 @@ async function main() {
       priceGeno: "50",
       durationDays: 30,
       vcfContent: chrmFasta,
-      phenotypes: [{ id: "SO:0000340", label: "Circular mitochondrial reference contig" }],
+      phenotypes: [{ id: "HP:0000005", label: "Circular mitochondrial reference contig" }],
       variants: [{ gene: "chrM", chrom: "chrM", pos: 1, rsId: "NC_012920.1", genomeAssembly: "rCRS", hgvs: "NC_012920.1", zygosity: "homozygous" }],
     },
     {
@@ -1048,7 +1078,7 @@ async function main() {
       zygosity: "Multi-sample (0/1, 1/1)",
       assembly: "GRCh37",
       ancestry: "1000 Genomes Reference Panel (HANCESTRO:0004)",
-      hpoTerm: "SO:0000694 (Multi-sample Variant Callset)",
+      hpoTerm: "HP:0000005 (Multi-sample Variant Callset)",
       region: "Global Multi-ancestry",
       bloodGroup: "A+",
       clinvarId: "1000G:NA00001",
@@ -1057,7 +1087,7 @@ async function main() {
       priceGeno: "95",
       durationDays: 45,
       vcfContent: samtoolsVcf,
-      phenotypes: [{ id: "SO:0000694", label: "Multi-sample autosome and sex chromosome callset" }],
+      phenotypes: [{ id: "HP:0000005", label: "Multi-sample autosome and sex chromosome callset" }],
       variants: [{ gene: "SAMTOOLS", chrom: "chr20", pos: 76962, rsId: "rs6111385", genomeAssembly: "GRCh37", hgvs: "g.76962T>C", zygosity: "heterozygous" }],
     },
   ];
@@ -1096,6 +1126,14 @@ async function main() {
     );
   }
 
+  // F-09 / PRIV-03: Generate high-entropy 256-bit CSPRNG private cohort salt (or honor explicit COHORT_BLIND_SALT env)
+  // for sensitive clinical/genomic blind tags; reserve "GENOCHAIN_COHORT_SALT_V1" strictly for public format/platform!
+  const rawEnvCohortSalt = String(process.env.COHORT_BLIND_SALT || "").trim();
+  const privateCohortSaltBytes32 = rawEnvCohortSalt
+    ? (/^0x[0-9a-fA-F]{64}$/.test(rawEnvCohortSalt) ? rawEnvCohortSalt.toLowerCase() : ethers.id(rawEnvCohortSalt))
+    : ("0x" + crypto.randomBytes(32).toString("hex"));
+  const PUBLIC_DISCOVERY_SALT_BYTES32 = ethers.id("GENOCHAIN_COHORT_SALT_V1");
+
   for (const c of cohortConfigs) {
     // 1. Encrypt raw sequence
     const enc = await encryptGenomicData(c.vcfContent);
@@ -1112,8 +1150,10 @@ async function main() {
     const encPdf = await encryptGenomicData(pdfBytes, summaryKeyHex);
     const summaryCid = await computeIpfsCidV0(encPdf.payload);
 
-    // 3. Build Phenopacket v2 metadata (L-01 & C-04a: include consequence & platform for complete live IPFS display)
-    const pheno = buildPhenopacket({
+    // 3. PRIV-01 / F-01: Build 2-layer Phenopacket v2 metadata:
+    //    - Full clinical Phenopacket is AES-256-GCM encrypted under summaryKeyHex (`GENOCHAIN_ENCRYPTED_PHENOPACKET_V2`).
+    //    - Public `metadataCid` / `tokenURI` & `seedMetadata.json` carry ZERO sensitive individual traits!
+    const fullPheno = buildPhenopacket({
       subjectId: `SEED_COHORT_${String(c.dataId).padStart(2, "0")}`,
       disease: c.disease,
       clinicalSignificance: c.clinicalSignificance,
@@ -1135,6 +1175,26 @@ async function main() {
       summaryCid: summaryCid,
       summaryDataHash: encPdf.rawDataHash,
       fileSize: Buffer.byteLength(c.vcfContent, "utf8"),
+    });
+    const fullPhenoBytes = Buffer.from(JSON.stringify(fullPheno), "utf8");
+    let encryptedClinicalEnvelopeHex = "";
+    try {
+      const encClinical = await encryptGenomicData(fullPhenoBytes, summaryKeyHex);
+      encryptedClinicalEnvelopeHex = Buffer.from(encClinical.payload).toString("hex");
+    } finally {
+      fullPhenoBytes.fill(0);
+    }
+    const pheno = buildPublicCohortPhenopacket({
+      cohortId: `SEED_COHORT_${String(c.dataId).padStart(2, "0")}`,
+      fileFormat: c.fileFormat || "VCF v4.2",
+      format: c.fileFormat || "VCF v4.2",
+      fileSize: Buffer.byteLength(c.vcfContent, "utf8"),
+      platform: c.platform || "Illumina NovaSeq",
+      rawDataHash: enc.rawDataHash,
+      rawCid: rawCid,
+      summaryCid: summaryCid,
+      summaryDataHash: encPdf.rawDataHash,
+      encryptedClinicalEnvelopeHex,
     });
     const metaJson = JSON.stringify(pheno, null, 2);
     const metaCid = await computeIpfsCidV0(metaJson);
@@ -1166,36 +1226,43 @@ async function main() {
       }
     }
 
-    const COHORT_BLIND_SALT = ethers.id("GENOCHAIN_COHORT_SALT_V1");
-    const computeBlindTagHex = (traitKey, traitValue) =>
+    const computeSeedBlindTagHex = (traitKey, traitValue, saltBytes32) =>
       ethers.keccak256(
         ethers.AbiCoder.defaultAbiCoder().encode(
           ["string", "string", "string", "bytes32"],
-          ["GENOCHAIN_BLIND_TAG_V1", traitKey, traitValue, COHORT_BLIND_SALT]
+          ["GENOCHAIN_BLIND_TAG_V1", traitKey, traitValue, saltBytes32]
         )
       );
     const tagSet = new Set();
-    const addTag = (k, val) => {
+    const addPrivateTag = (k, val) => {
       const cleanVal = String(val || "").trim();
       if (cleanVal && tagSet.size < 16) {
-        tagSet.add(computeBlindTagHex(k, cleanVal));
+        tagSet.add(computeSeedBlindTagHex(k, cleanVal, privateCohortSaltBytes32));
       }
     };
-    addTag("gene", c.geneSymbol);
-    addTag("gene", c.gene);
+    const addPublicTag = (k, val) => {
+      const cleanVal = String(val || "").trim();
+      if (cleanVal && tagSet.size < 16) {
+        tagSet.add(computeSeedBlindTagHex(k, cleanVal, PUBLIC_DISCOVERY_SALT_BYTES32));
+      }
+    };
+    addPublicTag("format", c.fileFormat || "VCF v4.2");
+    addPublicTag("platform", c.platform || "Illumina NovaSeq");
+    addPrivateTag("gene", c.geneSymbol);
+    addPrivateTag("gene", c.gene);
     if (Array.isArray(c.variants)) {
-      for (const v of c.variants) addTag("gene", v?.gene);
+      for (const v of c.variants) addPrivateTag("gene", v?.gene);
     }
-    addTag("disease", c.disease);
-    addTag("trait", c.disease);
-    addTag("trait", c.clinicalSignificance);
-    addTag("hpo", c.hpoTerm);
+    addPrivateTag("disease", c.disease);
+    addPrivateTag("trait", c.disease);
+    addPrivateTag("trait", c.clinicalSignificance);
+    addPrivateTag("hpo", c.hpoTerm);
     if (Array.isArray(c.phenotypes)) {
-      for (const p of c.phenotypes) addTag("hpo", p?.id);
+      for (const p of c.phenotypes) addPrivateTag("hpo", p?.id);
     }
-    addTag("ancestry", c.ancestry);
-    addTag("ancestry", c.region);
-    addTag("rsid", c.rsId);
+    addPrivateTag("ancestry", c.ancestry);
+    addPrivateTag("ancestry", c.region);
+    addPrivateTag("rsid", c.rsId);
     const blindTags = Array.from(tagSet);
 
     // 5. Register on-chain via bundle (ensures bundle hashes / metadataHash parity matching deploy_localhost.js)
@@ -1209,30 +1276,14 @@ async function main() {
     );
     await tx.wait();
     console.log(
-      `[OK] On-chain Seed #${c.dataId} (${c.geneSymbol}): dataId=${c.dataId}, price=${c.priceGeno} GENO, rawDataHash=${enc.rawDataHash.substring(0, 14)}...`
+      `[OK] On-chain Seed #${c.dataId} (format=${c.fileFormat || "VCF v4.2"}): dataId=${c.dataId}, price=${c.priceGeno} GENO, rawDataHash=${enc.rawDataHash.substring(0, 14)}...`
     );
 
-    // 6. Public metadata for frontend
+    // 6. PRIV-01 / F-01: Public metadata for frontend (0 sensitive individual genomic/clinical traits in seedMetadata.json!)
     publicSeeds.push({
       dataId: c.dataId,
-      chromosome: c.chromosome,
-      pos: c.pos,
-      rsId: c.rsId,
-      geneSymbol: c.geneSymbol,
-      gene: c.gene,
-      disease: c.disease,
-      clinicalSignificance: c.clinicalSignificance,
-      consequence: c.consequence,
-      zygosity: c.zygosity,
-      assembly: c.assembly,
       format: c.fileFormat || "VCF v4.2",
       platform: c.platform || "Illumina NovaSeq",
-      ancestry: c.ancestry,
-      hpoTerm: c.hpoTerm,
-      phenotypeLabel: c.phenotypes?.[0]?.label || "",
-      region: c.region,
-      bloodGroup: c.bloodGroup,
-      clinvarId: c.clinvarId,
       priceGeno: Number(c.priceGeno),
       durationDays: c.durationDays,
       rawCid: rawCid,
@@ -1241,15 +1292,17 @@ async function main() {
       rawDataHash: enc.rawDataHash,
       summaryDataHash: encPdf.rawDataHash,
       metadataHash: metaHash,
+      phenopacket: pheno,
     });
 
-    // 7. Encapsulated seed key envelopes (AES-256-GCM wrapped under PBKDF2/keyfile vault key with explicit dataId+role AAD - zero plaintext AES keys on disk)
+    // 7. Encapsulated seed key & private cohort salt envelopes (AES-256-GCM wrapped under PBKDF2/keyfile vault key with explicit dataId+role AAD - zero plaintext secrets on disk)
     secretSeeds.push({
       dataId: c.dataId,
       rawCid: rawCid,
       summaryCid: summaryCid,
       encryptedKeyEnvelopeHex: wrapSeedKeyForVault(enc.keyHex, dispatcherVault.key, c.dataId, "raw", 3),
       encryptedSummaryKeyEnvelopeHex: wrapSeedKeyForVault(summaryKeyHex, dispatcherVault.key, c.dataId, "summary", 3),
+      encryptedCohortSaltEnvelopeHex: wrapSeedKeyForVault(privateCohortSaltBytes32.slice(2), dispatcherVault.key, c.dataId, "cohort_salt", 3),
       rawDataHash: enc.rawDataHash,
       summaryHash: encPdf.rawDataHash,
     });

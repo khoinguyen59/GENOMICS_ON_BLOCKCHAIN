@@ -1,4 +1,4 @@
-"""GenoChain gateway — EIP-191 SIWE message construction, verification, and persistent NonceStore.
+"""GenoChain gateway — EIP-4361 SIWE (EIP-191 personal_sign) message construction, verification, and persistent NonceStore.
 
 Mechanically split from the original single-file `deploy/ipfs_access_gateway.py`
 (Wave 10 RC4); every top-level definition is AST-identical to the original
@@ -531,7 +531,7 @@ def verify_siwe_request(
     require_domain_binding: bool = False,
 ) -> tuple[bool, str, str | None]:
     """
-    Verify EIP-191 SIWE fetch auth headers (V2 domain/URI-bound or legacy V1 when domain binding not required).
+    Verify EIP-4361 SIWE fetch auth headers (EIP-191 personal_sign, domain/URI-bound; legacy domainless V1 rejected).
     Returns (ok, error_or_ok_reason, recovered_checksum_address).
     When consume_nonce=False, checks replay status without inserting into NonceStore so
     callers can authorize on-chain BEFORE consuming the nonce (preventing eviction DoS).
@@ -641,7 +641,7 @@ def verify_siwe_upload_request(
     require_domain_binding: bool = False,
 ) -> tuple[bool, str, str | None, str | None]:
     """
-    Verify EIP-191 SIWE upload auth headers bound to contentSha256 (and optional/required domain & URI).
+    Verify EIP-4361 SIWE upload auth headers (EIP-191 personal_sign) bound to contentSha256, domain, and URI.
     Returns (ok, reason, recovered_checksum_address, normalized_sha256_hex).
     """
     clean_sha = str(content_sha256 or "").strip().lower()

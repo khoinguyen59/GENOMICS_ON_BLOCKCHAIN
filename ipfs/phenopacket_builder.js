@@ -487,13 +487,30 @@ export function buildPhenopacket({
     ...(measurements.length > 0 ? { measurements } : {}),
     phenotypicFeatures: (() => {
       const ancestryCurie = resolveHancestroCurie(ancestry);
-      const features = phenotypes.map((p) => ({
-        type: {
-          id: p.id,
-          label: p.label,
-        },
-        excluded: false,
-      }));
+      const seenPhenoIds = new Set();
+      const features = [];
+      for (const p of phenotypes) {
+        const rawId = typeof p?.id === "string" ? p.id.trim() : "";
+        const rawLabel = typeof p?.label === "string" ? p.label.trim() : "";
+        if (!rawId && !rawLabel) continue;
+        // PRIV-05: Never place Sequence Ontology (SO:) variant consequence CURIEs into phenotypicFeatures[]
+        const mappedId = /^SO:/i.test(rawId)
+          ? resolveNonVariantPhenotypeCurie(rawId, rawLabel || disease)
+          : (rawId || resolveNonVariantPhenotypeCurie("", rawLabel || disease));
+        const mappedLabel = /^SO:/i.test(rawId) && /^(?:missense_variant|stop_gained|synonymous_variant|intron_variant|regulatory_variant|snv_sequencing_read)$/i.test(rawLabel)
+          ? (String(disease || "").trim() || rawLabel)
+          : (rawLabel || String(disease || "").trim() || "Phenotypic trait");
+        if (!seenPhenoIds.has(mappedId)) {
+          seenPhenoIds.add(mappedId);
+          features.push({
+            type: {
+              id: mappedId,
+              label: mappedLabel,
+            },
+            excluded: false,
+          });
+        }
+      }
       if (!features.some((f) => f.type?.id === ancestryCurie)) {
         // Ancestry modeled as a standard population descriptor feature
         features.push({
@@ -506,21 +523,28 @@ export function buildPhenopacket({
       }
       return features;
     })(),
-    diseases: [
-      {
-        term: {
-          id: diseaseCurie,
-          label: disease,
+    diseases: (() => {
+      const safeDiseaseCurie = /^SO:/i.test(String(diseaseCurie || "").trim())
+        ? "MONDO:0000001"
+        : (String(diseaseCurie || "MONDO:0000001").trim() || "MONDO:0000001");
+      return [
+        {
+          term: {
+            id: safeDiseaseCurie,
+            label: disease,
+          },
         },
-      },
-    ],
+      ];
+    })(),
     interpretations: [
       {
         id: `interpretation-${safeSubjectId}`,
         progressStatus: "COMPLETED",
         diagnosis: {
           disease: {
-            id: diseaseCurie,
+            id: /^SO:/i.test(String(diseaseCurie || "").trim())
+              ? "MONDO:0000001"
+              : (String(diseaseCurie || "MONDO:0000001").trim() || "MONDO:0000001"),
             label: disease,
           },
           genomicInterpretations: variants.map((v) => {
@@ -610,7 +634,7 @@ export function buildPhenopacket({
           id: "hp",
           name: "Human Phenotype Ontology",
           url: "http://purl.obolibrary.org/obo/hp.owl",
-          version: "2026-01-01",
+          version: "2024-04-26",
           namespacePrefix: "HP",
           iriPrefix: "http://purl.obolibrary.org/obo/HP_",
         },
@@ -618,7 +642,7 @@ export function buildPhenopacket({
           id: "mondo",
           name: "Mondo Disease Ontology",
           url: "http://purl.obolibrary.org/obo/mondo.owl",
-          version: "2026-01-01",
+          version: "2024-05-07",
           namespacePrefix: "MONDO",
           iriPrefix: "http://purl.obolibrary.org/obo/MONDO_",
         },
@@ -626,7 +650,7 @@ export function buildPhenopacket({
           id: "hancestro",
           name: "Human Ancestry Ontology",
           url: "http://purl.obolibrary.org/obo/hancestro.owl",
-          version: "2026-01-01",
+          version: "2024-03",
           namespacePrefix: "HANCESTRO",
           iriPrefix: "http://purl.obolibrary.org/obo/HANCESTRO_",
         },
@@ -642,7 +666,7 @@ export function buildPhenopacket({
           id: "snomed",
           name: "SNOMED Clinical Terms",
           url: "https://www.snomed.org",
-          version: "2026-01-01",
+          version: "2024-03-01",
           namespacePrefix: "SNOMED",
           iriPrefix: "http://snomed.info/id/",
         },
@@ -650,7 +674,7 @@ export function buildPhenopacket({
           id: "ncbitaxon",
           name: "NCBI Organismal Classification",
           url: "http://purl.obolibrary.org/obo/ncbitaxon.owl",
-          version: "2026-01-01",
+          version: "2024-04",
           namespacePrefix: "NCBITaxon",
           iriPrefix: "http://purl.obolibrary.org/obo/NCBITaxon_",
         },
@@ -658,7 +682,7 @@ export function buildPhenopacket({
           id: "hgnc",
           name: "HUGO Gene Nomenclature Committee",
           url: "https://www.genenames.org",
-          version: "2026-01-01",
+          version: "2024-04",
           namespacePrefix: "HGNC",
           iriPrefix: "https://www.genenames.org/data/gene-symbol-report/#!/hgnc_id/HGNC:",
         },
@@ -666,7 +690,7 @@ export function buildPhenopacket({
           id: "so",
           name: "Sequence Ontology",
           url: "http://purl.obolibrary.org/obo/so.owl",
-          version: "2026-01-01",
+          version: "2024-06-06",
           namespacePrefix: "SO",
           iriPrefix: "http://purl.obolibrary.org/obo/SO_",
         },
@@ -674,7 +698,7 @@ export function buildPhenopacket({
           id: "geno",
           name: "Genotype Ontology",
           url: "http://purl.obolibrary.org/obo/geno.owl",
-          version: "2026-01-01",
+          version: "2023-10-08",
           namespacePrefix: "GENO",
           iriPrefix: "http://purl.obolibrary.org/obo/GENO_",
         },
@@ -801,7 +825,7 @@ export function buildPublicCohortPhenopacket({
           id: "ncbitaxon",
           name: "NCBI Organismal Classification",
           url: "http://purl.obolibrary.org/obo/ncbitaxon.owl",
-          version: "2026-01-01",
+          version: "2024-04",
           namespacePrefix: "NCBITaxon",
           iriPrefix: "http://purl.obolibrary.org/obo/NCBITaxon_",
         },
@@ -991,11 +1015,21 @@ export function validatePhenopacketSchema(phenopacket) {
     if (Array.isArray(phenopacket.phenotypicFeatures)) {
       phenopacket.phenotypicFeatures.forEach((pf, idx) => {
         checkCurie(pf?.type?.id, `phenotypicFeatures[${idx}].type.id`);
+        if (/^SO:/i.test(String(pf?.type?.id || "").trim())) {
+          errors.push(
+            `Invalid ontology namespace 'SO' in phenotypicFeatures[${idx}].type.id ('${pf.type.id}'): Sequence Ontology variant codes must not be used as HPO phenotypicFeatures`
+          );
+        }
       });
     }
     if (Array.isArray(phenopacket.diseases)) {
       phenopacket.diseases.forEach((d, idx) => {
         checkCurie(d?.term?.id, `diseases[${idx}].term.id`);
+        if (/^SO:/i.test(String(d?.term?.id || "").trim())) {
+          errors.push(
+            `Invalid ontology namespace 'SO' in diseases[${idx}].term.id ('${d.term.id}'): use MONDO: or HP: instead of SO:`
+          );
+        }
       });
     }
     if (Array.isArray(phenopacket.interpretations)) {

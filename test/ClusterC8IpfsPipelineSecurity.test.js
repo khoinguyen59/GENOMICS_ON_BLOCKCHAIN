@@ -202,6 +202,44 @@ describe("Cluster C8 — IPFS Client Pipeline, Vite Proxy CSRF & Pinata RAM Isol
       // Also verify dead cacheLocalIpfsContent calls were removed from deploy.js
       const deploySrc = fs.readFileSync(path.resolve("scripts/deploy/deploy.js"), "utf8");
       expect(deploySrc).to.not.include("cacheLocalIpfsContent");
+
+      // F-12: Verify IpfsSettingsModal wires gcUnreferencedOrphanPins
+      const ipfsModalSrc = fs.readFileSync(path.resolve("frontend/src/components/modals/IpfsSettingsModal.jsx"), "utf8");
+      expect(ipfsModalSrc).to.include("gcUnreferencedOrphanPins");
+      expect(ipfsModalSrc).to.include("btn-ipfs-gc-orphans");
+
+      // F-07: Verify gcUnreferencedOrphanPins queries nft.tokenURI(d.tokenId), NOT nft.tokenURI(id), when tokenId !== id
+      const nonMatchingMetaCid = await computeIpfsCidV0(new TextEncoder().encode("TOKEN_URI_NON_MATCHING_ID_99"));
+      pinnedBlocks.set(nonMatchingMetaCid, new TextEncoder().encode("TOKEN_URI_NON_MATCHING_ID_99"));
+      recordStagedOrphanUpload(donor1.address, [nonMatchingMetaCid]);
+      const queriedTokenIds = [];
+      const shiftedRegistryStub = {
+        dataCount: async () => 1n,
+        getGenomicData: async (id) => ({
+          dataId: id,
+          tokenId: 99n,
+          rawCiphertextCid: upRaw1.cid,
+          summaryCiphertextCid: upSum1.cid,
+          metadataCid: upMeta1.cid,
+        }),
+      };
+      const shiftedNftStub = {
+        tokenURI: async (tid) => {
+          queriedTokenIds.push(BigInt(tid));
+          if (BigInt(tid) === 99n) return `ipfs://${nonMatchingMetaCid}`;
+          throw new Error("ERC721NonexistentToken");
+        },
+      };
+      const shiftedGc = await gcUnreferencedOrphanPins({
+        account: donor1.address,
+        registry: shiftedRegistryStub,
+        nft: shiftedNftStub,
+        kuboRpc,
+        candidateCids: [nonMatchingMetaCid],
+      });
+      expect(queriedTokenIds).to.deep.equal([99n]);
+      expect(shiftedGc.removed).to.deep.equal([]);
+      expect(shiftedGc.skippedReferenced).to.include(nonMatchingMetaCid);
     } finally {
       if (prevIpfsRpc === undefined) delete process.env.IPFS_RPC;
       else process.env.IPFS_RPC = prevIpfsRpc;
@@ -377,6 +415,9 @@ describe("Cluster C8 — IPFS Client Pipeline, Vite Proxy CSRF & Pinata RAM Isol
     expect(devCfg.server.port).to.equal(3000);
     expect(isAllowedViteProxyRequest({ method: "POST", headers: { origin: "http://localhost:3000" } }, 3000)).to.equal(true);
     expect(isAllowedViteProxyRequest({ method: "POST", headers: { origin: "http://127.0.0.1:3000" } }, 3000)).to.equal(true);
+    expect(isAllowedViteProxyRequest({ method: "POST", headers: { origin: "http://[::1]:3000" } }, 3000)).to.equal(true);
+    expect(isAllowedViteProxyRequest({ method: "POST", headers: { origin: "http://evil.localhost:3000" } }, 3000)).to.equal(false);
+    expect(isAllowedViteProxyRequest({ method: "POST", headers: { origin: "http://sub.evil.localhost:3000" } }, 3000)).to.equal(false);
     expect(isAllowedViteProxyRequest({ method: "POST", headers: { origin: "https://evil.example" } }, 3000)).to.equal(false);
     expect(isAllowedViteProxyRequest({ method: "POST", headers: { origin: "http://localhost:8888" } }, 3000)).to.equal(false);
 

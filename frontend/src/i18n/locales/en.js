@@ -57,7 +57,7 @@ export const en = {
   sigPharmaco: "Pharmacogenomics", sigCarrier: "Carrier Screening",
   sigBenchmark: "Reference Benchmark", sigNgsReads: "NGS Sequencing Reads", zygHet: "Heterozygous (0/1)",
   zygHomAlt: "Homozygous Alt (1/1)", zygHomRef: "Homozygous Ref (0/0)",
-  zygMultiRead: "Multi-read Q30 (FASTQ)", zygHaploid: "Haploid (chrM)", zygMultiSample: "Multi-sample (0/1, 1/1)",
+  zygMultiRead: "Multi-read (FASTQ)", zygHaploid: "Haploid (chrM)", zygMultiSample: "Multi-sample (0/1, 1/1)",
   consequenceMissense: "Missense Variant", consequenceStopGained: "Stop Gained",
   consequenceRegulatory: "Regulatory Variant", consequenceIntron: "Intron Variant",
   licensedTitle: "Licensed Genomic Cohorts & In-Memory Decryption",
@@ -340,7 +340,7 @@ export const en = {
   adminBountyEmergencyCancelBtn: "Emergency Cancel Bounty", presetLoadErrorPrefix: "Failed to load preset ",
   vaultErrConnectWallet: "Connect your wallet before submitting this transaction.", formClinicalSignificance: "Functional / Clinical Scope",
   formZygosity: "Zygosity", formBloodGroup: "Blood Group",
-  formRoyaltyRate: "Creator Royalty (EIP-2981)", blindSaltPlaceholder: "Optional custom search salt (defaults to GENOCHAIN_COHORT_SALT_V1 if blank)",
+  formRoyaltyRate: "Creator Royalty (EIP-2981)", blindSaltPlaceholder: "Optional private cohort salt (auto-generates 256-bit CSPRNG salt in Vault V2 if blank)",
   auditPreviewSliceBadge: "PREVIEW SLICE", auditPreviewSliceLabel: "Preview slice only:",
   auditFullFileOnSubmitLabel: "Full-file encryption on submit:", auditPreviewHashLabel: "Preview SHA-256 Digest",
   zkExternalProofMissing: "Paste a valid external Groth16 proof JSON payload first.", zkWitnessRequired: "Enter your private donor witness secret to compute the Groth16 proof.",
@@ -443,6 +443,7 @@ export const en = {
   postMintBackupRequiredTitle: "Action Required: Download Your Encrypted Sovereign Key Vault V2 Backup",
   postMintBackupRequiredDesc: "Your dataset's AES-256-GCM decryption key currently exists ONLY inside this browser's IndexedDB. Clearing browser site data without a PBKDF2-encrypted Vault V2 backup will permanently prevent future buyer capsule delivery.",
   postMintBackupDownloadBtn: "Encrypt & Download Vault V2 (.json)", postMintBackupDismissBtn: "I Understand, Backup Later in Vault", cohortSearchShareLabel: "Share Private Search Key with Licensed Researcher (0x...)", cohortSearchShareBtn: "Wrap RSA Search Key", cohortSearchEnvelopeCopied: "Encrypted Cohort Search Key Envelope copied — researcher can paste into Blind Tag Salt!",
+  vaultBtnRotateRevoked: "Re-encrypt & Mint Rotated Version", vaultBtnRotateRevokedTitle: "Re-encrypt sequence with a fresh 256-bit AES-GCM DEK and mint a successor dataset", modalRotateRevokedTitle: "Rotate DEK & Mint Successor #", modalRotateRevokedDesc: "Generates a brand-new CSPRNG AES-256-GCM DEK + IV so revoked key holders cannot decrypt the successor dataset.", modalRotateSeqTextLabel: "Genomic Sequence Payload (.VCF / .FASTQ / .FASTA)", modalRotateSeqTextPlaceholder: "Paste VCF/FASTQ/FASTA sequence to re-encrypt with a fresh DEK...", btnConfirmRotateRevoked: "Re-encrypt & Publish Successor", vaultRotateSuccessToast: "Rotated successor dataset minted with fresh DEK (#", vaultRotateSeqRequiredErr: "Provide genomic sequence text (.VCF/.FASTQ/.FASTA) before rotating encryption keys.", ipfsGcOrphansBtn: "Clean Unreferenced Local IPFS Pins", ipfsGcOrphansHint: "Safely unpins staged local Kubo blocks uploaded by this wallet with zero on-chain references.", ipfsGcOrphansDoneToast: "Local IPFS orphan GC complete — unpinned blocks: ",
 };
 
 export default en;

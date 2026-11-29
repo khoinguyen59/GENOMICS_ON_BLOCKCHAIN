@@ -67,6 +67,7 @@ import {
 } from "../crypto/zk/groth16_prover.js";
 import {
   buildPhenopacket,
+  extractEncryptedPhenopacketHex,
   validatePhenopacketSchema,
   resolveHgncValueId,
 } from "../ipfs/phenopacket_builder.js";
@@ -449,7 +450,8 @@ describe("Wave 2 Remediation Verification Suite (F27..F47 & Gates 19/22)", funct
       const parsed = parseVcfMetadata(fastqWithId, "unknown_reads.txt", "en");
       expect(parsed.detectedFormat).to.equal("FASTQ (Reads)");
       expect(parsed.detectedClinicalSignificance).to.equal("NGS Sequencing Reads");
-      expect(parsed.detectedZygosity).to.equal("Multi-read Q30");
+      // ADD-02 / F-01: Never fabricate unverified "Q30" quality claims on generic FASTQ reads
+      expect(parsed.detectedZygosity).to.equal("Multi-read (FASTQ)");
     });
   });
 
@@ -1167,17 +1169,21 @@ print(json.dumps({
         12: "CHRM_MITOCHONDRIAL", 13: "SAMTOOLS_REF_PANEL",
       };
       expect(seedMeta.seeds.length).to.equal(13);
+      const sensitiveSeedKeys = [
+        "gene", "geneSymbol", "rsId", "chromosome", "pos", "zygosity",
+        "bloodGroup", "ancestry", "region", "disease", "hpoTerm", "clinicalSignificance",
+      ];
       for (const s of seedMeta.seeds) {
         const p = PRESET_CATALOG[mapById[s.dataId]];
         expect(p, `Missing preset for dataId=${s.dataId}`).to.be.an("object");
-        expect(s.gene).to.equal(p.geneSymbol);
-        expect(s.disease).to.equal(p.genomicTrait);
-        expect(s.clinicalSignificance).to.equal(p.clinicalSignificance);
-        expect(s.zygosity).to.equal(p.zygosity);
         expect(s.format).to.equal(p.format);
-        expect(s.bloodGroup).to.equal(p.bloodGroup);
         expect(Number(s.priceGeno)).to.equal(Number(p.priceGeno));
         expect(Number(s.durationDays)).to.equal(Number(p.durationDays));
+        expect(validatePhenopacketSchema(s.phenopacket).valid, `Invalid public Phenopacket on seed #${s.dataId}`).to.equal(true);
+        expect(extractEncryptedPhenopacketHex(s.phenopacket), `Missing PRIV-01 encrypted envelope on seed #${s.dataId}`).to.match(/^[0-9a-f]{64,}$/i);
+        for (const k of sensitiveSeedKeys) {
+          expect(s, `PRIV-01 leak: public seedMetadata.json #${s.dataId} exposed '${k}'`).to.not.have.property(k);
+        }
       }
 
       // Verify download_diverse_datasets.py no longer lists absent upstream targets
@@ -1674,18 +1680,19 @@ with tempfile.TemporaryDirectory() as td:
         }
       }
 
-      // Check all 13 seeded cohorts for semantic accuracy & <= 512pt line widths
-      const seedMeta = JSON.parse(fs.readFileSync(path.resolve("frontend/src/contracts/seedMetadata.json"), "utf8"));
-      const metabolicRe = /ALDH2|LCT|MCM6|CYP1A2|KHV/i;
-      for (const s of seedMeta.seeds) {
+      // Check all 13 seeded cohorts (from PRESET_CATALOG, since public seedMetadata.json omits clinical fields under PRIV-01) for semantic accuracy & <= 512pt line widths
+      const metabolicRe = /\b(?:ALDH2|LCT|MCM6|CYP1A2)\b/i;
+      let idx = 0;
+      for (const p of Object.values(PRESET_CATALOG)) {
+        idx += 1;
         const pdfBytes = generateClinicalPdfReport({
-          subjectId: `ANON_SEED_${s.dataId}`,
-          disease: s.disease,
-          gene: s.gene,
-          variant: `${s.rsId} (${s.consequence})`,
+          subjectId: `ANON_SEED_${idx}`,
+          disease: p.genomicTrait,
+          gene: p.geneSymbol,
+          variant: p.variantClass,
         });
         const txt = new TextDecoder("latin1").decode(pdfBytes);
-        expect(txt.includes("Functional metabolic")).to.equal(metabolicRe.test(`${s.gene} ${s.disease}`));
+        expect(txt.includes("Functional metabolic")).to.equal(metabolicRe.test(`${p.geneSymbol} ${p.genomicTrait}`));
       }
 
       // GA4GH JSON dataset parses to exact <select> values accepted by DragDropMintingStudio.jsx

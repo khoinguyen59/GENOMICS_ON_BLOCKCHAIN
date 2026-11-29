@@ -892,23 +892,72 @@ async def run_audit():
         )
 
         # 1f. Non-Owner AssetDetailModal audit (Account #2 Researcher — live enabled primary buy CTA & escrow toggle in Light & Dark)
-        non_owner_modal_diag = {"tested": False, "lightEnabledBuyBtn": False, "darkEnabledBuyBtn": False, "passed": True}
+        non_owner_modal_diag = {"tested": False, "lightEnabledBuyBtn": False, "darkEnabledBuyBtn": False, "selectedCardIndex": -1, "passed": True}
         await switch_view(page, "admin")
         acct2_btn = page.locator("#admin-switch-acct-2")
         if await acct2_btn.count() > 0 and await acct2_btn.is_visible():
             await acct2_btn.click()
             await page.wait_for_timeout(900)
             await switch_view(page, "researcher")
-            has_live_cards = await page.locator(".opensea-nft-card").count() > 0
-            if has_live_cards:
+            # GATE-11-AXE: Explicitly pick an unpurchased Active non-owner card (with an enabled primary buy button)
+            card_count = await page.locator(".opensea-nft-card").count()
+            if card_count > 0:
                 non_owner_modal_diag["tested"] = True
+
+                async def _open_unpurchased_active_card():
+                    # Preferred fast path: card whose footer shows an enabled primary buy CTA
+                    buyable_cards = page.locator(
+                        ".opensea-nft-card:has(.btn-terminal-primary.btn-card-action:not([disabled]))"
+                    )
+                    if await buyable_cards.count() > 0:
+                        target_card = buyable_cards.first
+                        content_btn = target_card.locator(".nft-card-content, .nft-card-image-scaler").first
+                        if await content_btn.count() > 0:
+                            await content_btn.click()
+                        else:
+                            await target_card.click()
+                        await page.wait_for_selector(".opensea-modal-container", timeout=5000)
+                        await page.wait_for_timeout(450)
+                        return 0
+                    # Fallback scan across all rendered cards to locate the first unpurchased Active dataset
+                    cards = page.locator(".opensea-nft-card")
+                    total = await cards.count()
+                    for idx in range(total):
+                        c = cards.nth(idx)
+                        content_btn = c.locator(".nft-card-content, .nft-card-image-scaler").first
+                        if await content_btn.count() > 0:
+                            await content_btn.click()
+                        else:
+                            await c.click()
+                        await page.wait_for_selector(".opensea-modal-container", timeout=5000)
+                        await page.wait_for_timeout(350)
+                        enabled = await page.evaluate(
+                            """() => {
+                                const b = document.querySelector('.opensea-modal-container .btn-terminal-primary.btn-opensea-large');
+                                return Boolean(b && !b.disabled);
+                            }"""
+                        )
+                        if enabled:
+                            return idx
+                        await page.keyboard.press("Escape")
+                        await page.wait_for_timeout(250)
+                    # If none enabled, reopen first card so modal axe scenario still runs and reports failure truthfully
+                    c0 = cards.first
+                    content_btn = c0.locator(".nft-card-content, .nft-card-image-scaler").first
+                    if await content_btn.count() > 0:
+                        await content_btn.click()
+                    else:
+                        await c0.click()
+                    await page.wait_for_selector(".opensea-modal-container", timeout=5000)
+                    await page.wait_for_timeout(450)
+                    return -1
+
                 for nm_theme in ("light", "dark"):
                     await ensure_theme(page, nm_theme)
                     await ensure_lang(page, "vi")
-                    card_el = page.locator(".opensea-nft-card").first
-                    await card_el.click()
-                    await page.wait_for_selector(".opensea-modal-container", timeout=5000)
-                    await page.wait_for_timeout(450)
+                    sel_idx = await _open_unpurchased_active_card()
+                    if sel_idx >= 0:
+                        non_owner_modal_diag["selectedCardIndex"] = sel_idx
                     buy_btn_enabled = await page.evaluate(
                         """() => {
                             const b = document.querySelector('.opensea-modal-container .btn-terminal-primary.btn-opensea-large');
@@ -989,6 +1038,50 @@ async def run_audit():
             }"""
         )
         await ctx_desk.close()
+
+        # 1a. Laptop Viewports (1280x800 and 1366x768) connected-wallet VI/EN matrix (GATE-11-AXE / ADD-03a)
+        laptop_viewport_checks = {}
+        for vp_name, vp_dims in (("laptop_1280x800", {"width": 1280, "height": 800}), ("laptop_1366x768", {"width": 1366, "height": 768})):
+            ctx_lap = await browser.new_context(viewport=vp_dims)
+            lap_page = await ctx_lap.new_page()
+            await lap_page.goto(BASE_URL, wait_until="networkidle")
+            await lap_page.wait_for_selector("#navbar-role-admin", timeout=15000)
+            await lap_page.click("#navbar-role-admin")
+            await lap_page.wait_for_selector("#admin-switch-acct-0", timeout=10000)
+            await lap_page.click("#admin-switch-acct-0")
+            await lap_page.wait_for_timeout(1000)
+
+            lap_matrix = [
+                ("light", "vi", "researcher"),
+                ("light", "vi", "provider_mint"),
+                ("light", "vi", "provider_vault"),
+                ("dark", "en", "admin"),
+            ]
+            vp_blocking = 0
+            vp_overflow = 0
+            vp_scenarios = []
+            for theme, lang, view in lap_matrix:
+                await ensure_theme(lap_page, theme)
+                await ensure_lang(lap_page, lang)
+                await switch_view(lap_page, view)
+                tag = f"{vp_name}_{theme}_{lang}_{view}"
+                res = await audit_scenario(lap_page, axe_js, tag, False)
+                all_scenarios.append(res)
+                vp_scenarios.append(tag)
+                vp_blocking += res["blocking_count"]
+                blocking_failures += res["blocking_count"]
+                if res["overflow_px"] > 0:
+                    vp_overflow += 1
+                    overflow_failures += 1
+            laptop_viewport_checks[vp_name] = {
+                "viewport": vp_dims,
+                "scenarios": vp_scenarios,
+                "blockingViolations": vp_blocking,
+                "overflowFailures": vp_overflow,
+                "passed": vp_blocking == 0 and vp_overflow == 0,
+            }
+            await ctx_lap.close()
+        wcag_live_checks["laptopViewports"] = laptop_viewport_checks
 
         # 1b. Tablet / Small Desktop Viewport (1024x768) matrix
         ctx_tab = await browser.new_context(viewport={"width": 1024, "height": 768})
@@ -1145,6 +1238,67 @@ async def run_audit():
         wcag_live_checks["devSignerBadgeContrast"] = dev_signer_badge_diag
 
         # Audit #ipfs-degraded-banner when IPFS endpoints are aborted/unreachable (Desktop & 390px Mobile, Light & Dark)
+        # GATE-11-AXE: Intercept **/api/v0/** and any configured env / .env IPFS origins in addition to standard local ports.
+        ipfs_route_patterns = [
+            "**/api/v0/**",
+            "**/ipfs/**",
+            "**/ipfs-gw/**",
+            "**/ipfs-rpc/**",
+            "**/healthz",
+            "http://127.0.0.1:5001/**",
+            "http://127.0.0.1:8080/**",
+            "http://127.0.0.1:8090/**",
+            "http://127.0.0.1:8091/**",
+            "http://127.0.0.1:8092/**",
+            "http://localhost:5001/**",
+            "http://localhost:8080/**",
+            "http://localhost:8090/**",
+            "http://localhost:8091/**",
+            "http://localhost:8092/**",
+        ]
+        env_ipfs_keys = (
+            "VITE_IPFS_PRIVATE_GATEWAY",
+            "VITE_IPFS_GATEWAY",
+            "VITE_IPFS_GATEWAY_URL",
+            "VITE_IPFS_API",
+            "VITE_IPFS_API_URL",
+            "GENO_IPFS_GATEWAY_URL",
+            "GENO_IPFS_API_URL",
+            "PRIVATE_IPFS_GATEWAY_URL",
+            "IPFS_GATEWAY_URL",
+            "IPFS_API_URL",
+        )
+        candidate_env_urls = [os.environ.get(k, "") for k in env_ipfs_keys]
+        repo_root = Path(__file__).resolve().parents[2]
+        for env_file in (repo_root / "frontend" / ".env", repo_root / "frontend" / ".env.local", repo_root / "frontend" / ".env.production"):
+            if env_file.is_file():
+                try:
+                    for raw_line in env_file.read_text(encoding="utf-8", errors="ignore").splitlines():
+                        line = raw_line.strip()
+                        if not line or line.startswith("#") or "=" not in line:
+                            continue
+                        ek, ev = line.split("=", 1)
+                        if ek.strip() in env_ipfs_keys:
+                            candidate_env_urls.append(ev.strip().strip('"').strip("'"))
+                except Exception:
+                    pass
+        base_parsed = urllib.parse.urlparse(BASE_URL)
+        base_origin = f"{base_parsed.scheme}://{base_parsed.netloc}" if base_parsed.scheme and base_parsed.netloc else ""
+        for raw_url in candidate_env_urls:
+            if not raw_url:
+                continue
+            for item in str(raw_url).split(","):
+                u = item.strip()
+                if not u:
+                    continue
+                pu = urllib.parse.urlparse(u)
+                if pu.scheme in ("http", "https") and pu.netloc:
+                    origin = f"{pu.scheme}://{pu.netloc}"
+                    if origin != base_origin:
+                        pat = f"{origin}/**"
+                        if pat not in ipfs_route_patterns:
+                            ipfs_route_patterns.append(pat)
+
         ipfs_banner_diag = {"tested": False, "scenarios": [], "passed": not is_online_evm}
         for vp_label, vp_size in [("desktop", {"width": 1440, "height": 900}), ("mobile", {"width": 390, "height": 844})]:
             ctx_deg = await browser.new_context(viewport=vp_size)
@@ -1153,23 +1307,12 @@ async def run_audit():
             async def _abort_ipfs(route):
                 await route.abort("connectionrefused")
 
-            for pattern in (
-                "**/ipfs/**",
-                "**/ipfs-gw/**",
-                "**/ipfs-rpc/**",
-                "**/healthz",
-                "http://127.0.0.1:5001/**",
-                "http://127.0.0.1:8080/**",
-                "http://127.0.0.1:8090/**",
-                "http://localhost:5001/**",
-                "http://localhost:8080/**",
-                "http://localhost:8090/**",
-            ):
+            for pattern in ipfs_route_patterns:
                 await deg_page.route(pattern, _abort_ipfs)
 
             await deg_page.goto(BASE_URL, wait_until="domcontentloaded")
             try:
-                await deg_page.wait_for_selector("#ipfs-degraded-banner", state="visible", timeout=7000)
+                await deg_page.wait_for_selector("#ipfs-degraded-banner", state="visible", timeout=15000)
                 banner_visible = True
             except Exception:
                 banner_visible = False

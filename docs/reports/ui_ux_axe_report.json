@@ -1,7 +1,7 @@
 {
-  "scenarios_count": 52,
+  "scenarios_count": 60,
   "blocking_violations_total": 0,
-  "incomplete_checks_total": 51,
+  "incomplete_checks_total": 57,
   "overflow_failures_total": 0,
   "wcag_live_checks": {
     "htmlLangSync": {
@@ -58,7 +58,40 @@
       "tested": true,
       "lightEnabledBuyBtn": true,
       "darkEnabledBuyBtn": true,
+      "selectedCardIndex": 0,
       "passed": true
+    },
+    "laptopViewports": {
+      "laptop_1280x800": {
+        "viewport": {
+          "width": 1280,
+          "height": 800
+        },
+        "scenarios": [
+          "laptop_1280x800_light_vi_researcher",
+          "laptop_1280x800_light_vi_provider_mint",
+          "laptop_1280x800_light_vi_provider_vault",
+          "laptop_1280x800_dark_en_admin"
+        ],
+        "blockingViolations": 0,
+        "overflowFailures": 0,
+        "passed": true
+      },
+      "laptop_1366x768": {
+        "viewport": {
+          "width": 1366,
+          "height": 768
+        },
+        "scenarios": [
+          "laptop_1366x768_light_vi_researcher",
+          "laptop_1366x768_light_vi_provider_mint",
+          "laptop_1366x768_light_vi_provider_vault",
+          "laptop_1366x768_dark_en_admin"
+        ],
+        "blockingViolations": 0,
+        "overflowFailures": 0,
+        "passed": true
+      }
     },
     "devSignerBadgeContrast": {
       "tested": true,
@@ -555,6 +588,122 @@
       "violations": []
     },
     {
+      "scenario": "laptop_1280x800_light_vi_researcher",
+      "passes_count": 43,
+      "violations_count": 0,
+      "axe_violations_count": 0,
+      "blocking_count": 0,
+      "incomplete_count": 1,
+      "incomplete_ids": [
+        "color-contrast"
+      ],
+      "overflow_px": 0,
+      "scroll_width": 1280,
+      "client_width": 1280,
+      "violations": []
+    },
+    {
+      "scenario": "laptop_1280x800_light_vi_provider_mint",
+      "passes_count": 40,
+      "violations_count": 0,
+      "axe_violations_count": 0,
+      "blocking_count": 0,
+      "incomplete_count": 1,
+      "incomplete_ids": [
+        "color-contrast"
+      ],
+      "overflow_px": 0,
+      "scroll_width": 1280,
+      "client_width": 1280,
+      "violations": []
+    },
+    {
+      "scenario": "laptop_1280x800_light_vi_provider_vault",
+      "passes_count": 44,
+      "violations_count": 0,
+      "axe_violations_count": 0,
+      "blocking_count": 0,
+      "incomplete_count": 0,
+      "incomplete_ids": [],
+      "overflow_px": 0,
+      "scroll_width": 1280,
+      "client_width": 1280,
+      "violations": []
+    },
+    {
+      "scenario": "laptop_1280x800_dark_en_admin",
+      "passes_count": 39,
+      "violations_count": 0,
+      "axe_violations_count": 0,
+      "blocking_count": 0,
+      "incomplete_count": 1,
+      "incomplete_ids": [
+        "color-contrast"
+      ],
+      "overflow_px": 0,
+      "scroll_width": 1280,
+      "client_width": 1280,
+      "violations": []
+    },
+    {
+      "scenario": "laptop_1366x768_light_vi_researcher",
+      "passes_count": 43,
+      "violations_count": 0,
+      "axe_violations_count": 0,
+      "blocking_count": 0,
+      "incomplete_count": 1,
+      "incomplete_ids": [
+        "color-contrast"
+      ],
+      "overflow_px": 0,
+      "scroll_width": 1366,
+      "client_width": 1366,
+      "violations": []
+    },
+    {
+      "scenario": "laptop_1366x768_light_vi_provider_mint",
+      "passes_count": 40,
+      "violations_count": 0,
+      "axe_violations_count": 0,
+      "blocking_count": 0,
+      "incomplete_count": 1,
+      "incomplete_ids": [
+        "color-contrast"
+      ],
+      "overflow_px": 0,
+      "scroll_width": 1366,
+      "client_width": 1366,
+      "violations": []
+    },
+    {
+      "scenario": "laptop_1366x768_light_vi_provider_vault",
+      "passes_count": 44,
+      "violations_count": 0,
+      "axe_violations_count": 0,
+      "blocking_count": 0,
+      "incomplete_count": 0,
+      "incomplete_ids": [],
+      "overflow_px": 0,
+      "scroll_width": 1366,
+      "client_width": 1366,
+      "violations": []
+    },
+    {
+      "scenario": "laptop_1366x768_dark_en_admin",
+      "passes_count": 39,
+      "violations_count": 0,
+      "axe_violations_count": 0,
+      "blocking_count": 0,
+      "incomplete_count": 1,
+      "incomplete_ids": [
+        "color-contrast"
+      ],
+      "overflow_px": 0,
+      "scroll_width": 1366,
+      "client_width": 1366,
+      "violations": []
+    },
+    {
       "scenario": "tablet_1024x768_light_vi_researcher",
       "passes_count": 43,
       "violations_count": 0,
@@ -571,7 +720,7 @@
     },
     {
       "scenario": "tablet_1024x768_light_vi_admin",
-      "passes_count": 38,
+      "passes_count": 39,
       "violations_count": 0,
       "axe_violations_count": 0,
       "blocking_count": 0,
@@ -601,7 +750,7 @@
     },
     {
       "scenario": "tablet_1024x768_dark_vi_admin",
-      "passes_count": 38,
+      "passes_count": 39,
       "violations_count": 0,
       "axe_violations_count": 0,
       "blocking_count": 0,

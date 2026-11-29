@@ -2,7 +2,7 @@
 
 > **Môn học:** IS355 — Công nghệ Blockchain (Khoa Hệ thống Thông tin, Trường ĐH Công nghệ Thông tin — ĐHQG-HCM)  
 > **Giảng viên hướng dẫn:** ThS. Hà Lê Hoài Trung  
-> **Sinh viên thực hiện:** Nguyễn Trọng Khôi (`MSSV: 23520783`) *(Lưu ý nộp bài `DOC-04`: nếu nộp theo nhóm nhiều thành viên, bổ sung đầy đủ họ tên & MSSV đồng tác giả vào trang bìa báo cáo PDF trước khi đóng gói).*  
+> **Sinh viên thực hiện:** Nguyễn Trọng Khôi (`MSSV: 23520783`)  
 > **Tài liệu đối chiếu chi tiết:** [README.md](../README.md) · [Ma trận RBAC 08](specs/08_rbac_access_control_matrix.md) · [Đặc tả Ký quỹ 07](specs/07_escrow_pause_state_machine_spec.md) · [Triển khai Testnet](deployments/README.md)
 
 ---
@@ -27,7 +27,8 @@
    - **Bọc khóa lai bất đối xứng (Hybrid Asymmetric Key Wrapping: `AES-256-GCM + RSA-OAEP-2048`):** Chủ dữ liệu (hoặc worker/dispatcher được ủy quyền) đọc khóa công khai `researcherPublicKeys(buyer)` trên chuỗi để bọc `rawKey` + `summaryKey` thành JSON Capsule (`storeTransformedCapsule`).
    - Khi hoàn tất (`confirmCapsuleAndReleaseEscrow` / `releaseEscrow`), hợp đồng tự động chia doanh thu bảo toàn tuyệt đối `sellerProceeds + royaltyAmount == totalPrice` (`0 wei` thất thoát), kể cả giao dịch thứ cấp sau chuyển nhượng NFT (`Owner 1 -> Owner 2`) và phí tái sử dụng `5%` (`recordStudyReuse`).
 3. **Quản trị vòng đời chia sẻ (`updateDataStatus`: `Active <-> Paused -> Revoked`):**
-   - Tạm dừng (`Paused`) hoặc thu hồi vĩnh viễn (`Revoked` — một chiều không thể khôi phục) chặn đối xứng mọi lượt mua mới, giao khóa, đọc capsule và kích hoạt gỡ ghim chiều tiến trên Private Kubo PNET (`GdprErasureReconciler`).
+   - **Tạm dừng (`Paused` — hai chiều `Active <-> Paused`):** Chặn đối xứng mọi lượt mua mới, giao khóa, đọc capsule và lượt tải từ người mua không phải chủ sở hữu trên Gateway (`403`), **giữ nguyên pin trên Private Kubo PNET và vẫn cho phép chủ NFT hiện tại (`GenomicNFT.ownerOf`) đọc lại dữ liệu của chính mình** (`deploy/genochain_gateway/authz.py:181`).
+   - **Thu hồi vĩnh viễn (`Revoked` — một chiều không thể khôi phục):** Chặn tuyệt đối mọi lượt truy cập mới từ cả người mua lẫn chủ sở hữu và kích hoạt gỡ ghim chiều tiến theo GDPR Điều 17 trên Private Kubo PNET (`GdprErasureReconciler`).
 
 ### 2.2. Hai ràng buộc bảo mật bắt buộc & Ma trận 30 ngày tranh chấp
 - **Ràng buộc 1 — Quyền sở hữu trực tiếp (`onlyDataOwner` / `onlyMutableDataOwner`):** Đối chiếu trực tiếp `GenomicNFT.ownerOf(tokenId) == msg.sender`; người lạ hoặc chủ cũ sau khi bán NFT gọi cập nhật giá/trạng thái/cấp quyền lập tức revert `NotDataOwner()`.

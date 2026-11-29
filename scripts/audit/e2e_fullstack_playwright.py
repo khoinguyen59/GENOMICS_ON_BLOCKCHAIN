@@ -200,7 +200,7 @@ async def run_e2e(base_url: str, rpc_url: str, ipfs_api: str, timeout_ms: int):
     try:
         async with async_playwright() as p:
             browser = await p.chromium.launch(headless=True)
-            context = await browser.new_context(viewport={"width": 1440, "height": 900})
+            context = await browser.new_context(viewport={"width": 1440, "height": 900}, accept_downloads=True)
             page = await context.new_page()
             page.set_default_timeout(timeout_ms)
 
@@ -256,6 +256,33 @@ async def run_e2e(base_url: str, rpc_url: str, ipfs_api: str, timeout_ms: int):
             vault_row_text = await vault_row.inner_text()
             assert "(5%)" in vault_row_text, f"Expected dynamic '(5%)' in Vault row, got: {vault_row_text!r}"
             print("  [PASS] Donor Vault table renders dynamic '(5%)' royalty for newly minted dataset")
+
+            # CP-2 / CRY-02: Verify <a download> vault backup branch does NOT auto-confirm until explicit #btn-confirm-vault-saved click
+            backup_marker_key = f"GENO_VAULT_BACKUP_CONFIRMED_V2:{acct1.lower()}"
+            pre_dl_marker = await page.evaluate("(k) => window.localStorage.getItem(k)", backup_marker_key)
+            assert not pre_dl_marker, f"Expected unconfirmed vault backup marker before export, got: {pre_dl_marker!r}"
+            await page.wait_for_selector("#vault-backup-unconfirmed-notice", state="visible", timeout=timeout_ms)
+            if await page.locator("#vault-passphrase-input").count() == 0:
+                await page.click("#btn-export-vault-download")
+                await page.wait_for_selector("#vault-passphrase-input", state="visible", timeout=timeout_ms)
+            await page.fill("#vault-passphrase-input", "StrongGenoVault#2026!E2E")
+            async with page.expect_download(timeout=timeout_ms) as dl_info:
+                await page.click("#btn-export-vault-download")
+            vault_dl = await dl_info.value
+            dl_path = await vault_dl.path()
+            assert dl_path is not None, "Expected real downloaded Sovereign Vault file path"
+            vault_payload = json.loads(Path(dl_path).read_text(encoding="utf-8"))
+            assert vault_payload.get("format") == "GENOCHAIN-ENCRYPTED-KEY-VAULT-v2", f"Unexpected vault format: {vault_payload.get('format')!r}"
+            # Immediately after <a download>, marker MUST remain unconfirmed until user clicks #btn-confirm-vault-saved
+            post_dl_marker = await page.evaluate("(k) => window.localStorage.getItem(k)", backup_marker_key)
+            assert not post_dl_marker, f"CRY-02 violation: <a download> auto-confirmed backup marker before explicit user click: {post_dl_marker!r}"
+            await page.wait_for_selector("#vault-backup-unconfirmed-notice", state="visible", timeout=timeout_ms)
+            await page.wait_for_selector("#btn-confirm-vault-saved", state="visible", timeout=timeout_ms)
+            await page.click("#btn-confirm-vault-saved")
+            await page.wait_for_selector("#vault-backup-unconfirmed-notice", state="detached", timeout=timeout_ms)
+            confirmed_marker = await page.evaluate("(k) => window.localStorage.getItem(k)", backup_marker_key)
+            assert confirmed_marker and len(confirmed_marker) >= 16, f"Expected exportedFingerprint marker after #btn-confirm-vault-saved, got: {confirmed_marker!r}"
+            print(f"  [PASS] CP-2 / CRY-02: <a download> captured ({vault_dl.suggested_filename}), marker stayed false until #btn-confirm-vault-saved ({confirmed_marker[:16]}...)")
 
             # Navigate to Researcher Marketplace Table View & assert dynamic 5%
             await page.click("#navbar-role-researcher")

@@ -6,6 +6,7 @@ verified by scripts/audit/verify_gateway_split_ast.py --allow-delta (verbatim SQ
 """
 import os
 import sqlite3
+import threading
 from contextlib import contextmanager
 
 
@@ -98,6 +99,57 @@ def _sqlite_write_tx(conn: sqlite3.Connection):
         except Exception:
             pass
         raise
+
+
+class _MultihashPinLockPool:
+    """
+    IPFS-06: Per-multihash reentrant lock pool shared between UploadRateLimiter (resume_check_and_hold /
+    mint-state updates) and GdprErasureReconciler (reconcile_orphan_uploads). Always acquires locks in
+    strict lexicographical sorted(mhs) order to guarantee zero deadlocks across multi-CID bundles.
+    """
+
+    def __init__(self):
+        self._guard = threading.Lock()
+        self._locks: dict[str, tuple[threading.RLock, int]] = {}
+
+    @contextmanager
+    def acquire_multihashes(self, multihashes):
+        keys = sorted({str(mh).strip() for mh in (multihashes or []) if str(mh or "").strip()})
+        if not keys:
+            yield
+            return
+        acquired: list[tuple[str, threading.RLock]] = []
+        with self._guard:
+            for k in keys:
+                entry = self._locks.get(k)
+                if entry is None:
+                    rlk = threading.RLock()
+                    self._locks[k] = (rlk, 1)
+                else:
+                    rlk, cnt = entry
+                    self._locks[k] = (rlk, cnt + 1)
+                acquired.append((k, rlk))
+        entered: list[threading.RLock] = []
+        try:
+            for _k, rlk in acquired:
+                rlk.acquire()
+                entered.append(rlk)
+            yield
+        finally:
+            for rlk in reversed(entered):
+                try:
+                    rlk.release()
+                except Exception:
+                    pass
+            with self._guard:
+                for k, _rlk in acquired:
+                    entry = self._locks.get(k)
+                    if entry is not None:
+                        rlk, cnt = entry
+                        if cnt <= 1:
+                            self._locks.pop(k, None)
+                        else:
+                            self._locks[k] = (rlk, cnt - 1)
 
 
 class ProvenanceStore:
@@ -389,3 +441,101 @@ class ProvenanceStore:
     @staticmethod
     def select_all_purges(conn: sqlite3.Connection) -> sqlite3.Cursor:
         return conn.execute("SELECT multihash, queued_at, leaf_only, owner_filter FROM pending_provenance_purges")
+
+    # ------------------------------------------------------------------ pending_upload_sessions (IPFS-06)
+    @staticmethod
+    def ensure_upload_sessions_table(conn: sqlite3.Connection) -> None:
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS pending_upload_sessions (
+                mint_session_id TEXT NOT NULL,
+                cid TEXT NOT NULL,
+                multihash TEXT NOT NULL,
+                uploader TEXT NOT NULL,
+                mint_stage TEXT NOT NULL DEFAULT 'uploaded',
+                commit_hash TEXT NOT NULL DEFAULT '',
+                commit_tx_hash TEXT NOT NULL DEFAULT '',
+                register_tx_hash TEXT NOT NULL DEFAULT '',
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL,
+                hold_until INTEGER NOT NULL,
+                PRIMARY KEY (mint_session_id, cid)
+            )
+            """
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_pending_upload_sessions_mh_hold "
+            "ON pending_upload_sessions(multihash, hold_until)"
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_pending_upload_sessions_uploader "
+            "ON pending_upload_sessions(uploader, mint_session_id)"
+        )
+
+    @staticmethod
+    def select_upload_session_created_at(conn: sqlite3.Connection, mint_session_id: str, cid: str) -> sqlite3.Cursor:
+        return conn.execute(
+            "SELECT created_at, uploader FROM pending_upload_sessions WHERE mint_session_id = ? AND cid = ?",
+            (mint_session_id, cid),
+        )
+
+    @staticmethod
+    def upsert_upload_session(conn: sqlite3.Connection, params) -> sqlite3.Cursor:
+        """(mint_session_id, cid, multihash, uploader, mint_stage, commit_hash, commit_tx_hash, register_tx_hash, created_at, updated_at, hold_until)."""
+        return conn.execute(
+            """
+            INSERT INTO pending_upload_sessions(
+                mint_session_id, cid, multihash, uploader, mint_stage,
+                commit_hash, commit_tx_hash, register_tx_hash, created_at, updated_at, hold_until
+            ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(mint_session_id, cid) DO UPDATE SET
+                multihash = excluded.multihash,
+                mint_stage = excluded.mint_stage,
+                commit_hash = CASE WHEN excluded.commit_hash != '' THEN excluded.commit_hash ELSE pending_upload_sessions.commit_hash END,
+                commit_tx_hash = CASE WHEN excluded.commit_tx_hash != '' THEN excluded.commit_tx_hash ELSE pending_upload_sessions.commit_tx_hash END,
+                register_tx_hash = CASE WHEN excluded.register_tx_hash != '' THEN excluded.register_tx_hash ELSE pending_upload_sessions.register_tx_hash END,
+                updated_at = excluded.updated_at,
+                hold_until = excluded.hold_until
+            """,
+            params,
+        )
+
+    @staticmethod
+    def delete_upload_session_rows(conn: sqlite3.Connection, mint_session_id: str, uploader: str, cids=None) -> sqlite3.Cursor:
+        if cids:
+            cid_list = [str(c).strip() for c in cids if str(c or "").strip()]
+            if cid_list:
+                ph = ",".join("?" for _ in cid_list)
+                return conn.execute(
+                    f"DELETE FROM pending_upload_sessions WHERE mint_session_id = ? AND uploader = ? AND cid IN ({ph})",
+                    [mint_session_id, uploader, *cid_list],
+                )
+        return conn.execute(
+            "DELETE FROM pending_upload_sessions WHERE mint_session_id = ? AND uploader = ?",
+            (mint_session_id, uploader),
+        )
+
+    @staticmethod
+    def has_active_upload_session(conn: sqlite3.Connection, multihash: str, now_ts: int) -> bool:
+        if not multihash:
+            return False
+        row = conn.execute(
+            "SELECT 1 FROM pending_upload_sessions WHERE multihash = ? AND hold_until > ? LIMIT 1",
+            (multihash, int(now_ts)),
+        ).fetchone()
+        return row is not None
+
+    @staticmethod
+    def prune_expired_upload_sessions(conn: sqlite3.Connection, now_ts: int) -> sqlite3.Cursor:
+        return conn.execute(
+            "DELETE FROM pending_upload_sessions WHERE hold_until <= ?",
+            (int(now_ts),),
+        )
+
+    @staticmethod
+    def select_upload_sessions_for_multihash(conn: sqlite3.Connection, multihash: str) -> sqlite3.Cursor:
+        return conn.execute(
+            "SELECT mint_session_id, cid, uploader, mint_stage, created_at, hold_until "
+            "FROM pending_upload_sessions WHERE multihash = ? ORDER BY created_at ASC",
+            (multihash,),
+        )

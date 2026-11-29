@@ -597,7 +597,7 @@ try:
     body = b"G" * 1024
     sha_hex = hashlib.sha256(body).hexdigest()
     ts_int = int(time.time())
-    nonce = "n_dag_fail_502_001"
+    nonce = "ndagfail50200001"
     msg = gw.build_siwe_upload_message(31337, REG_ADDR, sha_hex, acct.address, ts_int, nonce)
     sig = Account.sign_message(encode_defunct(text=msg), acct.key).signature.hex()
     conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)

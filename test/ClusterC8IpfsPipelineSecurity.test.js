@@ -23,11 +23,24 @@ import {
   verifyUploadedCidMatchesBytes,
   verifyKuboPrivateNetworkConfig,
   recordStagedOrphanUpload,
+  clearStagedOrphanUpload,
   getStagedOrphanUploads,
   gcUnreferencedOrphanPins,
+  recordMintSessionUploadReceipt,
+  clearMintSessionUploadReceipt,
+  checkAndHoldLocalKuboMintSessionPins,
+  hasActiveLocalMintSessionForMultihash,
 } from "../ipfs/pinata_uploader.js";
 import { clearKuboLocalRefsCache } from "../ipfs/kubo_client.js";
-import { computeDataHash, encryptGenomicData } from "../crypto/client_crypto.js";
+import {
+  clearVaultMemoryCache,
+  computeDataHash,
+  encryptGenomicData,
+  exportPublicKey,
+  generateAsymmetricKeyPair,
+  savePersistentKeyPair,
+} from "../crypto/client_crypto.js";
+import { publishGenomicDataset } from "../frontend/src/services/datasetService.js";
 
 describe("Cluster C8 — IPFS Client Pipeline, Vite Proxy CSRF & Pinata RAM Isolation (IPFS-01..06)", function () {
   this.timeout(120000);
@@ -552,6 +565,410 @@ describe("Cluster C8 — IPFS Client Pipeline, Vite Proxy CSRF & Pinata RAM Isol
       });
     } finally {
       await new Promise((r) => kuboCfgStub.close(r));
+    }
+  });
+
+  it("CP-3 / IPFS-03: fails closed when /api/v0/swarm/peers errors, returns non-OK, or returns malformed JSON, and removes hardcoded allowMinimalStub from deploy.js & live_execution_e2e.mjs", async function () {
+    let peersMode = "500";
+    const badPeersStub = http.createServer((req, res) => {
+      if (req.url === "/api/v0/config/show") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ Bootstrap: [], Routing: { Type: "none" } }));
+        return;
+      }
+      if (req.url === "/api/v0/swarm/peers") {
+        if (peersMode === "500") {
+          res.writeHead(500, { "Content-Type": "text/plain" });
+          res.end("internal error");
+          return;
+        }
+        if (peersMode === "404") {
+          res.writeHead(404, { "Content-Type": "text/plain" });
+          res.end("not found");
+          return;
+        }
+        if (peersMode === "malformed") {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ unexpected: true }));
+          return;
+        }
+        res.destroy();
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    await new Promise((r) => badPeersStub.listen(0, "127.0.0.1", r));
+    const rpc = `http://127.0.0.1:${badPeersStub.address().port}`;
+    try {
+      for (const mode of ["500", "404", "malformed", "drop"]) {
+        peersMode = mode;
+        const nonThrowing = await verifyKuboPrivateNetworkConfig(rpc, { failClosed: false });
+        expect(nonThrowing.isolated, `mode=${mode} must NOT assume peersCount=0`).to.equal(false);
+        expect(nonThrowing.peersCount).to.equal(-1);
+
+        let threw = false;
+        try {
+          await verifyKuboPrivateNetworkConfig(rpc, { failClosed: true });
+        } catch (err) {
+          threw = Boolean(err?.publicKuboDetected);
+        }
+        expect(threw, `mode=${mode} must throw publicKuboDetected when failClosed=true`).to.equal(true);
+      }
+    } finally {
+      await new Promise((r) => badPeersStub.close(r));
+    }
+
+    const deploySrc = fs.readFileSync(path.resolve("scripts/deploy/deploy.js"), "utf8");
+    const e2eSrc = fs.readFileSync(path.resolve("scripts/demo/live_execution_e2e.mjs"), "utf8");
+    expect(deploySrc).to.not.include("allowMinimalStub: true");
+    expect(e2eSrc).to.not.include("allowMinimalStub: true");
+  });
+
+  it("CP-3 / IPFS-06 (Local Kubo Scenarios A/B/C/D): enforces composite (mintSessionId, cid) isolation, finite maxCommitHoldSec, GC-safe commit-reveal resume recovery, and atomic per-multihash Resume <-> GC mutex", async function () {
+    const pinnedBlobs = new Map();
+    const pinnedSet = new Set();
+    let addCalls = 0;
+
+    const localKubo = http.createServer(async (req, res) => {
+      const url = new URL(req.url, "http://127.0.0.1");
+      if (req.method === "POST" && url.pathname === "/api/v0/version") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ Version: "0.32.1" }));
+        return;
+      }
+      if (req.method === "POST" && url.pathname === "/api/v0/add") {
+        const chunks = [];
+        for await (const c of req) chunks.push(c);
+        const rawBody = Buffer.concat(chunks);
+        const hdrEnd = rawBody.indexOf(Buffer.from("\r\n\r\n"));
+        const tailIdx = rawBody.lastIndexOf(Buffer.from("\r\n--"));
+        const payload =
+          hdrEnd >= 0 && tailIdx > hdrEnd + 4
+            ? new Uint8Array(rawBody.subarray(hdrEnd + 4, tailIdx))
+            : new Uint8Array(rawBody);
+        const cid = await computeIpfsCidV0(payload);
+        pinnedBlobs.set(cid, payload);
+        pinnedSet.add(cid);
+        addCalls += 1;
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ Name: "blob", Hash: cid, Size: String(payload.byteLength) }));
+        return;
+      }
+      if (req.method === "POST" && url.pathname === "/api/v0/pin/ls") {
+        const keys = {};
+        for (const c of pinnedSet) keys[c] = { Type: "recursive" };
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ Keys: keys }));
+        return;
+      }
+      if (req.method === "POST" && url.pathname === "/api/v0/pin/rm") {
+        const cid = url.searchParams.get("arg") || "";
+        if (!pinnedSet.has(cid)) {
+          res.writeHead(500, { "Content-Type": "text/plain" });
+          res.end("not pinned");
+          return;
+        }
+        pinnedSet.delete(cid);
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ Pins: [cid] }));
+        return;
+      }
+      if (req.method === "POST" && url.pathname === "/api/v0/cat") {
+        const cid = url.searchParams.get("arg") || "";
+        const b = pinnedBlobs.get(cid);
+        if (!b || !pinnedSet.has(cid)) {
+          res.writeHead(404);
+          res.end("not found");
+          return;
+        }
+        res.writeHead(200, { "Content-Type": "application/octet-stream" });
+        res.end(Buffer.from(b));
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    await new Promise((r) => localKubo.listen(0, "127.0.0.1", r));
+    const kuboUrl = `http://127.0.0.1:${localKubo.address().port}`;
+    const prevKuboRpc = process.env.KUBO_RPC;
+    const prevIpfsRpc = process.env.IPFS_RPC;
+    setPinataJwt("");
+    setKuboGatewayEndpoint("");
+    setKuboRpcEndpoint(kuboUrl);
+    process.env.KUBO_RPC = kuboUrl;
+    delete process.env.IPFS_RPC;
+
+    try {
+      const sharedCid = await computeIpfsCidV0(new TextEncoder().encode("IPFS06_LOCAL_SHARED_CID_PAYLOAD"));
+      pinnedSet.add(sharedCid);
+      const t0 = 1_750_000_000_000;
+
+      // Scenario A: Two concurrent sessions share the SAME CID; cancelling session #2 MUST NOT allow GC to unpin session #1!
+      await recordMintSessionUploadReceipt({
+        account: donor1.address,
+        chainId: 31337,
+        registryAddress: registry.target,
+        kuboOrigin: kuboUrl,
+        mintSessionId: "sess_shared_1",
+        cids: [sharedCid],
+        stage: "uploaded",
+        holdSec: 600,
+        maxCommitHoldSec: 1200,
+        nowMs: t0,
+      });
+      await recordMintSessionUploadReceipt({
+        account: donor1.address,
+        chainId: 31337,
+        registryAddress: registry.target,
+        kuboOrigin: kuboUrl,
+        mintSessionId: "sess_shared_2",
+        cids: [sharedCid],
+        stage: "uploaded",
+        holdSec: 600,
+        maxCommitHoldSec: 1200,
+        nowMs: t0,
+      });
+      await clearMintSessionUploadReceipt({ account: donor1.address, mintSessionId: "sess_shared_2", cids: [sharedCid] });
+      expect(hasActiveLocalMintSessionForMultihash(sharedCid, t0 + 10_000)).to.equal(true);
+      const gcWhileSess1Active = await gcUnreferencedOrphanPins({
+        account: donor1.address,
+        registry,
+        kuboRpc: kuboUrl,
+        candidateCids: [sharedCid],
+        nowMs: t0 + 10_000,
+      });
+      expect(gcWhileSess1Active.removed).to.deep.equal([]);
+      expect(gcWhileSess1Active.skippedActiveSession).to.include(sharedCid);
+      expect(pinnedSet.has(sharedCid)).to.equal(true);
+
+      // Scenario B: Commit without reveal holds pin within finite maxCommitHoldSec, and GC removes it cleanly after expiry!
+      await recordMintSessionUploadReceipt({
+        account: donor1.address,
+        chainId: 31337,
+        registryAddress: registry.target,
+        kuboOrigin: kuboUrl,
+        mintSessionId: "sess_shared_1",
+        cids: [sharedCid],
+        stage: "committed",
+        holdSec: 600,
+        maxCommitHoldSec: 1200,
+        nowMs: t0 + 900_000,
+      });
+      // Still protected before createdAt + maxCommitHoldSec (t0 + 1,200,000)
+      const gcBeforeExpiry = await gcUnreferencedOrphanPins({
+        account: donor1.address,
+        registry,
+        kuboRpc: kuboUrl,
+        candidateCids: [sharedCid],
+        nowMs: t0 + 1_100_000,
+      });
+      expect(gcBeforeExpiry.removed).to.deep.equal([]);
+      // After finite maxCommitHoldSec expires, GC cleanly unpins!
+      const gcAfterExpiry = await gcUnreferencedOrphanPins({
+        account: donor1.address,
+        registry,
+        kuboRpc: kuboUrl,
+        candidateCids: [sharedCid],
+        nowMs: t0 + 1_201_000,
+      });
+      expect(gcAfterExpiry.removed).to.include(sharedCid);
+      expect(pinnedSet.has(sharedCid)).to.equal(false);
+
+      // Scenario D (BOTH race directions): Concurrent Resume <-> GC under withMultihashPinMutex!
+      // D1: Resume acquires mutex first (pauses in preExtendHook while GC queues on SAME multihash) -> Resume extends hold, GC sees active hold and MUST NOT unpin!
+      const raceCid1 = await computeIpfsCidV0(new TextEncoder().encode("IPFS06_LOCAL_RACE_D1"));
+      pinnedSet.add(raceCid1);
+      await recordMintSessionUploadReceipt({
+        account: donor1.address,
+        chainId: 31337,
+        registryAddress: registry.target,
+        kuboOrigin: kuboUrl,
+        mintSessionId: "sess_race_d1",
+        cids: [raceCid1],
+        stage: "committed",
+        holdSec: 300,
+        maxCommitHoldSec: 3600,
+        nowMs: t0,
+      });
+      const boundaryTime = t0 + 301_000; // Right past initial 300s hold, within 3600s maxCommitHoldSec!
+      let gcStartedPromise = null;
+      const resumeD1 = await checkAndHoldLocalKuboMintSessionPins({
+        account: donor1.address,
+        chainId: 31337,
+        registryAddress: registry.target,
+        kuboRpc: kuboUrl,
+        mintSessionId: "sess_race_d1",
+        cids: [raceCid1],
+        holdSec: 600,
+        maxCommitHoldSec: 3600,
+        nowMs: boundaryTime,
+        preExtendHook: async () => {
+          // Launch GC concurrently while Resume holds the per-multihash mutex!
+          gcStartedPromise = gcUnreferencedOrphanPins({
+            account: donor1.address,
+            registry,
+            kuboRpc: kuboUrl,
+            candidateCids: [raceCid1],
+            nowMs: boundaryTime,
+          });
+          await new Promise((r) => setTimeout(r, 40));
+        },
+      });
+      const gcD1 = await gcStartedPromise;
+      expect(resumeD1.pinsAlive).to.equal(true);
+      expect(gcD1.removed).to.deep.equal([]);
+      expect(gcD1.skippedActiveSession).to.include(raceCid1);
+      expect(pinnedSet.has(raceCid1)).to.equal(true);
+
+      // D2: GC acquires mutex first (pauses in preUnpinHook while Resume queues on SAME multihash) -> GC unpins first, Resume receives pinsAlive === false!
+      const raceCid2 = await computeIpfsCidV0(new TextEncoder().encode("IPFS06_LOCAL_RACE_D2"));
+      pinnedSet.add(raceCid2);
+      await recordMintSessionUploadReceipt({
+        account: donor1.address,
+        chainId: 31337,
+        registryAddress: registry.target,
+        kuboOrigin: kuboUrl,
+        mintSessionId: "sess_race_d2",
+        cids: [raceCid2],
+        stage: "committed",
+        holdSec: 300,
+        maxCommitHoldSec: 3600,
+        nowMs: t0,
+      });
+      let resumeD2Promise = null;
+      const gcD2 = await gcUnreferencedOrphanPins({
+        account: donor1.address,
+        registry,
+        kuboRpc: kuboUrl,
+        candidateCids: [raceCid2],
+        nowMs: boundaryTime,
+        preUnpinHook: async () => {
+          resumeD2Promise = checkAndHoldLocalKuboMintSessionPins({
+            account: donor1.address,
+            chainId: 31337,
+            registryAddress: registry.target,
+            kuboRpc: kuboUrl,
+            mintSessionId: "sess_race_d2",
+            cids: [raceCid2],
+            holdSec: 600,
+            maxCommitHoldSec: 3600,
+            nowMs: boundaryTime,
+          });
+          await new Promise((r) => setTimeout(r, 40));
+        },
+      });
+      const resumeD2 = await resumeD2Promise;
+      expect(gcD2.removed).to.include(raceCid2);
+      expect(pinnedSet.has(raceCid2)).to.equal(false);
+      expect(resumeD2.pinsAlive).to.equal(false);
+      expect(resumeD2.missingCids).to.include(raceCid2);
+
+      // Scenario C: Commit-reveal resume after GC unpinned one of the 3 CIDs -> MUST NOT reveal dead CID, clears stale sessionStorage, re-pins 3 fresh CIDs & mints!
+      const RegF2 = await ethers.getContractFactory("GenomicsRegistry");
+      const crRegistry = await RegF2.deploy(token.target, nft.target, owner.address);
+      await crRegistry.waitForDeployment();
+      const NftF2 = await ethers.getContractFactory("GenomicNFT");
+      const crNft = await NftF2.deploy(owner.address, 1000);
+      await crNft.waitForDeployment();
+      const crReg2 = await RegF2.deploy(token.target, crNft.target, owner.address);
+      await crReg2.waitForDeployment();
+      await (await crNft.connect(owner).setRegistryContract(crReg2.target)).wait();
+      await (await crReg2.connect(owner).setCommitRevealRequired(true)).wait();
+
+      clearVaultMemoryCache();
+      const donorKp = await generateAsymmetricKeyPair(false);
+      await savePersistentKeyPair(donor1.address, donorKp);
+      await (await crReg2.connect(donor1).registerResearcherPublicKey(await exportPublicKey(donorKp.publicKey))).wait();
+
+      const memSession = new Map();
+      const fakeSessionStore = {
+        getItem: (k) => (memSession.has(k) ? memSession.get(k) : null),
+        setItem: (k, v) => memSession.set(k, String(v)),
+        removeItem: (k) => memSession.delete(k),
+      };
+
+      const revealSel = crReg2.interface.getFunction("revealAndRegisterGenomicDataBundle").selector.toLowerCase();
+      let failRevealOnce = true;
+      const revealedTxArgs = [];
+      const origSend = donor1.sendTransaction.bind(donor1);
+      const proxiedDonor = new Proxy(donor1, {
+        get(target, prop, receiver) {
+          if (prop === "sendTransaction") {
+            return async (txReq) => {
+              const dataHex = String(txReq?.data || "").toLowerCase();
+              if (dataHex.startsWith(revealSel)) {
+                if (failRevealOnce) {
+                  failRevealOnce = false;
+                  throw new Error("Simulated reveal interruption before GC");
+                }
+                revealedTxArgs.push(crReg2.interface.parseTransaction({ data: txReq.data }).args);
+              }
+              return origSend(txReq);
+            };
+          }
+          const val = Reflect.get(target, prop, receiver);
+          return typeof val === "function" ? val.bind(target) : val;
+        },
+      });
+
+      const sampleVcf = "##fileformat=VCFv4.2\n#CHROM\tPOS\tID\tREF\tALT\nchr12\t111803962\trs671\tG\tA\n";
+      const basePublishArgs = {
+        rawFileText: sampleVcf,
+        subjectId: "DONOR_IPFS06_SCENARIO_C",
+        disease: "ALDH2 Metabolism Study",
+        geneSymbol: "ALDH2",
+        hpoCode: "HP:0001939",
+        ancestryRegion: "Vietnamese Kinh",
+        fileFormat: "VCF v4.2",
+        priceGeno: "50",
+        durationDays: "30",
+        royaltyBps: 1000,
+        account: donor1.address,
+        signer: proxiedDonor,
+        registryAddress: crReg2.target,
+        sessionStore: fakeSessionStore,
+      };
+
+      let threwFirst = false;
+      try {
+        await publishGenomicDataset(basePublishArgs);
+      } catch (e) {
+        threwFirst = /Simulated reveal interruption/i.test(e.message);
+      }
+      expect(threwFirst).to.equal(true);
+      expect(memSession.size).to.equal(1);
+      const savedCommitObj = JSON.parse(Array.from(memSession.values())[0]);
+      const deadRawCid = savedCommitObj.rawCid;
+      expect(pinnedSet.has(deadRawCid)).to.equal(true);
+
+      // Simulate Orphan GC unpinning the rawCid before user retries!
+      pinnedSet.delete(deadRawCid);
+      const addCallsBeforeRetry = addCalls;
+
+      // Attempt #2 MUST detect deadRawCid is gone, NOT reveal deadRawCid, clear stale sessionStorage, and upload 3 fresh CIDs!
+      const retryRes = await publishGenomicDataset(basePublishArgs);
+      expect(retryRes.resumed).to.not.equal(true);
+      expect(retryRes.rawCid).to.not.equal(deadRawCid);
+      expect(addCalls).to.equal(addCallsBeforeRetry + 3);
+      expect(pinnedSet.has(retryRes.rawCid)).to.equal(true);
+      expect(pinnedSet.has(retryRes.summaryCid)).to.equal(true);
+      expect(pinnedSet.has(retryRes.metadataCid)).to.equal(true);
+      expect(revealedTxArgs).to.have.lengthOf(1);
+      expect(revealedTxArgs[0][2][0]).to.equal(retryRes.rawCid);
+      expect(memSession.size).to.equal(0);
+    } finally {
+      clearStagedOrphanUpload(donor1.address);
+      for (const sid of ["sess_shared_1", "sess_shared_2", "sess_race_d1", "sess_race_d2"]) {
+        await clearMintSessionUploadReceipt({ account: donor1.address, mintSessionId: sid }).catch(() => {});
+      }
+      if (prevKuboRpc === undefined) delete process.env.KUBO_RPC;
+      else process.env.KUBO_RPC = prevKuboRpc;
+      if (prevIpfsRpc === undefined) delete process.env.IPFS_RPC;
+      else process.env.IPFS_RPC = prevIpfsRpc;
+      setKuboRpcEndpoint("http://127.0.0.1:5001");
+      setKuboGatewayEndpoint("http://127.0.0.1:8080");
+      await new Promise((r) => localKubo.close(r));
     }
   });
 });

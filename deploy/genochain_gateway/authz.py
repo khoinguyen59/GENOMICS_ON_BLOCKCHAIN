@@ -12,6 +12,7 @@ from .cid import (
     validate_cid,
 )
 from .catalog_index import PublicMetadataCatalogIndex, _resolve_item_original_creator
+from .registry_adapter import DispatcherScanDeferredError
 
 
 def authorize_cid_access(
@@ -198,7 +199,12 @@ def authorize_cid_access(
             try:
                 is_disp_ok = bool(disp_check_fn(int(data_id), signer_address, item))
             except TypeError:
-                is_disp_ok = bool(disp_check_fn(int(data_id), signer_address))
+                try:
+                    is_disp_ok = bool(disp_check_fn(int(data_id), signer_address))
+                except DispatcherScanDeferredError as defer_err:
+                    return False, 503, str(defer_err)
+            except DispatcherScanDeferredError as defer_err:
+                return False, 503, str(defer_err)
             except Exception as err:
                 _log_gateway_error(f"On-chain dispatcher auth lookup failed for dataset #{data_id}", err)
                 return False, 502, "Upstream RPC unavailable while verifying dispatcher role."

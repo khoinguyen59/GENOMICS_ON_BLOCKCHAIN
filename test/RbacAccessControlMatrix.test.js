@@ -274,10 +274,10 @@ with tempfile.TemporaryDirectory() as td:
         st_unauth, _ = fetch_status(f"http://127.0.0.1:{port}/ipfs/{CID_PRIV}")
         assert st_unauth == 401, f"Expected 401, got {st_unauth}"
 
-        st_stranger, _ = fetch_status(f"http://127.0.0.1:{port}/ipfs/{CID_PRIV}", make_headers(STRANGER, "rbac-nonce-stranger-01"))
+        st_stranger, _ = fetch_status(f"http://127.0.0.1:{port}/ipfs/{CID_PRIV}", make_headers(STRANGER, "rbacnoncestranger01"))
         assert st_stranger == 403, f"Expected 403, got {st_stranger}"
 
-        st_buyer, body = fetch_status(f"http://127.0.0.1:{port}/ipfs/{CID_PRIV}", make_headers(BUYER, "rbac-nonce-buyer-0001"))
+        st_buyer, body = fetch_status(f"http://127.0.0.1:{port}/ipfs/{CID_PRIV}", make_headers(BUYER, "rbacnoncebuyer0001"))
         assert st_buyer == 200 and body == b"encrypted-genomic-payload", f"Expected 200, got {st_buyer}"
         print("GATEWAY_RBAC_OK")
     finally:

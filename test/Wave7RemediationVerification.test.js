@@ -598,7 +598,7 @@ try:
     assert srv.gateway_catalog_index.has_incomplete_dag_refs() is False, "Scenario A/B FAIL: absent CID tainted has_incomplete_dag_refs!"
 
     # Owner download of dataId=2 succeeds 200
-    conn.request("GET", f"/ipfs/{ACTIVE_RAW}", headers=sign_download(VICTIM, 2, ACTIVE_RAW, now_ts, "w7-h01-own-dl-001"))
+    conn.request("GET", f"/ipfs/{ACTIVE_RAW}", headers=sign_download(VICTIM, 2, ACTIVE_RAW, now_ts, "w7h01owndl000001"))
     r_own = conn.getresponse()
     body_own = r_own.read()
     assert r_own.status == 200 and body_own == RAW_BYTES, f"Scenario A/B owner download FAIL: {r_own.status}"
@@ -607,7 +607,7 @@ try:
     new_up_mh = gw.extract_canonical_multihash(NEW_UPLOAD_CID)
     with srv.gateway_catalog_index._lock:
         srv.gateway_catalog_index._dag_child_absent_cache[new_up_mh] = time.monotonic() + 30.0
-    conn.request("POST", "/api/v0/upload", body=UPLOAD_BYTES, headers=sign_upload(HONEST, UPLOAD_BYTES, now_ts, "w7-h01-up-000001"))
+    conn.request("POST", "/api/v0/upload", body=UPLOAD_BYTES, headers=sign_upload(HONEST, UPLOAD_BYTES, now_ts, "w7h01up000000001"))
     r_up = conn.getresponse()
     body_up = r_up.read()
     assert r_up.status == 200, f"Scenario A/B upload FAIL: {r_up.status} {body_up}"
@@ -619,7 +619,7 @@ try:
     srv.gateway_catalog_index._dag_child_mhs_cache.clear()
     srv.gateway_catalog_index.invalidate_dag_refs_cache()
     srv.gateway_catalog_index.invalidate()
-    conn.request("POST", "/api/v0/upload", body=UPLOAD_BYTES + b"2", headers=sign_upload(HONEST, UPLOAD_BYTES + b"2", now_ts, "w7-h01-up-000002"))
+    conn.request("POST", "/api/v0/upload", body=UPLOAD_BYTES + b"2", headers=sign_upload(HONEST, UPLOAD_BYTES + b"2", now_ts, "w7h01up000000002"))
     r_out = conn.getresponse()
     body_out = r_out.read()
     assert r_out.status == 502, f"Scenario D FAIL: transient Kubo outage expected 502, got {r_out.status} {body_out}"
@@ -896,14 +896,14 @@ port = srv.server_address[1]
 threading.Thread(target=srv.serve_forever, daemon=True).start()
 try:
     sha = hashlib.sha256(LEAF_BYTES).hexdigest()
-    msg = gw.build_siwe_upload_message(CHAIN_ID, REGISTRY, sha, ATTACKER.address, now_ts, "w7-m02-toctou-001")
+    msg = gw.build_siwe_upload_message(CHAIN_ID, REGISTRY, sha, ATTACKER.address, now_ts, "w7m02toctou00001")
     sig = ATTACKER.sign_message(encode_defunct(text=msg)).signature.hex()
     conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
     conn.request("POST", "/api/v0/upload", body=LEAF_BYTES, headers={
         "X-GenoChain-Address": ATTACKER.address,
         "X-GenoChain-Signature": sig if sig.startswith("0x") else "0x" + sig,
         "X-GenoChain-Timestamp": str(now_ts),
-        "X-GenoChain-Nonce": "w7-m02-toctou-001",
+        "X-GenoChain-Nonce": "w7m02toctou00001",
         "X-GenoChain-Content-Sha256": sha,
         "Content-Type": "application/octet-stream",
         "Content-Length": str(len(LEAF_BYTES)),

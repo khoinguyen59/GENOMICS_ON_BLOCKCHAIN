@@ -1205,6 +1205,9 @@ export async function buildSiweGatewayHeaders({
       ? Math.floor(Number(nowSec))
       : Math.floor(Date.now() / 1000);
   const resolvedNonce = assertSafeHeaderToken(nonce ? String(nonce) : generateRandomSiweNonce(), "nonce");
+  if (!/^[A-Za-z0-9]{16,128}$/.test(resolvedNonce)) {
+    throw new Error("Invalid SIWE nonce: must be 16-128 alphanumeric ASCII characters (ERC-4361 ABNF).");
+  }
   const issuedAt = formatEip4361Iso8601(ts);
   const expirationTime = formatEip4361Iso8601(ts + SIWE_EXPIRATION_SPAN_SEC);
 
@@ -1658,7 +1661,9 @@ export async function verifyKuboPrivateNetworkConfig(customRpc = null, options =
   const bootstrapList = Array.isArray(cfg?.Bootstrap) ? cfg.Bootstrap : cfg?.Bootstrap ? [cfg.Bootstrap] : [];
   const routingType = String(cfg?.Routing?.Type ?? "").trim().toLowerCase();
 
-  let peersCount = 0;
+  let peersCount = null;
+  let peersCheckOk = false;
+  let peersErrorDetail = "";
   try {
     const peersRes = await fetch(`${rpcBase}/api/v0/swarm/peers`, {
       method: "POST",
@@ -1666,20 +1671,38 @@ export async function verifyKuboPrivateNetworkConfig(customRpc = null, options =
     });
     if (peersRes.ok) {
       const peersJson = await readResponseJsonBounded(peersRes, MAX_IPFS_CONTROL_JSON_BYTES);
-      peersCount = Array.isArray(peersJson?.Peers) ? peersJson.Peers.length : 0;
+      if (peersJson && (Array.isArray(peersJson.Peers) || peersJson.Peers === null)) {
+        peersCount = Array.isArray(peersJson.Peers) ? peersJson.Peers.length : 0;
+        peersCheckOk = true;
+      } else {
+        peersErrorDetail = "malformed /api/v0/swarm/peers response (missing Peers array)";
+      }
+    } else if (peersRes.status === 404 && allowMinimalStub) {
+      peersCount = 0;
+      peersCheckOk = true;
+    } else {
+      peersErrorDetail = `/api/v0/swarm/peers returned HTTP ${peersRes.status}`;
     }
-  } catch (_) {}
+  } catch (err) {
+    peersErrorDetail = `/api/v0/swarm/peers request failed: ${err?.message || err}`;
+  }
 
   const bootstrapEmpty = bootstrapList.length === 0;
   const routingIsolated = routingType === "none";
-  const peersIsolated = allowPrivateSwarmPeers || peersCount === 0;
+  const peersIsolated = allowPrivateSwarmPeers || (peersCheckOk && peersCount === 0);
   const isolated = bootstrapEmpty && routingIsolated && peersIsolated;
 
   if (!isolated && failClosed) {
     const violations = [];
     if (!bootstrapEmpty) violations.push(`Bootstrap has ${bootstrapList.length} public peer(s)`);
     if (!routingIsolated) violations.push(`Routing.Type="${cfg?.Routing?.Type ?? "unset"}" (expected "none")`);
-    if (!peersIsolated) violations.push(`Swarm has ${peersCount} active peer(s) (expected 0)`);
+    if (!peersIsolated) {
+      violations.push(
+        peersCheckOk
+          ? `Swarm has ${peersCount} active peer(s) (expected 0)`
+          : `Swarm peer check failed closed (${peersErrorDetail})`
+      );
+    }
     const pnetErr = new Error(
       `[IPFS PNET Security Violation] Local Kubo daemon at ${rpcBase} is NOT isolated (${violations.join(", ")}). ` +
         `Run Kubo with LIBP2P_FORCE_PNET=1, Routing.Type="none", and Bootstrap=[] before pinning genomic artifacts.`
@@ -1693,18 +1716,409 @@ export async function verifyKuboPrivateNetworkConfig(customRpc = null, options =
     isolated,
     bootstrapCount: bootstrapList.length,
     routingType: routingType || "unset",
-    peersCount,
+    peersCount: peersCheckOk ? peersCount : -1,
   };
 }
 
-// IPFS-06: Staged upload ownership registry for reference-checked orphan-pin garbage collection
-// (Failed/cancelled mints NEVER auto-unpin shared CIDs; unpinning requires verified uploader ownership + 0 on-chain refs)
+// IPFS-06: Staged upload ownership registry, per-multihash mutex, and composite-keyed
+// `vault_upload_receipts` (`chainId:registry:kuboOrigin:account:mintSessionId:cid`) for
+// synchronized resume-mint <-> orphan-pin GC on Local Kubo (zero race window, shared-CID safe).
 const stagedOrphanUploadsByAccount = new Map();
+const vaultUploadReceipts = new Map();
+const multihashPinLockChains = new Map();
+const DEFAULT_LOCAL_KUBO_HOLD_SEC = 3600;
+const DEFAULT_LOCAL_KUBO_MAX_COMMIT_HOLD_SEC = 7200;
 
 function normalizeAccountKey(account) {
   return typeof account === "string" && /^0x[0-9a-fA-F]{40}$/.test(account.trim())
     ? account.trim().toLowerCase()
     : "";
+}
+
+function canonicalPinMutexKey(cidOrMh) {
+  const s = typeof cidOrMh === "string" ? cidOrMh.trim() : "";
+  if (!s) return "";
+  if (/^[0-9a-f]{64}$/i.test(s)) return s.toLowerCase();
+  const mh = extractSha256MultihashHex(s);
+  return mh ? mh.toLowerCase() : s;
+}
+
+/**
+ * IPFS-06: Acquire per-multihash mutual exclusion in strict lexicographical sorted order
+ * (anti-deadlock) across BOTH in-process async tasks AND cross-tab browser `navigator.locks`
+ * (when available). Used by both `checkAndHoldLocalKuboMintSessionPins` and `gcUnreferencedOrphanPins`.
+ */
+export async function withMultihashPinMutex(multihashesOrCids, fn) {
+  if (typeof fn !== "function") {
+    throw new Error("withMultihashPinMutex requires a callback function.");
+  }
+  const list = Array.isArray(multihashesOrCids) ? multihashesOrCids : [multihashesOrCids];
+  const sortedKeys = Array.from(new Set(list.map(canonicalPinMutexKey).filter(Boolean))).sort();
+  if (sortedKeys.length === 0) {
+    return await fn();
+  }
+
+  const acquireInProcess = async (idx, nextFn) => {
+    if (idx >= sortedKeys.length) {
+      return await nextFn();
+    }
+    const key = sortedKeys[idx];
+    const prev = multihashPinLockChains.get(key) || Promise.resolve();
+    let releaseSelf;
+    const selfDone = new Promise((resolve) => {
+      releaseSelf = resolve;
+    });
+    const tail = prev.catch(() => {}).then(() => selfDone);
+    multihashPinLockChains.set(key, tail);
+    await prev.catch(() => {});
+    try {
+      return await acquireInProcess(idx + 1, nextFn);
+    } finally {
+      releaseSelf();
+      if (multihashPinLockChains.get(key) === tail) {
+        multihashPinLockChains.delete(key);
+      }
+    }
+  };
+
+  const hasWebLocks =
+    typeof navigator !== "undefined" &&
+    navigator &&
+    navigator.locks &&
+    typeof navigator.locks.request === "function";
+
+  const acquireWebLocks = async (idx, leafFn) => {
+    if (!hasWebLocks || idx >= sortedKeys.length) {
+      return await leafFn();
+    }
+    const lockName = `genochain-kubo-pin:${sortedKeys[idx]}`;
+    return await navigator.locks.request(lockName, async () => acquireWebLocks(idx + 1, leafFn));
+  };
+
+  return await acquireInProcess(0, () => acquireWebLocks(0, fn));
+}
+
+function buildUploadReceiptKey({ chainId = 31337, registryAddress = "", kuboOrigin = "", account = "", mintSessionId = "", cid = "" }) {
+  const cId = String(chainId ?? 31337).trim();
+  const regL = String(registryAddress || "").trim().toLowerCase();
+  const origL = String(kuboOrigin || "").trim().toLowerCase().replace(/\/+$/, "");
+  const acctL = normalizeAccountKey(account);
+  const sess = String(mintSessionId || "").trim();
+  const cleanCid = String(cid || "").trim();
+  return `${cId}:${regL}:${origL}:${acctL}:${sess}:${cleanCid}`;
+}
+
+export async function recordMintSessionUploadReceipt({
+  account,
+  chainId = 31337,
+  registryAddress = "",
+  kuboOrigin = "",
+  mintSessionId,
+  cids = [],
+  stage = "uploaded",
+  commitHash = "",
+  holdSec = DEFAULT_LOCAL_KUBO_HOLD_SEC,
+  maxCommitHoldSec = DEFAULT_LOCAL_KUBO_MAX_COMMIT_HOLD_SEC,
+  nowMs = null,
+} = {}) {
+  const acct = normalizeAccountKey(account);
+  const sess = String(mintSessionId || "").trim();
+  if (!acct || !sess || !Array.isArray(cids)) {
+    return { recorded: 0, holdUntil: 0 };
+  }
+  const cleanCids = cids.map((c) => (typeof c === "string" ? c.trim() : "")).filter((c) => isValidCanonicalIpfsCid(c));
+  if (cleanCids.length === 0) return { recorded: 0, holdUntil: 0 };
+  const now = Number.isFinite(Number(nowMs)) ? Number(nowMs) : Date.now();
+  const effHoldMs = Math.max(1000, Number(holdSec) * 1000);
+  const effMaxMs = Math.max(effHoldMs, Number(maxCommitHoldSec) * 1000);
+  const origin = kuboOrigin || getKuboRpcEndpoint() || "local-kubo";
+
+  return await withMultihashPinMutex(cleanCids, async () => {
+    recordStagedOrphanUpload(acct, cleanCids);
+    let minHoldUntil = Infinity;
+    for (const cid of cleanCids) {
+      const key = buildUploadReceiptKey({
+        chainId,
+        registryAddress,
+        kuboOrigin: origin,
+        account: acct,
+        mintSessionId: sess,
+        cid,
+      });
+      const existing = vaultUploadReceipts.get(key);
+      const createdAt = existing?.createdAt ?? now;
+      const holdUntil = Math.min(now + effHoldMs, createdAt + effMaxMs);
+      vaultUploadReceipts.set(key, {
+        key,
+        chainId: String(chainId ?? 31337),
+        registryAddress: String(registryAddress || "").trim().toLowerCase(),
+        kuboOrigin: String(origin).trim().toLowerCase().replace(/\/+$/, ""),
+        account: acct,
+        mintSessionId: sess,
+        cid,
+        multihash: canonicalPinMutexKey(cid),
+        stage: String(stage || "uploaded"),
+        commitHash: String(commitHash || existing?.commitHash || ""),
+        createdAt,
+        updatedAt: now,
+        holdUntil,
+      });
+      if (holdUntil < minHoldUntil) minHoldUntil = holdUntil;
+    }
+    return { recorded: cleanCids.length, holdUntil: Number.isFinite(minHoldUntil) ? minHoldUntil : 0 };
+  });
+}
+
+export async function clearMintSessionUploadReceipt({
+  account,
+  chainId = null,
+  registryAddress = null,
+  kuboOrigin = null,
+  mintSessionId,
+  cids = null,
+} = {}) {
+  const acct = normalizeAccountKey(account);
+  const sess = String(mintSessionId || "").trim();
+  if (!acct || !sess) return 0;
+  const cidFilter = Array.isArray(cids)
+    ? new Set(cids.map((c) => (typeof c === "string" ? c.trim() : "")).filter(Boolean))
+    : null;
+  const toDeleteKeys = [];
+  const lockTargets = [];
+  for (const [k, rec] of vaultUploadReceipts.entries()) {
+    if (rec.account !== acct || rec.mintSessionId !== sess) continue;
+    if (chainId !== null && chainId !== undefined && rec.chainId !== String(chainId)) continue;
+    if (registryAddress && rec.registryAddress !== String(registryAddress).trim().toLowerCase()) continue;
+    if (kuboOrigin && rec.kuboOrigin !== String(kuboOrigin).trim().toLowerCase().replace(/\/+$/, "")) continue;
+    if (cidFilter && !cidFilter.has(rec.cid)) continue;
+    toDeleteKeys.push(k);
+    lockTargets.push(rec.cid);
+  }
+  if (toDeleteKeys.length === 0) return 0;
+  return await withMultihashPinMutex(lockTargets, async () => {
+    let removed = 0;
+    for (const k of toDeleteKeys) {
+      if (vaultUploadReceipts.delete(k)) removed += 1;
+    }
+    return removed;
+  });
+}
+
+export function listMintSessionUploadReceipts(account = null) {
+  const acct = account ? normalizeAccountKey(account) : "";
+  const out = [];
+  for (const rec of vaultUploadReceipts.values()) {
+    if (!acct || rec.account === acct) out.push({ ...rec });
+  }
+  return out;
+}
+
+export function hasActiveLocalMintSessionForMultihash(cidOrMh, nowMs = null) {
+  const targetMh = canonicalPinMutexKey(cidOrMh);
+  if (!targetMh) return false;
+  const now = Number.isFinite(Number(nowMs)) ? Number(nowMs) : Date.now();
+  for (const rec of vaultUploadReceipts.values()) {
+    if ((rec.multihash === targetMh || rec.cid === cidOrMh) && rec.holdUntil > now) {
+      return true;
+    }
+  }
+  return false;
+}
+
+async function queryLocalKuboRecursivePinSet(rpcBase) {
+  const res = await fetch(`${rpcBase}/api/v0/pin/ls?type=recursive`, {
+    method: "POST",
+    signal: AbortSignal.timeout(8000),
+  });
+  if (!res.ok) {
+    throw new Error(`Kubo /api/v0/pin/ls returned HTTP ${res.status}`);
+  }
+  const payload = await readResponseJsonBounded(res, MAX_IPFS_CONTROL_JSON_BYTES);
+  const keysObj = payload?.Keys && typeof payload.Keys === "object" ? payload.Keys : {};
+  const pinCids = new Set(Object.keys(keysObj));
+  const pinMhs = new Set();
+  for (const c of pinCids) {
+    const mh = extractSha256MultihashHex(c);
+    if (mh) pinMhs.add(mh.toLowerCase());
+  }
+  return { pinCids, pinMhs };
+}
+
+/**
+ * IPFS-06: Atomically check live Local Kubo recursive pins AND extend `vault_upload_receipts` lease
+ * under `withMultihashPinMutex(cids, ...)` so concurrent `gcUnreferencedOrphanPins` can NEVER unpin
+ * a CID immediately after resume sees `pinsAlive: true`.
+ */
+export async function checkAndHoldLocalKuboMintSessionPins({
+  account,
+  chainId = 31337,
+  registryAddress = "",
+  kuboRpc = null,
+  mintSessionId,
+  cids = [],
+  stage = "committed",
+  commitHash = "",
+  holdSec = DEFAULT_LOCAL_KUBO_HOLD_SEC,
+  maxCommitHoldSec = DEFAULT_LOCAL_KUBO_MAX_COMMIT_HOLD_SEC,
+  nowMs = null,
+  preExtendHook = null,
+} = {}) {
+  const acct = normalizeAccountKey(account);
+  const sess = String(mintSessionId || "").trim();
+  const cleanCids = Array.isArray(cids)
+    ? cids.map((c) => (typeof c === "string" ? c.trim() : "")).filter((c) => isValidCanonicalIpfsCid(c))
+    : [];
+  if (!acct || !sess || cleanCids.length === 0) {
+    return { pinsAlive: false, missingCids: cleanCids, holdUntil: 0 };
+  }
+  const resolvedRpc = normalizeKuboEndpoint(kuboRpc !== null && kuboRpc !== undefined ? kuboRpc : getKuboRpcEndpoint(), null);
+  if (!resolvedRpc) {
+    return { pinsAlive: false, missingCids: cleanCids, holdUntil: 0 };
+  }
+  const rpcBase = stripTrailingKuboApiV0(resolvedRpc);
+  const now = Number.isFinite(Number(nowMs)) ? Number(nowMs) : Date.now();
+  const effHoldMs = Math.max(1000, Number(holdSec) * 1000);
+  const effMaxMs = Math.max(effHoldMs, Number(maxCommitHoldSec) * 1000);
+
+  return await withMultihashPinMutex(cleanCids, async () => {
+    let pinSet;
+    try {
+      pinSet = await queryLocalKuboRecursivePinSet(rpcBase);
+    } catch {
+      return { pinsAlive: false, missingCids: cleanCids, holdUntil: 0 };
+    }
+    const missingCids = [];
+    for (const cid of cleanCids) {
+      const mh = canonicalPinMutexKey(cid);
+      const alive = pinSet.pinCids.has(cid) || (mh && pinSet.pinMhs.has(mh));
+      if (!alive) missingCids.push(cid);
+    }
+    if (missingCids.length > 0) {
+      for (const cid of cleanCids) {
+        const key = buildUploadReceiptKey({
+          chainId,
+          registryAddress,
+          kuboOrigin: resolvedRpc,
+          account: acct,
+          mintSessionId: sess,
+          cid,
+        });
+        vaultUploadReceipts.delete(key);
+      }
+      return { pinsAlive: false, missingCids, holdUntil: 0 };
+    }
+
+    if (typeof preExtendHook === "function") {
+      await preExtendHook(cleanCids);
+    }
+
+    let minHoldUntil = Infinity;
+    const updates = [];
+    for (const cid of cleanCids) {
+      const key = buildUploadReceiptKey({
+        chainId,
+        registryAddress,
+        kuboOrigin: resolvedRpc,
+        account: acct,
+        mintSessionId: sess,
+        cid,
+      });
+      const existing = vaultUploadReceipts.get(key);
+      const createdAt = existing?.createdAt ?? now;
+      const holdUntil = Math.min(now + effHoldMs, createdAt + effMaxMs);
+      if (holdUntil <= now) {
+        missingCids.push(cid);
+      }
+      updates.push({ key, cid, createdAt, holdUntil, existing });
+      if (holdUntil < minHoldUntil) minHoldUntil = holdUntil;
+    }
+    if (missingCids.length > 0) {
+      for (const u of updates) vaultUploadReceipts.delete(u.key);
+      return { pinsAlive: false, missingCids, holdUntil: 0, reason: "max_commit_hold_expired" };
+    }
+    recordStagedOrphanUpload(acct, cleanCids);
+    for (const u of updates) {
+      vaultUploadReceipts.set(u.key, {
+        key: u.key,
+        chainId: String(chainId ?? 31337),
+        registryAddress: String(registryAddress || "").trim().toLowerCase(),
+        kuboOrigin: String(resolvedRpc).trim().toLowerCase().replace(/\/+$/, ""),
+        account: acct,
+        mintSessionId: sess,
+        cid: u.cid,
+        multihash: canonicalPinMutexKey(u.cid),
+        stage: String(stage || "committed"),
+        commitHash: String(commitHash || u.existing?.commitHash || ""),
+        createdAt: u.createdAt,
+        updatedAt: now,
+        holdUntil: u.holdUntil,
+      });
+    }
+    return {
+      pinsAlive: true,
+      missingCids: [],
+      holdUntil: Number.isFinite(minHoldUntil) ? minHoldUntil : 0,
+    };
+  });
+}
+
+/**
+ * IPFS-06: Synchronize mint-session pin state or execute `resume_check_and_hold` against
+ * a configured Private IPFS SIWE Gateway (`POST /api/v0/upload/mint-state`).
+ */
+export async function syncPrivateGatewayMintState({
+  gatewayUrl = "",
+  signer,
+  account = "",
+  chainId = 31337,
+  registryAddress = "",
+  mintSessionId,
+  action = "state",
+  mintStage = "uploaded",
+  cids = [],
+  commitHash = "",
+  commitTxHash = "",
+  registerTxHash = "",
+  holdSec = null,
+} = {}) {
+  const gwBase = stripTrailingIpfsGatewaySuffix(gatewayUrl || getExplicitKuboGatewayEndpoint() || "");
+  if (!gwBase || !signer) return null;
+  const targetUrl = `${gwBase}/api/v0/upload/mint-state`;
+  const bodyObj = {
+    mintSessionId: String(mintSessionId || "").trim(),
+    action: String(action || "state").trim(),
+    mintStage: String(mintStage || "uploaded").trim(),
+    cids: Array.isArray(cids) ? cids : [],
+    ...(commitHash ? { commitHash: String(commitHash) } : {}),
+    ...(commitTxHash ? { commitTxHash: String(commitTxHash) } : {}),
+    ...(registerTxHash ? { registerTxHash: String(registerTxHash) } : {}),
+    ...(holdSec !== null && holdSec !== undefined ? { holdSec: Number(holdSec) } : {}),
+  };
+  const bodyBytes = new TextEncoder().encode(JSON.stringify(bodyObj));
+  const cryptoApi = typeof window !== "undefined" && window.crypto ? window.crypto : globalThis.crypto;
+  const digestBuf = await cryptoApi.subtle.digest("SHA-256", bodyBytes);
+  const shaHex = bytesToHex(new Uint8Array(digestBuf));
+  const siweHeaders = await buildSiweGatewayHeaders({
+    signer,
+    address: account,
+    chainId,
+    registryAddress,
+    action: "upload",
+    contentSha256: shaHex,
+    gatewayUrl: gwBase,
+    uri: targetUrl,
+  });
+  const res = await fetch(targetUrl, {
+    method: "POST",
+    headers: { ...siweHeaders, "Content-Type": "application/json" },
+    body: bodyBytes,
+    signal: AbortSignal.timeout(15_000),
+  });
+  const json = await readResponseJsonBounded(res, MAX_IPFS_CONTROL_JSON_BYTES).catch(() => ({}));
+  if (!res.ok) {
+    throw new Error(json?.error || `Private Gateway /api/v0/upload/mint-state returned HTTP ${res.status}`);
+  }
+  return json;
 }
 
 export function recordStagedOrphanUpload(account, cids) {
@@ -1760,6 +2174,8 @@ export async function gcUnreferencedOrphanPins({
   candidateCids = null,
   provenOwnerMap = null,
   additionalReferencedCids = null,
+  nowMs = null,
+  preUnpinHook = null,
 } = {}) {
   const acct = normalizeAccountKey(account);
   if (!acct) {
@@ -1773,6 +2189,7 @@ export async function gcUnreferencedOrphanPins({
     throw new Error("gcUnreferencedOrphanPins requires a valid Local Kubo RPC endpoint.");
   }
   const rpcBase = stripTrailingKuboApiV0(resolvedRpc);
+  const now = Number.isFinite(Number(nowMs)) ? Number(nowMs) : Date.now();
 
   const ownedSet = stagedOrphanUploadsByAccount.get(acct) || new Set();
   const candidates = Array.isArray(candidateCids)
@@ -1812,6 +2229,7 @@ export async function gcUnreferencedOrphanPins({
   const removed = [];
   const skippedReferenced = [];
   const skippedUnauthorized = [];
+  const skippedActiveSession = [];
 
   for (const cid of candidates) {
     if (!isValidCanonicalIpfsCid(cid)) continue;
@@ -1826,21 +2244,36 @@ export async function gcUnreferencedOrphanPins({
       continue;
     }
 
-    const digestHex = extractSha256MultihashHex(cid);
-    const isStillReferenced = referencedCids.has(cid) || (digestHex !== null && referencedDigests.has(digestHex));
-    if (isStillReferenced) {
-      skippedReferenced.push(cid);
-      continue;
-    }
-
-    const rmRes = await fetch(`${rpcBase}/api/v0/pin/rm?arg=${encodeURIComponent(cid)}`, {
-      method: "POST",
-      signal: AbortSignal.timeout(10_000),
+    // IPFS-06: Wrap active-session re-check + /api/v0/pin/rm strictly inside per-multihash mutex!
+    await withMultihashPinMutex([cid], async () => {
+      const digestHex = extractSha256MultihashHex(cid);
+      const isStillReferenced = referencedCids.has(cid) || (digestHex !== null && referencedDigests.has(digestHex));
+      if (isStillReferenced) {
+        skippedReferenced.push(cid);
+        return;
+      }
+      if (hasActiveLocalMintSessionForMultihash(cid, now)) {
+        skippedActiveSession.push(cid);
+        return;
+      }
+      if (typeof preUnpinHook === "function") {
+        await preUnpinHook(cid);
+      }
+      const rmRes = await fetch(`${rpcBase}/api/v0/pin/rm?arg=${encodeURIComponent(cid)}`, {
+        method: "POST",
+        signal: AbortSignal.timeout(10_000),
+      });
+      if (rmRes.ok) {
+        removed.push(cid);
+        ownedSet.delete(cid);
+        const mhKey = canonicalPinMutexKey(cid);
+        for (const [rk, rec] of Array.from(vaultUploadReceipts.entries())) {
+          if ((rec.multihash === mhKey || rec.cid === cid) && rec.holdUntil <= now) {
+            vaultUploadReceipts.delete(rk);
+          }
+        }
+      }
     });
-    if (rmRes.ok) {
-      removed.push(cid);
-      ownedSet.delete(cid);
-    }
   }
   if (ownedSet.size === 0) {
     stagedOrphanUploadsByAccount.delete(acct);
@@ -1848,7 +2281,7 @@ export async function gcUnreferencedOrphanPins({
   if (removed.length > 0) {
     clearKuboLocalRefsCache();
   }
-  return { removed, skippedReferenced, skippedUnauthorized };
+  return { removed, skippedReferenced, skippedUnauthorized, skippedActiveSession };
 }
 
 /**

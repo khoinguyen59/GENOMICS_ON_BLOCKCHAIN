@@ -94,7 +94,7 @@ _EXPORTS = {
         "DEFAULT_MAX_UPLOAD_BYTES_PER_HOUR", "DEFAULT_MAX_UPLOADS_PER_IP_PER_HOUR",
         "DEFAULT_MAX_UPLOAD_BYTES_PER_IP_PER_HOUR", "DEFAULT_MAX_GLOBAL_UPLOAD_BYTES_PER_HOUR",
         "DEFAULT_MAX_TOTAL_PINNED_BYTES", "DEFAULT_MIN_UPLOAD_WEI", "DEFAULT_MIN_UPLOAD_GENO",
-        "DEFAULT_ORPHAN_PIN_TTL_SEC", "VALID_UPLOAD_POLICIES", "DEFAULT_UPLOAD_POLICY",
+        "DEFAULT_ORPHAN_PIN_TTL_SEC", "DEFAULT_MAX_COMMIT_HOLD_SEC", "VALID_UPLOAD_POLICIES", "DEFAULT_UPLOAD_POLICY",
         "_URL_BASIC_AUTH_RE",
         "_URL_PATH_APIKEY_RE", "_URL_THREE_SEG_HEX_RE", "_URL_TWO_SEG_TOKEN_RE", "_URL_ROOT_TOKEN_RE",
         "_URL_QUERY_SECRET_RE", "_AUTH_HEADER_SECRET_RE", "redact_sensitive_url_text", "_log_gateway_error",
@@ -107,7 +107,7 @@ _EXPORTS = {
     ),
     "provenance_store": (
         "_ensure_column", "_migrate_upload_provenance_sha_verified", "_read_pin_commit_generation",
-        "_bump_pin_commit_generation", "_open_sqlite_db", "_sqlite_write_tx", "ProvenanceStore",
+        "_bump_pin_commit_generation", "_open_sqlite_db", "_sqlite_write_tx", "_MultihashPinLockPool", "ProvenanceStore",
     ),
     "netutil": (
         "sanitize_upload_filename", "prepare_upload_spool_dir", "parse_trusted_proxy_cidrs",
@@ -125,7 +125,8 @@ _EXPORTS = {
         "build_siwe_upload_message", "NonceStore", "verify_siwe_request", "verify_siwe_upload_request",
     ),
     "registry_adapter": (
-        "VALID_BLOCK_TAGS", "_unpack_genomic_data_tuple", "Web3RegistryAdapter",
+        "VALID_BLOCK_TAGS", "DISPATCHER_MAX_BUYERS_PER_SCAN", "DispatcherScanDeferredError",
+        "_unpack_genomic_data_tuple", "Web3RegistryAdapter",
     ),
     "catalog_index": (
         "PublicMetadataCatalogIndex", "_resolve_item_original_creator",

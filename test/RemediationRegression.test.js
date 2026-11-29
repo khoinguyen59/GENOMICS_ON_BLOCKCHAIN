@@ -675,7 +675,7 @@ with tempfile.TemporaryDirectory() as td:
         # 2. Anti-Sybil onchain-eligible upload policy: zero-balance throwaway SYBIL gets 403 with 0 NonceStore entries consumed!
         payload_small = b"A" * 1024
         sha_small = hashlib.sha256(payload_small).hexdigest()
-        n_syb = "fix70c_sybil_nonce_00001"
+        n_syb = "fix70csybilnonce00001"
         s_syb = Account.sign_message(encode_defunct(text=gw.build_siwe_upload_message(CHAIN_ID, REG, sha_small, SYBIL.address, now_box[0], n_syb, domain=SIWE_DOM, uri=UP_URI)), SYBIL.key).signature.hex()
         cs = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
         cs.request("POST", "/api/v0/upload", body=payload_small, headers={
@@ -693,7 +693,7 @@ with tempfile.TemporaryDirectory() as td:
         assert nonces.count() == 0, f"Ineligible upload consumed NonceStore: {nonces.count()}"
 
         # 3. Record 1 valid download nonce BEFORE testing upload concurrency & upload nonce saturation
-        n_dl = "fix70c_download_nonce_01"
+        n_dl = "fix70cdownloadnonce01"
         s_dl = Account.sign_message(encode_defunct(text=gw.build_siwe_auth_message(CHAIN_ID, REG, 1, CID_PRIV, BUYER.address, now_box[0], n_dl, domain=SIWE_DOM, uri=DL_URI)), BUYER.key).signature.hex()
         cdl = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
         cdl.request("GET", f"/ipfs/{CID_PRIV}", headers={
@@ -716,7 +716,7 @@ with tempfile.TemporaryDirectory() as td:
         barrier = threading.Barrier(4)
 
         def do_parallel_upload(i):
-            ni = f"fix70c_par_nonce_00000{i}"
+            ni = f"fix70cparnonce00000{i}"
             si = Account.sign_message(encode_defunct(text=gw.build_siwe_upload_message(CHAIN_ID, REG, sha_60k, DONOR.address, now_box[0], ni, domain=SIWE_DOM, uri=UP_URI)), DONOR.key).signature.hex()
             barrier.wait()
             cp = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
@@ -741,7 +741,7 @@ with tempfile.TemporaryDirectory() as td:
 
         # 5. Chunked upload strict hex rejection (0x10 -> 400) AND incremental chunk quota abort (>40 KB remaining -> 429 BEFORE full spool)
         for bad_hex in (b"0x10", b"+10", b"1_0"):
-            nb = f"fix70c_badhex_{bad_hex.decode().replace('+','p')}_0001"
+            nb = f"fix70cbadhex00{bad_hex.decode().replace('+','p').replace('_','u')}0001"
             sb = Account.sign_message(encode_defunct(text=gw.build_siwe_upload_message(CHAIN_ID, REG, sha_small, DONOR.address, now_box[0], nb, domain=SIWE_DOM, uri=UP_URI)), DONOR.key).signature.hex()
             cb = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
             cb.putrequest("POST", "/api/v0/upload")
@@ -759,7 +759,7 @@ with tempfile.TemporaryDirectory() as td:
             assert rb.status == 400, f"Malformed chunk hex {bad_hex!r} expected 400, got {rb.status}"
 
         # Remaining quota for DONOR is 40,000 B; declare a 50,000 B chunk -> must abort 429 BEFORE even sending the chunk body!
-        ncq = "fix70c_chunk_quota_00001"
+        ncq = "fix70cchunkquota00001"
         scq = Account.sign_message(encode_defunct(text=gw.build_siwe_upload_message(CHAIN_ID, REG, sha_60k, DONOR.address, now_box[0], ncq, domain=SIWE_DOM, uri=UP_URI)), DONOR.key).signature.hex()
         ccq = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
         ccq.putrequest("POST", "/api/v0/upload")
@@ -778,7 +778,7 @@ with tempfile.TemporaryDirectory() as td:
 
         # 6. Upload NonceStore saturation (upload_max_entries=2): 2nd small upload succeeds (200), 3rd returns 429 WITHOUT evicting download nonce!
         for idx, exp_status in ((2, 200), (3, 429)):
-            ns = f"fix70c_sat_nonce_00000{idx}"
+            ns = f"fix70csatnonce00000{idx}"
             ss = Account.sign_message(encode_defunct(text=gw.build_siwe_upload_message(CHAIN_ID, REG, sha_small, DONOR.address, now_box[0], ns, domain=SIWE_DOM, uri=UP_URI)), DONOR.key).signature.hex()
             csat = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
             csat.request("POST", "/api/v0/upload", body=payload_small, headers={
@@ -1069,7 +1069,7 @@ try:
     reg1.datasets.append({"dataId": 1, "currentOwner": VICTIM.address, "rawCid": CID_V0, "summaryCid": "", "metadataCid": CID_META, "status": 0})
     reg1.datasets.append({"dataId": 2, "currentOwner": ATTACKER.address, "rawCid": CID_V1_DAGPB, "summaryCid": "", "metadataCid": CID_META, "status": 0})
     now = int(time.time())
-    nonce = "fix70f_cooldown_bypass_1"
+    nonce = "fix70fcooldownbypass1"
     uri1 = f"https://{SIWE_DOM1}/ipfs/{CID_V1_DAGPB}"
     msg = gw.build_siwe_auth_message(CHAIN_ID, REG, 2, CID_V1_DAGPB, ATTACKER.address, now, nonce, domain=SIWE_DOM1, uri=uri1)
     sig = Account.sign_message(encode_defunct(text=msg), ATTACKER.key).signature.hex()
@@ -1143,7 +1143,7 @@ with tempfile.TemporaryDirectory() as td:
         payload = b"P" * 80_000
         sha = hashlib.sha256(payload).hexdigest()
         now = int(time.time())
-        n1 = "fix70f_pincap_nonce_0001"
+        n1 = "fix70fpincapnonce0001"
         s1 = Account.sign_message(encode_defunct(text=gw.build_siwe_upload_message(LOCAL_CHAIN_ID, REG, sha, ATTACKER.address, now, n1, domain=dom2, uri=uri2)), ATTACKER.key).signature.hex()
         c = http.client.HTTPConnection("127.0.0.1", p2, timeout=5)
         c.request("POST", "/api/v0/upload", body=payload, headers={
@@ -1156,7 +1156,7 @@ with tempfile.TemporaryDirectory() as td:
         reg2.datasets.append({"dataId": 1, "currentOwner": ATTACKER.address, "rawCid": j1["cid"], "summaryCid": "", "metadataCid": "", "status": 0})
         rec2.reconcile_once()
 
-        n2 = "fix70f_pincap_nonce_0002"
+        n2 = "fix70fpincapnonce0002"
         s2 = Account.sign_message(encode_defunct(text=gw.build_siwe_upload_message(LOCAL_CHAIN_ID, REG, sha, ATTACKER.address, now, n2, domain=dom2, uri=uri2)), ATTACKER.key).signature.hex()
         c = http.client.HTTPConnection("127.0.0.1", p2, timeout=5)
         c.request("POST", "/api/v0/upload", body=payload, headers={
@@ -1170,7 +1170,7 @@ with tempfile.TemporaryDirectory() as td:
         reg2.datasets[0]["status"] = 2
         reg2.events.append({"dataId": 1, "newStatus": 2, "blockNumber": 100})
         rec2.reconcile_once()
-        n3 = "fix70f_pincap_nonce_0003"
+        n3 = "fix70fpincapnonce0003"
         s3 = Account.sign_message(encode_defunct(text=gw.build_siwe_upload_message(LOCAL_CHAIN_ID, REG, sha, ATTACKER.address, now, n3, domain=dom2, uri=uri2)), ATTACKER.key).signature.hex()
         c = http.client.HTTPConnection("127.0.0.1", p2, timeout=5)
         c.request("POST", "/api/v0/upload", body=payload, headers={
@@ -1183,7 +1183,7 @@ with tempfile.TemporaryDirectory() as td:
 
         small = b"HELLO_GENO"
         small_sha = hashlib.sha256(small).hexdigest()
-        n_te = "fix70f_bad_te_nonce_0001"
+        n_te = "fix70fbadtenonce0001"
         s_te = Account.sign_message(encode_defunct(text=gw.build_siwe_upload_message(LOCAL_CHAIN_ID, REG, small_sha, ATTACKER.address, now, n_te, domain=dom2, uri=uri2)), ATTACKER.key).signature.hex()
         ct = http.client.HTTPConnection("127.0.0.1", p2, timeout=5)
         ct.putrequest("POST", "/api/v0/upload")
@@ -1199,7 +1199,7 @@ with tempfile.TemporaryDirectory() as td:
         rt = ct.getresponse(); rt.read(); ct.close()
         assert rt.status == 501, f"Unsupported TE expected 501, got {rt.status}"
 
-        n_cl = "fix70f_dup_cl_nonce_0001"
+        n_cl = "fix70fdupclnonce0001"
         s_cl = Account.sign_message(encode_defunct(text=gw.build_siwe_upload_message(LOCAL_CHAIN_ID, REG, small_sha, ATTACKER.address, now, n_cl, domain=dom2, uri=uri2)), ATTACKER.key).signature.hex()
         raw_req = (
             f"POST /api/v0/upload HTTP/1.1\\r\\nHost: 127.0.0.1:{p2}\\r\\n"
@@ -1854,7 +1854,7 @@ with tempfile.TemporaryDirectory() as td:
         up_req = urllib.request.Request(
             f"http://127.0.0.1:{port}/api/v0/upload",
             data=RAW_BYTES,
-            headers=sign_upload(VICTIM, RAW_BYTES, now_ts, "upload-nonce-victim-0001"),
+            headers=sign_upload(VICTIM, RAW_BYTES, now_ts, "uploadnoncevictim0001"),
             method="POST",
         )
         with urllib.request.urlopen(up_req, timeout=5) as resp:
@@ -1887,7 +1887,7 @@ with tempfile.TemporaryDirectory() as td:
         # 4. Front-runner trying to download via front-run dataset #1 MUST be denied (403)
         att_req = urllib.request.Request(
             f"http://127.0.0.1:{port}/ipfs/{CID_V0}",
-            headers=sign_download(ATTACKER, 1, CID_V0, now_ts, "dl-nonce-attacker-0001"),
+            headers=sign_download(ATTACKER, 1, CID_V0, now_ts, "dlnonceattacker0001"),
         )
         att_status = None
         try:
@@ -1897,7 +1897,7 @@ with tempfile.TemporaryDirectory() as td:
         assert att_status == 403, f"Front-runner MUST be denied 403, got {att_status}"
 
         # 5. Victim (dataset #2, CIDv0 alias of uploaded CIDv1) and Victim's licensed buyer MUST both succeed (200)
-        for who, n in [(VICTIM, "dl-nonce-victim-0002"), (BUYER, "dl-nonce-buyer-0003")]:
+        for who, n in [(VICTIM, "dlnoncevictim0002"), (BUYER, "dlnoncebuyer0003")]:
             ok_req = urllib.request.Request(
                 f"http://127.0.0.1:{port}/ipfs/{CID_V0}",
                 headers=sign_download(who, 2, CID_V0, now_ts, n),
@@ -1909,7 +1909,7 @@ with tempfile.TemporaryDirectory() as td:
         # 6. ERC-721 Transfer (VICTIM -> NEW_OWNER): NEW_OWNER & BUYER still get 200 via originalCreator provenance!
         reg.datasets[1]["currentOwner"] = NEW_OWNER.address
         srv.gateway_catalog_index.invalidate()
-        for who, n in [(NEW_OWNER, "dl-nonce-newowner-0004"), (BUYER, "dl-nonce-buyer-0005")]:
+        for who, n in [(NEW_OWNER, "dlnoncenewowner0004"), (BUYER, "dlnoncebuyer0005")]:
             ok_req = urllib.request.Request(
                 f"http://127.0.0.1:{port}/ipfs/{CID_V0}",
                 headers=sign_download(who, 2, CID_V0, now_ts, n),
@@ -2213,7 +2213,7 @@ with tempfile.TemporaryDirectory() as td:
         assert srv.gateway_upload_limiter.get_upload_provenance(mh_meta) is None
         req_1a = urllib.request.Request(
             f"http://127.0.0.1:{port}/api/v0/upload", data=META_BYTES,
-            headers=sign_upload(ATTACKER, META_BYTES, now_ts, "rev01a-attacker-upload-01"),
+            headers=sign_upload(ATTACKER, META_BYTES, now_ts, "rev01aattackerupload01"),
             method="POST",
         )
         st_1a = None
@@ -2245,7 +2245,7 @@ with tempfile.TemporaryDirectory() as td:
         # ------------------------------------------------------------------
         req_1b = urllib.request.Request(
             f"http://127.0.0.1:{port}/api/v0/upload", data=RAW_BYTES,
-            headers=sign_upload(BUYER, RAW_BYTES, now_ts, "rev01b-buyer-upload-0001"),
+            headers=sign_upload(BUYER, RAW_BYTES, now_ts, "rev01bbuyerupload0001"),
             method="POST",
         )
         st_1b = None
@@ -2261,7 +2261,7 @@ with tempfile.TemporaryDirectory() as td:
         # Owner still downloads dataId=1 (200)
         req_own = urllib.request.Request(
             f"http://127.0.0.1:{port}/ipfs/{CID_RAW_V0}",
-            headers=sign_download(VICTIM, 1, CID_RAW_V0, now_ts, "rev01b-owner-dl-00000001"),
+            headers=sign_download(VICTIM, 1, CID_RAW_V0, now_ts, "rev01bownerdl00000001"),
         )
         with urllib.request.urlopen(req_own, timeout=5) as r_own:
             assert r_own.status == 200 and r_own.read() == RAW_BYTES
@@ -2297,7 +2297,7 @@ with tempfile.TemporaryDirectory() as td:
         # ------------------------------------------------------------------
         req_orp = urllib.request.Request(
             f"http://127.0.0.1:{port}/api/v0/upload", data=ORPHAN_BYTES,
-            headers=sign_upload(VICTIM, ORPHAN_BYTES, now_ts, "rev03-victim-orphan-0001"),
+            headers=sign_upload(VICTIM, ORPHAN_BYTES, now_ts, "rev03victimorphan0001"),
             method="POST",
         )
         with urllib.request.urlopen(req_orp, timeout=5) as r_orp:
@@ -2322,7 +2322,7 @@ with tempfile.TemporaryDirectory() as td:
         # ------------------------------------------------------------------
         req_pg = urllib.request.Request(
             f"http://127.0.0.1:{port}/api/v0/upload", data=PREGC_BYTES,
-            headers=sign_upload(VICTIM, PREGC_BYTES, now_ts, "l3l1-victim-pregc-000001"),
+            headers=sign_upload(VICTIM, PREGC_BYTES, now_ts, "l3l1victimpregc000001"),
             method="POST",
         )
         with urllib.request.urlopen(req_pg, timeout=5) as r_pg:
@@ -2352,7 +2352,7 @@ with tempfile.TemporaryDirectory() as td:
         # Front-runner (dataId=7) MUST STILL receive 403 while block awaits GC!
         req_fr = urllib.request.Request(
             f"http://127.0.0.1:{port}/ipfs/{CID_PREGC}",
-            headers=sign_download(ATTACKER, 7, CID_PREGC, now_ts, "l3l1-frontrunner-dl-0001"),
+            headers=sign_download(ATTACKER, 7, CID_PREGC, now_ts, "l3l1frontrunnerdl0001"),
         )
         st_fr = None
         try:
@@ -2378,7 +2378,7 @@ with tempfile.TemporaryDirectory() as td:
         tiny_chunks = [b"x" * 64 for _ in range(32)]  # 2048 bytes in 32 tiny chunks
         tiny_full = b"".join(tiny_chunks)
         tiny_sha = hashlib.sha256(tiny_full).hexdigest()
-        n_tiny = "l301-tiny-chunks-nonce-1"
+        n_tiny = "l301tinychunksnonce1"
         s_tiny = VICTIM.sign_message(encode_defunct(text=gw.build_siwe_upload_message(CHAIN_ID, REGISTRY, tiny_sha, VICTIM.address, now_ts, n_tiny))).signature.hex()
 
         orig_usage = srv.gateway_upload_limiter._usage_locked
@@ -2418,7 +2418,7 @@ with tempfile.TemporaryDirectory() as td:
             req_502 = urllib.request.Request(
                 f"http://127.0.0.1:{port}/api/v0/upload",
                 data=OUTAGE_BYTES,
-                headers=sign_upload(VICTIM, OUTAGE_BYTES, now_ts, "outage-502-nopin-0001"),
+                headers=sign_upload(VICTIM, OUTAGE_BYTES, now_ts, "outage502nopin0001"),
                 method="POST",
             )
             st_502 = None
@@ -2442,7 +2442,7 @@ with tempfile.TemporaryDirectory() as td:
         req_reup1 = urllib.request.Request(
             f"http://127.0.0.1:{port}/api/v0/upload",
             data=REUP_BYTES,
-            headers=sign_upload(VICTIM, REUP_BYTES, now_ts, "reup-legit-nonce-0001"),
+            headers=sign_upload(VICTIM, REUP_BYTES, now_ts, "reuplegitnonce0001"),
             method="POST",
         )
         with urllib.request.urlopen(req_reup1, timeout=5) as r_reup1:
@@ -2461,7 +2461,7 @@ with tempfile.TemporaryDirectory() as td:
             req_reup2 = urllib.request.Request(
                 f"http://127.0.0.1:{port}/api/v0/upload",
                 data=REUP_BYTES,
-                headers=sign_upload(VICTIM, REUP_BYTES, now_ts + 5, "reup-legit-nonce-0002"),
+                headers=sign_upload(VICTIM, REUP_BYTES, now_ts + 5, "reuplegitnonce0002"),
                 method="POST",
             )
             with urllib.request.urlopen(req_reup2, timeout=5) as r_reup2:
@@ -2744,7 +2744,7 @@ with tempfile.TemporaryDirectory() as td:
         req_ok = urllib.request.Request(
             f"http://127.0.0.1:{port}/api/v0/upload",
             data=FRESH1_BYTES,
-            headers=sign_upload(ALICE, FRESH1_BYTES, now_ts, "p6-f01a-normal-000001"),
+            headers=sign_upload(ALICE, FRESH1_BYTES, now_ts, "p6f01anormal000001"),
             method="POST",
         )
         with urllib.request.urlopen(req_ok, timeout=5) as resp_ok:
@@ -2757,8 +2757,8 @@ with tempfile.TemporaryDirectory() as td:
         # ------------------------------------------------------------------
         writes_before = kubo.write_calls
         for label, payload, cid_target, nonce_val in (
-            ("anchored-403", ANCHORED_BYTES, CID_ANCHORED, "p6-f03-anchored-403-1"),
-            ("revoked-403", REVOKED_BYTES, CID_REVOKED, "p6-f03-revoked-403-01"),
+            ("anchored-403", ANCHORED_BYTES, CID_ANCHORED, "p6f03anchored4030001"),
+            ("revoked-403", REVOKED_BYTES, CID_REVOKED, "p6f03revoked4030001"),
         ):
             req_403 = urllib.request.Request(
                 f"http://127.0.0.1:{port}/api/v0/upload",
@@ -2791,7 +2791,7 @@ with tempfile.TemporaryDirectory() as td:
             req_502 = urllib.request.Request(
                 f"http://127.0.0.1:{port}/api/v0/upload",
                 data=OUTAGE_BYTES,
-                headers=sign_upload(ALICE, OUTAGE_BYTES, now_ts, "p6-f01d-outage-502-01"),
+                headers=sign_upload(ALICE, OUTAGE_BYTES, now_ts, "p6f01doutage50201"),
                 method="POST",
             )
             st_502 = None
@@ -2826,8 +2826,8 @@ with tempfile.TemporaryDirectory() as td:
                     race_results[name] = resp_r.status
             except urllib.error.HTTPError as e:
                 race_results[name] = e.code
-        t_a = threading.Thread(target=_race_upload, args=("alice", ALICE, "p6-f01c-race-alice-01"))
-        t_b = threading.Thread(target=_race_upload, args=("bob", BOB, "p6-f01c-race-bob-0001"))
+        t_a = threading.Thread(target=_race_upload, args=("alice", ALICE, "p6f01cracealice0001"))
+        t_b = threading.Thread(target=_race_upload, args=("bob", BOB, "p6f01cracebob000001"))
         t_a.start(); t_b.start()
         t_a.join(); t_b.join()
         kubo.delay_on_write_sec = 0.0
@@ -2856,7 +2856,7 @@ with tempfile.TemporaryDirectory() as td:
             req_err = urllib.request.Request(
                 f"http://127.0.0.1:{port}/api/v0/upload",
                 data=ERR_BYTES,
-                headers=sign_upload(CHARLIE, ERR_BYTES, now_ts, "p6-f01b-commit-err-01"),
+                headers=sign_upload(CHARLIE, ERR_BYTES, now_ts, "p6f01bcommiterr01"),
                 method="POST",
             )
             st_err = None
@@ -2872,7 +2872,7 @@ with tempfile.TemporaryDirectory() as td:
             req_con = urllib.request.Request(
                 f"http://127.0.0.1:{port}/api/v0/upload",
                 data=CON_BYTES,
-                headers=sign_upload(CHARLIE, CON_BYTES, now_ts, "p6-f01b-commit-con-01"),
+                headers=sign_upload(CHARLIE, CON_BYTES, now_ts, "p6f01bcommitcon01"),
                 method="POST",
             )
             st_con = None
@@ -2901,7 +2901,7 @@ with tempfile.TemporaryDirectory() as td:
             req_anch_err = urllib.request.Request(
                 f"http://127.0.0.1:{port}/api/v0/upload",
                 data=ANCHORED_BYTES,
-                headers=sign_upload(ALICE, ANCHORED_BYTES, now_ts, "p6-f01e-anch-err-001"),
+                headers=sign_upload(ALICE, ANCHORED_BYTES, now_ts, "p6f01eancherr001"),
                 method="POST",
             )
             st_ae = None
@@ -2915,7 +2915,7 @@ with tempfile.TemporaryDirectory() as td:
             req_re_err = urllib.request.Request(
                 f"http://127.0.0.1:{port}/api/v0/upload",
                 data=FRESH1_BYTES,
-                headers=sign_upload(ALICE, FRESH1_BYTES, now_ts, "p6-f01e-retry-err-01"),
+                headers=sign_upload(ALICE, FRESH1_BYTES, now_ts, "p6f01eretryerr01"),
                 method="POST",
             )
             st_re = None
@@ -2929,7 +2929,7 @@ with tempfile.TemporaryDirectory() as td:
             req_403_db_err = urllib.request.Request(
                 f"http://127.0.0.1:{port}/api/v0/upload",
                 data=FRESH1_BYTES,
-                headers=sign_upload(BOB, FRESH1_BYTES, now_ts, "p6-f01e-403-dberr-01"),
+                headers=sign_upload(BOB, FRESH1_BYTES, now_ts, "p6f01e403dberr01"),
                 method="POST",
             )
             st_403_db = None
@@ -2950,7 +2950,7 @@ with tempfile.TemporaryDirectory() as td:
             req_tc_err = urllib.request.Request(
                 f"http://127.0.0.1:{port}/api/v0/upload",
                 data=FRESH1_BYTES,
-                headers=sign_upload(ALICE, FRESH1_BYTES, now_ts, "p6-f01e-tryclaim-err"),
+                headers=sign_upload(ALICE, FRESH1_BYTES, now_ts, "p6f01etryclaimerr"),
                 method="POST",
             )
             st_tc = None
@@ -2969,7 +2969,7 @@ with tempfile.TemporaryDirectory() as td:
         req_p = urllib.request.Request(
             f"http://127.0.0.1:{port}/api/v0/upload",
             data=PURGE_BYTES,
-            headers=sign_upload(ALICE, PURGE_BYTES, now_ts, "p6-l303-purge-retry-1"),
+            headers=sign_upload(ALICE, PURGE_BYTES, now_ts, "p6l303purgeretry1"),
             method="POST",
         )
         with urllib.request.urlopen(req_p, timeout=5) as rp:
@@ -3346,9 +3346,9 @@ with tempfile.TemporaryDirectory() as td:
     try:
         # 2. Bob attempts cross-codec re-upload of BOTH <=256 KiB (Seed #1) AND >256 KiB multi-chunk (Seed #2) -> MUST 403 with 0 Kubo writes!
         for label, payload, v1_cid, nonce_s in (
-            ("small-16kib-cross-codec", SMALL_BYTES, SMALL_CID_V1, "r1806n-bob-small-0001"),
-            ("large-300kib-multichunk-cross-codec", LARGE_BYTES, LARGE_CID_V1, "r1806n-bob-large-0001"),
-            ("summary-hash-cross-codec", SUM_BYTES, SUM_CID_V1, "r1806n-bob-sum-000001"),
+            ("small-16kib-cross-codec", SMALL_BYTES, SMALL_CID_V1, "r1806nbobsmall00001"),
+            ("large-300kib-multichunk-cross-codec", LARGE_BYTES, LARGE_CID_V1, "r1806nboblarge00001"),
+            ("summary-hash-cross-codec", SUM_BYTES, SUM_CID_V1, "r1806nbobsum0000001"),
         ):
             req = urllib.request.Request(
                 f"http://127.0.0.1:{port}/api/v0/upload",
@@ -3368,7 +3368,7 @@ with tempfile.TemporaryDirectory() as td:
         # 3. ALICE uploads her own cross-codec CIDv1 copy of Seed #1 while Active -> succeeds (200) and records sha256 in tracked_pins!
         req_ok = urllib.request.Request(
             f"http://127.0.0.1:{port}/api/v0/upload",
-            data=SMALL_BYTES, headers=sign_upload(ALICE, SMALL_BYTES, now_ts, "r1806n-alice-v1-00001"), method="POST",
+            data=SMALL_BYTES, headers=sign_upload(ALICE, SMALL_BYTES, now_ts, "r1806nalicev100001"), method="POST",
         )
         with urllib.request.urlopen(req_ok, timeout=5) as r_ok:
             assert r_ok.status == 200
@@ -3380,7 +3380,7 @@ with tempfile.TemporaryDirectory() as td:
         writes_before_stale = kubo.write_calls
         req_stale = urllib.request.Request(
             f"http://127.0.0.1:{port}/api/v0/upload",
-            data=SMALL_BYTES, headers=sign_upload(ALICE, SMALL_BYTES, now_ts, "r1806n-alice-stale-01"), method="POST",
+            data=SMALL_BYTES, headers=sign_upload(ALICE, SMALL_BYTES, now_ts, "r1806nalicestale01"), method="POST",
         )
         st_stale = None
         try:
@@ -3404,7 +3404,7 @@ with tempfile.TemporaryDirectory() as td:
 
         # 5. Post-revocation cross-codec re-upload (by BOB OR ALICE) MUST reject 403 with 0 Kubo writes & 0 provenance resurrection!
         writes_pre_rev = kubo.write_calls
-        for who, n_rev in ((BOB, "r1806n-bob-rev-000001"), (ALICE, "r1806n-alice-rev-0001")):
+        for who, n_rev in ((BOB, "r1806nbobrev0000001"), (ALICE, "r1806nalicerev00001")):
             req_rev = urllib.request.Request(
                 f"http://127.0.0.1:{port}/api/v0/upload",
                 data=SMALL_BYTES, headers=sign_upload(who, SMALL_BYTES, now_ts, n_rev), method="POST",
@@ -3422,7 +3422,7 @@ with tempfile.TemporaryDirectory() as td:
         #    ALICE's cross-codec LARGE_CID_V1 pin AND tracked_pins row MUST survive 100% intact!
         req_alice_l = urllib.request.Request(
             f"http://127.0.0.1:{port}/api/v0/upload",
-            data=LARGE_BYTES, headers=sign_upload(ALICE, LARGE_BYTES, now_ts, "r1806n-alice-large-01"), method="POST",
+            data=LARGE_BYTES, headers=sign_upload(ALICE, LARGE_BYTES, now_ts, "r1806nalicelarge01"), method="POST",
         )
         with urllib.request.urlopen(req_alice_l, timeout=5) as r_al:
             assert r_al.status == 200
@@ -3827,7 +3827,7 @@ with tempfile.TemporaryDirectory() as td:
 
         # 3. Download NonceStore fail-closed 429 saturation (max_entries=2): 2x 200, 3rd -> 429, nonce #1 NOT evicted!
         for idx, exp in ((1, 200), (2, 200), (3, 429)):
-            n_dl = f"p7-dl-sat-nonce-0000{idx}"
+            n_dl = f"p7dlsatnonce0000{idx}"
             req_dl = urllib.request.Request(
                 f"http://127.0.0.1:{port}/ipfs/{CID_DL_SAT}",
                 headers=sign_dl(BUYER2, 1, CID_DL_SAT, now_ts, n_dl),
@@ -3843,7 +3843,7 @@ with tempfile.TemporaryDirectory() as td:
         # Replay nonce #1 MUST still be rejected with 401 (proving 0% eviction of unexpired download nonces!)
         req_rep = urllib.request.Request(
             f"http://127.0.0.1:{port}/ipfs/{CID_DL_SAT}",
-            headers=sign_dl(BUYER2, 1, CID_DL_SAT, now_ts, "p7-dl-sat-nonce-00001"),
+            headers=sign_dl(BUYER2, 1, CID_DL_SAT, now_ts, "p7dlsatnonce00001"),
         )
         st_rep = None
         try:
@@ -3856,7 +3856,7 @@ with tempfile.TemporaryDirectory() as td:
         #    EVEN when catalog_index already holds a warm pre-outage cache!
         srv.gateway_catalog_index.refresh_now()
         reg.fail_catalog = True
-        outage_nonce = "p7-502-preserved-nonce1"
+        outage_nonce = "p7502preservednonce1"
         req_502 = urllib.request.Request(
             f"http://127.0.0.1:{port}/api/v0/upload",
             data=B_OUT_502, headers=sign_upload(ALICE, B_OUT_502, now_ts, outage_nonce), method="POST",
@@ -3930,7 +3930,7 @@ with tempfile.TemporaryDirectory() as td:
             kubo.on_unpin = _on_unpin_check
             req_grd = urllib.request.Request(
                 f"http://127.0.0.1:{port}/api/v0/upload",
-                data=B_RB_GRD, headers=sign_upload(ALICE, B_RB_GRD, now_ts, "p7-rb-guard-00000001"), method="POST",
+                data=B_RB_GRD, headers=sign_upload(ALICE, B_RB_GRD, now_ts, "p7rbguard00000001"), method="POST",
             )
             try:
                 urllib.request.urlopen(req_grd, timeout=5)
@@ -3945,7 +3945,7 @@ with tempfile.TemporaryDirectory() as td:
             try:
                 req_none = urllib.request.Request(
                     f"http://127.0.0.1:{port}/api/v0/upload",
-                    data=B_RB_NONE, headers=sign_upload(ALICE, B_RB_NONE, now_ts, "p7-rb-none-000000001"), method="POST",
+                    data=B_RB_NONE, headers=sign_upload(ALICE, B_RB_NONE, now_ts, "p7rbnone000000001"), method="POST",
                 )
                 try:
                     urllib.request.urlopen(req_none, timeout=5)
@@ -4217,10 +4217,10 @@ with tempfile.TemporaryDirectory() as td:
         # 1. BOOST-H01 V1: Mempool Front-Run Revoke Before Victim Lands On-Chain
         #    (covers unpinned dummy CID, attacker-uploaded dummy CID, AND Victim-CID copy!)
         # ------------------------------------------------------------------
-        st_v1, _ = post_upload(VICTIM, V1_BYTES, "p8-v1-victim-upload-0001")
+        st_v1, _ = post_upload(VICTIM, V1_BYTES, "p8v1victimupload00001")
         assert st_v1 == 200 and CID_V1 in kubo.pins
         # Attacker also uploads their own unrelated dummy bytes D so CID_ATK_D IS pinned in Kubo
-        st_ad, _ = post_upload(ATTACKER, ATK_D_BYTES, "p8-v1-atk-dummy-0000001")
+        st_ad, _ = post_upload(ATTACKER, ATK_D_BYTES, "p8v1atkdummy000000001")
         assert st_ad == 200 and CID_ATK_D in kubo.pins
         # Attacker front-runs & revokes 3 dummy datasets claiming rawDataHash=V1_SHA before Victim lands
         reg.datasets.extend([
@@ -4257,16 +4257,16 @@ with tempfile.TemporaryDirectory() as td:
         srv.gateway_catalog_index.refresh_now()
         assert srv.gateway_catalog_index.is_revoked_sha(V1_SHA) is False, "BOOST-H01 V1 FAILED: _revoked_shas poisoned!"
         # Victim retains 200; Attacker remains 403 with 0 Kubo writes
-        st_v1_re, _ = post_upload(VICTIM, V1_BYTES, "p8-v1-victim-reup-000001")
+        st_v1_re, _ = post_upload(VICTIM, V1_BYTES, "p8v1victimreup0000001")
         assert st_v1_re == 200, f"BOOST-H01 V1 FAILED: Victim locked out with {st_v1_re}!"
         w_before_v1_atk = kubo.write_calls
-        st_v1_atk, _ = post_upload(ATTACKER, V1_BYTES, "p8-v1-atk-reup-00000001")
+        st_v1_atk, _ = post_upload(ATTACKER, V1_BYTES, "p8v1atkreup0000000001")
         assert st_v1_atk == 403 and kubo.write_calls == w_before_v1_atk
 
         # ------------------------------------------------------------------
         # 2. BOOST-H01 V2A: Active Front-Run summaryHash + Backfill + Revoke Against Active Victim Dataset
         # ------------------------------------------------------------------
-        st_v2a, _ = post_upload(VICTIM, V2A_BYTES, "p8-v2a-victim-up-000001")
+        st_v2a, _ = post_upload(VICTIM, V2A_BYTES, "p8v2avictimup00000001")
         assert st_v2a == 200 and CID_V2A in kubo.pins
         reg.datasets.extend([
             {
@@ -4317,7 +4317,7 @@ with tempfile.TemporaryDirectory() as td:
         # 3. BOOST-H01 V2B: Zero-Race Cross-Codec Provenance Bypass Against Existing Active Seed #1
         # ------------------------------------------------------------------
         w_pre_2b = kubo.write_calls
-        st_2b_0, _ = post_upload(ATTACKER, SEED_BYTES, "p8-v2b-atk-init-0000001")
+        st_2b_0, _ = post_upload(ATTACKER, SEED_BYTES, "p8v2batkinit0000001")
         assert st_2b_0 == 403 and kubo.write_calls == w_pre_2b
         # Attacker registers Active dataId=20 with summaryHash=SEED_SHA + fresh dummy summaryCid
         reg.datasets.append({
@@ -4326,7 +4326,7 @@ with tempfile.TemporaryDirectory() as td:
             "rawCid": CID_DUMMY_UNP, "summaryCid": CID_DUMMY_2B, "metadataCid": "", "status": 0,
         })
         srv.gateway_catalog_index.refresh_now()
-        st_2b_1, _ = post_upload(ATTACKER, SEED_BYTES, "p8-v2b-atk-after-bf-001")
+        st_2b_1, _ = post_upload(ATTACKER, SEED_BYTES, "p8v2batkafterbf0001")
         assert st_2b_1 == 403 and SEED_CID_V1 not in kubo.pins and kubo.write_calls == w_pre_2b, f"BOOST-H01 V2B FAILED: got {st_2b_1}!"
         # Defense-in-depth: even if a raw unverified (sha_verified=0) backfill row is forced into SQLite, STILL 403!
         mh_d2b = gw.extract_canonical_multihash(CID_DUMMY_2B)
@@ -4335,7 +4335,7 @@ with tempfile.TemporaryDirectory() as td:
                 "INSERT OR REPLACE INTO upload_provenance(multihash, uploader, created_at, sha256, sha_verified) VALUES(?, ?, ?, ?, 0)",
                 (mh_d2b, ATTACKER.address.lower(), float(now_ts), SEED_SHA),
             )
-        st_2b_2, _ = post_upload(ATTACKER, SEED_BYTES, "p8-v2b-atk-raw-bf-00001")
+        st_2b_2, _ = post_upload(ATTACKER, SEED_BYTES, "p8v2batkrawbf000001")
         assert st_2b_2 == 403 and SEED_CID_V1 not in kubo.pins and kubo.write_calls == w_pre_2b, f"BOOST-H01 V2B raw sha_verified=0 bypass: {st_2b_2}!"
 
         # ------------------------------------------------------------------
@@ -4350,7 +4350,7 @@ with tempfile.TemporaryDirectory() as td:
                     )
         kubo.on_pin_write = _midstream_gdpr
         try:
-            st_mid, body_mid = post_upload(ALICE, MID_BYTES, "p8-midstream-gdpr-00001")
+            st_mid, body_mid = post_upload(ALICE, MID_BYTES, "p8midstreamgdpr00001")
             assert st_mid == 403, f"Mid-stream GDPR commit expected 403, got {st_mid} ({body_mid})"
             assert CID_MID not in kubo.pins, "Mid-stream GDPR rollback failed to unpin newly pinned CID!"
         finally:
@@ -4366,7 +4366,7 @@ with tempfile.TemporaryDirectory() as td:
         # ------------------------------------------------------------------
         big_4mib = b"A" * (4 * 1024 * 1024)
         # 5a. Eligible caller (ALICE) early-abort after eligibility (quota 429 -> bounded <=0.5s active drain, 0 TCP RST!)
-        elig_4m_hdrs = sign_upload(ALICE, big_4mib, now_ts, "p8-elig-4m-early-abort1")
+        elig_4m_hdrs = sign_upload(ALICE, big_4mib, now_ts, "p8elig4mearlyabort1")
         req_4m = urllib.request.Request(
             f"http://127.0.0.1:{port}/api/v0/upload",
             data=big_4mib, headers=elig_4m_hdrs, method="POST",
@@ -4406,7 +4406,7 @@ with tempfile.TemporaryDirectory() as td:
         # Oversized chunked trailer line (> 4096 bytes) MUST fail closed with HTTP 400
         chunk_body_bytes = b"OK_CHUNK"
         chunk_sha = hashlib.sha256(chunk_body_bytes).hexdigest()
-        ch_hdrs = sign_upload(ALICE, chunk_body_bytes, now_ts, "p8-chunk-bad-trailer-01")
+        ch_hdrs = sign_upload(ALICE, chunk_body_bytes, now_ts, "p8chunkbadtrailer01")
         cc = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
         cc.putrequest("POST", "/api/v0/upload")
         cc.putheader("Transfer-Encoding", "chunked")
@@ -4423,8 +4423,8 @@ with tempfile.TemporaryDirectory() as td:
         # ------------------------------------------------------------------
         # 6. Teamwork L3-01: Orphan-Pin TTL Recheck (Pre-Unpin & Post-Unpin Concurrent On-Chain Anchor)
         # ------------------------------------------------------------------
-        st_o1, _ = post_upload(VICTIM, ORPH1_BYTES, "p8-l301-orphan-pre-0001")
-        st_o2, _ = post_upload(VICTIM, ORPH2_BYTES, "p8-l301-orphan-post-001")
+        st_o1, _ = post_upload(VICTIM, ORPH1_BYTES, "p8l301orphanpre0001")
+        st_o2, _ = post_upload(VICTIM, ORPH2_BYTES, "p8l301orphanpost001")
         assert st_o1 == 200 and st_o2 == 200
         assert CID_ORPH1 in kubo.pins and CID_ORPH2 in kubo.pins
 
@@ -4468,8 +4468,8 @@ with tempfile.TemporaryDirectory() as td:
         #     cannot booby-trap ALICE's active Seed #1 pin — tested warm AND cold minimal!)
         # ------------------------------------------------------------------
         # Ensure Victim's pending CID_V1 and Attacker's CID_ATK_D are freshly pinned after Step 6's +4000s orphan GC
-        st_x_v, _ = post_upload(VICTIM, V1_BYTES, "p8-xds-victim-pend-0001")
-        st_x_a, _ = post_upload(ATTACKER, ATK_D_BYTES, "p8-xds-atk-dummy-00001")
+        st_x_v, _ = post_upload(VICTIM, V1_BYTES, "p8xdsvictimpend0001")
+        st_x_a, _ = post_upload(ATTACKER, ATK_D_BYTES, "p8xdsatkdummy000001")
         assert st_x_v == 200 and st_x_a == 200
         assert SEED_CID_V0 in kubo.pins and CID_V1 in kubo.pins and CID_ATK_D in kubo.pins
         reg.datasets.extend([
@@ -5086,7 +5086,7 @@ with tempfile.TemporaryDirectory() as td:
     t1_done = threading.Event()
     orig_consume = srv3.gateway_nonce_store.consume_checked
     def _coordinated_consume(addr, nonce, **kwargs):
-        if nonce == "p9-peer-t2-replay-0001":
+        if nonce == "p9peert2replay0001":
             # Signal T1 that T2 has acquired _inflight_mh_claims[mh_peer], wait for T1 to pin+403, then return replay!
             t2_claimed.set()
             t1_done.wait(timeout=5.0)
@@ -5119,8 +5119,8 @@ with tempfile.TemporaryDirectory() as td:
                 http_res[key_name] = e.code
             if key_name == "t1":
                 t1_done.set()
-        th2 = threading.Thread(target=_send_peer, args=("t2", "p9-peer-t2-replay-0001"))
-        th1 = threading.Thread(target=_send_peer, args=("t1", "p9-peer-t1-gdpr-000001"))
+        th2 = threading.Thread(target=_send_peer, args=("t2", "p9peert2replay0001"))
+        th1 = threading.Thread(target=_send_peer, args=("t1", "p9peert1gdpr0000001"))
         th2.start()
         assert t2_claimed.wait(timeout=5.0), "T2 never reached consume_checked"
         th1.start()
@@ -5748,11 +5748,11 @@ with tempfile.TemporaryDirectory() as td:
     ns = gw.NonceStore(db_path=ns_db, max_entries=100, max_entries_per_address=2, upload_max_entries=100, upload_max_entries_per_address=2)
     try:
         t0 = int(time.time())
-        assert ns.consume_checked(WALLET_A.address, "n-a-00000000000001", now_ts=t0) == "ok"
-        assert ns.consume_checked(WALLET_A.address, "n-a-00000000000002", now_ts=t0) == "ok"
-        assert ns.consume_checked(WALLET_A.address, "n-a-00000000000003", now_ts=t0) == "wallet_saturated"
+        assert ns.consume_checked(WALLET_A.address, "na0000000000000001", now_ts=t0) == "ok"
+        assert ns.consume_checked(WALLET_A.address, "na0000000000000002", now_ts=t0) == "ok"
+        assert ns.consume_checked(WALLET_A.address, "na0000000000000003", now_ts=t0) == "wallet_saturated"
         # Wallet B MUST remain completely unaffected!
-        assert ns.consume_checked(WALLET_B.address, "n-b-00000000000001", now_ts=t0) == "ok"
+        assert ns.consume_checked(WALLET_B.address, "nb0000000000000001", now_ts=t0) == "ok"
     finally:
         ns.close()
 
@@ -5890,9 +5890,9 @@ with tempfile.TemporaryDirectory() as td:
             except urllib.error.HTTPError as e:
                 return e.code
         for i in range(3):
-            assert get_priv(WALLET_A, f"g20-wa-get-0000000{i}") == 200
-        assert get_priv(WALLET_A, "g20-wa-get-00000009") == 429, "Wallet A should hit per-wallet GET 429"
-        assert get_priv(WALLET_B, "g20-wb-get-00000001") == 200, "Wallet B on same IP must still get 200!"
+            assert get_priv(WALLET_A, f"g20waget000000000{i}") == 200
+        assert get_priv(WALLET_A, "g20waget0000000009") == 429, "Wallet A should hit per-wallet GET 429"
+        assert get_priv(WALLET_B, "g20wbget0000000001") == 200, "Wallet B on same IP must still get 200!"
 
         # 4C. Unauth public GET hits per-IP limit cleanly (4 allowed -> 5th is 429)
         pub_codes = []
@@ -5904,12 +5904,12 @@ with tempfile.TemporaryDirectory() as td:
                 pub_codes.append(e.code)
         assert pub_codes == [200, 200, 200, 200, 429], f"Unexpected unauth GET codes: {pub_codes}"
         # Even while unauth IP bucket is saturated, authenticated Wallet B STILL gets 200!
-        assert get_priv(WALLET_B, "g20-wb-get-00000002") == 200, "Unauth IP flood starved authenticated Wallet B!"
+        assert get_priv(WALLET_B, "g20wbget0000000002") == 200, "Unauth IP flood starved authenticated Wallet B!"
 
         # 4D. H-08: Bad-SHA debits bytes_spooled AND burns upload nonce; mid-stream abort debits bytes_spooled until 429!
         bad_payload = b"X" * 1200
         wrong_sha = hashlib.sha256(b"DIFFERENT").hexdigest()
-        bad_nonce = "g20-bad-sha-nonce-0001"
+        bad_nonce = "g20badshanonced001"
         req_bad = urllib.request.Request(
             f"http://127.0.0.1:{port}/api/v0/upload",
             data=bad_payload, headers=sign_upload(OWNER, wrong_sha, now_box[0], bad_nonce), method="POST",
@@ -5932,7 +5932,7 @@ with tempfile.TemporaryDirectory() as td:
 
         # Mid-stream partial fixed-length abort (Content-Length: 1600 fits 1200+1600<=3000; sends 1400 bytes then closes) debits 1400 bytes -> total 2600/3000!
         part_sha = hashlib.sha256(b"Y" * 1600).hexdigest()
-        part_hdrs = sign_upload(OWNER, part_sha, now_box[0], "g20-mid-abort-fix-0001")
+        part_hdrs = sign_upload(OWNER, part_sha, now_box[0], "g20midabortfix0001")
         s_ab = socket.create_connection(("127.0.0.1", port), timeout=5)
         raw_req = (
             "POST /api/v0/upload HTTP/1.1\\r\\nHost: 127.0.0.1\\r\\nContent-Length: 1600\\r\\n"
@@ -5953,7 +5953,7 @@ with tempfile.TemporaryDirectory() as td:
         over_payload = b"Z" * 800
         req_over = urllib.request.Request(
             f"http://127.0.0.1:{port}/api/v0/upload",
-            data=over_payload, headers=sign_upload(OWNER, hashlib.sha256(over_payload).hexdigest(), now_box[0], "g20-over-quota-000001"), method="POST",
+            data=over_payload, headers=sign_upload(OWNER, hashlib.sha256(over_payload).hexdigest(), now_box[0], "g20overquota000001"), method="POST",
         )
         try:
             urllib.request.urlopen(req_over, timeout=5)
@@ -5967,7 +5967,7 @@ with tempfile.TemporaryDirectory() as td:
         for i in range(4):
             req_in = urllib.request.Request(
                 f"http://127.0.0.1:{port}/api/v0/upload",
-                data=b"A", headers=sign_upload(STRANGER, in_sha, now_box[0], f"g20-inelig-nonce-000{i}"), method="POST",
+                data=b"A", headers=sign_upload(STRANGER, in_sha, now_box[0], f"g20inelignonce0000{i}"), method="POST",
             )
             try:
                 urllib.request.urlopen(req_in, timeout=5)
@@ -6070,7 +6070,7 @@ with tempfile.TemporaryDirectory() as td:
         # 4G-4. H-08: Both fixed-length 408 partial-buffer timeout AND chunked mid-stream disconnect MUST debit exact bytes_spooled!
         now_box[0] += 3700  # advance past earlier 1h upload window so OWNER has fresh 3000B budget
         t_408_sha = hashlib.sha256(b"Q" * 1500).hexdigest()
-        t_408_hdrs = sign_upload(OWNER, t_408_sha, now_box[0], "g20-408-partial-00001")
+        t_408_hdrs = sign_upload(OWNER, t_408_sha, now_box[0], "g20408partial00001")
         s_408 = socket.create_connection(("127.0.0.1", port), timeout=5)
         try:
             s_408.sendall(
@@ -6088,7 +6088,7 @@ with tempfile.TemporaryDirectory() as td:
 
         # Chunked mid-stream disconnect: 700B chunk 1 + 400B of 700B chunk 2 + EOF -> 400 + debits 1100B! (total 2500/3000)
         ch_ab_sha = hashlib.sha256(b"C" * 1400).hexdigest()
-        ch_ab_hdrs = sign_upload(OWNER, ch_ab_sha, now_box[0], "g20-chunk-mid-abort-1")
+        ch_ab_hdrs = sign_upload(OWNER, ch_ab_sha, now_box[0], "g20chunkmidabort1")
         s_cha = socket.create_connection(("127.0.0.1", port), timeout=5)
         try:
             s_cha.sendall(
@@ -6108,7 +6108,7 @@ with tempfile.TemporaryDirectory() as td:
         # 1400 + 1100 = 2500/3000 debited -> next 600B upload MUST hit 429!
         req_over2 = urllib.request.Request(
             f"http://127.0.0.1:{port}/api/v0/upload",
-            data=b"D" * 600, headers=sign_upload(OWNER, hashlib.sha256(b"D" * 600).hexdigest(), now_box[0], "g20-over-after-408-ch"), method="POST",
+            data=b"D" * 600, headers=sign_upload(OWNER, hashlib.sha256(b"D" * 600).hexdigest(), now_box[0], "g20overafter408ch01"), method="POST",
         )
         try:
             urllib.request.urlopen(req_over2, timeout=5)
@@ -6131,10 +6131,10 @@ with tempfile.TemporaryDirectory() as td:
             except urllib.error.HTTPError as e:
                 return e.code
         with concurrent.futures.ThreadPoolExecutor(max_workers=3) as ex:
-            f1 = ex.submit(_dl, "g20-conc-dl-00000001")
-            f2 = ex.submit(_dl, "g20-conc-dl-00000002")
+            f1 = ex.submit(_dl, "g20concdl0000000001")
+            f2 = ex.submit(_dl, "g20concdl0000000002")
             time.sleep(0.15)
-            f3 = ex.submit(_dl, "g20-conc-dl-00000003")
+            f3 = ex.submit(_dl, "g20concdl0000000003")
             c3 = f3.result()
             gate.set()
             c1, c2 = f1.result(), f2.result()
@@ -6160,7 +6160,7 @@ with tempfile.TemporaryDirectory() as td:
             assert ok_auth is False and st_auth == 502, f"Expected (False, 502) for data_id=1 on refresh timeout, got {(ok_auth, st_auth)}"
             req_502 = urllib.request.Request(
                 f"http://127.0.0.1:{port}/ipfs/{CID_PRIV}",
-                headers=sign_get(WALLET_B, CID_PRIV, 1, now_box[0], "g20-refresh-502-0001"),
+                headers=sign_get(WALLET_B, CID_PRIV, 1, now_box[0], "g20refresh5020001"),
             )
             try:
                 urllib.request.urlopen(req_502, timeout=5)
@@ -6657,7 +6657,7 @@ with tempfile.TemporaryDirectory() as td:
     try:
         body1 = b"A" * 1000
         sha1 = hashlib.sha256(body1).hexdigest()
-        shared_nonce = "r2h1-concurrent-nonce-01"
+        shared_nonce = "r2h1concurrentnonce01"
         hdrs1 = sign_upload(OWNER, sha1, now1[0], shared_nonce)
 
         # Open Request #1, send headers + half body so it is actively spooling with shared_nonce in flight
@@ -6695,7 +6695,7 @@ with tempfile.TemporaryDirectory() as td:
         srv1.gateway_catalog_index.invalidate()
         retry_body = b"B" * 400
         retry_sha = hashlib.sha256(retry_body).hexdigest()
-        retry_nonce = "r2h1-502-release-nonce01"
+        retry_nonce = "r2h1502releasenonce01"
         req_502 = urllib.request.Request(
             f"http://127.0.0.1:{p1}/api/v0/upload",
             data=retry_body, headers=sign_upload(OWNER, retry_sha, now1[0], retry_nonce), method="POST",
@@ -6724,7 +6724,7 @@ with tempfile.TemporaryDirectory() as td:
         try:
             req_rb = urllib.request.Request(
                 f"http://127.0.0.1:{p1}/api/v0/upload",
-                data=b_503, headers=sign_upload(OWNER, sha_503, now1[0], "r2h1-claim-503-debit-01"), method="POST",
+                data=b_503, headers=sign_upload(OWNER, sha_503, now1[0], "r2h1claim503debit01"), method="POST",
             )
             try:
                 urllib.request.urlopen(req_rb, timeout=5)
@@ -6739,7 +6739,7 @@ with tempfile.TemporaryDirectory() as td:
         b_over = b"D" * 400
         req_over = urllib.request.Request(
             f"http://127.0.0.1:{p1}/api/v0/upload",
-            data=b_over, headers=sign_upload(OWNER, hashlib.sha256(b_over).hexdigest(), now1[0], "r2h1-over-after-503-01"), method="POST",
+            data=b_over, headers=sign_upload(OWNER, hashlib.sha256(b_over).hexdigest(), now1[0], "r2h1overafter50301"), method="POST",
         )
         try:
             urllib.request.urlopen(req_over, timeout=5)
@@ -6769,7 +6769,7 @@ with tempfile.TemporaryDirectory() as td:
     try:
         sha_z = hashlib.sha256(b"X").hexdigest()
         stalled_socks = []
-        stalled_nonces = [f"r2h2-stalled-ch-00000{i}" for i in range(4)]
+        stalled_nonces = [f"r2h2stalledch00000{i}" for i in range(4)]
         t_st0 = time.monotonic()
         for n in stalled_nonces:
             s = socket.create_connection(("127.0.0.1", p2), timeout=5)
@@ -6789,7 +6789,7 @@ with tempfile.TemporaryDirectory() as td:
             t_cap0 = time.monotonic()
             s5 = socket.create_connection(("127.0.0.1", p2), timeout=5)
             try:
-                hdrs5 = sign_upload(OWNER, sha_z, now2[0], f"r2h2-overflow-cap-000{j}")
+                hdrs5 = sign_upload(OWNER, sha_z, now2[0], f"r2h2overflowcap000{j}")
                 s5.sendall(
                     (
                         "POST /api/v0/upload HTTP/1.1\\r\\nHost: 127.0.0.1\\r\\nTransfer-Encoding: chunked\\r\\n"
@@ -6810,7 +6810,7 @@ with tempfile.TemporaryDirectory() as td:
             assert rhz.status == 200 and (time.monotonic() - t_hz0) < 0.25
         req_dl_live = urllib.request.Request(
             f"http://127.0.0.1:{p2}/ipfs/{CID_PRIV}",
-            headers=sign_get(WALLET_A, CID_PRIV, 1, now2[0], "r2h2-live-dl-nonce-001"),
+            headers=sign_get(WALLET_A, CID_PRIV, 1, now2[0], "r2h2livedlnonce001"),
         )
         with urllib.request.urlopen(req_dl_live, timeout=2) as rdl:
             assert rdl.status == 200
@@ -6834,7 +6834,7 @@ with tempfile.TemporaryDirectory() as td:
         # Verify ALL 4 upload count slots were debited (max_uploads_per_hour=4 -> 5th upload from OWNER hits 429!)
         req_5th = urllib.request.Request(
             f"http://127.0.0.1:{p2}/api/v0/upload",
-            data=b"X", headers=sign_upload(OWNER, sha_z, now2[0], "r2h2-after-4-408s-001"), method="POST",
+            data=b"X", headers=sign_upload(OWNER, sha_z, now2[0], "r2h2after4408s00001"), method="POST",
         )
         try:
             urllib.request.urlopen(req_5th, timeout=3)
@@ -6847,7 +6847,7 @@ with tempfile.TemporaryDirectory() as td:
             b = f"artifact-{idx}".encode("ascii")
             req = urllib.request.Request(
                 f"http://127.0.0.1:{p2}/api/v0/upload",
-                data=b, headers=sign_upload(WALLET_A, hashlib.sha256(b).hexdigest(), now2[0], f"r2h2-parallel-3art-00{idx}"), method="POST",
+                data=b, headers=sign_upload(WALLET_A, hashlib.sha256(b).hexdigest(), now2[0], f"r2h2parallel3art00{idx}"), method="POST",
             )
             with urllib.request.urlopen(req, timeout=5) as r:
                 return r.status
@@ -6887,7 +6887,7 @@ with tempfile.TemporaryDirectory() as td:
             for i in range(15):
                 req_bs = urllib.request.Request(
                     f"http://127.0.0.1:{p3}/api/v0/upload",
-                    data=b"Z", headers=sign_upload(OWNER, sha_b, now3[0], f"r2h3-post-badsig-00{i:02d}", bad_sig=True), method="POST",
+                    data=b"Z", headers=sign_upload(OWNER, sha_b, now3[0], f"r2h3postbadsig000{i:02d}", bad_sig=True), method="POST",
                 )
                 try:
                     urllib.request.urlopen(req_bs, timeout=5)
@@ -6932,7 +6932,7 @@ with tempfile.TemporaryDirectory() as td:
             for i in range(20):
                 req_gb = urllib.request.Request(
                     f"http://127.0.0.1:{p3g}/ipfs/{CID_PRIV}",
-                    headers=sign_get(OWNER, CID_PRIV, 1, now3[0], f"r2h3-get-badsig-000{i:02d}", bad_sig=True),
+                    headers=sign_get(OWNER, CID_PRIV, 1, now3[0], f"r2h3getbadsig000{i:02d}", bad_sig=True),
                 )
                 try:
                     urllib.request.urlopen(req_gb, timeout=5)
@@ -6972,16 +6972,16 @@ with tempfile.TemporaryDirectory() as td:
                     return r.status
             except urllib.error.HTTPError as e:
                 return e.code
-        assert _signed_get(WALLET_A, "r2h4-wa-ok-000000001") == 200
-        assert _signed_get(WALLET_A, "r2h4-wa-ok-000000002") == 200
-        assert _signed_get(WALLET_A, "r2h4-wa-429-00000003") == 429
+        assert _signed_get(WALLET_A, "r2h4waok00000000001") == 200
+        assert _signed_get(WALLET_A, "r2h4waok00000000002") == 200
+        assert _signed_get(WALLET_A, "r2h4wa4290000000003") == 429
 
         # 4A. Single-IP 25 throwaway EOAs: first 5 -> 403, remaining 20 -> 429 with ZERO extra EVM RPCs!
         rpc_before = reg4.rpc_auth_calls
         throw_codes = []
         for i in range(25):
             eoa = Account.create()
-            throw_codes.append(_signed_get(eoa, f"r2h4-throw-1ip-000{i:02d}", xff="198.51.100.77"))
+            throw_codes.append(_signed_get(eoa, f"r2h4throw1ip00000{i:02d}", xff="198.51.100.77"))
         rpc_delta = reg4.rpc_auth_calls - rpc_before
         assert throw_codes == ([403] * 5 + [429] * 20), f"Unexpected throwaway codes: {throw_codes}"
         assert rpc_delta == 10, f"Expected exactly 5*2=10 RPC calls (0 post-429), got {rpc_delta}"
@@ -6989,12 +6989,12 @@ with tempfile.TemporaryDirectory() as td:
         # 4B. Multi-IP 25 throwaway EOAs (exceeding auth_get_wallet_max_keys=16) MUST NEVER evict WALLET_A!
         for i in range(25):
             eoa = Account.create()
-            st = _signed_get(eoa, f"r2h4-throw-mip-000{i:02d}", xff=f"198.51.101.{i + 1}")
+            st = _signed_get(eoa, f"r2h4throwmip00000{i:02d}", xff=f"198.51.101.{i + 1}")
             assert st == 403, f"Expected 403 for fresh IP throwaway EOA, got {st}"
         assert len(srv4.gateway_auth_get_wallet_limiter._buckets) == 1, (
             f"Unauthorized throwaway EOAs polluted auth_get_wallet_limiter: {len(srv4.gateway_auth_get_wallet_limiter._buckets)}"
         )
-        assert _signed_get(WALLET_A, "r2h4-wa-still-429-04") == 429, "WALLET_A was evicted from auth_get_wallet_limiter!"
+        assert _signed_get(WALLET_A, "r2h4wastill42900004") == 429, "WALLET_A was evicted from auth_get_wallet_limiter!"
 
         # ------------------------------------------------------------------
         # TEST 5: R2-L2 (502 on eligibility RPC error, 503 on hung stale /healthz, GDPR reconciler RPC catch)
@@ -7004,7 +7004,7 @@ with tempfile.TemporaryDirectory() as td:
         for i in range(4):
             req_e = urllib.request.Request(
                 f"http://127.0.0.1:{p4}/api/v0/upload",
-                data=b"E", headers=sign_upload(STRANGER, sha_el, now4[0], f"r2l2-elig-502-00000{i}"), method="POST",
+                data=b"E", headers=sign_upload(STRANGER, sha_el, now4[0], f"r2l2elig5020000000{i}"), method="POST",
             )
             try:
                 urllib.request.urlopen(req_e, timeout=5)
@@ -7120,7 +7120,7 @@ with tempfile.TemporaryDirectory() as td:
                 eoa = Account.create()
                 req = urllib.request.Request(
                     f"http://127.0.0.1:{p6}/ipfs/{CID_PRIV}",
-                    headers=sign_get(eoa, CID_PRIV, 1, now6[0], f"r2so-get-000000{i:02d}"),
+                    headers=sign_get(eoa, CID_PRIV, 1, now6[0], f"r2soget00000000{i:02d}"),
                 )
                 try: urllib.request.urlopen(req, timeout=3)
                 except urllib.error.HTTPError as e: c6g.append(e.code)
@@ -7134,7 +7134,7 @@ with tempfile.TemporaryDirectory() as td:
                 eoa = Account.create()
                 req = urllib.request.Request(
                     f"http://127.0.0.1:{p6}/api/v0/upload",
-                    data=b"P", headers=sign_upload(eoa, sha6, now6[0], f"r2so-post-0000{i:02d}"), method="POST",
+                    data=b"P", headers=sign_upload(eoa, sha6, now6[0], f"r2sopost00000000{i:02d}"), method="POST",
                 )
                 try: urllib.request.urlopen(req, timeout=3)
                 except urllib.error.HTTPError as e: c6p.append(e.code)
@@ -7160,7 +7160,7 @@ with tempfile.TemporaryDirectory() as td:
             # 6C-1: already_pinned=True cross-process post-spool replay charges OWNER.address (not 'unknown')!
             b_ap = b"Q" * 1200
             sha_ap = hashlib.sha256(b_ap).hexdigest()
-            n_ap = "r2so-alreadypinned-0001"
+            n_ap = "r2soalreadypinned01"
             s_ap = socket.create_connection(("127.0.0.1", p6b), timeout=5)
             h_ap = sign_upload(OWNER, sha_ap, now6[0], n_ap)
             s_ap.sendall((f"POST /api/v0/upload HTTP/1.1\\r\\nHost: 127.0.0.1\\r\\nContent-Length: {len(b_ap)}\\r\\n" + "".join(f"{k}: {v}\\r\\n" for k,v in h_ap.items()) + "\\r\\n").encode("ascii") + b_ap[:300])
@@ -7174,7 +7174,7 @@ with tempfile.TemporaryDirectory() as td:
             assert qrows_ap == [(OWNER.address.lower(), 1200)], f"already_pinned replay charged wrong address: {qrows_ap}"
 
             # 6C-2: Stall 0.25s (< 0.4s idle) then EOF -> 400 MUST debit 1 byte + burn upload nonce!
-            n_eof = "r2so-stall-eof-0000001"
+            n_eof = "r2sostalleof0000001"
             s_eof = socket.create_connection(("127.0.0.1", p6b), timeout=5)
             h_eof = sign_upload(OWNER, hashlib.sha256(b"E").hexdigest(), now6[0], n_eof)
             s_eof.sendall(("POST /api/v0/upload HTTP/1.1\\r\\nHost: 127.0.0.1\\r\\nTransfer-Encoding: chunked\\r\\n" + "".join(f"{k}: {v}\\r\\n" for k,v in h_eof.items()) + "\\r\\n").encode("ascii"))
@@ -7189,7 +7189,7 @@ with tempfile.TemporaryDirectory() as td:
 
             # 6C-3: In-flight replay flood records into bad_auth_ip_limiter -> capped at remaining budget!
             b_if = b"R" * 400
-            h_if = sign_upload(OWNER, hashlib.sha256(b_if).hexdigest(), now6[0], "r2so-inflight-flood-01")
+            h_if = sign_upload(OWNER, hashlib.sha256(b_if).hexdigest(), now6[0], "r2soinflightflood01")
             s_if = socket.create_connection(("127.0.0.1", p6b), timeout=5)
             s_if.sendall((f"POST /api/v0/upload HTTP/1.1\\r\\nHost: 127.0.0.1\\r\\nContent-Length: {len(b_if)}\\r\\n" + "".join(f"{k}: {v}\\r\\n" for k,v in h_if.items()) + "\\r\\n").encode("ascii") + b_if[:20])
             time.sleep(0.08)
@@ -7447,6 +7447,13 @@ print("R18_08B_OK")
         pinnedBlobs.set(cid, filePayload);
         res.writeHead(200, { "Content-Type": "application/json" });
         res.end(JSON.stringify({ Name: "file", Hash: cid, Size: String(filePayload.length) }));
+        return;
+      }
+      if (req.url && req.url.startsWith("/api/v0/pin/ls")) {
+        const keys = {};
+        for (const c of pinnedBlobs.keys()) keys[c] = { Type: "recursive" };
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ Keys: keys }));
         return;
       }
       res.writeHead(404);
@@ -7911,39 +7918,39 @@ with tempfile.TemporaryDirectory() as td:
     try:
         # (i) Over-quota signed-GET replay: 2 ok, then 40 fresh-nonce signed GETs -> ALL 429 at 0 ecrecover & 0 RPCs!
         for idx in range(2):
-            st, body = do_get(port, CID_PRIV, sign_get(WALLET_A, CID_PRIV, 1, f"c01-wa-ok-nonce-{idx:04d}", ts=now_box[0]), xff="10.1.1.1")
+            st, body = do_get(port, CID_PRIV, sign_get(WALLET_A, CID_PRIV, 1, f"c01waoknonce0000{idx:04d}", ts=now_box[0]), xff="10.1.1.1")
             assert st == 200, f"Expected 200 on initial GET {idx}, got {st} ({body})"
         ec_before = ecrecover_calls[0]
         rpc_before = reg.rpc_auth_calls
         for idx in range(40):
-            st, _ = do_get(port, CID_PRIV, sign_get(WALLET_A, CID_PRIV, 1, f"c01-wa-burst-n-{idx:04d}", ts=now_box[0]), xff="10.1.1.2")
+            st, _ = do_get(port, CID_PRIV, sign_get(WALLET_A, CID_PRIV, 1, f"c01waburstn00000{idx:04d}", ts=now_box[0]), xff="10.1.1.2")
             assert st == 429, f"Expected 429 on over-quota burst {idx}, got {st}"
         assert ecrecover_calls[0] == ec_before, f"Expected 0 ecrecover during over-quota burst, delta={ecrecover_calls[0] - ec_before}"
         assert reg.rpc_auth_calls == rpc_before, f"Expected 0 RPCs during over-quota burst, delta={reg.rpc_auth_calls - rpc_before}"
 
         # (ii) Spoofed X-GenoChain-Address: <VICTIM> with bad signature flood MUST NOT lock out Victim
         for idx in range(12):
-            bad_hdrs = sign_get(VICTIM, CID_PRIV, 1, f"c01-spoof-nonce-{idx:04d}", ts=now_box[0], bad_sig=True)
+            bad_hdrs = sign_get(VICTIM, CID_PRIV, 1, f"c01spoofnonce000{idx:04d}", ts=now_box[0], bad_sig=True)
             st, _ = do_get(port, CID_PRIV, bad_hdrs, xff="10.2.2.99")
             assert st in (401, 429), f"Expected 401/429 on spoofed sig, got {st}"
-        st_vic, body_vic = do_get(port, CID_PRIV, sign_get(VICTIM, CID_PRIV, 1, "c01-victim-legit-0001", ts=now_box[0]), xff="10.2.2.1")
+        st_vic, body_vic = do_get(port, CID_PRIV, sign_get(VICTIM, CID_PRIV, 1, "c01victimlegit0001", ts=now_box[0]), xff="10.2.2.1")
         assert st_vic == 200 and body_vic == b"ENCRYPTED_GENOMIC_CIPHERTEXT_C01", f"Victim was locked out! status={st_vic}"
 
         # (ii-b) Pre-ecrecover GET nonce replay check (VICTIM not over-quota -> 401 at 0 ecrecover & 0 RPCs!)
         ec_before = ecrecover_calls[0]
         rpc_before = reg.rpc_auth_calls
-        st_rep, _ = do_get(port, CID_PRIV, sign_get(VICTIM, CID_PRIV, 1, "c01-victim-legit-0001", ts=now_box[0]), xff="10.2.2.2")
+        st_rep, _ = do_get(port, CID_PRIV, sign_get(VICTIM, CID_PRIV, 1, "c01victimlegit0001", ts=now_box[0]), xff="10.2.2.2")
         assert st_rep == 401, f"Expected 401 on replayed GET nonce, got {st_rep}"
         assert ecrecover_calls[0] == ec_before, f"Expected 0 ecrecover on GET replay, delta={ecrecover_calls[0] - ec_before}"
         assert reg.rpc_auth_calls == rpc_before, f"Expected 0 RPCs on GET replay, delta={reg.rpc_auth_calls - rpc_before}"
 
         # (iii) Per-IP signed-GET multi-wallet Sybil cap (auth_get_ip_rate_per_min=6): 6 distinct wallets 200, 7th -> 429 at 0 ecrecover & 0 RPCs
         for idx in range(6):
-            st, _ = do_get(port, CID_PRIV, sign_get(SYBIL_WALLETS[idx], CID_PRIV, 1, f"c01-sybil-nonce-{idx:04d}", ts=now_box[0]), xff="10.3.3.3")
+            st, _ = do_get(port, CID_PRIV, sign_get(SYBIL_WALLETS[idx], CID_PRIV, 1, f"c01sybilnonce000{idx:04d}", ts=now_box[0]), xff="10.3.3.3")
             assert st == 200, f"Expected 200 on sybil wallet {idx}, got {st}"
         ec_before = ecrecover_calls[0]
         rpc_before = reg.rpc_auth_calls
-        st7, _ = do_get(port, CID_PRIV, sign_get(SYBIL_WALLETS[6], CID_PRIV, 1, "c01-sybil-nonce-0006", ts=now_box[0]), xff="10.3.3.3")
+        st7, _ = do_get(port, CID_PRIV, sign_get(SYBIL_WALLETS[6], CID_PRIV, 1, "c01sybilnonce0000006", ts=now_box[0]), xff="10.3.3.3")
         assert st7 == 429, f"Expected 429 on 7th wallet from same IP, got {st7}"
         assert ecrecover_calls[0] == ec_before, f"Expected 0 ecrecover on IP cap, delta={ecrecover_calls[0] - ec_before}"
         assert reg.rpc_auth_calls == rpc_before, f"Expected 0 RPCs on IP cap, delta={reg.rpc_auth_calls - rpc_before}"
@@ -7951,11 +7958,11 @@ with tempfile.TemporaryDirectory() as td:
         # (iv) Pre-RPC wallet_saturated (0 ecrecover, 0 RPCs) + TTL-expiry recovery (AND expires_at >= ?)
         now0 = now_box[0]
         for idx in range(4):
-            res = nonces.consume_checked(SAT_WALLET.address.lower(), f"c01-sat-seed-n-{idx:04d}", now_ts=now0, namespace="download")
+            res = nonces.consume_checked(SAT_WALLET.address.lower(), f"c01satseedn00000{idx:04d}", now_ts=now0, namespace="download")
             assert res == "ok", f"Expected ok seeding nonce {idx}, got {res}"
         ec_before = ecrecover_calls[0]
         rpc_before = reg.rpc_auth_calls
-        st_sat, _ = do_get(port, CID_PRIV, sign_get(SAT_WALLET, CID_PRIV, 1, "c01-sat-extra-n-0001", ts=now0), xff="10.4.4.4")
+        st_sat, _ = do_get(port, CID_PRIV, sign_get(SAT_WALLET, CID_PRIV, 1, "c01satextran0001", ts=now0), xff="10.4.4.4")
         assert st_sat == 429, f"Expected 429 when wallet_saturated, got {st_sat}"
         assert ecrecover_calls[0] == ec_before, f"Expected 0 ecrecover when wallet_saturated, delta={ecrecover_calls[0] - ec_before}"
         assert reg.rpc_auth_calls == rpc_before, f"Expected 0 RPCs when wallet_saturated, delta={reg.rpc_auth_calls - rpc_before}"
@@ -7965,7 +7972,7 @@ with tempfile.TemporaryDirectory() as td:
         assert nonces.check_capacity(SAT_WALLET.address.lower(), now_ts=now0 + 60, namespace="download") == "wallet_saturated"
         assert nonces.check_capacity(SAT_WALLET.address.lower(), now_ts=now0 + 61, namespace="download") == "ok"
         now_box[0] = now0 + 61
-        st_rec, _ = do_get(port, CID_PRIV, sign_get(SAT_WALLET, CID_PRIV, 1, "c01-sat-recov-n-0001", ts=now_box[0]), xff="10.4.4.4")
+        st_rec, _ = do_get(port, CID_PRIV, sign_get(SAT_WALLET, CID_PRIV, 1, "c01satrecovn0001", ts=now_box[0]), xff="10.4.4.4")
         assert st_rec == 200, f"Expected 200 recovery after TTL expiry, got {st_rec}"
 
         # (v) do_POST pre-ecrecover upload replay (401) & upload wallet_saturated (429) at 0 ecrecover & 0 RPCs
@@ -7973,7 +7980,7 @@ with tempfile.TemporaryDirectory() as td:
         up_body = b"UPLOAD_PAYLOAD_C01"
         up_sha = hashlib.sha256(up_body).hexdigest()
         for idx in range(4):
-            r_up = nonces.consume_checked(SAT_WALLET.address.lower(), f"c01-up-seed-n-{idx:04d}", now_ts=now_box[0], namespace="upload")
+            r_up = nonces.consume_checked(SAT_WALLET.address.lower(), f"c01upseedn000000{idx:04d}", now_ts=now_box[0], namespace="upload")
             assert r_up == "ok", f"Expected ok seeding upload nonce {idx}, got {r_up}"
         def do_post_signed(acct, nonce_val, xff_ip):
             up_uri = f"https://{SIWE_DOM_C01}/api/v0/upload"
@@ -7996,8 +8003,8 @@ with tempfile.TemporaryDirectory() as td:
             return resp.status
         ec_before = ecrecover_calls[0]
         rpc_before = reg.rpc_auth_calls
-        assert do_post_signed(SAT_WALLET, "c01-up-seed-n-0000", "10.5.5.1") == 401
-        assert do_post_signed(SAT_WALLET, "c01-up-fresh-n-9999", "10.5.5.2") == 429
+        assert do_post_signed(SAT_WALLET, "c01upseedn0000000000", "10.5.5.1") == 401
+        assert do_post_signed(SAT_WALLET, "c01upfreshn00009999", "10.5.5.2") == 429
         assert ecrecover_calls[0] == ec_before, f"Expected 0 ecrecover on pre-ecrecover POST replay/saturation, delta={ecrecover_calls[0] - ec_before}"
         assert reg.rpc_auth_calls == rpc_before, f"Expected 0 RPCs on pre-ecrecover POST replay/saturation"
 
@@ -9321,7 +9328,7 @@ with tempfile.TemporaryDirectory() as tmpd:
 
         # (ii) L6574 concurrency-cap 429 with stalled CL=100 body -> strict 0ms drain (no 3ms/500ms hold!)
         sha1 = hashlib.sha256(b"A" * 100).hexdigest()
-        h1 = sign_upload(OWNER, sha1, now_ts[0], "r2l1-holder-nonce-0001")
+        h1 = sign_upload(OWNER, sha1, now_ts[0], "r2l1holdernonce0001")
         holder = socket.create_connection(("127.0.0.1", port), timeout=5)
         try:
             holder.sendall((
@@ -9333,7 +9340,7 @@ with tempfile.TemporaryDirectory() as tmpd:
             cap_latencies_ms = []
             for idx_cap in range(3):
                 sha2 = hashlib.sha256(f"B{idx_cap}".encode("ascii") * 50).hexdigest()
-                h2 = sign_upload(OWNER, sha2, now_ts[0], f"r2l1-cap429-nonce-000{idx_cap}")
+                h2 = sign_upload(OWNER, sha2, now_ts[0], f"r2l1cap429nonce000{idx_cap}")
                 s2 = socket.create_connection(("127.0.0.1", port), timeout=5)
                 try:
                     t0 = time.perf_counter()

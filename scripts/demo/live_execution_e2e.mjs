@@ -79,7 +79,6 @@ async function assertKuboOnline(kuboRpc) {
   }
   await verifyKuboPrivateNetworkConfig(kuboRpc, {
     failClosed: String(process.env.ALLOW_PUBLIC_KUBO_DEV || "").trim() !== "1",
-    allowMinimalStub: true,
   });
 }
 

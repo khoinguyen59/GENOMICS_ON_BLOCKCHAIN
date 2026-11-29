@@ -291,25 +291,30 @@ async function main() {
       ) {
         throw new Error("missing required Groth16 VK fields (vk_alpha_1, vk_beta_2, vk_gamma_2, vk_delta_2, 4 IC points)");
       }
+      const parsedAlpha = [
+        parseBn254Coord(extVk.vk_alpha_1[0], "vk_alpha_1[0]"),
+        parseBn254Coord(extVk.vk_alpha_1[1], "vk_alpha_1[1]"),
+      ];
+      const parsedBeta = parseG2Point(extVk.vk_beta_2, "vk_beta_2");
+      const parsedGamma = parseG2Point(extVk.vk_gamma_2, "vk_gamma_2");
+      const parsedDelta = parseG2Point(extVk.vk_delta_2, "vk_delta_2");
+      const parsedIc = extVk.IC.map((pt, idx) => {
+        if (!Array.isArray(pt) || pt.length < 2) {
+          throw new Error(`malformed IC[${idx}] point entry`);
+        }
+        return [
+          parseBn254Coord(pt[0], `IC[${idx}][0]`),
+          parseBn254Coord(pt[1], `IC[${idx}][1]`),
+        ];
+      });
       const extVkHash = computeVerificationKeyHash(extVk).toLowerCase();
       parsedExternalVk = {
         vkHash: extVkHash,
-        alpha: [
-          parseBn254Coord(extVk.vk_alpha_1[0], "vk_alpha_1[0]"),
-          parseBn254Coord(extVk.vk_alpha_1[1], "vk_alpha_1[1]"),
-        ],
-        beta: parseG2Point(extVk.vk_beta_2, "vk_beta_2"),
-        gamma: parseG2Point(extVk.vk_gamma_2, "vk_gamma_2"),
-        delta: parseG2Point(extVk.vk_delta_2, "vk_delta_2"),
-        ic: extVk.IC.map((pt, idx) => {
-          if (!Array.isArray(pt) || pt.length < 2) {
-            throw new Error(`malformed IC[${idx}] point entry`);
-          }
-          return [
-            parseBn254Coord(pt[0], `IC[${idx}][0]`),
-            parseBn254Coord(pt[1], `IC[${idx}][1]`),
-          ];
-        }),
+        alpha: parsedAlpha,
+        beta: parsedBeta,
+        gamma: parsedGamma,
+        delta: parsedDelta,
+        ic: parsedIc,
       };
     } catch (vkErr) {
       throw new Error(
@@ -1225,10 +1230,9 @@ async function main() {
     kuboReachable = false;
   }
   if (kuboReachable) {
-    // IPFS-03: Verify live Kubo daemon is isolated in Private Network mode (`Bootstrap == []`, `Routing.Type == "none"`)
+    // IPFS-03: Verify live Kubo daemon is isolated in Private Network mode (`Bootstrap == []`, `Routing.Type == "none"`, `Peers == 0`)
     const pnetCheck = await verifyKuboPrivateNetworkConfig(kuboRpc, {
       failClosed: !parseEnvFlag("ALLOW_PUBLIC_KUBO_DEV"),
-      allowMinimalStub: true,
     });
     console.log(
       `[IPFS] Local Kubo daemon detected at ${kuboRpc} (PNET isolated=${pnetCheck.isolated}, routing=${pnetCheck.routingType}, peers=${pnetCheck.peersCount}); seeded cohorts will be pinned.`

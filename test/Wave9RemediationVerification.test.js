@@ -428,7 +428,7 @@ try:
     up_result = {}
     def do_alice_upload():
         sha = hashlib.sha256(ROOT_BYTES).hexdigest()
-        nonce = "w9-probe-a-upload-01"
+        nonce = "w9probeaupload01"
         msg = gw.build_siwe_upload_message(CHAIN_ID, REGISTRY, sha, ALICE_ACCT.address, now_ts, nonce)
         sig = ALICE_ACCT.sign_message(encode_defunct(text=msg)).signature.hex()
         hdrs = {
@@ -514,7 +514,7 @@ try:
         ("bare_with_evil_prefix", f"/ipfs/{ROOT_A}", f"https://gw.genochain.test/evil/ipfs/{ROOT_A}", 401),
         ("bare_match", f"/ipfs/{ROOT_A}", f"https://gw.genochain.test/ipfs/{ROOT_A}", 200),
     ]:
-        cu.request("GET", req_path, headers=make_uri_hdrs(signed_uri, f"w9-uri-{label}-01"))
+        cu.request("GET", req_path, headers=make_uri_hdrs(signed_uri, f"w9uri{label.replace('_', '')}000001"))
         resp = cu.getresponse(); resp.read()
         assert resp.status == expected_status, f"SIWE URI {label} FAIL: expected {expected_status}, got {resp.status}"
     cu.close()
@@ -537,7 +537,7 @@ try:
         ("proxy_bare_reject", f"https://gw.genochain.test/ipfs/{ROOT_A}", 401),
         ("proxy_evil_reject", f"https://gw.genochain.test/evil/ipfs/{ROOT_A}", 401),
     ]:
-        cp.request("GET", f"/ipfs/{ROOT_A}", headers=make_uri_hdrs(signed_uri, f"w9-pxy-{label}-1"))
+        cp.request("GET", f"/ipfs/{ROOT_A}", headers=make_uri_hdrs(signed_uri, f"w9pxy{label.replace('_', '')}000001"))
         resp = cp.getresponse(); resp.read()
         assert resp.status == expected_status, f"SIWE base_path {label} FAIL: expected {expected_status}, got {resp.status}"
     cp.close()

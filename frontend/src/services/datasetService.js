@@ -82,7 +82,14 @@ import {
   verifySummaryCidIntegrity,
   recordStagedOrphanUpload,
   clearStagedOrphanUpload,
-  gcUnreferencedOrphanPins
+  gcUnreferencedOrphanPins,
+  recordMintSessionUploadReceipt,
+  clearMintSessionUploadReceipt,
+  checkAndHoldLocalKuboMintSessionPins,
+  syncPrivateGatewayMintState,
+  isPrivateIpfsGatewayConfigured,
+  getExplicitKuboGatewayEndpoint,
+  getKuboRpcEndpoint
 } from "../../../ipfs/pinata_uploader.js";
 import contractAddresses from "../contracts/contractAddresses.json" with { type: "json" };
 import GenomicsRegistryABI from "../contracts/GenomicsRegistryABI.json" with { type: "json" };
@@ -329,6 +336,10 @@ export async function lookupReusableRegistrationCommitment(
                 typeof parsed.metadataFingerprint === "string" && BYTES32_HEX_RE.test(parsed.metadataFingerprint)
                   ? parsed.metadataFingerprint
                   : null;
+              const mintSessionId =
+                typeof parsed.mintSessionId === "string" && parsed.mintSessionId.trim()
+                  ? parsed.mintSessionId.trim()
+                  : null;
               const hasFullBundle = Boolean(
                 parsed.rawDataHash &&
                   BYTES32_HEX_RE.test(parsed.rawDataHash) &&
@@ -341,6 +352,7 @@ export async function lookupReusableRegistrationCommitment(
               );
               return {
                 commitStorageKey,
+                mintSessionId,
                 secretSalt: parsed.secretSalt,
                 commitHash: parsed.commitHash,
                 commitBlock: onChainCommitBlock,
@@ -638,7 +650,49 @@ export async function publishGenomicDataset({
       resumed.metadataFingerprint.toLowerCase() === metadataFingerprint.toLowerCase();
     if (resumed.hasFullBundle && resumed.commitBlock > 0 && metadataMatches) {
       const persistedOwnerCapsule = await loadOwnerCapsulePersistent(resumed.rawCid, account);
+      const resumedCids = [resumed.rawCid, resumed.summaryCid, resumed.metadataCid];
+      const resumedSessionId = resumed.mintSessionId || `resume_${String(resumed.commitHash || "").slice(2, 18)}`;
+      const resolvedChainId = Number(
+        (await signer.provider?.getNetwork?.().catch(() => null))?.chainId || contractAddresses.chainId || 31337
+      );
+
+      // IPFS-06: Atomically verify & extend all 3 pins under per-multihash lock BEFORE submitting `reveal`!
+      // If GC already removed any of the 3 CIDs, NEVER reveal dead CIDs: clear stale sessionStorage & fall through to fresh upload+commit+reveal.
+      let resumedPinsAlive = false;
       if (persistedOwnerCapsule) {
+        try {
+          if (isPrivateIpfsGatewayConfigured()) {
+            const gwHold = await syncPrivateGatewayMintState({
+              gatewayUrl: getExplicitKuboGatewayEndpoint(),
+              signer,
+              account,
+              chainId: resolvedChainId,
+              registryAddress: targetRegistryAddress,
+              mintSessionId: resumedSessionId,
+              action: "resume_check_and_hold",
+              cids: resumedCids,
+              commitHash: resumed.commitHash,
+            });
+            resumedPinsAlive = Boolean(gwHold && gwHold.pinsAlive === true);
+          } else {
+            const localHold = await checkAndHoldLocalKuboMintSessionPins({
+              account,
+              chainId: resolvedChainId,
+              registryAddress: targetRegistryAddress,
+              kuboRpc: getKuboRpcEndpoint(),
+              mintSessionId: resumedSessionId,
+              cids: resumedCids,
+              stage: "committed",
+              commitHash: resumed.commitHash,
+            });
+            resumedPinsAlive = Boolean(localHold && localHold.pinsAlive === true);
+          }
+        } catch {
+          resumedPinsAlive = false;
+        }
+      }
+
+      if (persistedOwnerCapsule && resumedPinsAlive) {
         onStepProgress?.(3);
         const resumedHashesBundle = [resumed.rawDataHash, resumed.summaryHash, resumed.metadataHash];
         const resumedCidsBundle = [resumed.rawCid, resumed.summaryCid, resumed.metadataCid, resumed.tokenURI];
@@ -676,7 +730,22 @@ export async function publishGenomicDataset({
             sessionStore.removeItem(resumed.commitStorageKey);
           } catch {}
         });
-        clearStagedOrphanUpload(account, [resumed.rawCid, resumed.summaryCid, resumed.metadataCid]);
+        clearStagedOrphanUpload(account, resumedCids);
+        await clearMintSessionUploadReceipt({ account, mintSessionId: resumedSessionId, cids: resumedCids }).catch(() => {});
+        if (isPrivateIpfsGatewayConfigured()) {
+          await syncPrivateGatewayMintState({
+            gatewayUrl: getExplicitKuboGatewayEndpoint(),
+            signer,
+            account,
+            chainId: resolvedChainId,
+            registryAddress: targetRegistryAddress,
+            mintSessionId: resumedSessionId,
+            action: "state",
+            mintStage: "registered",
+            cids: resumedCids,
+            registerTxHash: resumedReceipt?.hash || "",
+          }).catch(() => {});
+        }
         const mintedDataId = persistMintedBlindTagsToSession(resumedReceipt, finalResumedSalt);
         if (account) {
           const scopeKey =
@@ -699,7 +768,8 @@ export async function publishGenomicDataset({
           resumed: true,
         };
       }
-      // IndexedDB owner capsule missing: clear stale sessionStorage record and fall through cleanly to fresh mint
+      // IndexedDB owner capsule missing OR one/more resumed CIDs were GC'd: clear stale sessionStorage & mint-session receipts and fall through cleanly to fresh upload+commit+reveal!
+      await clearMintSessionUploadReceipt({ account, mintSessionId: resumedSessionId, cids: resumedCids }).catch(() => {});
       try {
         sessionStore.removeItem(resumed.commitStorageKey);
       } catch {}
@@ -938,11 +1008,39 @@ export async function publishGenomicDataset({
   const hashesBundle = [encryptedRaw.rawDataHash, encryptedSummary.rawDataHash, metadataHash];
   const cidsBundle = [rawCid, summaryCid, metadataCid, tokenURI];
 
-  // IPFS-06: Stage candidate CIDs under uploader account BEFORE tx submission; NEVER auto-`pin/rm`
-  // on tx cancellation/failure because another dataset may legitimately share the same CID!
-  recordStagedOrphanUpload(account, [rawCid, summaryCid, metadataCid]);
+  // IPFS-06: Stage candidate CIDs under composite `(chainId, registry, kuboOrigin, account, mintSessionId, cid)`
+  // BEFORE tx submission; NEVER auto-`pin/rm` on cancellation/failure because another session/dataset may share the CID!
+  const mintSessionId = `ms_${Date.now()}_${ethers.hexlify(ethers.randomBytes(6)).slice(2)}`;
+  const activeChainId = Number(
+    (await signer.provider?.getNetwork?.().catch(() => null))?.chainId || contractAddresses.chainId || 31337
+  );
+  const uploadedThreeCids = [rawCid, summaryCid, metadataCid];
+  recordStagedOrphanUpload(account, uploadedThreeCids);
+  await recordMintSessionUploadReceipt({
+    account,
+    chainId: activeChainId,
+    registryAddress: targetRegistryAddress,
+    kuboOrigin: getKuboRpcEndpoint(),
+    mintSessionId,
+    cids: uploadedThreeCids,
+    stage: "uploaded",
+  }).catch(() => {});
+  if (isPrivateIpfsGatewayConfigured()) {
+    await syncPrivateGatewayMintState({
+      gatewayUrl: getExplicitKuboGatewayEndpoint(),
+      signer,
+      account,
+      chainId: activeChainId,
+      registryAddress: targetRegistryAddress,
+      mintSessionId,
+      action: "state",
+      mintStage: "uploaded",
+      cids: uploadedThreeCids,
+    }).catch(() => {});
+  }
 
   let mintReceipt = null;
+  let committedOnChain = false;
   try {
     await executeSerializedTx(account, async () => {
       let tx;
@@ -955,6 +1053,7 @@ export async function publishGenomicDataset({
           [encryptedRaw.rawDataHash, secretSalt, account]
         );
         const pendingCommitPayload = {
+          mintSessionId,
           rawDataHash: encryptedRaw.rawDataHash,
           summaryHash: encryptedSummary.rawDataHash,
           metadataHash,
@@ -976,6 +1075,34 @@ export async function publishGenomicDataset({
         const commitTx = await registryWithSigner.commitGenomicData(commitHash);
         const commitRec = await commitTx.wait();
         const commitBlock = Number(commitRec?.blockNumber || 0);
+        if (commitBlock > 0) {
+          committedOnChain = true;
+          await recordMintSessionUploadReceipt({
+            account,
+            chainId: activeChainId,
+            registryAddress: targetRegistryAddress,
+            kuboOrigin: getKuboRpcEndpoint(),
+            mintSessionId,
+            cids: uploadedThreeCids,
+            stage: "committed",
+            commitHash,
+          }).catch(() => {});
+          if (isPrivateIpfsGatewayConfigured()) {
+            await syncPrivateGatewayMintState({
+              gatewayUrl: getExplicitKuboGatewayEndpoint(),
+              signer,
+              account,
+              chainId: activeChainId,
+              registryAddress: targetRegistryAddress,
+              mintSessionId,
+              action: "state",
+              mintStage: "committed",
+              cids: uploadedThreeCids,
+              commitHash,
+              commitTxHash: commitRec?.hash || "",
+            }).catch(() => {});
+          }
+        }
         if (sessionStore && commitBlock > 0) {
           try {
             sessionStore.setItem(
@@ -1026,10 +1153,42 @@ export async function publishGenomicDataset({
       mintReceipt = await tx.wait();
     });
   } catch (txErr) {
-    // Keep staged CIDs pinned so shared CIDs remain 100% readable; orphan GC only runs after ownership + 0-ref check.
+    // IPFS-06: If aborted BEFORE commit, release ONLY this mintSessionId's hold (never touching concurrent sessions!);
+    // if commit succeeded and reveal failed, keep committed hold active (bounded by maxCommitHoldSec) for clean resume!
+    if (!committedOnChain) {
+      await clearMintSessionUploadReceipt({ account, mintSessionId, cids: uploadedThreeCids }).catch(() => {});
+      if (isPrivateIpfsGatewayConfigured()) {
+        await syncPrivateGatewayMintState({
+          gatewayUrl: getExplicitKuboGatewayEndpoint(),
+          signer,
+          account,
+          chainId: activeChainId,
+          registryAddress: targetRegistryAddress,
+          mintSessionId,
+          action: "state",
+          mintStage: "cancelled",
+          cids: uploadedThreeCids,
+        }).catch(() => {});
+      }
+    }
     throw txErr;
   }
-  clearStagedOrphanUpload(account, [rawCid, summaryCid, metadataCid]);
+  clearStagedOrphanUpload(account, uploadedThreeCids);
+  await clearMintSessionUploadReceipt({ account, mintSessionId, cids: uploadedThreeCids }).catch(() => {});
+  if (isPrivateIpfsGatewayConfigured()) {
+    await syncPrivateGatewayMintState({
+      gatewayUrl: getExplicitKuboGatewayEndpoint(),
+      signer,
+      account,
+      chainId: activeChainId,
+      registryAddress: targetRegistryAddress,
+      mintSessionId,
+      action: "state",
+      mintStage: "registered",
+      cids: uploadedThreeCids,
+      registerTxHash: mintReceipt?.hash || "",
+    }).catch(() => {});
+  }
 
   const mintedDataId = persistMintedBlindTagsToSession(mintReceipt);
   if (account) {

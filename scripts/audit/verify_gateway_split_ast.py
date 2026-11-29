@@ -39,11 +39,15 @@ ORDER = ["_common", "cid", "provenance_store", "netutil", "upload_limiter", "siw
 # maps symbol -> expected defining submodule so undeclared symbols or wrong-module placements still fail hard.
 ALLOWED_DELTA_SYMBOL_MODULES = {
     "ProvenanceStore": "provenance_store",
+    "_MultihashPinLockPool": "provenance_store",
+    "DEFAULT_MAX_COMMIT_HOLD_SEC": "_common",
     "DEFAULT_MAX_NONCES_PER_SUBNET": "_common",
     "DEFAULT_UPLOAD_MAX_NONCES_PER_SUBNET": "_common",
     "DEFAULT_MIN_DOWNLOAD_BYTES_PER_SEC": "_common",
     "DEFAULT_SLOW_READ_GRACE_SEC": "_common",
     "VALID_BLOCK_TAGS": "registry_adapter",
+    "DISPATCHER_MAX_BUYERS_PER_SCAN": "registry_adapter",
+    "DispatcherScanDeferredError": "registry_adapter",
     "normalize_rate_limit_ip_key": "netutil",
     "normalize_subnet_quota_key": "netutil",
     "_LOCAL_DEV_DOMAIN_STATE": "siwe",

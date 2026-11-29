@@ -88,6 +88,13 @@ function startInMemoryKuboServer() {
       res.end(Buffer.from(found));
       return;
     }
+    if (req.method === "POST" && url.pathname === "/api/v0/pin/ls") {
+      const keys = {};
+      for (const c of blobsByCid.keys()) keys[c] = { Type: "recursive" };
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ Keys: keys }));
+      return;
+    }
     res.writeHead(404);
     res.end();
   });

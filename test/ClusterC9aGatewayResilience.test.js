@@ -1,8 +1,9 @@
 import { expect } from "chai";
 import hre from "hardhat";
 import fs from "node:fs";
+import http from "node:http";
 import path from "node:path";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import {
   computeIpfsCidV0,
   buildSiweGatewayHeaders,
@@ -173,7 +174,7 @@ with tempfile.TemporaryDirectory() as td:
         used_records = []
         for i in range(8):
             sybil = Account.create()
-            nonce = f"gw02-sybil-nonce-{i:04d}"
+            nonce = f"gw02sybilnonce00{i:04d}"
             ip = f"203.0.113.{10 + i}"
             st = ns.consume_checked(sybil.address, nonce, now_ts=T0, namespace="download", client_ip=ip)
             if i < 5:
@@ -184,13 +185,13 @@ with tempfile.TemporaryDirectory() as td:
 
         # Honest user on clean IPv4 198.51.100.77 succeeds immediately!
         honest = Account.create()
-        assert ns.consume_checked(honest.address, "gw02-honest-clean-0001", now_ts=T0, namespace="download", client_ip="198.51.100.77") == "ok"
-        used_records.append((honest, "gw02-honest-clean-0001"))
+        assert ns.consume_checked(honest.address, "gw02honestclean00001", now_ts=T0, namespace="download", client_ip="198.51.100.77") == "ok"
+        used_records.append((honest, "gw02honestclean00001"))
 
         # Fill remaining 6 slots across distinct clean /24 subnets until NonceStore hits 12/12 (100% full)
         for j in range(6):
             acct = Account.create()
-            n_j = f"gw02-fill-subnet-{j:04d}"
+            n_j = f"gw02fillsubnet00{j:04d}"
             st_j = ns.consume_checked(acct.address, n_j, now_ts=T0, namespace="download", client_ip=f"192.0.{50 + j}.9")
             assert st_j == "ok", f"Expected ok filling slot {j}, got {st_j}"
             used_records.append((acct, n_j))
@@ -198,7 +199,7 @@ with tempfile.TemporaryDirectory() as td:
         assert ns.count("download") == 12
         # Store is now 100% full: a brand-new nonce gets 'saturated' (NOT evicting any unexpired nonce!)
         fresh_acct = Account.create()
-        assert ns.consume_checked(fresh_acct.address, "gw02-overflow-new-0001", now_ts=T0 + 10, namespace="download", client_ip="198.18.99.1") == "saturated"
+        assert ns.consume_checked(fresh_acct.address, "gw02overflownew00001", now_ts=T0 + 10, namespace="download", client_ip="198.18.99.1") == "saturated"
 
         # 2. MANDATORY GW-02 PROOF: Replay EVERY SINGLE ONE of the 12 used unexpired signatures while store is 100% full -> 100% REJECTED!
         for acct, used_nonce in used_records:
@@ -228,7 +229,7 @@ with tempfile.TemporaryDirectory() as td:
             assert ok is False and "replay" in err.lower(), f"Replay was NOT rejected when NonceStore full: ok={ok}, err={err}"
 
         # 3. Only after strict TTL expiry (T0 + 421 > T0 + 420) are expired nonces pruned
-        assert ns.consume_checked(fresh_acct.address, "gw02-after-expiry-0001", now_ts=T0 + 421, namespace="download", client_ip="198.18.99.1") == "ok"
+        assert ns.consume_checked(fresh_acct.address, "gw02afterexpiry00001", now_ts=T0 + 421, namespace="download", client_ip="198.18.99.1") == "ok"
         print("GW02_ZERO_REPLAY_AT_FULL_CAPACITY_OK")
     finally:
         ns.close()
@@ -336,7 +337,7 @@ legacy_v1 = "\\n".join([
     f"cid:{cid}",
     f"address:{acct.address.lower()}",
     f"timestamp:{ts}",
-    "nonce:legacy-v1-nonce-0001",
+    "nonce:legacyv1nonce0001",
 ])
 sig_v1 = acct.sign_message(encode_defunct(text=legacy_v1)).signature.hex()
 ok_v1, _, _ = gw.verify_siwe_request(
@@ -346,7 +347,7 @@ ok_v1, _, _ = gw.verify_siwe_request(
     cid=cid,
     claimed_address=acct.address,
     timestamp=ts,
-    nonce="legacy-v1-nonce-0001",
+    nonce="legacyv1nonce0001",
     signature=sig_v1,
     nonce_store=ns,
 )
@@ -543,5 +544,514 @@ print("GW03_GW04_ACL_OK")
     const siweDefaultMatches = composeSrc.match(/\$\{SIWE_DOMAIN:-\$\{GATEWAY_DOMAIN:-ipfs\.genochain\.example\.com\}\}/g) || [];
     expect(siweDefaultMatches.length).to.equal(3);
     expect(envExSrc).to.include("GATEWAY_TRUSTED_PROXY_CIDRS=172.29.240.10/32");
+  });
+
+  it("CP-3 / GW-03 & GW-04: enforces strict ERC-4361 alphanumeric nonces, unified Escrow/Direct/Access scan, replayed CapsuleDelivered key-rotation detection, same-block buyer #65 cursor resume, and mid-scan confirm_blk revocation (403)", async function () {
+    const { ethers } = await hre.network.create();
+    const [owner, donor, dispatcher, buyerDirect, buyerGrant, buyerEscrow, buyerRotated] = await ethers.getSigners();
+
+    // 1. GW-03: Client JS buildSiweGatewayHeaders rejects non-alphanumeric ERC-4361 nonces
+    const validCid = "QmYwAPJzv5CZsnA625s3Xf2nemtYgPpHdWEz79ojWnPbdG";
+    for (const badNonce of ["bad-dash-nonce-0001", "bad_under_nonce_01", "bad.dot.nonce.0001", "bad:colon:nonce:01", "short123"]) {
+      let rejected = false;
+      try {
+        await buildSiweGatewayHeaders({
+          signer: buyerDirect,
+          cid: validCid,
+          dataId: 1,
+          chainId: 31337,
+          registryAddress: owner.address,
+          nonce: badNonce,
+        });
+      } catch (err) {
+        rejected = /alphanumeric ASCII/i.test(err.message);
+      }
+      expect(rejected, `Expected JS SIWE builder to reject bad nonce '${badNonce}'`).to.equal(true);
+    }
+
+    // 2. Deploy live contracts on an ephemeral local JSON-RPC server so Python Web3RegistryAdapter talks to real Solidity!
+    const TokenF = await ethers.getContractFactory("GenomicToken");
+    const token = await TokenF.deploy(owner.address);
+    await token.waitForDeployment();
+    const NftF = await ethers.getContractFactory("GenomicNFT");
+    const nft = await NftF.deploy(owner.address, 1000);
+    await nft.waitForDeployment();
+    const RegF = await ethers.getContractFactory("GenomicsRegistry");
+    const registry = await RegF.deploy(token.target, nft.target, owner.address);
+    await registry.waitForDeployment();
+    await (await nft.connect(owner).setRegistryContract(registry.target)).wait();
+    await (await registry.connect(owner).setCapsuleDispatcher(dispatcher.address)).wait();
+
+    const priceWei = ethers.parseEther("25");
+    for (const b of [buyerDirect, buyerEscrow, buyerRotated]) {
+      await (await token.connect(owner).transfer(b.address, ethers.parseEther("500"))).wait();
+      await (await token.connect(b).approve(registry.target, ethers.MaxUint256)).wait();
+    }
+    const pubKey1 = JSON.stringify({ kty: "RSA", n: "A".repeat(342), e: "AQAB", ext: true });
+    const pubKey2 = JSON.stringify({ kty: "RSA", n: "B".repeat(342), e: "AQAB", ext: true });
+    for (const b of [buyerDirect, buyerGrant, buyerEscrow, buyerRotated]) {
+      await (await registry.connect(b).registerResearcherPublicKey(pubKey1)).wait();
+    }
+
+    const cidRaw = "QmZ4tDuvesekSs4qM5ZBKpXiZGun7S2CYtEZRB3DYXkjGx";
+    const cidSum = "QmPZ9qBzzyAtRaQQQUZr6xHS6wVfETRR249s63UME18znJ";
+    const cidMeta = "QmYwAPJzv5CZsnA625s3Xf2nemtYgPpHdWEz79ojWnPbdG";
+    const makeCap = (recipient, tag) =>
+      JSON.stringify({
+        version: "GENO-CAPSULE-v2",
+        owner: donor.address,
+        recipient,
+        timestamp: 1750000000,
+        keyCipher: tag.repeat(256),
+      });
+
+    // Register 4 datasets to isolate each GW-04 case cleanly
+    for (let i = 1; i <= 4; i += 1) {
+      await (
+        await registry
+          .connect(donor)
+          .registerGenomicData(ethers.keccak256(ethers.toUtf8Bytes(`gw04-ds-${i}`)), cidRaw, cidSum, cidMeta, `ipfs://${cidMeta}`, priceWei, 86400, 1000)
+      ).wait();
+    }
+
+    // Dataset #1: Direct purchase (AccessGranted)
+    await (await registry.connect(buyerDirect).grantAccess(1n, priceWei)).wait();
+    // Dataset #2: Complimentary direct grant (DirectAccessGranted)
+    await (await registry.connect(donor).grantDirectAccess(2n, buyerGrant.address)).wait();
+    // Dataset #3: Escrow deposit (EscrowDeposited)
+    await (await registry.connect(buyerEscrow).grantAccessWithEscrow(3n, 3600, priceWei)).wait();
+    // Dataset #4: Direct purchase + delivery + key rotation + replayed emitTransformedCapsule with SAME capsuleHash
+    await (await registry.connect(buyerRotated).grantAccess(4n, priceWei)).wait();
+
+    // Bridge Hardhat provider over local HTTP JSON-RPC for Python Web3RegistryAdapter
+    const rpcServer = http.createServer(async (req, res) => {
+      const chunks = [];
+      for await (const c of req) chunks.push(c);
+      const body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+      const handleOne = async (call) => {
+        try {
+          const result = await ethers.provider.send(call.method, call.params || []);
+          return { jsonrpc: "2.0", id: call.id, result };
+        } catch (err) {
+          return { jsonrpc: "2.0", id: call.id, error: { code: -32000, message: err?.message || String(err) } };
+        }
+      };
+      const out = Array.isArray(body) ? await Promise.all(body.map(handleOne)) : await handleOne(body);
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify(out));
+    });
+    await new Promise((r) => rpcServer.listen(0, "127.0.0.1", r));
+    const rpcUrl = `http://127.0.0.1:${rpcServer.address().port}`;
+    const regAbiPath = path.resolve("frontend/src/contracts/GenomicsRegistryABI.json");
+
+    const runPy = (code, extraArgs = []) =>
+      new Promise((resolve, reject) => {
+        const child = spawn(PYTHON_BIN, ["-c", code, rpcUrl, registry.target, regAbiPath, cidRaw, dispatcher.address, ...extraArgs], {
+          cwd: path.resolve("."),
+          env: { ...process.env, PYTHONDONTWRITEBYTECODE: "1" },
+        });
+        let stdout = "";
+        let stderr = "";
+        child.stdout.on("data", (d) => (stdout += d.toString("utf8")));
+        child.stderr.on("data", (d) => (stderr += d.toString("utf8")));
+        child.on("error", reject);
+        child.on("close", (status) => resolve({ status, stdout, stderr }));
+      });
+
+    try {
+      // Phase A: Live undelivered AccessGranted (#1), DirectAccessGranted (#2), EscrowDeposited (#3) -> ALL 200 OK!
+      const phaseA = await runPy(`
+import json, sys
+sys.path.insert(0, "deploy")
+import ipfs_access_gateway as gw
+from web3 import Web3
+w3 = Web3(Web3.HTTPProvider(sys.argv[1]))
+abi = json.load(open(sys.argv[3], "r", encoding="utf-8"))
+adapter = gw.Web3RegistryAdapter(w3, sys.argv[2], abi)
+cid, disp = sys.argv[4], sys.argv[5]
+# GW-03 strict NONCE_RE check in Python
+for bad_n in ("bad-dash-nonce-0001", "bad_under_nonce_01", "bad.dot.nonce.0001", "bad:colon:nonce:01", "short123"):
+    assert gw.NONCE_RE.match(bad_n) is None, f"NONCE_RE must reject {bad_n}"
+assert gw.NONCE_RE.match("ValidAlnumNonce123456") is not None
+for did in (1, 2, 3):
+    assert gw.authorize_cid_access(adapter, did, cid, disp) == (True, 200, "authorized_dispatcher"), f"Expected 200 for dataset #{did}"
+print("PHASE_A_OK")
+`);
+      expect(phaseA.status, phaseA.stderr).to.equal(0);
+      expect(phaseA.stdout).to.include("PHASE_A_OK");
+
+      // Deliver capsules for #1, #2, #3, and #4 (capV1 under pubKey1)
+      await (await registry.connect(dispatcher).storeTransformedCapsule(1n, buyerDirect.address, makeCap(buyerDirect.address, "11"))).wait();
+      await (await registry.connect(dispatcher).storeTransformedCapsule(2n, buyerGrant.address, makeCap(buyerGrant.address, "22"))).wait();
+      await (await registry.connect(dispatcher).storeTransformedCapsule(3n, buyerEscrow.address, makeCap(buyerEscrow.address, "33"))).wait();
+      const cap4V1 = makeCap(buyerRotated.address, "44");
+      await (await registry.connect(dispatcher).storeTransformedCapsule(4n, buyerRotated.address, cap4V1)).wait();
+
+      // Re-register IDENTICAL pubKey1 for buyerRotated -> MUST still be 403!
+      await (await registry.connect(buyerRotated).registerResearcherPublicKey(pubKey1)).wait();
+
+      const phaseB = await runPy(`
+import json, sys
+sys.path.insert(0, "deploy")
+import ipfs_access_gateway as gw
+from web3 import Web3
+w3 = Web3(Web3.HTTPProvider(sys.argv[1]))
+abi = json.load(open(sys.argv[3], "r", encoding="utf-8"))
+adapter = gw.Web3RegistryAdapter(w3, sys.argv[2], abi)
+cid, disp = sys.argv[4], sys.argv[5]
+for did in (1, 2, 3, 4):
+    ok, code, _ = gw.authorize_cid_access(adapter, did, cid, disp)
+    assert (ok, code) == (False, 403), f"Expected 403 after delivery/same-key for dataset #{did}, got {(ok, code)}"
+print("PHASE_B_OK")
+`);
+      expect(phaseB.status, phaseB.stderr).to.equal(0);
+      expect(phaseB.stdout).to.include("PHASE_B_OK");
+
+      // Rotate buyerRotated to pubKey2 -> MUST become 200 OK; THEN replay emitTransformedCapsule(4, buyerRotated, cap4V1) with SAME capsuleHash -> MUST STILL be 200 OK!
+      await (await registry.connect(buyerRotated).registerResearcherPublicKey(pubKey2)).wait();
+      await (await registry.connect(dispatcher).emitTransformedCapsule(4n, buyerRotated.address, cap4V1)).wait();
+
+      const phaseC = await runPy(`
+import json, sys
+sys.path.insert(0, "deploy")
+import ipfs_access_gateway as gw
+from web3 import Web3
+w3 = Web3(Web3.HTTPProvider(sys.argv[1]))
+abi = json.load(open(sys.argv[3], "r", encoding="utf-8"))
+adapter = gw.Web3RegistryAdapter(w3, sys.argv[2], abi)
+cid, disp = sys.argv[4], sys.argv[5]
+assert gw.authorize_cid_access(adapter, 4, cid, disp) == (True, 200, "authorized_dispatcher")
+print("PHASE_C_ROTATION_REPLAY_OK")
+`);
+      expect(phaseC.status, phaseC.stderr).to.equal(0);
+      expect(phaseC.stdout).to.include("PHASE_C_ROTATION_REPLAY_OK");
+
+      // Phase D: Mid-scan revocation INSIDE a SINGLE scan via _pre_confirm_hook (triggers real on-chain tx -> confirm_blk > scan_head_blk -> 403!)
+      // Use a tiny control endpoint on our local server so Python hook triggers real on-chain setDispatcherOptOut(4, true)!
+      const ctrlServer = http.createServer(async (req, res) => {
+        if (req.url === "/opt-out-4") {
+          await (await registry.connect(donor).setDispatcherOptOut(4n, true)).wait();
+          res.writeHead(200);
+          res.end("opted-out");
+          return;
+        }
+        res.writeHead(404);
+        res.end();
+      });
+      await new Promise((r) => ctrlServer.listen(0, "127.0.0.1", r));
+      const ctrlUrl = `http://127.0.0.1:${ctrlServer.address().port}`;
+      try {
+        const phaseD = await runPy(
+          `
+import json, sys, urllib.request
+sys.path.insert(0, "deploy")
+import ipfs_access_gateway as gw
+from web3 import Web3
+w3 = Web3(Web3.HTTPProvider(sys.argv[1]))
+abi = json.load(open(sys.argv[3], "r", encoding="utf-8"))
+adapter = gw.Web3RegistryAdapter(w3, sys.argv[2], abi)
+cid, disp, ctrl_url = sys.argv[4], sys.argv[5], sys.argv[6]
+hook_blocks = []
+def _hook(d_id, cs_caller, cs_buyer, scan_head_blk):
+    hook_blocks.append(("before", scan_head_blk))
+    urllib.request.urlopen(f"{ctrl_url}/opt-out-4", timeout=10).read()
+    hook_blocks.append(("after", int(w3.eth.block_number)))
+adapter._pre_confirm_hook = _hook
+ok, code, _ = gw.authorize_cid_access(adapter, 4, cid, disp)
+assert hook_blocks[1][1] > hook_blocks[0][1], f"Expected confirm_blk > scan_head_blk, got {hook_blocks}"
+assert (ok, code) == (False, 403), f"Mid-scan dispatcher opt-out MUST return 403, got {(ok, code)}"
+print("PHASE_D_MIDSCAN_CONFIRM_BLK_403_OK")
+`,
+          [ctrlUrl]
+        );
+        expect(phaseD.status, phaseD.stderr).to.equal(0);
+        expect(phaseD.stdout).to.include("PHASE_D_MIDSCAN_CONFIRM_BLK_403_OK");
+      } finally {
+        await new Promise((r) => ctrlServer.close(r));
+      }
+
+      // Phase E: Buyer #65 in the SAME BLOCK B as Buyer #64 (503 saves exact (B, tx64, log64) -> Call 2 resumes < (B, tx64, log64) -> 200 OK; mid-retry revocation -> 403!)
+      const phaseE = await runPy(`
+import sys
+sys.path.insert(0, "deploy")
+import ipfs_access_gateway as gw
+from web3 import Web3
+
+DISP = Web3.to_checksum_address("0x" + "11" * 20)
+OWNER = Web3.to_checksum_address("0x" + "22" * 20)
+CID = "QmZ4tDuvesekSs4qM5ZBKpXiZGun7S2CYtEZRB3DYXkjGx"
+BLOCK_B = 500
+# 65 unique buyers ALL inside the SAME block BLOCK_B!
+# Index 0 (oldest, txIndex=0, logIndex=0) is UNDELIVERED (#65 in descending scan); indices 1..64 are DELIVERED!
+BUYERS = [Web3.to_checksum_address(f"0x{i+1:040x}") for i in range(65)]
+STATE = {"blk": BLOCK_B, "disabled": False, "delivered": {b.lower() for b in BUYERS[1:]}}
+
+class FakeLog:
+    def __init__(self, blk, tx_idx, log_idx, buyer):
+        self.blockNumber = blk
+        self.transactionIndex = tx_idx
+        self.logIndex = log_idx
+        self.args = type("Args", (), {"dataId": 1, "researcher": buyer})()
+
+LOGS = [FakeLog(BLOCK_B, idx, idx * 2, BUYERS[idx]) for idx in range(65)]
+
+class FakeCall:
+    def __init__(self, fn): self._fn = fn
+    def call(self, tx=None, block_identifier="latest"): return self._fn(block_identifier)
+
+class FakeEvent:
+    def get_logs(self, from_block=0, to_block=0, argument_filters=None):
+        return [l for l in LOGS if from_block <= l.blockNumber <= to_block]
+
+class FakeContract:
+    class functions:
+        @staticmethod
+        def getGenomicData(did):
+            return FakeCall(lambda blk: (1, 1, OWNER, b"\\xaa"*32, CID, CID, CID, 10, 86400, 0, 65, 1))
+        @staticmethod
+        def capsuleDispatcher(): return FakeCall(lambda blk: DISP)
+        @staticmethod
+        def dispatcherDisabled(did): return FakeCall(lambda blk: STATE["disabled"])
+        @staticmethod
+        def isAuthorizedWorker(did, a): return FakeCall(lambda blk: False)
+        @staticmethod
+        def activeEscrowCount(did): return FakeCall(lambda blk: 0)
+        @staticmethod
+        def hasActiveAccess(did, b): return FakeCall(lambda blk: str(b).lower() != DISP.lower())
+        @staticmethod
+        def buyerCapsules(did, b):
+            return FakeCall(lambda blk: '{"v":2}' if b.lower() in STATE["delivered"] else "")
+        @staticmethod
+        def researcherPublicKeys(b): return FakeCall(lambda blk: "")
+    class events:
+        AccessGranted = staticmethod(lambda: FakeEvent())
+        DirectAccessGranted = staticmethod(lambda: type("E", (), {"get_logs": lambda self, **kw: []})())
+        EscrowDeposited = staticmethod(lambda: type("E", (), {"get_logs": lambda self, **kw: []})())
+        CapsuleDelivered = staticmethod(lambda: type("E", (), {"get_logs": lambda self, **kw: []})())
+
+class FakeEth:
+    @property
+    def block_number(self): return STATE["blk"]
+    def get_block(self, tag): return {"number": STATE["blk"]}
+    def contract(self, address=None, abi=None): return FakeContract()
+
+class FakeW3:
+    eth = FakeEth()
+    def is_connected(self): return True
+
+adapter = gw.Web3RegistryAdapter(FakeW3(), OWNER, [])
+# Call 1 hits 64-buyer cap on newest 64 buyers (indices 64..1) -> MUST return 503 and save cursor (BLOCK_B, 1, 2)!
+ok1, code1, _ = gw.authorize_cid_access(adapter, 1, CID, DISP)
+assert (ok1, code1) == (False, 503), f"Expected 503 on 64-buyer cap, got {(ok1, code1)}"
+cur = adapter._load_dispatcher_cursor((1, DISP.lower()))
+assert cur is not None and cur["last_pos"] == (BLOCK_B, 1, 2), f"Unexpected cursor: {cur}"
+
+# Call 2 resumes strictly < (BLOCK_B, 1, 2) inside SAME block BLOCK_B -> finds Buyer #65 (index 0) at fresh confirm_blk -> 200 OK!
+STATE["blk"] = BLOCK_B + 1
+ok2, code2, role2 = gw.authorize_cid_access(adapter, 1, CID, DISP)
+assert (ok2, code2, role2) == (True, 200, "authorized_dispatcher"), f"Expected 200 resuming buyer #65 in same block, got {(ok2, code2, role2)}"
+
+# Repeat Call 1 (503), then revoke dispatcher between Call 1 and Call 2 -> Call 2 MUST return 403!
+ok3, code3, _ = gw.authorize_cid_access(adapter, 1, CID, DISP)
+assert (ok3, code3) == (False, 503)
+STATE["disabled"] = True
+ok4, code4, _ = gw.authorize_cid_access(adapter, 1, CID, DISP)
+assert (ok4, code4) == (False, 403), f"Expected 403 when dispatcher revoked between 503 and retry, got {(ok4, code4)}"
+print("PHASE_E_SAME_BLOCK_BUYER65_OK")
+`);
+      expect(phaseE.status, phaseE.stderr).to.equal(0);
+      expect(phaseE.stdout).to.include("PHASE_E_SAME_BLOCK_BUYER65_OK");
+    } finally {
+      await new Promise((r) => rpcServer.close(r));
+    }
+  });
+
+  it("CP-3 / IPFS-06 (Private Gateway Scenarios A/B/C/D): enforces composite (mint_session_id, cid) table in provenance_store, finite max_commit_hold_sec, /api/v0/upload/mint-state resume, and atomic _MultihashPinLockPool Resume <-> GC synchronization", function () {
+    const pyScript = `
+import hashlib, json, os, sqlite3, sys, tempfile, threading, time, urllib.request
+sys.path.insert(0, "deploy")
+import ipfs_access_gateway as gw
+from eth_account import Account
+from eth_account.messages import encode_defunct
+
+ALICE = Account.create()
+CID1 = "QmZ4tDuvesekSs4qM5ZBKpXiZGun7S2CYtEZRB3DYXkjGx"
+MH1 = gw.extract_canonical_multihash(CID1)
+CID2 = "QmPZ9qBzzyAtRaQQQUZr6xHS6wVfETRR249s63UME18znJ"
+MH2 = gw.extract_canonical_multihash(CID2)
+CID3 = "QmYwAPJzv5CZsnA625s3Xf2nemtYgPpHdWEz79ojWnPbdG"
+MH3 = gw.extract_canonical_multihash(CID3)
+
+class ThreadSafeMockKubo:
+    def __init__(self, initial_pins):
+        self._lock = threading.Lock()
+        self.pins = set(initial_pins)
+        self.unpin_hook = None
+        self.repin_calls = []
+    def health_check(self): return True
+    def list_recursive_pins(self):
+        with self._lock:
+            return list(self.pins)
+    def list_dag_refs(self, cid, **kw): return []
+    def pin_cid(self, cid):
+        with self._lock:
+            self.pins.add(cid)
+            self.repin_calls.append(cid)
+        return True
+    def unpin_cid(self, cid):
+        if callable(self.unpin_hook):
+            self.unpin_hook(cid)
+        with self._lock:
+            if cid in self.pins:
+                self.pins.remove(cid)
+                return True
+            return False
+
+class EmptyReg:
+    def is_connected(self): return True
+    def get_all_datasets(self): return []
+    def get_block_number(self): return 10
+    def get_status_updated_events(self, a, b): return []
+
+with tempfile.TemporaryDirectory() as td:
+    db_path = os.path.join(td, "gw_ipfs06.sqlite3")
+    kubo = ThreadSafeMockKubo({CID1, CID2, CID3})
+    lim = gw.UploadRateLimiter(db_path=db_path, kubo_adapter=kubo)
+    rec = gw.GdprErasureReconciler(EmptyReg(), kubo, start_block=0, db_path=db_path, orphan_pin_ttl_sec=60, upload_limiter=lim)
+    t0 = 1_750_000_000
+
+    try:
+      # Seed pending_uploads for CID1, CID2, CID3 at t0
+      for c, _mh in ((CID1, MH1), (CID2, MH2), (CID3, MH3)):
+          lim.record_pending_upload(c, ALICE.address.lower(), 1024, t0)
+
+      # Scenario A: Two concurrent sessions share CID1; cancelling sess2 deletes ONLY (sess2, CID1), leaving sess1 protected!
+      lim.upsert_mint_session_state("sess1", [CID1], ALICE.address, "uploaded", hold_sec=300, max_commit_hold_sec=600, now_ts=t0)
+      lim.upsert_mint_session_state("sess2", [CID1], ALICE.address, "uploaded", hold_sec=300, max_commit_hold_sec=600, now_ts=t0)
+      lim.upsert_mint_session_state("sess2", [CID1], ALICE.address, "cancelled", now_ts=t0 + 10)
+      unp_a = rec.reconcile_orphan_uploads(now_ts=t0 + 120)
+      assert CID1 not in unp_a and CID1 in kubo.pins, f"Scenario A failed: sess1 pin was unpinned! {unp_a}"
+
+      # Scenario B: Committed without reveal is held up to finite max_commit_hold_sec (600s), then cleanly unpinned after expiry!
+      lim.upsert_mint_session_state("sess1", [CID1], ALICE.address, "committed", hold_sec=300, max_commit_hold_sec=600, now_ts=t0 + 400)
+      unp_b1 = rec.reconcile_orphan_uploads(now_ts=t0 + 550)
+      assert CID1 not in unp_b1 and CID1 in kubo.pins, "Scenario B failed: unpinned before max_commit_hold_sec!"
+      unp_b2 = rec.reconcile_orphan_uploads(now_ts=t0 + 605)
+      assert CID1 in unp_b2 and CID1 not in kubo.pins, f"Scenario B failed: not unpinned after finite ceiling! {unp_b2}"
+
+      # Scenario C: Resume after GC via POST /api/v0/upload/mint-state returns pinsAlive=False!
+      st_c, body_c = lim.handle_mint_state_payload(
+          ALICE.address,
+          {"mintSessionId": "sess1", "action": "resume_check_and_hold", "cids": [CID1]},
+          kubo_adapter=kubo,
+          now_ts=t0 + 610,
+      )
+      assert st_c == 200 and body_c["pinsAlive"] is False and CID1 in body_c["missingCids"], f"Scenario C failed: {body_c}"
+
+      # Scenario D: Concurrent Resume <-> GC threads at expiry boundary on CID2 under shared _MultihashPinLockPool!
+      for trial in range(12):
+          cid_t = CID2
+          kubo.pins.add(cid_t)
+          t_base = t0 + 2000 + trial * 1000
+          lim.record_pending_upload(cid_t, ALICE.address.lower(), 1024, t_base)
+          lim.upsert_mint_session_state(f"race_{trial}", [cid_t], ALICE.address, "committed", hold_sec=60, max_commit_hold_sec=600, now_ts=t_base)
+          t_edge = t_base + 65
+          barrier = threading.Barrier(2)
+          res_box = {}
+
+          def _run_resume():
+              barrier.wait()
+              res_box["resume"] = lim.resume_check_and_hold(
+                  f"race_{trial}", [cid_t], ALICE.address, kubo_adapter=kubo, hold_sec=300, max_commit_hold_sec=600, now_ts=t_edge
+              )
+
+          def _run_gc():
+              barrier.wait()
+              res_box["gc"] = rec.reconcile_orphan_uploads(now_ts=t_edge)
+
+          t1 = threading.Thread(target=_run_resume)
+          t2 = threading.Thread(target=_run_gc)
+          t1.start(); t2.start()
+          t1.join(); t2.join()
+          pins_alive = bool(res_box["resume"]["pinsAlive"])
+          gc_unpinned = cid_t in res_box["gc"]
+          pin_still_in_kubo = cid_t in kubo.pins
+          # Strict atomic invariant: NEVER (pinsAlive=True and pin gone)!
+          if pins_alive:
+              assert (not gc_unpinned) and pin_still_in_kubo, f"Trial {trial}: RACE VIOLATION pinsAlive=True but GC unpinned!"
+          else:
+              assert gc_unpinned and (not pin_still_in_kubo), f"Trial {trial}: unexpected pinsAlive=False without GC unpin"
+
+      # Cross-process post-unpin TOCTOU guard: separate SQLite connection inserts active pending_upload_sessions DURING unpin_cid -> reconciler re-pins immediately!
+      kubo.pins.add(CID3)
+      t_xp = t0 + 20000
+      lim.record_pending_upload(CID3, ALICE.address.lower(), 1024, t_xp)
+      other_conn = gw._open_sqlite_db(db_path)
+      injected_once = {"done": False}
+      def _inject_cross_proc_session(target_c):
+          if target_c == CID3 and not injected_once["done"]:
+              injected_once["done"] = True
+              with gw._sqlite_write_tx(other_conn):
+                  gw.ProvenanceStore.upsert_upload_session(
+                      other_conn,
+                      ("xproc_sess", CID3, MH3, ALICE.address.lower(), "committed", "", "", "", t_xp + 100, t_xp + 100, t_xp + 500),
+                  )
+      kubo.unpin_hook = _inject_cross_proc_session
+      unp_xp = rec.reconcile_orphan_uploads(now_ts=t_xp + 120)
+      kubo.unpin_hook = None
+      other_conn.close()
+      assert CID3 not in unp_xp and CID3 in kubo.pins and CID3 in kubo.repin_calls, f"Cross-process TOCTOU recovery failed: {unp_xp}, repins={kubo.repin_calls}"
+
+      # Verify live HTTP POST /api/v0/upload/mint-state route on BoundedThreadingHTTPServer
+      srv = gw.create_gateway_server(
+          host="127.0.0.1", port=0, chain_id=31337, registry_address="0x" + "aa" * 20,
+          registry_adapter=EmptyReg(), kubo_adapter=kubo, upload_policy="open-dev",
+          state_db_path=db_path,
+      )
+      port = srv.server_address[1]
+      t_srv = threading.Thread(target=srv.serve_forever, daemon=True)
+      t_srv.start()
+      try:
+          body_bytes = json.dumps({"mintSessionId": "httpSess01", "action": "resume_check_and_hold", "cids": [CID3]}).encode("utf-8")
+          sha_hex = hashlib.sha256(body_bytes).hexdigest()
+          now_http = int(time.time())
+          nonce_http = "MintStateHttpNonce0001"
+          uri_http = f"http://127.0.0.1:{port}/api/v0/upload/mint-state"
+          msg = gw.build_siwe_upload_message(31337, "0x" + "aa" * 20, sha_hex, ALICE.address, now_http, nonce_http, domain=f"127.0.0.1:{port}", uri=uri_http)
+          sig = Account.sign_message(encode_defunct(text=msg), ALICE.key).signature.hex()
+          req = urllib.request.Request(
+              uri_http,
+              data=body_bytes,
+              method="POST",
+              headers={
+                  "Content-Type": "application/json",
+                  "X-GenoChain-Address": ALICE.address,
+                  "X-GenoChain-Timestamp": str(now_http),
+                  "X-GenoChain-Nonce": nonce_http,
+                  "X-GenoChain-Signature": sig,
+                  "X-GenoChain-Content-Sha256": sha_hex,
+                  "X-GenoChain-Domain": f"127.0.0.1:{port}",
+                  "X-GenoChain-Uri": uri_http,
+              },
+          )
+          with urllib.request.urlopen(req, timeout=10) as resp:
+              assert resp.status == 200
+              http_res = json.loads(resp.read().decode("utf-8"))
+              assert http_res["pinsAlive"] is True
+      finally:
+          srv.shutdown(); srv.server_close()
+    finally:
+      lim.close(); rec.close()
+
+print("GW_IPFS06_ALL_4_SCENARIOS_OK")
+`;
+    const run = spawnSync(PYTHON_BIN, ["-c", pyScript], {
+      cwd: path.resolve("."),
+      encoding: "utf8",
+      timeout: 45000,
+      env: { ...process.env, PYTHONDONTWRITEBYTECODE: "1" },
+    });
+    expect(run.status, `STDOUT:\n${run.stdout}\nSTDERR:\n${run.stderr}`).to.equal(0);
+    expect(run.stdout).to.include("GW_IPFS06_ALL_4_SCENARIOS_OK");
   });
 });

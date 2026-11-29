@@ -62,7 +62,7 @@ export function evaluateVkChainPolicy(params) {
       warn: false,
       isMainnet: true,
       isKnownDevVk: true,
-      reason: `Single-process local dev Groth16 VK (${KNOWN_DEV_LOCAL_VK_HASH}) is strictly prohibited on mainnet chainId=${parsedChainId.toString()} even when ALLOW_DEV_ZK_VK_ON_NONLOCAL=1.`,
+      reason: `Refusing single-process local dev Groth16 VK (${KNOWN_DEV_LOCAL_VK_HASH}) — strictly prohibited on mainnet chainId=${parsedChainId.toString()} even when ALLOW_DEV_ZK_VK_ON_NONLOCAL=1.`,
     };
   }
   if (Boolean(allowDevVkOnNonLocal)) {

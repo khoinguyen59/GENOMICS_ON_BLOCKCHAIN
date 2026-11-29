@@ -816,4 +816,134 @@ print("DISP02_LIVE_E2E_OK")
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it("CP-3 / DISP-01 & DISP-02: OnDemandSeedVault.reload() performs 0 bulk DEK decryptions at startup, and verify_dataset_artifacts_before_delivery fails closed to pending_orders on getArtifactHashes RPC/ABI/tuple faults while allowing verified legacy records", function () {
+    const pyScript = `
+import hashlib, io, json, os, tempfile
+from unittest.mock import patch
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+import scripts.demo.capsule_dispatcher as cd
+
+with tempfile.TemporaryDirectory() as td:
+    vkey = os.urandom(32)
+    key_file = os.path.join(td, "dispatcher_vault.key")
+    with open(key_file, "w", encoding="utf-8") as kf:
+        kf.write(vkey.hex())
+    cd.enforce_restrictive_file_acl(key_file, is_directory=False)
+
+    deks = {}
+    seeds = []
+    for d_id in (1, 2, 3):
+        r_dek = os.urandom(32)
+        s_dek = os.urandom(32)
+        deks[d_id] = (r_dek, s_dek)
+        nr, ns = os.urandom(12), os.urandom(12)
+        seeds.append({
+            "dataId": d_id,
+            "encryptedKeyEnvelopeHex": (nr + AESGCM(vkey).encrypt(nr, r_dek, cd.build_vault_envelope_aad(d_id, "raw", 3))).hex(),
+            "encryptedSummaryKeyEnvelopeHex": (ns + AESGCM(vkey).encrypt(ns, s_dek, cd.build_vault_envelope_aad(d_id, "summary", 3))).hex(),
+        })
+    vault_file = os.path.join(td, "dispatcher_seed_vault.json")
+    with open(vault_file, "w", encoding="utf-8") as vf:
+        json.dump({"vaultVersion": 3, "aadBinding": True, "usageProfile": "demo-seed-only", "seeds": seeds}, vf)
+
+    os.environ["DISPATCHER_VAULT_KEY_FILE"] = key_file
+    try:
+        # 1. DISP-01: reload() MUST call unwrap_seed_key_envelope_bytes & load_dispatcher_vault_key ZERO times!
+        with patch.object(cd, "unwrap_seed_key_envelope_bytes", wraps=cd.unwrap_seed_key_envelope_bytes) as spy_unwrap, \
+             patch.object(cd, "load_dispatcher_vault_key", wraps=cd.load_dispatcher_vault_key) as spy_load:
+            store = cd.OnDemandSeedVault(vault_file, td)
+            assert len(store) == 3
+            assert spy_unwrap.call_count == 0, f"reload() bulk-decrypted {spy_unwrap.call_count} DEKs!"
+            assert spy_load.call_count == 0, f"reload() loaded master vault key {spy_load.call_count} times at startup!"
+
+            # Checking out ONLY dataset #2 decrypts ONLY dataset #2's raw + summary DEKs (2 calls, NOT 6)
+            with store.checkout_ephemeral_keys(2) as (r2, s2):
+                assert bytes(r2) == deks[2][0]
+                assert bytes(s2) == deks[2][1]
+            assert spy_unwrap.call_count == 2
+            assert spy_load.call_count == 1
+    finally:
+        os.environ.pop("DISPATCHER_VAULT_KEY_FILE", None)
+
+# 2. DISP-02: Strict getArtifactHashes verification (missing ABI, RPC failure, malformed tuple, non-legacy zero summaryHash -> ArtifactMetadataUnavailableError; verified legacy raw!=0,sum==0,meta==0 -> PASS!)
+raw_dek = os.urandom(32)
+sum_dek = os.urandom(32)
+nr, ns = os.urandom(12), os.urandom(12)
+raw_ct = nr + AESGCM(raw_dek).encrypt(nr, b"##fileformat=VCFv4.2\\nchr12\\t111803962\\trs671\\tG\\tA\\n", None)
+sum_ct = ns + AESGCM(sum_dek).encrypt(ns, b"%PDF-1.4 legacy summary", None)
+raw_sha_bytes = hashlib.sha256(raw_ct).digest()
+sum_sha_bytes = hashlib.sha256(sum_ct).digest()
+meta_sha_bytes = hashlib.sha256(b'{"id":"meta"}').digest()
+zero_32 = b"\\x00" * 32
+CID_RAW = "QmZ4tDuvesekSs4qM5ZBKpXiZGun7S2CYtEZRB3DYXkjGx"
+CID_SUM = "QmPZ9qBzzyAtRaQQQUZr6xHS6wVfETRR249s63UME18znJ"
+
+def _fake_stream(cid, **kw):
+    return io.BytesIO(raw_ct if cid == CID_RAW else sum_ct)
+
+class CallFn:
+    def __init__(self, fn): self._fn = fn
+    def call(self): return self._fn()
+
+def _run_verify(reg_obj):
+    with patch.object(cd, "_open_dispatcher_artifact_stream", side_effect=_fake_stream):
+        return cd.verify_dataset_artifacts_before_delivery(
+            registry=reg_obj,
+            registry_abi=[],
+            data_id=1,
+            data_fields={"rawCiphertextCid": CID_RAW, "summaryCiphertextCid": CID_SUM, "rawDataHash": raw_sha_bytes},
+            data_item=(),
+            raw_dek_buf=bytearray(raw_dek),
+            summary_dek_buf=bytearray(sum_dek),
+            chain_id=31337,
+            registry_address="0x" + "aa" * 20,
+        )
+
+# 2a. Missing getArtifactHashes ABI -> ArtifactMetadataUnavailableError (NOT ArtifactVerificationError, kept in pending_orders!)
+reg_no_abi = type("R", (), {"functions": type("F", (), {})()})()
+for label, reg_case in [
+    ("missing_abi", reg_no_abi),
+    ("rpc_error", type("R", (), {"functions": type("F", (), {"getArtifactHashes": staticmethod(lambda i: CallFn(lambda: (_ for _ in ()).throw(ConnectionError("rpc down"))))})()})()),
+    ("malformed_2tuple", type("R", (), {"functions": type("F", (), {"getArtifactHashes": staticmethod(lambda i: CallFn(lambda: (raw_sha_bytes, sum_sha_bytes)))})()})()),
+    ("malformed_bytes32", type("R", (), {"functions": type("F", (), {"getArtifactHashes": staticmethod(lambda i: CallFn(lambda: (b"short", zero_32, zero_32)))})()})()),
+    ("non_legacy_zero_sum", type("R", (), {"functions": type("F", (), {"getArtifactHashes": staticmethod(lambda i: CallFn(lambda: (raw_sha_bytes, zero_32, meta_sha_bytes)))})()})()),
+]:
+    raised = False
+    try:
+        _run_verify(reg_case)
+    except cd.ArtifactMetadataUnavailableError:
+        raised = True
+    assert raised, f"Case {label} MUST raise ArtifactMetadataUnavailableError!"
+
+# 2b. Verified legacy record (raw!=0, sum==0, meta==0) -> succeeds cleanly!
+reg_legacy = type("R", (), {"functions": type("F", (), {"getArtifactHashes": staticmethod(lambda i: CallFn(lambda: (raw_sha_bytes, zero_32, zero_32)))})()})()
+out_legacy = _run_verify(reg_legacy)
+assert out_legacy["raw"]["sha256"] == raw_sha_bytes.hex()
+assert out_legacy["summary"]["sha256"] == sum_sha_bytes.hex()
+
+# 2c. Full 3-artifact record -> verifies BOTH raw & summary hashes strictly (tampered summary rejected!)
+reg_modern = type("R", (), {"functions": type("F", (), {"getArtifactHashes": staticmethod(lambda i: CallFn(lambda: (raw_sha_bytes, sum_sha_bytes, meta_sha_bytes)))})()})()
+out_modern = _run_verify(reg_modern)
+assert out_modern["summary"]["sha256"] == sum_sha_bytes.hex()
+
+reg_tampered_sum = type("R", (), {"functions": type("F", (), {"getArtifactHashes": staticmethod(lambda i: CallFn(lambda: (raw_sha_bytes, b"\\xff" * 32, meta_sha_bytes)))})()})()
+tampered_caught = False
+try:
+    _run_verify(reg_tampered_sum)
+except cd.ArtifactVerificationError:
+    tampered_caught = True
+assert tampered_caught, "Tampered summary hash must raise ArtifactVerificationError!"
+
+print("CP3_DISP01_DISP02_OK")
+`;
+    const res = spawnSync(PYTHON_BIN, ["-c", pyScript], {
+      cwd: path.resolve("."),
+      encoding: "utf8",
+      timeout: 30000,
+      env: { ...process.env, PYTHONDONTWRITEBYTECODE: "1" },
+    });
+    expect(res.status, `STDOUT: ${res.stdout}\nSTDERR: ${res.stderr}`).to.equal(0);
+    expect(res.stdout).to.include("CP3_DISP01_DISP02_OK");
+  });
 });

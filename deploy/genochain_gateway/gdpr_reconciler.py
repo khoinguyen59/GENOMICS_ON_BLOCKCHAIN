@@ -22,6 +22,7 @@ from .cid import (
 )
 from .provenance_store import (
     ProvenanceStore,
+    _MultihashPinLockPool,
     _ensure_column,
     _open_sqlite_db,
     _sqlite_write_tx,
@@ -55,6 +56,11 @@ class GdprErasureReconciler:
         self.kubo_adapter = kubo_adapter
         self.catalog_index = catalog_index
         self.upload_limiter = upload_limiter
+        self._pin_lock_pool = (
+            upload_limiter.pin_lock_pool
+            if (upload_limiter is not None and hasattr(upload_limiter, "pin_lock_pool"))
+            else _MultihashPinLockPool()
+        )
         self.deployed_block = max(0, int(start_block))
         self._max_initial_lookback_blocks = (
             max(1, int(max_initial_lookback_blocks))
@@ -119,6 +125,7 @@ class GdprErasureReconciler:
                     "CREATE INDEX IF NOT EXISTS idx_tracked_pins_sha256 ON tracked_pins(sha256)"
                 )
                 ProvenanceStore.ensure_provenance_tables(self._conn)
+                ProvenanceStore.ensure_upload_sessions_table(self._conn)
                 self._conn.execute(
                     """
                     CREATE TABLE IF NOT EXISTS gdpr_erased_shas (
@@ -1292,85 +1299,16 @@ class GdprErasureReconciler:
                 done_anchored_rows.append((cid_s, obs_ts))
                 continue
             if obs_ts <= cutoff:
-                # L3-L2 + Teamwork L3-01 + Swarm L3-F03 TOCTOU re-check: verify neither cid_s NOR
-                # any same-multihash alias (CIDv0 <-> CIDv1) was concurrently refreshed by a re-upload
-                # OR newly anchored on-chain right at the 1h TTL boundary!
-                with self._lock:
-                    cur_row = self._conn.execute(
-                        "SELECT uploaded_at FROM pending_uploads WHERE cid = ?",
-                        (cid_s,),
-                    ).fetchone()
-                    mh_pre_pending = (
-                        self._conn.execute(
-                            "SELECT MAX(uploaded_at) FROM pending_uploads WHERE multihash = ?",
-                            (mh_s,),
-                        ).fetchone()
-                        if mh_s
-                        else None
-                    )
-                    mh_pre_tracked = (
-                        self._conn.execute(
-                            "SELECT MAX(pinned_at) FROM tracked_pins WHERE multihash = ?",
-                            (mh_s,),
-                        ).fetchone()
-                        if mh_s
-                        else None
-                    )
-                if (
-                    cur_row is None
-                    or int(cur_row[0]) > cutoff
-                    or (mh_pre_pending is not None and mh_pre_pending[0] is not None and int(mh_pre_pending[0]) > cutoff)
-                    or (mh_pre_tracked is not None and mh_pre_tracked[0] is not None and int(mh_pre_tracked[0]) > cutoff)
-                ):
-                    continue
-                # Swarm L3-F03: Never unpin a multihash while an upload or rollback guard is in-flight!
-                if mh_s and self.upload_limiter is not None and self.upload_limiter.has_inflight_mh(mh_s):
-                    continue
-                try:
-                    fresh_anchored_pre = self._collect_anchored_owners_by_mh()
-                except Exception:
-                    # Fail closed on RPC outage: never unpin an upload we cannot verify is unanchored
-                    continue
-                anchored_owners_by_mh = fresh_anchored_pre
-                if mh_s and expected_uploaders and (fresh_anchored_pre.get(mh_s, set()) & expected_uploaders):
-                    done_anchored_rows.append((cid_s, obs_ts))
-                    continue
-                if mh_s and self.upload_limiter is not None and self.upload_limiter.has_inflight_mh(mh_s):
-                    continue
-                try:
-                    validate_cid(cid_s)
-                    cids_to_unpin = [cid_s]
-                    if mh_s and callable(list_pins_fn):
-                        if recursive_pins_cache is None:
-                            recursive_pins_cache = list(list_pins_fn() or [])
-                        for p_cid in recursive_pins_cache:
-                            if p_cid not in cids_to_unpin and _try_canonical_multihash(p_cid) == mh_s:
-                                cids_to_unpin.append(p_cid)
-                    # SW-V6-S2-L01 / TW-S2-W6-03 / SW-V7-S2-L02: Collect DAG-PB child leaf multihashes BEFORE unpinning;
-                    # if transient Kubo /api/v0/refs fails, defer unpinning to the next healthy cycle so no leaf is leaked!
-                    orphan_child_mhs, orphan_refs_ok = self._collect_dag_child_mhs_safe(cids_to_unpin)
-                    if not orphan_refs_ok:
-                        continue
-                    if mh_s:
-                        orphan_child_mhs.discard(mh_s)
-                    unpinned_here: list[str] = []
-                    for target_c in cids_to_unpin:
-                        if self.kubo_adapter.unpin_cid(target_c):
-                            unpinned_here.append(target_c)
-                    # L3-L2 + L3-01 + Swarm L3-F03 post-unpin TOCTOU recovery: if an identical-CID
-                    # re-upload, an in-flight upload claim, OR an on-chain registerGenomicData anchor
-                    # landed during the Kubo unpin HTTP call, restore EVERY unpinned alias immediately
-                    # and skip tracked_pins deletion / provenance purge!
+                # IPFS-06 + L3-L2 + Swarm L3-F03: Synchronize orphan-pin check + Kubo unpin_cid +
+                # post-unpin TOCTOU re-check under the shared per-multihash lock pool so resume_check_and_hold
+                # and reconcile_orphan_uploads execute in strict atomic order per multihash!
+                with self._pin_lock_pool.acquire_multihashes([mh_s] if mh_s else []):
                     with self._lock:
-                        post_pending = self._conn.execute(
+                        cur_row = self._conn.execute(
                             "SELECT uploaded_at FROM pending_uploads WHERE cid = ?",
                             (cid_s,),
                         ).fetchone()
-                        post_tracked = self._conn.execute(
-                            "SELECT pinned_at FROM tracked_pins WHERE cid = ?",
-                            (cid_s,),
-                        ).fetchone()
-                        post_mh_pending = (
+                        mh_pre_pending = (
                             self._conn.execute(
                                 "SELECT MAX(uploaded_at) FROM pending_uploads WHERE multihash = ?",
                                 (mh_s,),
@@ -1378,7 +1316,7 @@ class GdprErasureReconciler:
                             if mh_s
                             else None
                         )
-                        post_mh_tracked = (
+                        mh_pre_tracked = (
                             self._conn.execute(
                                 "SELECT MAX(pinned_at) FROM tracked_pins WHERE multihash = ?",
                                 (mh_s,),
@@ -1386,82 +1324,158 @@ class GdprErasureReconciler:
                             if mh_s
                             else None
                         )
-                    concurrently_refreshed = (
-                        (post_pending is not None and int(post_pending[0]) > cutoff)
-                        or (post_tracked is not None and int(post_tracked[0]) > cutoff)
-                        or (post_mh_pending is not None and post_mh_pending[0] is not None and int(post_mh_pending[0]) > cutoff)
-                        or (post_mh_tracked is not None and post_mh_tracked[0] is not None and int(post_mh_tracked[0]) > cutoff)
-                    )
-                    concurrently_inflight = bool(
-                        mh_s and self.upload_limiter is not None and self.upload_limiter.has_inflight_mh(mh_s)
-                    )
-                    concurrently_anchored = False
-                    post_anchor_check_failed = False
-                    if not concurrently_refreshed and not concurrently_inflight and mh_s and expected_uploaders:
-                        try:
-                            fresh_anchored_post = self._collect_anchored_owners_by_mh()
-                            anchored_owners_by_mh = fresh_anchored_post
-                            concurrently_anchored = bool(
-                                fresh_anchored_post.get(mh_s, set()) & expected_uploaders
-                            )
-                        except Exception:
-                            post_anchor_check_failed = True
-                    if concurrently_refreshed or concurrently_inflight or concurrently_anchored or post_anchor_check_failed:
-                        pin_fn = getattr(self.kubo_adapter, "pin_cid", None)
-                        repin_targets = list(unpinned_here) if unpinned_here else [cid_s]
-                        repin_ok = True
-                        if callable(pin_fn):
-                            for rep_c in repin_targets:
-                                try:
-                                    if pin_fn(rep_c) is False:
-                                        repin_ok = False
-                                except Exception:
-                                    repin_ok = False
-                        elif unpinned_here:
-                            repin_ok = False
-                        if concurrently_anchored and repin_ok:
-                            done_anchored_rows.append((cid_s, obs_ts))
+                        has_active_sess_pre = ProvenanceStore.has_active_upload_session(self._conn, mh_s, now) if mh_s else False
+                    if (
+                        has_active_sess_pre
+                        or cur_row is None
+                        or int(cur_row[0]) > cutoff
+                        or (mh_pre_pending is not None and mh_pre_pending[0] is not None and int(mh_pre_pending[0]) > cutoff)
+                        or (mh_pre_tracked is not None and mh_pre_tracked[0] is not None and int(mh_pre_tracked[0]) > cutoff)
+                    ):
                         continue
-                    for target_c in unpinned_here:
-                        orphan_unpinned.append(target_c)
-                        self.orphan_unpinned_total += 1
-                    self._gc_pending = True
-                    done_orphan_rows.append((cid_s, cutoff))
-                    for target_c in cids_to_unpin:
-                        removed_pin_rows.append((target_c, cutoff))
-                    if mh_s:
-                        queued_orphan_prov_purges[mh_s] = float(cutoff)
-                    if orphan_child_mhs:
-                        owner_f_str = ",".join(sorted(expected_uploaders)) if expected_uploaders else ""
-                        orphan_leaf_candidates.append(
-                            (
-                                set(orphan_child_mhs),
-                                set(cids_to_unpin),
-                                {mh_s} if mh_s else set(),
-                                now_f,
-                                owner_f_str,
+                    # Swarm L3-F03: Never unpin a multihash while an upload, rollback guard, or resume-hold is in-flight!
+                    if mh_s and self.upload_limiter is not None and self.upload_limiter.has_inflight_mh(mh_s):
+                        continue
+                    try:
+                        fresh_anchored_pre = self._collect_anchored_owners_by_mh()
+                    except Exception:
+                        # Fail closed on RPC outage: never unpin an upload we cannot verify is unanchored
+                        continue
+                    anchored_owners_by_mh = fresh_anchored_pre
+                    if mh_s and expected_uploaders and (fresh_anchored_pre.get(mh_s, set()) & expected_uploaders):
+                        done_anchored_rows.append((cid_s, obs_ts))
+                        continue
+                    if mh_s and self.upload_limiter is not None and self.upload_limiter.has_inflight_mh(mh_s):
+                        continue
+                    try:
+                        validate_cid(cid_s)
+                        cids_to_unpin = [cid_s]
+                        if mh_s and callable(list_pins_fn):
+                            if recursive_pins_cache is None:
+                                recursive_pins_cache = list(list_pins_fn() or [])
+                            for p_cid in recursive_pins_cache:
+                                if p_cid not in cids_to_unpin and _try_canonical_multihash(p_cid) == mh_s:
+                                    cids_to_unpin.append(p_cid)
+                        # SW-V6-S2-L01 / TW-S2-W6-03 / SW-V7-S2-L02: Collect DAG-PB child leaf multihashes BEFORE unpinning;
+                        # if transient Kubo /api/v0/refs fails, defer unpinning to the next healthy cycle so no leaf is leaked!
+                        orphan_child_mhs, orphan_refs_ok = self._collect_dag_child_mhs_safe(cids_to_unpin)
+                        if not orphan_refs_ok:
+                            continue
+                        if mh_s:
+                            orphan_child_mhs.discard(mh_s)
+                        unpinned_here: list[str] = []
+                        for target_c in cids_to_unpin:
+                            if self.kubo_adapter.unpin_cid(target_c):
+                                unpinned_here.append(target_c)
+                        # IPFS-06 + L3-L2 + L3-01 + Swarm L3-F03 post-unpin TOCTOU recovery: if an identical-CID
+                        # re-upload, an active pending_upload_sessions hold (even cross-process), an in-flight
+                        # claim, OR an on-chain registerGenomicData anchor landed during the Kubo unpin HTTP call,
+                        # restore EVERY unpinned alias immediately and skip tracked_pins deletion / provenance purge!
+                        with self._lock:
+                            post_pending = self._conn.execute(
+                                "SELECT uploaded_at FROM pending_uploads WHERE cid = ?",
+                                (cid_s,),
+                            ).fetchone()
+                            post_tracked = self._conn.execute(
+                                "SELECT pinned_at FROM tracked_pins WHERE cid = ?",
+                                (cid_s,),
+                            ).fetchone()
+                            post_mh_pending = (
+                                self._conn.execute(
+                                    "SELECT MAX(uploaded_at) FROM pending_uploads WHERE multihash = ?",
+                                    (mh_s,),
+                                ).fetchone()
+                                if mh_s
+                                else None
                             )
+                            post_mh_tracked = (
+                                self._conn.execute(
+                                    "SELECT MAX(pinned_at) FROM tracked_pins WHERE multihash = ?",
+                                    (mh_s,),
+                                ).fetchone()
+                                if mh_s
+                                else None
+                            )
+                            has_active_sess_post = (
+                                ProvenanceStore.has_active_upload_session(self._conn, mh_s, now) if mh_s else False
+                            )
+                        concurrently_refreshed = (
+                            has_active_sess_post
+                            or (post_pending is not None and int(post_pending[0]) > cutoff)
+                            or (post_tracked is not None and int(post_tracked[0]) > cutoff)
+                            or (post_mh_pending is not None and post_mh_pending[0] is not None and int(post_mh_pending[0]) > cutoff)
+                            or (post_mh_tracked is not None and post_mh_tracked[0] is not None and int(post_mh_tracked[0]) > cutoff)
                         )
-                except Exception:
-                    continue
+                        concurrently_inflight = bool(
+                            mh_s and self.upload_limiter is not None and self.upload_limiter.has_inflight_mh(mh_s)
+                        )
+                        concurrently_anchored = False
+                        post_anchor_check_failed = False
+                        if not concurrently_refreshed and not concurrently_inflight and mh_s and expected_uploaders:
+                            try:
+                                fresh_anchored_post = self._collect_anchored_owners_by_mh()
+                                anchored_owners_by_mh = fresh_anchored_post
+                                concurrently_anchored = bool(
+                                    fresh_anchored_post.get(mh_s, set()) & expected_uploaders
+                                )
+                            except Exception:
+                                post_anchor_check_failed = True
+                        if concurrently_refreshed or concurrently_inflight or concurrently_anchored or post_anchor_check_failed:
+                            pin_fn = getattr(self.kubo_adapter, "pin_cid", None)
+                            repin_targets = list(unpinned_here) if unpinned_here else [cid_s]
+                            repin_ok = True
+                            if callable(pin_fn):
+                                for rep_c in repin_targets:
+                                    try:
+                                        if pin_fn(rep_c) is False:
+                                            repin_ok = False
+                                    except Exception:
+                                        repin_ok = False
+                            elif unpinned_here:
+                                repin_ok = False
+                            if concurrently_anchored and repin_ok:
+                                done_anchored_rows.append((cid_s, obs_ts))
+                            continue
+                        for target_c in unpinned_here:
+                            orphan_unpinned.append(target_c)
+                            self.orphan_unpinned_total += 1
+                        self._gc_pending = True
+                        done_orphan_rows.append((cid_s, cutoff))
+                        for target_c in cids_to_unpin:
+                            removed_pin_rows.append((target_c, cutoff))
+                        if mh_s:
+                            queued_orphan_prov_purges[mh_s] = float(cutoff)
+                        if orphan_child_mhs:
+                            owner_f_str = ",".join(sorted(expected_uploaders)) if expected_uploaders else ""
+                            orphan_leaf_candidates.append(
+                                (
+                                    set(orphan_child_mhs),
+                                    set(cids_to_unpin),
+                                    {mh_s} if mh_s else set(),
+                                    now_f,
+                                    owner_f_str,
+                                )
+                            )
+                    except Exception:
+                        continue
 
-        if done_anchored_rows or done_orphan_rows or removed_pin_rows:
-            with self._lock, _sqlite_write_tx(self._conn):
-                if done_anchored_rows:
-                    self._conn.executemany(
-                        "DELETE FROM pending_uploads WHERE cid = ? AND uploaded_at <= ?",
-                        done_anchored_rows,
-                    )
-                if done_orphan_rows:
-                    self._conn.executemany(
-                        "DELETE FROM pending_uploads WHERE cid = ? AND uploaded_at <= ?",
-                        done_orphan_rows,
-                    )
-                if removed_pin_rows:
-                    self._conn.executemany(
-                        "DELETE FROM tracked_pins WHERE cid = ? AND pinned_at <= ?",
-                        removed_pin_rows,
-                    )
+        with self._lock, _sqlite_write_tx(self._conn):
+            ProvenanceStore.prune_expired_upload_sessions(self._conn, now)
+            if done_anchored_rows:
+                self._conn.executemany(
+                    "DELETE FROM pending_uploads WHERE cid = ? AND uploaded_at <= ?",
+                    done_anchored_rows,
+                )
+            if done_orphan_rows:
+                self._conn.executemany(
+                    "DELETE FROM pending_uploads WHERE cid = ? AND uploaded_at <= ?",
+                    done_orphan_rows,
+                )
+            if removed_pin_rows:
+                self._conn.executemany(
+                    "DELETE FROM tracked_pins WHERE cid = ? AND pinned_at <= ?",
+                    removed_pin_rows,
+                )
         if orphan_leaf_candidates:
             all_excl_cids: set[str] = set()
             all_excl_mhs: set[str] = set()

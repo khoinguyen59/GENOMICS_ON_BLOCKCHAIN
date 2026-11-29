@@ -38,6 +38,11 @@ def _unpack_genomic_data_tuple(raw) -> dict:
 
 
 VALID_BLOCK_TAGS = frozenset({"latest", "safe", "finalized"})
+DISPATCHER_MAX_BUYERS_PER_SCAN = 64
+
+
+class DispatcherScanDeferredError(RuntimeError):
+    """Raised when GW-04 dispatcher order scan reaches its per-request buyer window cap (HTTP 503 retryable)."""
 
 
 class Web3RegistryAdapter:
@@ -76,6 +81,10 @@ class Web3RegistryAdapter:
         self._empty_artifact_hash_cache: dict[int, float] = {}
         self._empty_artifact_hash_ttl = float(DEFAULT_EMPTY_ARTIFACT_HASH_CACHE_TTL_SEC)
         self._original_creator_cache: dict[int, str] = {}
+        self._dispatcher_scan_cursors: dict[tuple[int, str], dict] = {}
+        self._dispatcher_cursor_ttl = 120.0
+        self._max_dispatcher_cursors = 4096
+        self._pre_confirm_hook = None
 
     def _iter_providers(self) -> list[tuple[Web3, object]]:
         pairs: list[tuple[Web3, object]] = [(self.w3, self.registry)]
@@ -91,6 +100,8 @@ class Web3RegistryAdapter:
         for w3_inst, reg_inst in self._iter_providers():
             try:
                 return fn(w3_inst, reg_inst, tag)
+            except DispatcherScanDeferredError:
+                raise
             except Exception as exc:
                 err_l = str(exc).lower()
                 if "datanotfound" in err_l or "execution reverted" in err_l:
@@ -108,9 +119,9 @@ class Web3RegistryAdapter:
         raise RuntimeError("No RPC provider configured.")
 
     @staticmethod
-    def _call_fn(contract_fn, block_tag: str, tx_params: dict | None = None):
+    def _call_fn(contract_fn, block_tag, tx_params: dict | None = None):
         call_tx = tx_params or None
-        if block_tag and block_tag != "latest":
+        if block_tag is not None and block_tag != "latest":
             try:
                 return contract_fn.call(call_tx, block_identifier=block_tag) if call_tx else contract_fn.call(block_identifier=block_tag)
             except TypeError:
@@ -218,115 +229,462 @@ class Web3RegistryAdapter:
             )
         )
 
-    def _fetch_access_granted_window(self, reg_inst, start_blk: int, end_blk: int) -> list:
+    def _fetch_event_window(self, event_obj, start_blk: int, end_blk: int, argument_filters: dict | None = None) -> list:
+        if end_blk < start_blk:
+            return []
         try:
-            return list(reg_inst.events.AccessGranted().get_logs(from_block=start_blk, to_block=end_blk))
+            if argument_filters:
+                try:
+                    return list(event_obj().get_logs(from_block=start_blk, to_block=end_blk, argument_filters=argument_filters))
+                except TypeError:
+                    return list(event_obj().get_logs(from_block=start_blk, to_block=end_blk))
+            return list(event_obj().get_logs(from_block=start_blk, to_block=end_blk))
         except Exception as err:
             if is_block_range_limit_error(err) and end_blk > start_blk:
                 mid = (start_blk + end_blk) // 2
-                return self._fetch_access_granted_window(reg_inst, start_blk, mid) + self._fetch_access_granted_window(reg_inst, mid + 1, end_blk)
+                return self._fetch_event_window(event_obj, start_blk, mid, argument_filters) + self._fetch_event_window(
+                    event_obj, mid + 1, end_blk, argument_filters
+                )
             raise
+
+    def _fetch_access_granted_window(self, reg_inst, start_blk: int, end_blk: int) -> list:
+        return self._fetch_event_window(reg_inst.events.AccessGranted, start_blk, end_blk)
+
+    @staticmethod
+    def _log_pos(ev) -> tuple[int, int, int]:
+        if isinstance(ev, dict):
+            return (
+                int(ev.get("blockNumber", 0) or 0),
+                int(ev.get("transactionIndex", 0) or 0),
+                int(ev.get("logIndex", 0) or 0),
+            )
+        return (
+            int(getattr(ev, "blockNumber", 0) or 0),
+            int(getattr(ev, "transactionIndex", 0) or 0),
+            int(getattr(ev, "logIndex", 0) or 0),
+        )
+
+    @staticmethod
+    def _event_arg(ev, *names):
+        args = ev.get("args") if isinstance(ev, dict) else getattr(ev, "args", None)
+        if args is None:
+            return None
+        for nm in names:
+            if isinstance(args, dict):
+                if nm in args and args[nm] is not None:
+                    return args[nm]
+            else:
+                val = getattr(args, nm, None)
+                if val is not None:
+                    return val
+        return None
+
+    def _clear_dispatcher_cursor(self, cursor_key: tuple[int, str]) -> None:
+        with self._cache_lock:
+            self._dispatcher_scan_cursors.pop(cursor_key, None)
+
+    def _save_dispatcher_cursor(self, cursor_key: tuple[int, str], last_pos: tuple[int, int, int], scan_head_blk: int) -> None:
+        now_m = time.monotonic()
+        with self._cache_lock:
+            if len(self._dispatcher_scan_cursors) >= self._max_dispatcher_cursors:
+                expired = [
+                    k for k, v in self._dispatcher_scan_cursors.items()
+                    if (now_m - float(v.get("ts", 0.0))) > self._dispatcher_cursor_ttl
+                ]
+                for k in expired:
+                    self._dispatcher_scan_cursors.pop(k, None)
+                while len(self._dispatcher_scan_cursors) >= self._max_dispatcher_cursors:
+                    self._dispatcher_scan_cursors.pop(next(iter(self._dispatcher_scan_cursors)))
+            self._dispatcher_scan_cursors[cursor_key] = {
+                "last_pos": tuple(int(x) for x in last_pos),
+                "scan_head_blk": int(scan_head_blk),
+                "ts": now_m,
+            }
+
+    def _load_dispatcher_cursor(self, cursor_key: tuple[int, str]) -> dict | None:
+        now_m = time.monotonic()
+        with self._cache_lock:
+            rec = self._dispatcher_scan_cursors.get(cursor_key)
+            if not rec:
+                return None
+            if (now_m - float(rec.get("ts", 0.0))) > self._dispatcher_cursor_ttl:
+                self._dispatcher_scan_cursors.pop(cursor_key, None)
+                return None
+            return dict(rec)
+
+    def _get_escrow_engine_contract(self, w3_i, reg_i, at_blk):
+        if not hasattr(reg_i.functions, "escrowEngine"):
+            return None
+        with self._cache_lock:
+            eng_addr = self._cached_escrow_engine
+        if not eng_addr:
+            raw_eng = self._call_fn(reg_i.functions.escrowEngine(), at_blk)
+            if raw_eng and int(raw_eng, 16) != 0:
+                eng_addr = Web3.to_checksum_address(raw_eng)
+                with self._cache_lock:
+                    self._cached_escrow_engine = eng_addr
+        if not eng_addr or int(eng_addr, 16) == 0:
+            return None
+        return w3_i.eth.contract(
+            address=Web3.to_checksum_address(eng_addr),
+            abi=[
+                {
+                    "inputs": [{"name": "dataId", "type": "uint256"}],
+                    "name": "activeEscrowCount",
+                    "outputs": [{"name": "count", "type": "uint256"}],
+                    "stateMutability": "view",
+                    "type": "function",
+                },
+                {
+                    "inputs": [
+                        {"name": "dataId", "type": "uint256"},
+                        {"name": "buyer", "type": "address"},
+                    ],
+                    "name": "escrowDeposits",
+                    "outputs": [
+                        {"name": "buyer", "type": "address"},
+                        {"name": "released", "type": "bool"},
+                        {"name": "refunded", "type": "bool"},
+                        {"name": "capsuleDelivered", "type": "bool"},
+                        {"name": "seller", "type": "address"},
+                        {"name": "amount", "type": "uint256"},
+                        {"name": "depositTime", "type": "uint256"},
+                        {"name": "disputeWindow", "type": "uint256"},
+                    ],
+                    "stateMutability": "view",
+                    "type": "function",
+                },
+            ],
+        )
+
+    def _has_genuine_key_rotation(
+        self,
+        w3_i,
+        reg_i,
+        d_id: int,
+        cs_buyer: str,
+        at_blk: int,
+        existing_cap: str = "",
+    ) -> bool:
+        """
+        GW-04: Return True ONLY when buyer's live registered RSA public key differs from the key active
+        at the FIRST delivery of the current capsuleHash (ignoring replayed emitTransformedCapsule
+        CapsuleDelivered events with identical capsuleHash, and rejecting same-key re-registrations).
+        """
+        if not hasattr(reg_i.functions, "researcherPublicKeys"):
+            return False
+        live_key = str(self._call_fn(reg_i.functions.researcherPublicKeys(cs_buyer), at_blk) or "")
+        if not live_key.strip():
+            return False
+        live_key_hash = bytes(Web3.keccak(text=live_key))
+        if not (hasattr(reg_i, "events") and hasattr(reg_i.events, "CapsuleDelivered")):
+            return False
+        chunk = max(100, int(DEFAULT_LOG_CHUNK_SIZE))
+        min_blk = max(0, int(at_blk) - chunk * 25)
+        deliv_events = []
+        cur_start = min_blk
+        while cur_start <= at_blk:
+            cur_end = min(at_blk, cur_start + chunk - 1)
+            raw_logs = self._fetch_event_window(
+                reg_i.events.CapsuleDelivered,
+                cur_start,
+                cur_end,
+                {"dataId": d_id, "researcher": cs_buyer},
+            )
+            for ev in raw_logs:
+                ev_did = int(self._event_arg(ev, "dataId") or 0)
+                ev_res = str(self._event_arg(ev, "researcher") or "").strip().lower()
+                if ev_did == d_id and ev_res == cs_buyer.lower():
+                    deliv_events.append(ev)
+            cur_start = cur_end + 1
+        if not deliv_events:
+            return False
+        deliv_events.sort(key=self._log_pos)
+
+        def _cap_hash_bytes(ev) -> bytes:
+            raw_h = self._event_arg(ev, "capsuleHash")
+            if isinstance(raw_h, (bytes, bytearray)):
+                return bytes(raw_h)
+            s = str(raw_h or "").strip().removeprefix("0x").removeprefix("0X")
+            return bytes.fromhex(s) if len(s) == 64 else b""
+
+        target_cap_hash = bytes(Web3.keccak(text=existing_cap)) if existing_cap else _cap_hash_bytes(deliv_events[-1])
+        if not target_cap_hash:
+            target_cap_hash = _cap_hash_bytes(deliv_events[-1])
+        # Walk backwards from the latest delivery while capsuleHash is identical so replayed
+        # emitTransformedCapsule events (same capsuleHash) never mask an earlier key rotation!
+        eff_ev = deliv_events[-1]
+        for ev in reversed(deliv_events):
+            ev_h = _cap_hash_bytes(ev)
+            if ev_h == target_cap_hash:
+                eff_ev = ev
+            else:
+                break
+        eff_pos = self._log_pos(eff_ev)
+        eff_blk = eff_pos[0]
+
+        delivered_key_hash: bytes | None = None
+        if hasattr(reg_i, "events") and hasattr(reg_i.events, "ResearcherKeyRegistered"):
+            key_events = []
+            k_start = min_blk
+            while k_start <= eff_blk:
+                k_end = min(eff_blk, k_start + chunk - 1)
+                raw_klogs = self._fetch_event_window(
+                    reg_i.events.ResearcherKeyRegistered,
+                    k_start,
+                    k_end,
+                    {"researcher": cs_buyer},
+                )
+                for ev in raw_klogs:
+                    ev_res = str(self._event_arg(ev, "researcher") or "").strip().lower()
+                    if ev_res == cs_buyer.lower() and self._log_pos(ev) <= eff_pos:
+                        key_events.append(ev)
+                k_start = k_end + 1
+            if key_events:
+                key_events.sort(key=self._log_pos)
+                deliv_key_str = str(self._event_arg(key_events[-1], "publicKey") or "")
+                delivered_key_hash = bytes(Web3.keccak(text=deliv_key_str))
+
+        if delivered_key_hash is None:
+            try:
+                hist_key = str(self._call_fn(reg_i.functions.researcherPublicKeys(cs_buyer), eff_blk) or "")
+                delivered_key_hash = bytes(Web3.keccak(text=hist_key))
+            except Exception:
+                return False
+
+        return live_key_hash != delivered_key_hash
+
+    def _is_buyer_order_undelivered_at(
+        self,
+        w3_i,
+        reg_i,
+        eng_i,
+        d_id: int,
+        cs_buyer: str,
+        cs_caller: str,
+        at_blk: int,
+    ) -> bool:
+        # 1. Open escrow deposit (EscrowDeposited): amount > 0, not released, not refunded
+        dep = None
+        if hasattr(reg_i.functions, "escrowDeposits"):
+            try:
+                dep = self._call_fn(reg_i.functions.escrowDeposits(d_id, cs_buyer), at_blk)
+            except Exception:
+                dep = None
+        elif eng_i is not None and hasattr(eng_i.functions, "escrowDeposits"):
+            try:
+                dep = self._call_fn(eng_i.functions.escrowDeposits(d_id, cs_buyer), at_blk)
+            except Exception:
+                dep = None
+        if dep is not None and len(dep) >= 6:
+            released = bool(dep[1])
+            refunded = bool(dep[2])
+            capsule_delivered = bool(dep[3])
+            amount = int(dep[5])
+            if amount > 0 and not released and not refunded:
+                if not capsule_delivered:
+                    return True
+                existing_cap = ""
+                if hasattr(reg_i.functions, "buyerCapsules"):
+                    try:
+                        existing_cap = str(
+                            self._call_fn(reg_i.functions.buyerCapsules(d_id, cs_buyer), at_blk, {"from": cs_caller}) or ""
+                        ).strip()
+                    except Exception:
+                        existing_cap = ""
+                if self._has_genuine_key_rotation(w3_i, reg_i, d_id, cs_buyer, at_blk, existing_cap=existing_cap):
+                    return True
+
+        # 2. Direct purchase (AccessGranted) or complimentary grant (DirectAccessGranted)
+        if hasattr(reg_i.functions, "hasActiveAccess") and bool(self._call_fn(reg_i.functions.hasActiveAccess(d_id, cs_buyer), at_blk)):
+            if hasattr(reg_i.functions, "buyerCapsules"):
+                existing_cap = str(
+                    self._call_fn(reg_i.functions.buyerCapsules(d_id, cs_buyer), at_blk, {"from": cs_caller}) or ""
+                ).strip()
+                if not existing_cap:
+                    return True
+                return self._has_genuine_key_rotation(w3_i, reg_i, d_id, cs_buyer, at_blk, existing_cap=existing_cap)
+            return True
+        return False
 
     def is_authorized_dispatcher_for_delivery(self, data_id: int, caller: str, item: dict | None = None) -> bool:
         """
-        DISP-02 (1) & F-04: Verify limited ciphertext read permission for an active custodial dispatcher or
+        GW-04 / DISP-02: Verify limited ciphertext read permission for an active custodial dispatcher or
         per-dataset worker ONLY when:
-          1. caller matches live `capsuleDispatcher` (non-zero, with `dispatcherDisabled[dataId] == False`)
-             OR `isAuthorizedWorker(dataId, caller) == True` (matching GenomicsRegistry.sol:376-379), AND
-          2. `dataId` currently has an active undelivered order (`activeEscrowCount > 0`, OR a recent
-             `AccessGranted` buyer with `hasActiveAccess(dataId, buyer) == True` and empty `buyerCapsules`).
-        Historical completed sales (`accessCount > 0` with capsules already delivered or grants expired) and
-        random EOAs are ALWAYS denied.
+          1. At pinned `scan_head_blk`: dataset `status == 0` (Active) and caller is live `capsuleDispatcher`
+             (`!dispatcherDisabled[dataId]`) OR `isAuthorizedWorker(dataId, caller) == True`.
+          2. Unified descending scan over `EscrowDeposited`, `AccessGranted`, `DirectAccessGranted` ordered by
+             `(blockNumber, transactionIndex, logIndex)` finds an undelivered order (or genuine key rotation
+             ignoring replayed `CapsuleDelivered` with identical `capsuleHash`).
+          3. Hitting the 64-buyer scan cap saves exact `(blockNumber, transactionIndex, logIndex)` cursor and
+             raises `DispatcherScanDeferredError` (HTTP 503) so buyer #65 even in the SAME block is resumed next.
+          4. Right before returning True (200 OK), fetches a FRESH latest block `confirm_blk` (unless caller pinned
+             an explicit integer block tag) and re-verifies Active status, live dispatcher/worker role, AND that
+             the matched buyer's order is still undelivered at `confirm_blk`.
         """
         d_id = int(data_id)
         if d_id <= 0 or not caller or not Web3.is_address(caller):
             return False
         cs_caller = Web3.to_checksum_address(caller)
         caller_l = cs_caller.lower()
+        cursor_key = (d_id, caller_l)
 
         def _check(w3_i, reg_i, tag):
             if not hasattr(reg_i.functions, "capsuleDispatcher") and not hasattr(reg_i.functions, "isAuthorizedWorker"):
                 if self._has_fn("capsuleDispatcher") or self._has_fn("isAuthorizedWorker"):
                     raise ConnectionError("Primary provider missing dispatcher contract interface")
                 return False
-            is_role = False
-            if hasattr(reg_i.functions, "capsuleDispatcher") and hasattr(reg_i.functions, "dispatcherDisabled"):
-                disp_addr = str(self._call_fn(reg_i.functions.capsuleDispatcher(), tag) or "").strip()
-                if disp_addr and int(disp_addr, 16) != 0 and disp_addr.lower() == caller_l:
-                    disabled = bool(self._call_fn(reg_i.functions.dispatcherDisabled(d_id), tag))
-                    if not disabled:
-                        is_role = True
-            if not is_role and hasattr(reg_i.functions, "isAuthorizedWorker"):
-                is_role = bool(self._call_fn(reg_i.functions.isAuthorizedWorker(d_id, cs_caller), tag))
-            if not is_role:
+
+            explicit_int_tag = isinstance(tag, int) or (isinstance(tag, str) and tag.isdigit())
+            if explicit_int_tag:
+                scan_head_blk = int(tag)
+            elif tag and tag != "latest":
+                try:
+                    scan_head_blk = int(w3_i.eth.get_block(tag)["number"])
+                except Exception:
+                    scan_head_blk = int(w3_i.eth.block_number)
+            else:
+                scan_head_blk = int(w3_i.eth.block_number)
+
+            def _verify_role_and_active(at_blk: int) -> tuple[bool, int]:
+                live_acc_cnt = int((item or {}).get("accessCount", 0) or 0)
+                if hasattr(reg_i.functions, "getGenomicData"):
+                    try:
+                        gd = _unpack_genomic_data_tuple(self._call_fn(reg_i.functions.getGenomicData(d_id), at_blk))
+                        if int(gd.get("status", -1)) != 0:
+                            return False, 0
+                        live_acc_cnt = int(gd.get("accessCount", 0) or 0)
+                    except Exception:
+                        if item is not None and "status" in item and int(item.get("status", -1)) != 0:
+                            return False, 0
+                elif item is not None and "status" in item and int(item.get("status", -1)) != 0:
+                    return False, 0
+
+                is_role = False
+                if hasattr(reg_i.functions, "capsuleDispatcher") and hasattr(reg_i.functions, "dispatcherDisabled"):
+                    disp_addr = str(self._call_fn(reg_i.functions.capsuleDispatcher(), at_blk) or "").strip()
+                    if disp_addr and int(disp_addr, 16) != 0 and disp_addr.lower() == caller_l:
+                        if not bool(self._call_fn(reg_i.functions.dispatcherDisabled(d_id), at_blk)):
+                            is_role = True
+                if not is_role and hasattr(reg_i.functions, "isAuthorizedWorker"):
+                    is_role = bool(self._call_fn(reg_i.functions.isAuthorizedWorker(d_id, cs_caller), at_blk))
+                return is_role, live_acc_cnt
+
+            role_ok, live_acc_cnt = _verify_role_and_active(scan_head_blk)
+            if not role_ok:
+                self._clear_dispatcher_cursor(cursor_key)
                 return False
-            if hasattr(reg_i.functions, "activeEscrowCount"):
-                if int(self._call_fn(reg_i.functions.activeEscrowCount(d_id), tag)) > 0:
+
+            eng_i = self._get_escrow_engine_contract(w3_i, reg_i, scan_head_blk)
+
+            def _read_active_escrow_count(at_blk: int) -> int:
+                if hasattr(reg_i.functions, "activeEscrowCount"):
+                    return int(self._call_fn(reg_i.functions.activeEscrowCount(d_id), at_blk))
+                if eng_i is not None and hasattr(eng_i.functions, "activeEscrowCount"):
+                    return int(self._call_fn(eng_i.functions.activeEscrowCount(d_id), at_blk))
+                return 0
+
+            active_escrows = _read_active_escrow_count(scan_head_blk)
+            if active_escrows <= 0 and live_acc_cnt <= 0:
+                self._clear_dispatcher_cursor(cursor_key)
+                return False
+
+            ev_ns = getattr(reg_i, "events", None)
+            event_specs: list[tuple[object, tuple[str, ...]]] = []
+            if ev_ns is not None:
+                if hasattr(ev_ns, "EscrowDeposited"):
+                    event_specs.append((ev_ns.EscrowDeposited, ("buyer", "user", "researcher")))
+                if hasattr(ev_ns, "AccessGranted"):
+                    event_specs.append((ev_ns.AccessGranted, ("researcher", "user", "buyer")))
+                if hasattr(ev_ns, "DirectAccessGranted"):
+                    event_specs.append((ev_ns.DirectAccessGranted, ("recipient", "user", "researcher")))
+
+            # Synthetic mock compatibility: if contract mock has no event interface at all but activeEscrowCount > 0,
+            # still enforce fresh confirm_blk re-verification before returning True.
+            if not event_specs:
+                if active_escrows > 0:
+                    if callable(self._pre_confirm_hook):
+                        self._pre_confirm_hook(d_id, cs_caller, "", scan_head_blk)
+                    confirm_blk = scan_head_blk if explicit_int_tag else int(w3_i.eth.block_number)
+                    c_ok, _ = _verify_role_and_active(confirm_blk)
+                    if not c_ok or _read_active_escrow_count(confirm_blk) <= 0:
+                        self._clear_dispatcher_cursor(cursor_key)
+                        return False
+                    self._clear_dispatcher_cursor(cursor_key)
                     return True
-            elif hasattr(reg_i.functions, "escrowEngine"):
-                with self._cache_lock:
-                    eng_addr = self._cached_escrow_engine
-                if not eng_addr:
-                    raw_eng = self._call_fn(reg_i.functions.escrowEngine(), tag)
-                    if raw_eng and int(raw_eng, 16) != 0:
-                        eng_addr = Web3.to_checksum_address(raw_eng)
-                        with self._cache_lock:
-                            self._cached_escrow_engine = eng_addr
-                if eng_addr and int(eng_addr, 16) != 0:
-                    eng = w3_i.eth.contract(
-                        address=Web3.to_checksum_address(eng_addr),
-                        abi=[
-                            {
-                                "inputs": [{"name": "dataId", "type": "uint256"}],
-                                "name": "activeEscrowCount",
-                                "outputs": [{"name": "count", "type": "uint256"}],
-                                "stateMutability": "view",
-                                "type": "function",
-                            }
-                        ],
-                    )
-                    if int(self._call_fn(eng.functions.activeEscrowCount(d_id), tag)) > 0:
-                        return True
-            acc_cnt = int((item or {}).get("accessCount", 0) or 0)
-            if acc_cnt <= 0:
                 return False
-            if not hasattr(reg_i, "events") or not hasattr(reg_i.events, "AccessGranted"):
-                return False
-            try:
-                head_blk = int(w3_i.eth.get_block(tag)["number"]) if tag and tag != "latest" else int(w3_i.eth.block_number)
-            except Exception:
-                head_blk = int(w3_i.eth.block_number)
+
             chunk = max(100, int(DEFAULT_LOG_CHUNK_SIZE))
-            min_blk = max(0, head_blk - chunk * 25)
-            cur_end = head_blk
+            min_blk = max(0, scan_head_blk - chunk * 25)
+            cursor = self._load_dispatcher_cursor(cursor_key)
+            # Build ordered descending scan segments: (seg_start, seg_end, upper_pos_exclusive)
+            segments: list[tuple[int, int, tuple[int, int, int] | None]] = []
+            if cursor is not None:
+                prev_head = int(cursor.get("scan_head_blk", scan_head_blk))
+                last_pos = tuple(cursor["last_pos"])
+                if scan_head_blk > prev_head:
+                    segments.append((max(min_blk, prev_head + 1), scan_head_blk, None))
+                resume_end = min(scan_head_blk, int(last_pos[0]))
+                if resume_end >= min_blk:
+                    segments.append((min_blk, resume_end, last_pos))
+            else:
+                segments.append((min_blk, scan_head_blk, None))
+
             seen_buyers: set[str] = set()
-            while cur_end >= min_blk:
-                cur_start = max(min_blk, cur_end - chunk + 1)
-                logs = self._fetch_access_granted_window(reg_i, cur_start, cur_end)
-                for ev in reversed(logs):
-                    ev_did = int(getattr(ev.args, "dataId", 0) or 0)
-                    if ev_did != d_id:
-                        continue
-                    raw_buyer = str(getattr(ev.args, "user", "") or getattr(ev.args, "researcher", "") or getattr(ev.args, "buyer", "") or "").strip()
-                    if not raw_buyer or not Web3.is_address(raw_buyer):
-                        continue
-                    b_low = raw_buyer.lower()
-                    if b_low in seen_buyers:
-                        continue
-                    seen_buyers.add(b_low)
-                    cs_buyer = Web3.to_checksum_address(raw_buyer)
-                    if not bool(self._call_fn(reg_i.functions.hasActiveAccess(d_id, cs_buyer), tag)):
-                        continue
-                    if hasattr(reg_i.functions, "buyerCapsules"):
-                        existing_cap = str(
-                            self._call_fn(reg_i.functions.buyerCapsules(d_id, cs_buyer), tag, {"from": cs_caller}) or ""
-                        ).strip()
-                        if existing_cap:
+            last_checked_pos: tuple[int, int, int] | None = None
+
+            for seg_start, seg_end, upper_pos_exclusive in segments:
+                cur_end = seg_end
+                while cur_end >= seg_start:
+                    cur_start = max(seg_start, cur_end - chunk + 1)
+                    merged_events: list[tuple[tuple[int, int, int], str]] = []
+                    for ev_cls, buyer_fields in event_specs:
+                        raw_logs = self._fetch_event_window(ev_cls, cur_start, cur_end, {"dataId": d_id})
+                        for ev in raw_logs:
+                            ev_did = int(self._event_arg(ev, "dataId") or 0)
+                            if ev_did != d_id:
+                                continue
+                            raw_buyer = str(self._event_arg(ev, *buyer_fields) or "").strip()
+                            if not raw_buyer or not Web3.is_address(raw_buyer):
+                                continue
+                            merged_events.append((self._log_pos(ev), raw_buyer))
+                    merged_events.sort(key=lambda pair: pair[0], reverse=True)
+
+                    for pos, raw_buyer in merged_events:
+                        if upper_pos_exclusive is not None and pos >= upper_pos_exclusive:
                             continue
-                    return True
-                if cur_start == 0:
-                    break
-                cur_end = cur_start - 1
+                        b_low = raw_buyer.lower()
+                        if b_low in seen_buyers:
+                            continue
+                        if len(seen_buyers) >= DISPATCHER_MAX_BUYERS_PER_SCAN:
+                            assert last_checked_pos is not None
+                            self._save_dispatcher_cursor(cursor_key, last_checked_pos, scan_head_blk)
+                            raise DispatcherScanDeferredError(
+                                f"Dispatcher order scan reached {DISPATCHER_MAX_BUYERS_PER_SCAN}-buyer window cap "
+                                f"at pos={last_checked_pos}; retry to resume."
+                            )
+                        seen_buyers.add(b_low)
+                        last_checked_pos = pos
+                        cs_buyer = Web3.to_checksum_address(raw_buyer)
+
+                        if self._is_buyer_order_undelivered_at(w3_i, reg_i, eng_i, d_id, cs_buyer, cs_caller, scan_head_blk):
+                            if callable(self._pre_confirm_hook):
+                                self._pre_confirm_hook(d_id, cs_caller, cs_buyer, scan_head_blk)
+                            # GW-04: Re-verify at FRESH latest confirm_blk right before returning 200 OK!
+                            confirm_blk = scan_head_blk if explicit_int_tag else int(w3_i.eth.block_number)
+                            c_role_ok, _ = _verify_role_and_active(confirm_blk)
+                            if not c_role_ok:
+                                self._clear_dispatcher_cursor(cursor_key)
+                                return False
+                            if self._is_buyer_order_undelivered_at(w3_i, reg_i, eng_i, d_id, cs_buyer, cs_caller, confirm_blk):
+                                self._clear_dispatcher_cursor(cursor_key)
+                                return True
+                            # Buyer's order was delivered mid-scan while role & dataset remain active; keep scanning
+                    if cur_start == 0 or cur_start <= seg_start:
+                        break
+                    cur_end = cur_start - 1
+
+            self._clear_dispatcher_cursor(cursor_key)
             return False
 
         return bool(self._call_with_fallback(_check))

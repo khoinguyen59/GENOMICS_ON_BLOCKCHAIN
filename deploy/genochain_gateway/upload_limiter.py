@@ -8,15 +8,18 @@ import time
 import threading
 from ._common import (
     CHUNK_QUOTA_BATCH_BYTES,
+    DEFAULT_MAX_COMMIT_HOLD_SEC,
     DEFAULT_MAX_GLOBAL_UPLOAD_BYTES_PER_HOUR,
     DEFAULT_MAX_TOTAL_PINNED_BYTES,
     DEFAULT_MAX_UPLOADS_PER_HOUR,
     DEFAULT_MAX_UPLOAD_BYTES_PER_HOUR,
+    DEFAULT_ORPHAN_PIN_TTL_SEC,
 )
-from .cid import _normalize_sha256_hex, _try_canonical_multihash
+from .cid import _normalize_sha256_hex, _try_canonical_multihash, validate_cid
 from .netutil import normalize_rate_limit_ip_key
 from .provenance_store import (
     ProvenanceStore,
+    _MultihashPinLockPool,
     _ensure_column,
     _open_sqlite_db,
     _sqlite_write_tx,
@@ -73,6 +76,8 @@ class UploadRateLimiter:
         self._inflight: dict[str, dict] = {}
         self._inflight_mh_claims: dict[str, tuple[str, set[str]]] = {}
         self._inflight_sha_claims: dict[str, tuple[str, set[str]]] = {}
+        self._session_inflight_mhs: dict[str, int] = {}
+        self.pin_lock_pool = _MultihashPinLockPool()
         self._rollback_guards: dict[str, tuple[str, str]] = {}
         self._commit_rollback_verdict: dict[str, bool] = {}
         self._commit_reject_reason: dict[str, str] = {}
@@ -142,6 +147,7 @@ class UploadRateLimiter:
                 "CREATE INDEX IF NOT EXISTS idx_tracked_pins_sha256 ON tracked_pins(sha256)"
             )
             ProvenanceStore.ensure_provenance_tables(self._conn)
+            ProvenanceStore.ensure_upload_sessions_table(self._conn)
             self._conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS gdpr_erased_shas (
@@ -481,13 +487,15 @@ class UploadRateLimiter:
             return self._is_new_unshared_claim_locked(token, multihash)
 
     def has_inflight_mh(self, multihash: str | None) -> bool:
-        """Return True if any upload reservation or rollback guard is currently in-flight for `multihash`."""
+        """Return True if any upload reservation, rollback guard, or mint-session resume is in-flight for `multihash`."""
         mh = str(multihash or "").strip()
         if not mh:
             return False
         with self._lock:
             claim = self._inflight_mh_claims.get(mh)
-            return bool(claim is not None and len(claim[1]) > 0)
+            if claim is not None and len(claim[1]) > 0:
+                return True
+            return int(self._session_inflight_mhs.get(mh, 0)) > 0
 
     def _collect_emptying_deferred_locked(self, token: str | None) -> list[tuple[str, str]]:
         """
@@ -1392,6 +1400,283 @@ class UploadRateLimiter:
             }
             for r in rows
         ]
+
+    def upsert_mint_session_state(
+        self,
+        mint_session_id: str,
+        cids: list[str] | tuple[str, ...],
+        uploader: str,
+        mint_stage: str = "uploaded",
+        *,
+        commit_hash: str = "",
+        commit_tx_hash: str = "",
+        register_tx_hash: str = "",
+        hold_sec: int = DEFAULT_ORPHAN_PIN_TTL_SEC,
+        max_commit_hold_sec: int = DEFAULT_MAX_COMMIT_HOLD_SEC,
+        now_ts: int | None = None,
+    ) -> dict:
+        """
+        IPFS-06: Track per-(mint_session_id, cid) pin holds with finite `max_commit_hold_sec`.
+        Cancelling or completing session #2 deletes ONLY `(session_2, cid)` rows, leaving any
+        concurrent session #1 sharing the same CID/multihash completely intact.
+        """
+        sess_id = str(mint_session_id or "").strip()
+        up_l = str(uploader or "").strip().lower()
+        stage = str(mint_stage or "uploaded").strip().lower()
+        if not sess_id or len(sess_id) > 128 or not up_l:
+            raise ValueError("Valid mint_session_id and uploader are required.")
+        valid_cids: list[tuple[str, str]] = []
+        for raw_c in (cids or []):
+            clean_c = validate_cid(str(raw_c or "").strip())
+            mh = _try_canonical_multihash(clean_c) or ""
+            if mh:
+                valid_cids.append((clean_c, mh))
+        now_i = int(time.time() if now_ts is None else now_ts)
+        eff_hold = max(1, int(hold_sec))
+        eff_max_hold = max(eff_hold, int(max_commit_hold_sec))
+        mhs = [mh for _, mh in valid_cids]
+
+        with self.pin_lock_pool.acquire_multihashes(mhs):
+            with self._lock, _sqlite_write_tx(self._conn):
+                if stage in ("cancelled", "abandoned", "registered", "failed"):
+                    cur = ProvenanceStore.delete_upload_session_rows(
+                        self._conn,
+                        sess_id,
+                        up_l,
+                        [c for c, _ in valid_cids] if valid_cids else None,
+                    )
+                    return {
+                        "mintSessionId": sess_id,
+                        "mintStage": stage,
+                        "released": int(cur.rowcount or 0),
+                        "holdUntil": 0,
+                    }
+                if not valid_cids:
+                    raise ValueError("At least one valid CID is required for active mint session hold.")
+                min_hold_until: int | None = None
+                for clean_c, mh in valid_cids:
+                    prev = ProvenanceStore.select_upload_session_created_at(self._conn, sess_id, clean_c).fetchone()
+                    if prev is not None and str(prev[1] or "").strip().lower() != up_l:
+                        raise PermissionError("Mint session ID is owned by another uploader.")
+                    orig_created = int(prev[0]) if prev is not None else now_i
+                    hold_until = min(now_i + eff_hold, orig_created + eff_max_hold)
+                    ProvenanceStore.upsert_upload_session(
+                        self._conn,
+                        (
+                            sess_id,
+                            clean_c,
+                            mh,
+                            up_l,
+                            stage,
+                            str(commit_hash or "")[:128],
+                            str(commit_tx_hash or "")[:128],
+                            str(register_tx_hash or "")[:128],
+                            orig_created,
+                            now_i,
+                            hold_until,
+                        ),
+                    )
+                    if min_hold_until is None or hold_until < min_hold_until:
+                        min_hold_until = hold_until
+                return {
+                    "mintSessionId": sess_id,
+                    "mintStage": stage,
+                    "heldCount": len(valid_cids),
+                    "holdUntil": int(min_hold_until or 0),
+                }
+
+    def resume_check_and_hold(
+        self,
+        mint_session_id: str,
+        cids: list[str] | tuple[str, ...],
+        uploader: str,
+        *,
+        kubo_adapter=None,
+        commit_hash: str = "",
+        commit_tx_hash: str = "",
+        hold_sec: int = DEFAULT_ORPHAN_PIN_TTL_SEC,
+        max_commit_hold_sec: int = DEFAULT_MAX_COMMIT_HOLD_SEC,
+        now_ts: int | None = None,
+    ) -> dict:
+        """
+        IPFS-06: Atomically synchronize resume-mint pin check & lease extension with GdprErasureReconciler
+        under `_MultihashPinLockPool` (sorted multihash order). Either:
+          - Resume wins first -> verifies all CIDs are live-pinned in Kubo, extends `pending_upload_sessions`
+            & `pending_uploads.uploaded_at` inside BEGIN IMMEDIATE, and commits BEFORE releasing locks; OR
+          - GC won first -> detects missing pin(s), deletes stale session rows, and returns `pinsAlive: False`
+            so caller never submits `reveal` for GC'd CIDs.
+        """
+        sess_id = str(mint_session_id or "").strip()
+        up_l = str(uploader or "").strip().lower()
+        if not sess_id or len(sess_id) > 128 or not up_l:
+            raise ValueError("Valid mint_session_id and uploader are required.")
+        valid_cids: list[tuple[str, str]] = []
+        for raw_c in (cids or []):
+            clean_c = validate_cid(str(raw_c or "").strip())
+            mh = _try_canonical_multihash(clean_c) or ""
+            if mh:
+                valid_cids.append((clean_c, mh))
+        if not valid_cids:
+            raise ValueError("At least one valid CID is required for resume_check_and_hold.")
+        adapter = kubo_adapter if kubo_adapter is not None else self._kubo_adapter
+        now_i = int(time.time() if now_ts is None else now_ts)
+        eff_hold = max(1, int(hold_sec))
+        eff_max_hold = max(eff_hold, int(max_commit_hold_sec))
+        sorted_mhs = sorted({mh for _, mh in valid_cids})
+
+        with self.pin_lock_pool.acquire_multihashes(sorted_mhs):
+            with self._lock:
+                for mh in sorted_mhs:
+                    self._session_inflight_mhs[mh] = int(self._session_inflight_mhs.get(mh, 0)) + 1
+            try:
+                live_pin_cids: set[str] | None = None
+                live_pin_mhs: set[str] | None = None
+                if adapter is not None:
+                    list_fn = getattr(adapter, "list_recursive_pins", None)
+                    if callable(list_fn):
+                        raw_pins = list(list_fn() or [])
+                        live_pin_cids = set(raw_pins)
+                        live_pin_mhs = {
+                            m for m in (_try_canonical_multihash(pc) for pc in raw_pins) if m
+                        }
+                missing: list[str] = []
+                for clean_c, mh in valid_cids:
+                    if live_pin_cids is not None:
+                        if clean_c not in live_pin_cids and (live_pin_mhs is None or mh not in live_pin_mhs):
+                            missing.append(clean_c)
+                    elif adapter is not None and callable(getattr(adapter, "has_pin", None)):
+                        if not bool(adapter.has_pin(clean_c)):
+                            missing.append(clean_c)
+
+                with self._lock, _sqlite_write_tx(self._conn):
+                    if missing:
+                        ProvenanceStore.delete_upload_session_rows(
+                            self._conn, sess_id, up_l, [c for c, _ in valid_cids]
+                        )
+                        return {
+                            "mintSessionId": sess_id,
+                            "pinsAlive": False,
+                            "missingCids": missing,
+                            "holdUntil": 0,
+                        }
+                    # Verify none of the session entries have exceeded finite max_commit_hold_sec
+                    min_hold_until: int | None = None
+                    computed_holds: list[tuple[str, str, int, int]] = []
+                    for clean_c, mh in valid_cids:
+                        prev = ProvenanceStore.select_upload_session_created_at(self._conn, sess_id, clean_c).fetchone()
+                        if prev is not None and str(prev[1] or "").strip().lower() != up_l:
+                            raise PermissionError("Mint session ID is owned by another uploader.")
+                        orig_created = int(prev[0]) if prev is not None else now_i
+                        hold_until = min(now_i + eff_hold, orig_created + eff_max_hold)
+                        if hold_until <= now_i:
+                            missing.append(clean_c)
+                        computed_holds.append((clean_c, mh, orig_created, hold_until))
+                        if min_hold_until is None or hold_until < min_hold_until:
+                            min_hold_until = hold_until
+                    if missing:
+                        ProvenanceStore.delete_upload_session_rows(
+                            self._conn, sess_id, up_l, [c for c, _ in valid_cids]
+                        )
+                        return {
+                            "mintSessionId": sess_id,
+                            "pinsAlive": False,
+                            "missingCids": missing,
+                            "holdUntil": 0,
+                            "reason": "max_commit_hold_expired",
+                        }
+                    for clean_c, mh, orig_created, hold_until in computed_holds:
+                        ProvenanceStore.upsert_upload_session(
+                            self._conn,
+                            (
+                                sess_id,
+                                clean_c,
+                                mh,
+                                up_l,
+                                "committed",
+                                str(commit_hash or "")[:128],
+                                str(commit_tx_hash or "")[:128],
+                                "",
+                                orig_created,
+                                now_i,
+                                hold_until,
+                            ),
+                        )
+                        self._conn.execute(
+                            "UPDATE pending_uploads SET uploaded_at = MAX(uploaded_at, ?) WHERE multihash = ?",
+                            (now_i, mh),
+                        )
+                    return {
+                        "mintSessionId": sess_id,
+                        "pinsAlive": True,
+                        "missingCids": [],
+                        "holdUntil": int(min_hold_until or 0),
+                    }
+            finally:
+                with self._lock:
+                    for mh in sorted_mhs:
+                        rem = int(self._session_inflight_mhs.get(mh, 0)) - 1
+                        if rem <= 0:
+                            self._session_inflight_mhs.pop(mh, None)
+                        else:
+                            self._session_inflight_mhs[mh] = rem
+
+    def handle_mint_state_payload(
+        self,
+        uploader: str,
+        payload: dict,
+        *,
+        kubo_adapter=None,
+        default_hold_sec: int = DEFAULT_ORPHAN_PIN_TTL_SEC,
+        max_commit_hold_sec: int = DEFAULT_MAX_COMMIT_HOLD_SEC,
+        now_ts: int | None = None,
+    ) -> tuple[int, dict]:
+        """Validate and dispatch POST /api/v0/upload/mint-state JSON body (keeps server.py compact)."""
+        if not isinstance(payload, dict):
+            return 400, {"error": "Expected JSON object body for mint-state."}
+        sess_id = str(payload.get("mintSessionId") or payload.get("mint_session_id") or "").strip()
+        action = str(payload.get("action") or "state").strip().lower()
+        cids = payload.get("cids") or []
+        if not isinstance(cids, list) or len(cids) > 16:
+            return 400, {"error": "Field 'cids' must be a list of 1..16 canonical CIDs."}
+        req_hold = payload.get("holdSec")
+        eff_hold = default_hold_sec
+        if req_hold is not None:
+            try:
+                eff_hold = max(1, min(int(req_hold), int(max_commit_hold_sec)))
+            except Exception:
+                return 400, {"error": "Invalid holdSec parameter."}
+        try:
+            if action == "resume_check_and_hold":
+                res = self.resume_check_and_hold(
+                    sess_id,
+                    cids,
+                    uploader,
+                    kubo_adapter=kubo_adapter,
+                    commit_hash=str(payload.get("commitHash") or ""),
+                    commit_tx_hash=str(payload.get("commitTxHash") or ""),
+                    hold_sec=eff_hold,
+                    max_commit_hold_sec=max_commit_hold_sec,
+                    now_ts=now_ts,
+                )
+                return 200, res
+            stage = str(payload.get("mintStage") or payload.get("stage") or "uploaded").strip().lower()
+            res = self.upsert_mint_session_state(
+                sess_id,
+                cids,
+                uploader,
+                stage,
+                commit_hash=str(payload.get("commitHash") or ""),
+                commit_tx_hash=str(payload.get("commitTxHash") or ""),
+                register_tx_hash=str(payload.get("registerTxHash") or ""),
+                hold_sec=eff_hold,
+                max_commit_hold_sec=max_commit_hold_sec,
+                now_ts=now_ts,
+            )
+            return 200, res
+        except PermissionError as perr:
+            return 403, {"error": str(perr)}
+        except ValueError as verr:
+            return 400, {"error": str(verr)}
 
     def close(self) -> None:
         with self._lock:

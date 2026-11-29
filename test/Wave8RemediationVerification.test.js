@@ -385,7 +385,7 @@ try:
         assert root2_mh in srv.gateway_catalog_index._public_metadata_mhs
 
     # T3: Alice uploads DAG-PB ROOT_CID containing child LEAF_CID -> immediate unauth GET /ipfs/<LEAF_CID> MUST be 401!
-    conn.request("POST", "/api/v0/upload", body=ROOT_BYTES, headers=sign_upload(ALICE, ROOT_BYTES, "w8-m01-t3-alice-01"))
+    conn.request("POST", "/api/v0/upload", body=ROOT_BYTES, headers=sign_upload(ALICE, ROOT_BYTES, "w8m01t3alice0001"))
     r_up1 = conn.getresponse(); body_up1 = r_up1.read()
     assert r_up1.status == 200, f"T3 upload failed: {r_up1.status} {body_up1}"
 
@@ -394,7 +394,7 @@ try:
     assert r_leak_leaf.status == 401, f"T3 FAIL: unauth GET /ipfs/<LEAF_CID> leaked HTTP {r_leak_leaf.status}!"
 
     # T3b: Alice uploads ROOT2_CID (already cached as Attacker's public metadataCid!) -> immediate unauth GET MUST be 401!
-    conn.request("POST", "/api/v0/upload", body=ROOT2_BYTES, headers=sign_upload(ALICE, ROOT2_BYTES, "w8-m01-t3b-alice-1"))
+    conn.request("POST", "/api/v0/upload", body=ROOT2_BYTES, headers=sign_upload(ALICE, ROOT2_BYTES, "w8m01t3balice001"))
     r_up2 = conn.getresponse(); body_up2 = r_up2.read()
     # Wait: ROOT2_CID was already registered on-chain by Attacker (dataId=2), so Alice's upload either gets 403 (first-registrant)
     # OR if Alice was first-registrant/unregistered on-chain, 200. Verify T3b with Attacker registering ROOT2_CID as metadataCid
@@ -420,7 +420,7 @@ try:
     cat = srv.gateway_catalog_index
     with cat._lock:
         cat._public_metadata_mhs.add(root3_mh)
-    conn.request("POST", "/api/v0/upload", body=ROOT3_BYTES, headers=sign_upload(ALICE, ROOT3_BYTES, "w8-m01-t3b-alice-2"))
+    conn.request("POST", "/api/v0/upload", body=ROOT3_BYTES, headers=sign_upload(ALICE, ROOT3_BYTES, "w8m01t3balice002"))
     r_up3 = conn.getresponse(); body_up3 = r_up3.read()
     assert r_up3.status == 200, f"T3b upload failed: {r_up3.status} {body_up3}"
     conn.request("GET", f"/ipfs/{ROOT3_CID}")
@@ -812,12 +812,12 @@ try:
 
     conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
     # Matching /v1/ipfs/<cid> URI MUST return 200!
-    conn.request("GET", f"/v1/ipfs/{CID_R}", headers=make_v2_headers(f"https://gw.genochain.test/v1/ipfs/{CID_R}", "w8-v1-ok-00000001"))
+    conn.request("GET", f"/v1/ipfs/{CID_R}", headers=make_v2_headers(f"https://gw.genochain.test/v1/ipfs/{CID_R}", "w8v1ok0000000001"))
     r_v1_ok = conn.getresponse(); body_v1_ok = r_v1_ok.read()
     assert r_v1_ok.status == 200 and body_v1_ok == BLOB, f"S6-L01 FAIL: /v1/ipfs/ valid URI got {r_v1_ok.status} {body_v1_ok}"
 
     # Bare /ipfs/<cid> URI replayed against /v1/ipfs/<cid> MUST return 401!
-    conn.request("GET", f"/v1/ipfs/{CID_R}", headers=make_v2_headers(f"https://gw.genochain.test/ipfs/{CID_R}", "w8-v1-mismatch-01"))
+    conn.request("GET", f"/v1/ipfs/{CID_R}", headers=make_v2_headers(f"https://gw.genochain.test/ipfs/{CID_R}", "w8v1mismatch0001"))
     r_v1_bad = conn.getresponse(); r_v1_bad.read()
     assert r_v1_bad.status == 401, f"S6-L01 FAIL: /ipfs/ URI accepted on /v1/ipfs/ route ({r_v1_bad.status})"
     conn.close()

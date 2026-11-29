@@ -962,8 +962,16 @@ def unwrap_seed_key_envelope(
 class OnDemandSeedVault:
     """
     DISP-01: Demo/seed-only custodial envelope store that keeps ONLY encrypted envelopes in RAM
-    between deliveries, unwraps a single dataset's DEK(s) on-demand into mutable `bytearray`s,
-    and scrubs those buffers to all-zeros immediately after capsule packaging.
+    between deliveries, unwraps a single dataset's DEK(s) strictly on-demand inside
+    `checkout_ephemeral_keys()` into mutable `bytearray`s (NEVER bulk-decrypting all DEKs on
+    `reload()`), and scrubs those `bytearray` buffers to all-zeros immediately on exit.
+
+    Honest CPython Memory-Scrubbing Scope (DISP-01):
+    `wipe_bytearray()` overwrites the mutable `bytearray` backing buffer in-place, minimizing
+    exposure window in application RAM. However, CPython does not guarantee deterministic erasure
+    of immutable temporary `bytes`/`str` objects created inside `cryptography`/JSON/stdlib internals
+    or heap allocator freed pages. Production non-demo custody MUST use hardware KMS/HSM enclaves
+    (`--kms-cmd` / KMS envelope mode) or disable custodial dispatch entirely (`disableCapsuleDispatcher()`).
     """
 
     def __init__(self, vault_file: str | None, base_dir: str):
@@ -992,7 +1000,26 @@ class OnDemandSeedVault:
     def keys(self):
         return self._items_by_id.keys()
 
+    @staticmethod
+    def _validate_envelope_structure(envelope_hex: object, label: str, data_id: int) -> None:
+        if not isinstance(envelope_hex, str) or not envelope_hex.strip():
+            raise ValueError(f"Malformed {label} for dataId={data_id}: expected non-empty hex string.")
+        clean_hex = envelope_hex.strip().removeprefix("0x").removeprefix("0X")
+        try:
+            blob = bytes.fromhex(clean_hex)
+        except ValueError as err:
+            raise ValueError(f"Malformed {label} for dataId={data_id}: invalid hex ({err}).") from err
+        if len(blob) < 12 + 16:
+            raise ValueError(
+                f"Malformed {label} for dataId={data_id}: truncated AES-GCM nonce or authentication tag."
+            )
+
     def reload(self) -> None:
+        """
+        DISP-01: Load and structurally validate encrypted seed envelopes WITHOUT bulk-decrypting
+        any DEKs or loading the master vault key at startup. Actual decryption happens strictly
+        on-demand per dataset inside `checkout_ephemeral_keys(data_id)`.
+        """
         if not self._vault_file or not os.path.exists(self._vault_file):
             self._vault_data = {}
             self._items_by_id = {}
@@ -1006,63 +1033,34 @@ class OnDemandSeedVault:
         aad_required = bool(data.get("aadBinding") or vault_ver >= 3)
         usage_prof = str(data.get("usageProfile") or "demo-seed-only").strip()
         seed_items = data.get("seeds", [])
-        needs_local_key = any(
-            isinstance(it, dict)
-            and (
-                ("encryptedKeyEnvelopeHex" in it and "kmsKeyEnvelope" not in it)
-                or ("encryptedSummaryKeyEnvelopeHex" in it and "kmsSummaryKeyEnvelope" not in it)
-            )
-            for it in seed_items
-        )
-        ephemeral_vkey = (
-            bytearray(load_dispatcher_vault_key(self._base_dir, vault_data=data, vault_file=self._vault_file))
-            if needs_local_key
-            else None
-        )
+        if not isinstance(seed_items, list):
+            raise ValueError("Invalid custodial vault 'seeds' field: expected list.")
         parsed_items: dict[int, dict] = {}
-        try:
-            for item in seed_items:
-                if not isinstance(item, dict):
-                    continue
-                if "aesKeyHex" in item or "summaryKeyHex" in item:
-                    raise ValueError(
-                        f"Plaintext AES key detected in vault for dataId={item.get('dataId')} - blocked by INV-01."
-                    )
-                d_id = int(item["dataId"])
-                # Validate envelope integrity & AAD binding at load time, then immediately zero temporary buffers!
-                if "kmsKeyEnvelope" in item:
-                    tmp_hex = _invoke_kms_decrypt(item["kmsKeyEnvelope"], expected_data_id=d_id, key_role="raw")
-                    tmp_b = bytearray.fromhex(tmp_hex)
-                    wipe_bytearray(tmp_b)
-                elif "encryptedKeyEnvelopeHex" in item and ephemeral_vkey is not None:
-                    tmp_b = unwrap_seed_key_envelope_bytes(
-                        item["encryptedKeyEnvelopeHex"],
-                        ephemeral_vkey,
-                        data_id=d_id,
-                        key_role="raw",
-                        vault_version=vault_ver,
-                        allow_legacy_no_aad=(not aad_required),
-                    )
-                    wipe_bytearray(tmp_b)
-                else:
-                    continue
-                if "kmsSummaryKeyEnvelope" in item:
-                    tmp_s_hex = _invoke_kms_decrypt(item["kmsSummaryKeyEnvelope"], expected_data_id=d_id, key_role="summary")
-                    tmp_sb = bytearray.fromhex(tmp_s_hex)
-                    wipe_bytearray(tmp_sb)
-                elif "encryptedSummaryKeyEnvelopeHex" in item and ephemeral_vkey is not None:
-                    tmp_sb = unwrap_seed_key_envelope_bytes(
-                        item["encryptedSummaryKeyEnvelopeHex"],
-                        ephemeral_vkey,
-                        data_id=d_id,
-                        key_role="summary",
-                        vault_version=vault_ver,
-                        allow_legacy_no_aad=(not aad_required),
-                    )
-                    wipe_bytearray(tmp_sb)
-                parsed_items[d_id] = dict(item)
-        finally:
-            wipe_bytearray(ephemeral_vkey)
+        for item in seed_items:
+            if not isinstance(item, dict):
+                continue
+            if "aesKeyHex" in item or "summaryKeyHex" in item:
+                raise ValueError(
+                    f"Plaintext AES key detected in vault for dataId={item.get('dataId')} - blocked by INV-01."
+                )
+            d_id = int(item["dataId"])
+            if d_id <= 0:
+                raise ValueError(f"Invalid dataset id in vault: {d_id}")
+            if "kmsKeyEnvelope" in item:
+                if not item["kmsKeyEnvelope"]:
+                    raise ValueError(f"Empty kmsKeyEnvelope for dataId={d_id}.")
+            elif "encryptedKeyEnvelopeHex" in item:
+                self._validate_envelope_structure(item["encryptedKeyEnvelopeHex"], "encryptedKeyEnvelopeHex", d_id)
+            else:
+                continue
+            if "kmsSummaryKeyEnvelope" in item:
+                if not item["kmsSummaryKeyEnvelope"]:
+                    raise ValueError(f"Empty kmsSummaryKeyEnvelope for dataId={d_id}.")
+            elif "encryptedSummaryKeyEnvelopeHex" in item:
+                self._validate_envelope_structure(
+                    item["encryptedSummaryKeyEnvelopeHex"], "encryptedSummaryKeyEnvelopeHex", d_id
+                )
+            parsed_items[d_id] = dict(item)
 
         self._vault_ver = vault_ver
         self._aad_required = aad_required
@@ -1400,6 +1398,10 @@ class ArtifactVerificationError(ValueError):
     """Base error raised when pre-delivery ciphertext hash or DEK authentication fails (DISP-02)."""
 
 
+class ArtifactMetadataUnavailableError(RuntimeError):
+    """Transient fail-closed error raised when on-chain artifact hashes cannot be reliably fetched/parsed (DISP-02)."""
+
+
 class ArtifactHashMismatchError(ArtifactVerificationError):
     """Raised when streamed IPFS artifact SHA-256 does not match the on-chain hash anchor."""
 
@@ -1601,7 +1603,7 @@ def _open_dispatcher_artifact_stream(
         full_uri = f"{uri_scheme}://{eff_dom}{uri_base_path}/ipfs/{encoded_cid}"
         req_url = f"{parsed.scheme}://{parsed.netloc}{base_path}/ipfs/{encoded_cid}"
         ts_now = int(time.time())
-        nonce = f"disp-{os.urandom(12).hex()}"
+        nonce = f"disp{os.urandom(16).hex()}"
         issued = datetime.fromtimestamp(ts_now, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         exp = datetime.fromtimestamp(ts_now + 180, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         siwe_msg = "\n".join(
@@ -1681,18 +1683,52 @@ def verify_dataset_artifacts_before_delivery(
         if isinstance(raw_hash_raw, (bytes, bytearray))
         else str(raw_hash_raw or "").strip().lower().removeprefix("0x")
     )
+    def _parse_bytes32_hex(val, label: str) -> str:
+        if isinstance(val, (bytes, bytearray)):
+            if len(val) != 32:
+                raise ArtifactMetadataUnavailableError(
+                    f"Malformed {label} from getArtifactHashes({data_id}): expected 32 bytes, got {len(val)}."
+                )
+            return bytes(val).hex().lower()
+        if isinstance(val, str):
+            clean = val.strip().lower().removeprefix("0x")
+            if len(clean) == 64 and all(c in "0123456789abcdef" for c in clean):
+                return clean
+        raise ArtifactMetadataUnavailableError(
+            f"Malformed {label} from getArtifactHashes({data_id}): expected 32-byte bytes32."
+        )
+
     expected_sum_sha = ""
-    if hasattr(registry.functions, "getArtifactHashes"):
+    if sum_cid:
+        if not hasattr(registry.functions, "getArtifactHashes"):
+            raise ArtifactMetadataUnavailableError(
+                f"Registry ABI missing getArtifactHashes(uint256) for dataId={data_id}; "
+                "refusing to skip summaryHash integrity verification (DISP-02)."
+            )
         try:
             ah = registry.functions.getArtifactHashes(int(data_id)).call()
-            if ah and len(ah) >= 2:
-                expected_sum_sha = (
-                    Web3.to_hex(ah[1])[2:].lower()
-                    if isinstance(ah[1], (bytes, bytearray))
-                    else str(ah[1] or "").strip().lower().removeprefix("0x")
-                )
-        except Exception:
+        except Exception as rpc_err:
+            raise ArtifactMetadataUnavailableError(
+                f"RPC failure calling getArtifactHashes({data_id}): {rpc_err}"
+            ) from rpc_err
+        if not isinstance(ah, (tuple, list)) or len(ah) != 3:
+            raise ArtifactMetadataUnavailableError(
+                f"Malformed getArtifactHashes({data_id}) tuple: expected 3 bytes32 entries, got {type(ah).__name__}."
+            )
+        ah_raw = _parse_bytes32_hex(ah[0], "rawHash")
+        ah_sum = _parse_bytes32_hex(ah[1], "summaryHash")
+        ah_meta = _parse_bytes32_hex(ah[2], "metadataHash")
+        zero_32 = "00" * 32
+        if ah_sum != zero_32:
+            expected_sum_sha = ah_sum
+        elif ah_raw != zero_32 and ah_sum == zero_32 and ah_meta == zero_32:
+            # Verified legacy single-anchor record (raw != 0, sum == 0, meta == 0): summaryHash legitimately unset
             expected_sum_sha = ""
+        else:
+            raise ArtifactMetadataUnavailableError(
+                f"Unexpected zero summaryHash on non-legacy getArtifactHashes({data_id}) "
+                f"(raw_zero={ah_raw == zero_32}, meta_zero={ah_meta == zero_32}); refusing unverified delivery."
+            )
 
     with _open_dispatcher_artifact_stream(
         raw_cid,
@@ -5000,7 +5036,7 @@ def main():
                             buyer=buyer,
                         )
                         continue
-                    except (urllib.error.URLError, TimeoutError, ConnectionError, OSError) as net_err:
+                    except (ArtifactMetadataUnavailableError, urllib.error.URLError, TimeoutError, ConnectionError, OSError) as net_err:
                         mark_pending_order(
                             pending_orders,
                             order_key,

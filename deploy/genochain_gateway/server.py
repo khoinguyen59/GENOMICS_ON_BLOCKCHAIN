@@ -601,7 +601,7 @@ def create_gateway_server(
                     self.send_header("Vary", "Origin")
                 self.send_header(
                     "Access-Control-Allow-Headers",
-                    "Content-Type, X-GenoChain-Data-Id, X-GenoChain-Address, X-GenoChain-Timestamp, X-GenoChain-Nonce, X-GenoChain-Signature, X-GenoChain-Content-Sha256, X-GenoChain-Filename, X-GenoChain-Domain, X-GenoChain-Uri",
+                    "Content-Type, X-GenoChain-Data-Id, X-GenoChain-Address, X-GenoChain-Timestamp, X-GenoChain-Nonce, X-GenoChain-Signature, X-GenoChain-Content-Sha256, X-GenoChain-Filename, X-GenoChain-Domain, X-GenoChain-Uri, X-GenoChain-Mint-Session-Id",
                 )
                 self.send_header(
                     "Access-Control-Expose-Headers",
@@ -996,7 +996,7 @@ def create_gateway_server(
                     self._post_unread_cl = int(_cl_s)
 
             path_only = self.path.split("?", 1)[0]
-            if path_only != "/api/v0/upload":
+            if path_only not in ("/api/v0/upload", "/api/v0/upload/mint-state"):
                 self._send_json(404, {"error": "Not found"}, early_abort_post=True)
                 return
 
@@ -1119,7 +1119,7 @@ def create_gateway_server(
             req_host_hdr = (self.headers.get("Host") or "").strip().lower()
             if not claimed_domain and not claimed_uri and not eff_expected_siwe_domain and int(chain_id) in (31337, 1337):
                 claimed_domain = local_domain_box[0]
-                claimed_uri = f"http://{claimed_domain}{eff_gateway_base_path}/api/v0/upload"
+                claimed_uri = f"http://{claimed_domain}{eff_gateway_base_path}{path_only}"
             bound_domain_target = eff_expected_siwe_domain or (req_host_hdr if (req_host_hdr and ":" in req_host_hdr) else local_domain_box[0])
 
             ok_sig, sig_reason, recovered_addr, norm_sha = verify_siwe_upload_request(
@@ -1136,7 +1136,7 @@ def create_gateway_server(
                 claimed_domain=claimed_domain or None,
                 claimed_uri=claimed_uri or None,
                 expected_domain=bound_domain_target or None,
-                expected_path="/api/v0/upload",
+                expected_path=path_only,
                 expected_base_path=eff_gateway_base_path or None,
                 require_domain_binding=bool(eff_expected_siwe_domain),
             )
@@ -1164,17 +1164,53 @@ def create_gateway_server(
                 inflight_nonces.add(nonce_flight_key)
 
             try:
-                self._handle_authenticated_post_upload(
-                    client_ip=client_ip,
-                    recovered_addr=recovered_addr,
-                    norm_sha=norm_sha,
-                    nonce=nonce,
-                    filename=filename,
-                    now_val=now_val,
-                )
+                if path_only == "/api/v0/upload/mint-state":
+                    self._handle_authenticated_mint_state(
+                        client_ip=client_ip,
+                        recovered_addr=recovered_addr,
+                        norm_sha=norm_sha,
+                        nonce=nonce,
+                        now_val=now_val,
+                    )
+                else:
+                    self._handle_authenticated_post_upload(
+                        client_ip=client_ip,
+                        recovered_addr=recovered_addr,
+                        norm_sha=norm_sha,
+                        nonce=nonce,
+                        filename=filename,
+                        now_val=now_val,
+                    )
             finally:
                 with inflight_nonces_lock:
                     inflight_nonces.discard(nonce_flight_key)
+
+        def _handle_authenticated_mint_state(self, *, client_ip: str, recovered_addr: str, norm_sha: str, nonce: str, now_val: int):
+            if not upload_ip_limiter.allow(client_ip):
+                self._send_json(429, {"error": "Per-IP upload request rate limit exceeded."}, early_abort_post=True)
+                return
+            cl_val = self._post_unread_cl
+            if cl_val is None or cl_val <= 0 or cl_val > 65_536:
+                self._send_json(400, {"error": "Mint-state body requires 1..65536 byte Content-Length."}, early_abort_post=True)
+                return
+            raw_body = self.rfile.read(cl_val)
+            self._post_unread_cl = 0
+            if len(raw_body) != cl_val or hashlib.sha256(raw_body).hexdigest().lower() != norm_sha:
+                self._send_json(400, {"error": "Mint-state body SHA-256 mismatch."})
+                return
+            st_n = nonces.consume_checked(recovered_addr, nonce, now_ts=now_val, namespace="upload", client_ip=client_ip)
+            if st_n != "ok":
+                self._send_json(429 if "saturated" in st_n else 401, {"error": f"Mint-state nonce rejected ({st_n})."})
+                return
+            try:
+                payload = json.loads(raw_body.decode("utf-8"))
+            except Exception:
+                self._send_json(400, {"error": "Invalid JSON body for mint-state."})
+                return
+            code, body = upload_limiter.handle_mint_state_payload(
+                recovered_addr, payload, kubo_adapter=kubo_adapter, now_ts=now_val
+            )
+            self._send_json(code, body)
 
         def _handle_authenticated_post_upload(
             self,
@@ -1966,6 +2002,14 @@ def create_gateway_server(
                     return
                 if pin_mh or upload_child_mhs:
                     catalog_index.invalidate_dag_refs_cache(pin_mh, child_mhs=upload_child_mhs)
+                mint_sess_hdr = (self.headers.get("X-GenoChain-Mint-Session-Id") or "").strip()
+                if mint_sess_hdr and len(mint_sess_hdr) <= 128:
+                    try:
+                        upload_limiter.upsert_mint_session_state(
+                            mint_sess_hdr, [pin_res["cid"]], recovered_addr, "uploaded", now_ts=now_val
+                        )
+                    except Exception:
+                        pass
             finally:
                 if acquired_inflight_mhs:
                     catalog_index.release_inflight_private_mhs(acquired_inflight_mhs)

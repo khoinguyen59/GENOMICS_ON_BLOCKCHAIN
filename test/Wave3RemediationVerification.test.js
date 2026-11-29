@@ -165,10 +165,10 @@ with tempfile.TemporaryDirectory() as td:
     try:
         # 502 #1: get_genomic_data RPC error
         reg.mode = "fail_gd"
-        assert_sanitized_502(urllib.request.Request(f"http://127.0.0.1:{port}/ipfs/{CID_PRIV}", headers=sign_get(BUYER, CID_PRIV, 1, now, "f52-nonce-gd-000001")))
+        assert_sanitized_502(urllib.request.Request(f"http://127.0.0.1:{port}/ipfs/{CID_PRIV}", headers=sign_get(BUYER, CID_PRIV, 1, now, "f52noncegd000001")))
         # 502 #2: has_active_access RPC error
         reg.mode = "fail_access"
-        assert_sanitized_502(urllib.request.Request(f"http://127.0.0.1:{port}/ipfs/{CID_PRIV}", headers=sign_get(BUYER, CID_PRIV, 1, now, "f52-nonce-acc-00001")))
+        assert_sanitized_502(urllib.request.Request(f"http://127.0.0.1:{port}/ipfs/{CID_PRIV}", headers=sign_get(BUYER, CID_PRIV, 1, now, "f52nonceacc00001")))
         # 502 #3: Kubo stream fetch error (even on unauth public metadata GET!)
         reg.mode = "ok"
         kubo.mode = "fail_fetch"
@@ -178,14 +178,14 @@ with tempfile.TemporaryDirectory() as td:
         kubo.mode = "ok"
         b = b"payload-f52"
         sha = hashlib.sha256(b).hexdigest()
-        assert_sanitized_502(urllib.request.Request(f"http://127.0.0.1:{port}/api/v0/upload", data=b, headers=sign_up(BUYER, sha, now, "f52-nonce-elig-0001"), method="POST"))
+        assert_sanitized_502(urllib.request.Request(f"http://127.0.0.1:{port}/api/v0/upload", data=b, headers=sign_up(BUYER, sha, now, "f52nonceelig0001"), method="POST"))
         # 502 #5: Kubo add_stream upload error
         reg.mode = "ok"
         kubo.mode = "fail_add"
-        assert_sanitized_502(urllib.request.Request(f"http://127.0.0.1:{port}/api/v0/upload", data=b, headers=sign_up(OWNER, sha, now, "f52-nonce-add-00001"), method="POST"))
+        assert_sanitized_502(urllib.request.Request(f"http://127.0.0.1:{port}/api/v0/upload", data=b, headers=sign_up(OWNER, sha, now, "f52nonceadd00001"), method="POST"))
         # 502 #6: Kubo pin error
         kubo.mode = "fail_pin"
-        assert_sanitized_502(urllib.request.Request(f"http://127.0.0.1:{port}/api/v0/upload", data=b, headers=sign_up(OWNER, sha, now, "f52-nonce-pin-00001"), method="POST"))
+        assert_sanitized_502(urllib.request.Request(f"http://127.0.0.1:{port}/api/v0/upload", data=b, headers=sign_up(OWNER, sha, now, "f52noncepin00001"), method="POST"))
         # 404 sanitized JSON (never leaks internal Kubo URL/token from FileNotFoundError)
         kubo.mode = "ok"
         try:
@@ -272,14 +272,14 @@ with tempfile.TemporaryDirectory() as td:
     try:
         # 1. Owner downloads own Paused (status==1) rawCid & metadataCid -> 200 OK
         for idx, c in enumerate((CID_RAW, CID_META)):
-            req = urllib.request.Request(f"http://127.0.0.1:{port}/ipfs/{c}", headers=sign_get(OWNER, c, 1, now, f"f73-owner-paused-000{idx}"))
+            req = urllib.request.Request(f"http://127.0.0.1:{port}/ipfs/{c}", headers=sign_get(OWNER, c, 1, now, f"f73ownerpaused000{idx}"))
             with urllib.request.urlopen(req, timeout=5) as r:
                 assert r.status == 200 and r.read() == b"CIPHERTEXT_PAUSED_OK"
                 assert r.headers.get("X-GenoChain-Access-Role") == "owner"
 
         # 2. Licensed buyer on Paused dataset -> strictly 403!
         try:
-            urllib.request.urlopen(urllib.request.Request(f"http://127.0.0.1:{port}/ipfs/{CID_RAW}", headers=sign_get(BUYER, CID_RAW, 1, now, "f73-buyer-paused-0001")), timeout=5)
+            urllib.request.urlopen(urllib.request.Request(f"http://127.0.0.1:{port}/ipfs/{CID_RAW}", headers=sign_get(BUYER, CID_RAW, 1, now, "f73buyerpaused0001")), timeout=5)
             raise AssertionError("Buyer should NOT download Paused dataset!")
         except urllib.error.HTTPError as e:
             assert e.code == 403, f"Expected 403 for buyer on Paused, got {e.code}"
@@ -293,7 +293,7 @@ with tempfile.TemporaryDirectory() as td:
 
         # 4. Cross-owner attacker aliasing victim's CID on their own Paused dataset #2 -> strictly 403!
         try:
-            urllib.request.urlopen(urllib.request.Request(f"http://127.0.0.1:{port}/ipfs/{CID_RAW}", headers=sign_get(ATTACKER, CID_RAW, 2, now, "f73-atk-paused-00001")), timeout=5)
+            urllib.request.urlopen(urllib.request.Request(f"http://127.0.0.1:{port}/ipfs/{CID_RAW}", headers=sign_get(ATTACKER, CID_RAW, 2, now, "f73atkpaused00001")), timeout=5)
             raise AssertionError("Attacker aliasing victim CID on Paused dummy dataset must be 403!")
         except urllib.error.HTTPError as e:
             assert e.code == 403, f"Expected 403 on cross-owner Paused alias, got {e.code}"
@@ -301,7 +301,7 @@ with tempfile.TemporaryDirectory() as td:
         # 5. Owner on Revoked (status==2) dataset -> strictly 403!
         reg.status = 2
         try:
-            urllib.request.urlopen(urllib.request.Request(f"http://127.0.0.1:{port}/ipfs/{CID_RAW}", headers=sign_get(OWNER, CID_RAW, 1, now, "f73-owner-revoked-001")), timeout=5)
+            urllib.request.urlopen(urllib.request.Request(f"http://127.0.0.1:{port}/ipfs/{CID_RAW}", headers=sign_get(OWNER, CID_RAW, 1, now, "f73ownerrevoked001")), timeout=5)
             raise AssertionError("Owner must NOT download Revoked dataset!")
         except urllib.error.HTTPError as e:
             assert e.code == 403, f"Expected 403 for owner on Revoked, got {e.code}"
@@ -381,7 +381,7 @@ with tempfile.TemporaryDirectory() as td:
         for i in range(2):
             body = bytes([65 + i]) * 1024
             sha = hashlib.sha256(body).hexdigest()
-            req = urllib.request.Request(f"http://127.0.0.1:{port}/api/v0/upload", data=body, headers=sign_up(SYBILS[i], sha, now, f"f51-sybil-ok-0000{i}", "203.0.113.55"), method="POST")
+            req = urllib.request.Request(f"http://127.0.0.1:{port}/api/v0/upload", data=body, headers=sign_up(SYBILS[i], sha, now, f"f51sybilok000000{i}", "203.0.113.55"), method="POST")
             with urllib.request.urlopen(req, timeout=5) as r:
                 assert r.status == 200
 
@@ -389,7 +389,7 @@ with tempfile.TemporaryDirectory() as td:
         for i in range(2, 5):
             body = bytes([65 + i]) * 1024
             sha = hashlib.sha256(body).hexdigest()
-            req = urllib.request.Request(f"http://127.0.0.1:{port}/api/v0/upload", data=body, headers=sign_up(SYBILS[i], sha, now, f"f51-sybil-blk-000{i}", "203.0.113.55"), method="POST")
+            req = urllib.request.Request(f"http://127.0.0.1:{port}/api/v0/upload", data=body, headers=sign_up(SYBILS[i], sha, now, f"f51sybilblk00000{i}", "203.0.113.55"), method="POST")
             try:
                 urllib.request.urlopen(req, timeout=5)
                 raise AssertionError(f"Sybil EOA #{i} bypassed per-IP byte quota!")
@@ -399,7 +399,7 @@ with tempfile.TemporaryDirectory() as td:
         # Honest donor from DIFFERENT IP STILL succeeds 200 (global budget preserved!)
         hbody = b"H" * 1024
         hsha = hashlib.sha256(hbody).hexdigest()
-        hreq = urllib.request.Request(f"http://127.0.0.1:{port}/api/v0/upload", data=hbody, headers=sign_up(HONEST, hsha, now, "f51-honest-ok-0001", "198.51.100.88"), method="POST")
+        hreq = urllib.request.Request(f"http://127.0.0.1:{port}/api/v0/upload", data=hbody, headers=sign_up(HONEST, hsha, now, "f51honestok00001", "198.51.100.88"), method="POST")
         with urllib.request.urlopen(hreq, timeout=5) as r:
             assert r.status == 200
     finally:
@@ -1398,7 +1398,7 @@ with tempfile.TemporaryDirectory() as td:
             req = urllib.request.Request(
                 f"http://127.0.0.1:{port}/api/v0/upload",
                 data=b"Z" * 1024,
-                headers=sign_up(OWNER, sha, now, f"rst-stability-000{i:02d}", bad_sig=True),
+                headers=sign_up(OWNER, sha, now, f"rststability0000{i:02d}", bad_sig=True),
                 method="POST",
             )
             try:

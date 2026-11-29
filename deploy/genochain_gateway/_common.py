@@ -12,7 +12,8 @@ CID_V0_RE = re.compile(r"^Qm[1-9A-HJ-NP-Za-km-z]{44}\Z")
 # F63: Strict CIDv1 parity with GenomicNFT.sol (lowercase multibase 'b' & codecs {0x55 raw, 0x70 dag-pb, 0x71 dag-cbor})
 CID_V1_RE = re.compile(r"^b[a-z2-7]{32,128}\Z")
 ALLOWED_CID_V1_CODECS = frozenset({0x55, 0x70, 0x71})
-NONCE_RE = re.compile(r"^[A-Za-z0-9._:-]{16,128}\Z")
+# GW-03: Strict ERC-4361 ABNF alphanumeric nonce (16-128 chars; zero punctuation delimiters)
+NONCE_RE = re.compile(r"^[A-Za-z0-9]{16,128}\Z")
 SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}\Z")
 SIG_65B_HEX_RE = re.compile(r"^(?:0x)?[0-9a-fA-F]{130}\Z")
 SAFE_FILENAME_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}\Z")
@@ -77,6 +78,7 @@ DEFAULT_MAX_TOTAL_PINNED_BYTES = 50 * 1024 * 1024 * 1024            # 50 GiB glo
 DEFAULT_MIN_UPLOAD_WEI = 10**15                                     # 0.001 ETH minimum balance for onchain-eligible
 DEFAULT_MIN_UPLOAD_GENO = 10**18                                    # 1 GENO minimum balance for onchain-eligible
 DEFAULT_ORPHAN_PIN_TTL_SEC = 3600                                   # 1 hour orphan-pin TTL before GC
+DEFAULT_MAX_COMMIT_HOLD_SEC = 7200                                  # 2 hour finite ceiling for committed-but-unrevealed mint holds (IPFS-06)
 VALID_UPLOAD_POLICIES = ("onchain-eligible", "allowlist", "open-dev")
 DEFAULT_UPLOAD_POLICY = "onchain-eligible"
 

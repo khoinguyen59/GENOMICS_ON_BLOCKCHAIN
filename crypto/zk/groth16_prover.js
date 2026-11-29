@@ -29,10 +29,59 @@ export const CIRCUIT_PUB_INPUTS = 3; // wires 1..3: variantCommitment, donorTrai
 export const CIRCUIT_PRV_INPUTS = 2; // wires 4..5: witnessSecret, witnessSecretInv
 export const CIRCUIT_WIRES = 370;    // 0:ONE, 1..3:pubIn, 4..5:prvIn, 6..368:91 rounds MiMC-7, 369:domainBind
 export const CIRCUIT_CONSTRAINTS = 366; // 1 non-zero guard + 91*4 MiMC-7 gates + 1 domainBind gate
+// ZK-04: Canonical Mainnet chain IDs (Ethereum, Base, OP Mainnet, Arbitrum One, Polygon PoS) where single-process dev VK is strictly forbidden
+export const MAINNET_CHAIN_IDS = new Set([1n, 8453n, 10n, 42161n, 137n]);
+// ZK-04: Immutable digest of the repository's single-process local dev Groth16 VK (NEVER modified by ceremony sync)
+export const KNOWN_DEV_LOCAL_VK_HASH = "0x58def4da0f0b911935a00233b1062c60411f09a937ad4d2204d0f232a7847ffd";
 // F77: SHA-256 digest of frontend/public/zk/genomic_variant.zkey (209,343 B) verified before browser/Node proving
 export const EXPECTED_ZKEY_SHA256 = "0xefac574fb364bae04410ce5761645482c71f87a767974c723c11a3cb4491879c";
-// ZK-04: Canonical keccak256 digest of 22 EIP-197 BN254 verification key coordinates matching GenomicZkVerifier.verificationKeyHash()
+// ZK-04: Active expected keccak256 digest of 22 EIP-197 BN254 verification key coordinates matching GenomicZkVerifier.verificationKeyHash()
 export const EXPECTED_VK_HASH = "0x58def4da0f0b911935a00233b1062c60411f09a937ad4d2204d0f232a7847ffd";
+
+/**
+ * ZK-04: Evaluates whether a Groth16 verification key hash is permitted on a given chain ID.
+ * Strictly forbids KNOWN_DEV_LOCAL_VK_HASH on all MAINNET_CHAIN_IDS (including Base Mainnet 8453)
+ * even when allowDevVkOnNonLocal=true.
+ */
+export function evaluateVkChainPolicy(params) {
+  if (!params || typeof params !== "object" || Array.isArray(params)) {
+    throw new Error("Valid VK chain policy parameters object is required.");
+  }
+  const { vkHash, chainId, allowDevVkOnNonLocal = false } = params;
+  const normVk = assertBytes32Hex(vkHash, "vkHash").toLowerCase();
+  const parsedChainId = parseStrictUint256(chainId, "chainId", { min: 1n });
+  const isLocal = parsedChainId === 31337n;
+  const isMainnet = MAINNET_CHAIN_IDS.has(parsedChainId);
+  const isKnownDevVk = normVk === KNOWN_DEV_LOCAL_VK_HASH.toLowerCase();
+  if (!isKnownDevVk || isLocal) {
+    return { allowed: true, warn: false, isMainnet, isKnownDevVk, reason: "" };
+  }
+  if (isMainnet) {
+    return {
+      allowed: false,
+      warn: false,
+      isMainnet: true,
+      isKnownDevVk: true,
+      reason: `Single-process local dev Groth16 VK (${KNOWN_DEV_LOCAL_VK_HASH}) is strictly prohibited on mainnet chainId=${parsedChainId.toString()} even when ALLOW_DEV_ZK_VK_ON_NONLOCAL=1.`,
+    };
+  }
+  if (Boolean(allowDevVkOnNonLocal)) {
+    return {
+      allowed: true,
+      warn: true,
+      isMainnet: false,
+      isKnownDevVk: true,
+      reason: `Non-mainnet testnet chainId=${parsedChainId.toString()} uses single-process local dev Groth16 VK (${KNOWN_DEV_LOCAL_VK_HASH}) under ALLOW_DEV_ZK_VK_ON_NONLOCAL=1 (staging only).`,
+    };
+  }
+  return {
+    allowed: false,
+    warn: false,
+    isMainnet: false,
+    isKnownDevVk: true,
+    reason: `Single-process local dev Groth16 VK (${KNOWN_DEV_LOCAL_VK_HASH}) is forbidden on non-local chainId=${parsedChainId.toString()}; provide an audited multi-party ceremony VK via VERIFIED_ZK_CEREMONY_VK_PATH or set ALLOW_DEV_ZK_VK_ON_NONLOCAL=1 on staging testnets.`,
+  };
+}
 
 /**
  * Verifies the SHA-256 integrity of a loaded Groth16 .zkey proving key buffer against

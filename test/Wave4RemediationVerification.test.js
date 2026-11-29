@@ -565,10 +565,14 @@ describe("Wave 4 Remediation Verification (F69, F70, F72-F77, F79-F82, F84-F87)"
     const syncAbisSrc = fs.readFileSync(path.resolve("scripts/deploy/sync_abis.py"), "utf8");
     expect(syncAbisSrc).to.include("--check");
 
-    // F84: Zero clinical cancer-gene strings in tracked test/ files (assembled dynamically to avoid self-matching)
+    // F84 / TEST-01: Zero clinical cancer-gene strings in tracked test/ files (fail-closed git grep status & stderr checks)
     const clinicalGeneProbe = ["BRCA", "1"].join("");
     const brcaHits = spawnSync("git", ["grep", "-n", clinicalGeneProbe, "test/"], { encoding: "utf8" });
+    expect(brcaHits.error, `git grep failed to spawn: ${brcaHits.error?.message}`).to.equal(undefined);
+    expect([0, 1], `Unexpected git grep exit status: ${brcaHits.status}`).to.include(brcaHits.status);
+    expect((brcaHits.stderr || "").trim(), `Unexpected git grep stderr: ${brcaHits.stderr}`).to.equal("");
     expect((brcaHits.stdout || "").trim()).to.equal("");
+    expect(brcaHits.status, "Expected git grep exit status 1 (0 matches)").to.equal(1);
 
     // F86 & F87: Accurate empirically measured ZK gas & zero "trapdoor-free" / "không trapdoor" overclaims in docs
     const readme = fs.readFileSync(path.resolve("README.md"), "utf8");

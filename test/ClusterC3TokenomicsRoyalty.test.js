@@ -268,18 +268,68 @@ describe("Cluster C3 Verification: Tokenomics, Royalty Vault Attribution (ADD-01
         expect(verifyOut).to.include("GenomicZkVerifier.verificationKeyHash() matches expected ceremony VK_HASH");
         expect(verifyOut).to.include("failures=0, warnings=0");
 
-        // F-06: deploy.js fails fast on NaN/out-of-range MAX_BOUNTY_DURATION_SEC, and verify_deployment.js rejects constructor NUMS VK_HASH
-        let badDurFailed = false;
+        // F-06 / SC-02: deploy.js fails fast BEFORE sending any transaction (0 blocks mined) on invalid/out-of-range MAX_BOUNTY_DURATION_SEC
+        const getBlockNum8545 = async () => {
+          const r = await fetch("http://127.0.0.1:8545", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "eth_blockNumber", params: [] }),
+          });
+          const j = await r.json();
+          return BigInt(j.result);
+        };
+        const blkBeforeBadDur = await getBlockNum8545();
+        for (const badVal of ["not_a_number", "99", String(366 * 86400)]) {
+          let badDurFailed = false;
+          try {
+            execFileSync(process.execPath, [hhCli, "run", "scripts/deploy/deploy.js", "--network", "localhost"], {
+              encoding: "utf8",
+              timeout: 30000,
+              env: { ...liveEnv, MAX_BOUNTY_DURATION_SEC: badVal },
+            });
+          } catch {
+            badDurFailed = true;
+          }
+          expect(badDurFailed, `Expected fail-fast for MAX_BOUNTY_DURATION_SEC=${badVal}`).to.equal(true);
+        }
+        const blkAfterBadDur = await getBlockNum8545();
+        expect(blkAfterBadDur, "SC-02: failed MAX_BOUNTY_DURATION_SEC must consume 0 blocks/gas").to.equal(blkBeforeBadDur);
+
+        // SC-15: REUSE_EXISTING_DEPLOY=1 rejects drifted GenomicNFT wiring, unconfigured vkEpoch, VK hash mismatch & fail-closed DEPLOY_HISTORY_DIR I/O error
+        const driftedDir = path.join(tmpDir, "drifted_nft_contracts");
+        fs.mkdirSync(driftedDir, { recursive: true });
+        fs.writeFileSync(
+          path.join(driftedDir, "contractAddresses.json"),
+          JSON.stringify({ ...liveManifestAfter, GenomicNFT: liveManifestAfter.GenomicToken }, null, 2)
+        );
+        let driftedReuseErr = "";
         try {
-          execFileSync(process.execPath, [hhCli, "run", "scripts/deploy/deploy.js"], {
+          execFileSync(process.execPath, [hhCli, "run", "scripts/deploy/deploy.js", "--network", "localhost"], {
             encoding: "utf8",
             timeout: 30000,
-            env: { ...baseEnv, MAX_BOUNTY_DURATION_SEC: "not_a_number" },
+            env: { ...liveEnv, OUTPUT_CONTRACTS_DIR: driftedDir, REUSE_EXISTING_DEPLOY: "1" },
           });
-        } catch {
-          badDurFailed = true;
+        } catch (err) {
+          driftedReuseErr = `${err.stdout || ""}\n${err.stderr || ""}\n${err.message || ""}`;
         }
-        expect(badDurFailed).to.equal(true);
+        expect(driftedReuseErr).to.match(/wiring mismatch/i);
+
+        // SC-15: Fail-closed DEPLOY_HISTORY_DIR I/O error aborts BEFORE overwriting contractAddresses.json
+        const badHistFile = path.join(tmpDir, "not_a_directory_file");
+        fs.writeFileSync(badHistFile, "blocker");
+        const origManifestBeforeIoErr = fs.readFileSync(path.join(liveDir, "contractAddresses.json"), "utf8");
+        let histIoErr = "";
+        try {
+          execFileSync(process.execPath, [hhCli, "run", "scripts/deploy/deploy.js", "--network", "localhost"], {
+            encoding: "utf8",
+            timeout: 60000,
+            env: { ...liveEnv, DEPLOY_HISTORY_DIR: badHistFile },
+          });
+        } catch (err) {
+          histIoErr = `${err.stdout || ""}\n${err.stderr || ""}\n${err.message || ""}`;
+        }
+        expect(histIoErr).to.match(/Fail-closed abort|unable to archive/i);
+        expect(fs.readFileSync(path.join(liveDir, "contractAddresses.json"), "utf8")).to.equal(origManifestBeforeIoErr);
 
         const unconfigVkDir = path.join(tmpDir, "unconfig_vk_contracts");
         execFileSync(process.execPath, [hhCli, "run", "scripts/deploy/deploy.js", "--network", "localhost"], {
@@ -287,6 +337,41 @@ describe("Cluster C3 Verification: Tokenomics, Royalty Vault Attribution (ADD-01
           timeout: 60000,
           env: { ...liveEnv, OUTPUT_CONTRACTS_DIR: unconfigVkDir, SKIP_ZK_CEREMONY: "1" },
         });
+        let reuseUnconfigVkErr = "";
+        try {
+          execFileSync(process.execPath, [hhCli, "run", "scripts/deploy/deploy.js", "--network", "localhost"], {
+            encoding: "utf8",
+            timeout: 30000,
+            env: { ...liveEnv, OUTPUT_CONTRACTS_DIR: unconfigVkDir, SKIP_ZK_CEREMONY: "0", REUSE_EXISTING_DEPLOY: "1" },
+          });
+        } catch (err) {
+          reuseUnconfigVkErr = `${err.stdout || ""}\n${err.stderr || ""}\n${err.message || ""}`;
+        }
+        expect(reuseUnconfigVkErr).to.match(/ZK VK unconfigured|vkEpoch/i);
+
+        // SC-15: REUSE_EXISTING_DEPLOY=1 rejects mismatched expected VK hash
+        const altVkPath = path.join(tmpDir, "alt_vk.json");
+        const realVkObj = JSON.parse(fs.readFileSync(path.resolve("frontend/public/zk/verification_key.json"), "utf8"));
+        const altVkObj = structuredClone(realVkObj);
+        altVkObj.vk_alpha_1[0] = String(BigInt(altVkObj.vk_alpha_1[0]) + 1n);
+        fs.writeFileSync(altVkPath, JSON.stringify(altVkObj, null, 2));
+        let reuseVkMismatchErr = "";
+        try {
+          execFileSync(process.execPath, [hhCli, "run", "scripts/deploy/deploy.js", "--network", "localhost"], {
+            encoding: "utf8",
+            timeout: 30000,
+            env: {
+              ...liveEnv,
+              OUTPUT_CONTRACTS_DIR: liveDir,
+              REUSE_EXISTING_DEPLOY: "1",
+              VERIFIED_ZK_CEREMONY_VK_PATH: altVkPath,
+            },
+          });
+        } catch (err) {
+          reuseVkMismatchErr = `${err.stdout || ""}\n${err.stderr || ""}\n${err.message || ""}`;
+        }
+        expect(reuseVkMismatchErr).to.match(/verificationKeyHash mismatch/i);
+
         let numsVkRejected = false;
         try {
           execFileSync(process.execPath, [hhCli, "run", "scripts/deploy/verify_deployment.js", "--network", "localhost"], {
@@ -400,13 +485,36 @@ describe("Cluster C3 Verification: Tokenomics, Royalty Vault Attribution (ADD-01
               {
                 encoding: "utf8",
                 timeout: 30000,
-                env: { ...sepEnv, ALLOW_EOA_OWNER_NONLOCAL: "1", ALLOW_DEV_ZK_VK_ON_NONLOCAL: "0" },
+                env: {
+                  ...sepEnv,
+                  ALLOW_EOA_OWNER_NONLOCAL: "1",
+                  ALLOW_DEV_ZK_VK_ON_NONLOCAL: "0",
+                  VERIFIED_ZK_CEREMONY_VK_PATH: path.resolve("frontend/public/zk/verification_key.json"),
+                },
               }
             );
           } catch {
             sepNoDevVkFlagFailed = true;
           }
-          expect(sepNoDevVkFlagFailed, "verify_deployment.js must fail closed on non-local dev VK without ALLOW_DEV_ZK_VK_ON_NONLOCAL=1").to.equal(true);
+          expect(sepNoDevVkFlagFailed, "verify_deployment.js must fail closed on non-local dev VK even when supplied via VERIFIED_ZK_CEREMONY_VK_PATH without ALLOW_DEV_ZK_VK_ON_NONLOCAL=1").to.equal(true);
+
+          // ZK-04: Sepolia testnet WITH ALLOW_DEV_ZK_VK_ON_NONLOCAL=1 and dev VK via VERIFIED_ZK_CEREMONY_VK_PATH passes with [WARN]
+          const { stdout: sepCeremonyDevWarn, stderr: sepCeremonyDevStderr } = await execFileAsync(
+            process.execPath,
+            [hhCli, "run", "scripts/deploy/verify_deployment.js", "--network", "sepolia"],
+            {
+              encoding: "utf8",
+              timeout: 30000,
+              env: {
+                ...sepEnv,
+                ALLOW_EOA_OWNER_NONLOCAL: "1",
+                ALLOW_DEV_ZK_VK_ON_NONLOCAL: "1",
+                VERIFIED_ZK_CEREMONY_VK_PATH: path.resolve("frontend/public/zk/verification_key.json"),
+              },
+            }
+          );
+          expect(`${sepCeremonyDevWarn}\n${sepCeremonyDevStderr}`).to.include("[WARN]");
+          expect(sepCeremonyDevWarn).to.include("failures=0");
 
           let sepNoFlagFailed = false;
           try {
@@ -444,13 +552,46 @@ describe("Cluster C3 Verification: Tokenomics, Royalty Vault Attribution (ADD-01
                   BASE_MAINNET_RPC_URL: proxyUrl,
                   BASE_MAINNET_DEPLOYER_PRIVATE_KEY: hh0Pk,
                   ALLOW_EOA_OWNER_NONLOCAL: "1",
+                  ALLOW_DEV_ZK_VK_ON_NONLOCAL: "1",
+                  VERIFIED_ZK_CEREMONY_VK_PATH: path.resolve("frontend/public/zk/verification_key.json"),
                 },
               }
             );
-          } catch {
-            mainnetBypassBlocked = true;
+          } catch (err) {
+            const combined = `${err.stdout || ""}\n${err.stderr || ""}`;
+            mainnetBypassBlocked = /8453|strictly prohibited on mainnet/i.test(combined);
           }
-          expect(mainnetBypassBlocked, "ALLOW_EOA_OWNER_NONLOCAL=1 must NEVER bypass GenomicTimelock on Mainnet").to.equal(true);
+          expect(mainnetBypassBlocked, "KNOWN_DEV_LOCAL_VK_HASH & ALLOW_EOA_OWNER_NONLOCAL=1 must NEVER bypass Mainnet (8453) checks").to.equal(true);
+
+          // ZK-04: deploy.js also strictly rejects dev VK passed via VERIFIED_ZK_CEREMONY_VK_PATH on Base Mainnet (8453) even with ALLOW_DEV_ZK_VK_ON_NONLOCAL=1
+          let baseDeployDevVkBlocked = false;
+          try {
+            await execFileAsync(
+              process.execPath,
+              [hhCli, "run", "scripts/deploy/deploy.js", "--network", "base"],
+              {
+                encoding: "utf8",
+                timeout: 30000,
+                env: {
+                  ...sepEnv,
+                  DEPLOY_TARGET_NETWORK: "base",
+                  BASE_MAINNET_RPC_URL: proxyUrl,
+                  BASE_MAINNET_DEPLOYER_PRIVATE_KEY: hh0Pk,
+                  ENABLE_TIMELOCK: "1",
+                  DISABLE_FAUCET: "1",
+                  SKIP_SEEDING: "1",
+                  TIMELOCK_PROPOSERS: treasuryAddr,
+                  TIMELOCK_EXECUTORS: treasuryAddr,
+                  ALLOW_DEV_ZK_VK_ON_NONLOCAL: "1",
+                  VERIFIED_ZK_CEREMONY_VK_PATH: path.resolve("frontend/public/zk/verification_key.json"),
+                },
+              }
+            );
+          } catch (err) {
+            const combined = `${err.stdout || ""}\n${err.stderr || ""}`;
+            baseDeployDevVkBlocked = /strictly prohibited on mainnet chainId=8453/i.test(combined);
+          }
+          expect(baseDeployDevVkBlocked, "deploy.js must strictly block KNOWN_DEV_LOCAL_VK_HASH via VERIFIED_ZK_CEREMONY_VK_PATH on Base Mainnet (8453)").to.equal(true);
         } finally {
           sepoliaProxy.close();
         }

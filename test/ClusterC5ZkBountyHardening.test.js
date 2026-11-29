@@ -5,8 +5,12 @@ import path from "node:path";
 import * as snarkjs from "snarkjs";
 import {
   EXPECTED_VK_HASH,
+  EXPECTED_ZKEY_SHA256,
+  KNOWN_DEV_LOCAL_VK_HASH,
+  MAINNET_CHAIN_IDS,
   computeDonorWitnessCommitment,
   computeVerificationKeyHash,
+  evaluateVkChainPolicy,
   formatVerificationKeyForSolidity,
   generateGroth16ProofWithZkey,
   terminateGroth16Prover,
@@ -393,5 +397,76 @@ describe("Cluster C5 — ZK Groth16 Verification Key Pinning, Dataset Attestatio
     expect(() =>
       verifyCompiledR1csWitnessParity({ ...syntheticInterleaved, constraints: vacuousDomainConstraints }, spec, vectors)
     ).to.throw(/Tampering wire 3 unexpectedly satisfied/);
+  });
+
+  it("CP-1 / ZK-04: enforces KNOWN_DEV_LOCAL_VK_HASH policy across MAINNET_CHAIN_IDS (incl. Base 8453 & Ethereum 1) and atomic ceremony sync", async function () {
+    const os = await import("node:os");
+    const { syncCeremonyArtifacts } = await import("../scripts/zk/sync_ceremony_artifacts.mjs");
+
+    // 1. Policy matrix: Mainnets (1, 8453, 10, 42161, 137) strictly reject KNOWN_DEV_LOCAL_VK_HASH even when allowDevVkOnNonLocal=true
+    expect(MAINNET_CHAIN_IDS.has(1n)).to.equal(true);
+    expect(MAINNET_CHAIN_IDS.has(8453n)).to.equal(true);
+    for (const mainnetId of [1n, 8453n, 10n, 42161n, 137n]) {
+      const resNoFlag = evaluateVkChainPolicy({ vkHash: KNOWN_DEV_LOCAL_VK_HASH, chainId: mainnetId, allowDevVkOnNonLocal: false });
+      const resWithFlag = evaluateVkChainPolicy({ vkHash: KNOWN_DEV_LOCAL_VK_HASH, chainId: mainnetId, allowDevVkOnNonLocal: true });
+      expect(resNoFlag.allowed, `Mainnet ${mainnetId} must reject dev VK`).to.equal(false);
+      expect(resWithFlag.allowed, `Mainnet ${mainnetId} must reject dev VK even with flag`).to.equal(false);
+    }
+
+    // 2. Testnets (Sepolia 11155111, Base Sepolia 84532): reject without flag, allow with warn=true when flag set
+    for (const testnetId of [11155111n, 84532n]) {
+      const resNoFlag = evaluateVkChainPolicy({ vkHash: KNOWN_DEV_LOCAL_VK_HASH, chainId: testnetId, allowDevVkOnNonLocal: false });
+      const resWithFlag = evaluateVkChainPolicy({ vkHash: KNOWN_DEV_LOCAL_VK_HASH, chainId: testnetId, allowDevVkOnNonLocal: true });
+      expect(resNoFlag.allowed).to.equal(false);
+      expect(resWithFlag.allowed).to.equal(true);
+      expect(resWithFlag.warn).to.equal(true);
+    }
+
+    // 3. Non-dev ceremony VK hash is permitted on Mainnet without warnings
+    const fakeCeremonyVkHash = "0x" + "ab".repeat(32);
+    expect(evaluateVkChainPolicy({ vkHash: fakeCeremonyVkHash, chainId: 8453n }).allowed).to.equal(true);
+    expect(evaluateVkChainPolicy({ vkHash: fakeCeremonyVkHash, chainId: 1n }).allowed).to.equal(true);
+
+    // 4. Atomic ceremony artifact sync writes frontend/public/zk targets & preserves immutable KNOWN_DEV_LOCAL_VK_HASH
+    const tmpSync = fs.mkdtempSync(path.join(os.tmpdir(), "genochain-zk-sync-"));
+    try {
+      const targetZkDir = path.join(tmpSync, "public_zk");
+      const tmpProver = path.join(tmpSync, "groth16_prover.js");
+      fs.copyFileSync(path.resolve("crypto/zk/groth16_prover.js"), tmpProver);
+
+      const syncRes = await syncCeremonyArtifacts({
+        zkeyPath: path.resolve("frontend/public/zk/genomic_variant.zkey"),
+        vkPath: path.resolve("frontend/public/zk/verification_key.json"),
+        targetDir: targetZkDir,
+        proverFile: tmpProver,
+        updateProver: true,
+      });
+      expect(syncRes.zkeySha256).to.equal(EXPECTED_ZKEY_SHA256.toLowerCase());
+      expect(syncRes.vkHash).to.equal(EXPECTED_VK_HASH.toLowerCase());
+      expect(fs.existsSync(path.join(targetZkDir, "genomic_variant.zkey"))).to.equal(true);
+      expect(fs.existsSync(path.join(targetZkDir, "verification_key.json"))).to.equal(true);
+      const syncedProverText = fs.readFileSync(tmpProver, "utf8");
+      expect(syncedProverText).to.include(`KNOWN_DEV_LOCAL_VK_HASH = "${KNOWN_DEV_LOCAL_VK_HASH}"`);
+
+      // Tampered VK mismatch vs .zkey MUST fail closed without overwriting target files
+      const badVkPath = path.join(tmpSync, "bad_vk.json");
+      const badVk = JSON.parse(fs.readFileSync(path.resolve("frontend/public/zk/verification_key.json"), "utf8"));
+      badVk.vk_alpha_1[0] = String(BigInt(badVk.vk_alpha_1[0]) + 1n);
+      fs.writeFileSync(badVkPath, JSON.stringify(badVk));
+      let mismatchRejected = false;
+      try {
+        await syncCeremonyArtifacts({
+          zkeyPath: path.resolve("frontend/public/zk/genomic_variant.zkey"),
+          vkPath: badVkPath,
+          targetDir: targetZkDir,
+          proverFile: tmpProver,
+        });
+      } catch (err) {
+        mismatchRejected = /does NOT match/i.test(err.message);
+      }
+      expect(mismatchRejected).to.equal(true);
+    } finally {
+      fs.rmSync(tmpSync, { recursive: true, force: true });
+    }
   });
 });

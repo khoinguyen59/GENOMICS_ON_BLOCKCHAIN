@@ -1,9 +1,14 @@
 import hre from "hardhat";
 import fs from "node:fs";
 import path from "node:path";
-import { EXPECTED_VK_HASH, computeVerificationKeyHash } from "../../crypto/zk/groth16_prover.js";
+import {
+  EXPECTED_VK_HASH,
+  KNOWN_DEV_LOCAL_VK_HASH,
+  MAINNET_CHAIN_IDS,
+  computeVerificationKeyHash,
+  evaluateVkChainPolicy,
+} from "../../crypto/zk/groth16_prover.js";
 
-const MAINNET_CHAIN_IDS = new Set([1n, 8453n, 10n, 42161n, 137n]);
 const CONSTRUCTOR_NUMS_VK_HASH = "0x498bf8643ad48416407ffa46c39e1e6eece8df25d65bff6dbd4bc14e6dac7182";
 
 function parseEnvFlag(name) {
@@ -370,18 +375,29 @@ async function main() {
         vkErr?.message || String(vkErr)
       );
     }
-    if (actualChainId !== 31337n && expectedVkSource === "dev_default") {
-      if (!isMainnet && allowDevZkVkNonLocal) {
-        warn(
-          "Non-mainnet testnet deployment uses single-process local dev Groth16 VK under ALLOW_DEV_ZK_VK_ON_NONLOCAL=1",
-          `chainId=${actualChainId.toString()}, VK_HASH=${expectedVkHash}`
-        );
-      } else {
+    const normExpectedVk = expectedVkHash ? expectedVkHash.toLowerCase() : "";
+    const normPinnedVk = String(pinnedVkHash || "").toLowerCase();
+    // ZK-04: Enforce KNOWN_DEV_LOCAL_VK_HASH chain policy regardless of whether VK came from default, env, or VERIFIED_ZK_CEREMONY_VK_PATH
+    const vkHashForPolicy =
+      normPinnedVk === KNOWN_DEV_LOCAL_VK_HASH.toLowerCase()
+        ? normPinnedVk
+        : (normExpectedVk || normPinnedVk);
+    if (actualChainId !== 31337n && /^0x[0-9a-f]{64}$/.test(vkHashForPolicy)) {
+      const vkPolicy = evaluateVkChainPolicy({
+        vkHash: vkHashForPolicy,
+        chainId: actualChainId,
+        allowDevVkOnNonLocal: allowDevZkVkNonLocal,
+      });
+      if (!vkPolicy.allowed) {
         check(
           "Non-local deployment uses an external multi-party Groth16 ceremony VK (single-process dev VK forbidden)",
           false,
-          `chainId=${actualChainId.toString()}, VK_HASH=${pinnedVkHash}; provide VERIFIED_ZK_CEREMONY_VK_PATH` +
-            (isMainnet ? " (mandatory on mainnet)" : " or set ALLOW_DEV_ZK_VK_ON_NONLOCAL=1 on staging testnets")
+          vkPolicy.reason
+        );
+      } else if (vkPolicy.warn) {
+        warn(
+          "Non-mainnet testnet deployment uses single-process local dev Groth16 VK under ALLOW_DEV_ZK_VK_ON_NONLOCAL=1",
+          `chainId=${actualChainId.toString()}, VK_HASH=${vkHashForPolicy}`
         );
       }
     }

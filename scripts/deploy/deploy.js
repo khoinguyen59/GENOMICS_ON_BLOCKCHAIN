@@ -18,12 +18,17 @@ import {
 } from "../../ipfs/phenopacket_builder.js";
 import { computeIpfsCidV0 } from "../../ipfs/pinata_uploader.js";
 import { pinFileToKubo, pinJsonToKubo, getKuboRpcEndpoint, verifyKuboPrivateNetworkConfig } from "../../ipfs/kubo_client.js";
+import {
+  EXPECTED_VK_HASH,
+  MAINNET_CHAIN_IDS,
+  computeVerificationKeyHash,
+  evaluateVkChainPolicy,
+} from "../../crypto/zk/groth16_prover.js";
 import { runLocalGroth16Ceremony } from "../demo/zk_ceremony_helper.mjs";
 
 const VAULT_KDF_DOMAIN = "GENOCHAIN_SEED_VAULT_KDF_V2";
 const VAULT_KDF_ITERATIONS = 210000;
 const VAULT_AAD_DOMAIN = "GENOCHAIN_SEED_VAULT_AAD_V3";
-const MAINNET_CHAIN_IDS = new Set([1n, 8453n, 10n, 42161n, 137n]);
 const MIN_MAINNET_TIMELOCK_DELAY_SEC = 172800; // 48 hours
 const MIN_TESTNET_TIMELOCK_DELAY_SEC = 300;    // 5 minutes
 
@@ -158,6 +163,24 @@ async function main() {
   const rawCapsuleDispatcher = String(process.env.CAPSULE_DISPATCHER_ADDRESS || "").trim();
   const rawInitialLabAttestor = String(process.env.INITIAL_LAB_ATTESTOR || "").trim();
 
+  // SC-02: Fail-fast MAX_BOUNTY_DURATION_SEC validation BEFORE connecting or submitting any deployment transaction (0 gas wasted)
+  const rawMaxBountyDurEnv = String(process.env.MAX_BOUNTY_DURATION_SEC ?? "").trim();
+  let explicitMaxBountyDurSec = null;
+  if (rawMaxBountyDurEnv !== "") {
+    if (!/^\d+$/.test(rawMaxBountyDurEnv)) {
+      throw new Error(
+        `[ZK] Invalid MAX_BOUNTY_DURATION_SEC="${rawMaxBountyDurEnv}": expected integer seconds within [3600, ${365 * 86400}].`
+      );
+    }
+    const parsedMaxDur = Number(rawMaxBountyDurEnv);
+    if (!Number.isSafeInteger(parsedMaxDur) || parsedMaxDur < 3600 || parsedMaxDur > 365 * 86400) {
+      throw new Error(
+        `[ZK] Out-of-range MAX_BOUNTY_DURATION_SEC=${parsedMaxDur}: must be within [3600, ${365 * 86400}] seconds.`
+      );
+    }
+    explicitMaxBountyDurSec = parsedMaxDur;
+  }
+
   const targetNetwork =
     process.env.DEPLOY_TARGET_NETWORK || hre.network?.name || hre.globalOptions?.network || "localhost";
   const connection = await hre.network.connect(targetNetwork);
@@ -203,26 +226,25 @@ async function main() {
     );
   }
 
-  // F64: Guard against deploying single-process local dev Groth16 VK on non-local chains
+  // F64 / ZK-04: Guard against deploying single-process local dev Groth16 VK on non-local chains
+  // (including when passed via VERIFIED_ZK_CEREMONY_VK_PATH on MAINNET_CHAIN_IDS such as Base Mainnet 8453)
   if (skipZkCeremony && verifiedZkCeremonyVkPath) {
     throw new Error(
       `[ZK] Conflicting flags: SKIP_ZK_CEREMONY=1 and VERIFIED_ZK_CEREMONY_VK_PATH="${verifiedZkCeremonyVkPath}" cannot both be set.`
     );
   }
   if (isNonLocal && !skipZkCeremony && !verifiedZkCeremonyVkPath) {
-    if (isMainnet || !allowDevZkVkNonLocal) {
-      throw new Error(
-        `[ZK] Refusing to configure single-process local dev Groth16 VK on non-local chainId=${liveChainIdBigInt.toString()}. ` +
-        `Set SKIP_ZK_CEREMONY=1 (and submit an audited multi-party ceremony VK via GenomicTimelock), ` +
-        `provide VERIFIED_ZK_CEREMONY_VK_PATH=<path>, ` +
-        (isMainnet
-          ? "because single-process dev keys are strictly prohibited on mainnet."
-          : "or explicitly set ALLOW_DEV_ZK_VK_ON_NONLOCAL=1 for staging testnets only.")
-      );
+    const devPolicy = evaluateVkChainPolicy({
+      vkHash: EXPECTED_VK_HASH,
+      chainId: liveChainIdBigInt,
+      allowDevVkOnNonLocal: allowDevZkVkNonLocal,
+    });
+    if (!devPolicy.allowed) {
+      throw new Error(`[ZK] ${devPolicy.reason}`);
     }
-    console.warn(
-      `[WARN] ALLOW_DEV_ZK_VK_ON_NONLOCAL=1 active on testnet chainId=${liveChainIdBigInt.toString()} — single-process dev Groth16 VK permitted for staging only.`
-    );
+    if (devPolicy.warn) {
+      console.warn(`[WARN] ${devPolicy.reason}`);
+    }
   }
   const BN254_P_MOD = 21888242871839275222246405745257275088696311157297823662689037894645226208583n;
   const parseBn254Coord = (rawVal, label) => {
@@ -257,8 +279,9 @@ async function main() {
     if (!fs.existsSync(verifiedZkCeremonyVkPath)) {
       throw new Error(`[ZK] VERIFIED_ZK_CEREMONY_VK_PATH does not exist: ${verifiedZkCeremonyVkPath}`);
     }
+    let extVk = null;
     try {
-      const extVk = JSON.parse(fs.readFileSync(verifiedZkCeremonyVkPath, "utf8"));
+      extVk = JSON.parse(fs.readFileSync(verifiedZkCeremonyVkPath, "utf8"));
       if (
         !Array.isArray(extVk?.vk_alpha_1) || extVk.vk_alpha_1.length < 2 ||
         !Array.isArray(extVk?.vk_beta_2) || extVk.vk_beta_2.length < 2 ||
@@ -268,7 +291,9 @@ async function main() {
       ) {
         throw new Error("missing required Groth16 VK fields (vk_alpha_1, vk_beta_2, vk_gamma_2, vk_delta_2, 4 IC points)");
       }
+      const extVkHash = computeVerificationKeyHash(extVk).toLowerCase();
       parsedExternalVk = {
+        vkHash: extVkHash,
         alpha: [
           parseBn254Coord(extVk.vk_alpha_1[0], "vk_alpha_1[0]"),
           parseBn254Coord(extVk.vk_alpha_1[1], "vk_alpha_1[1]"),
@@ -290,6 +315,17 @@ async function main() {
       throw new Error(
         `[ZK] Invalid VERIFIED_ZK_CEREMONY_VK_PATH (${verifiedZkCeremonyVkPath}): ${vkErr?.message || vkErr}`
       );
+    }
+    const extPolicy = evaluateVkChainPolicy({
+      vkHash: parsedExternalVk.vkHash,
+      chainId: liveChainIdBigInt,
+      allowDevVkOnNonLocal: allowDevZkVkNonLocal,
+    });
+    if (!extPolicy.allowed) {
+      throw new Error(`[ZK] ${extPolicy.reason}`);
+    }
+    if (extPolicy.warn) {
+      console.warn(`[WARN] ${extPolicy.reason}`);
     }
   }
 
@@ -386,33 +422,135 @@ async function main() {
     const candidateDir = path.resolve(process.env.OUTPUT_CONTRACTS_DIR || "frontend/src/contracts");
     const candidateAddrPath = path.join(candidateDir, "contractAddresses.json");
     if (fs.existsSync(candidateAddrPath)) {
+      // SC-15: Fail-closed deep reuse verification (chainId, bytecode, cross-contract wiring, Timelock, faucet, vkEpoch & verificationKeyHash)
+      let existing;
       try {
-        const existing = JSON.parse(fs.readFileSync(candidateAddrPath, "utf8"));
-        const requiredKeys = ["GenomicToken", "GenomicNFT", "GenomicsRegistry", "GenomicZkVerifier"];
-        if (existing && BigInt(existing.chainId ?? -1) === liveChainIdBigInt) {
-          let allLive = true;
-          for (const key of requiredKeys) {
-            const addr = existing[key];
-            if (!addr || !ethers.isAddress(addr) || addr === ethers.ZeroAddress) {
-              allLive = false;
-              break;
-            }
-            const code = await ethers.provider.getCode(addr);
-            if (!code || code === "0x") {
-              allLive = false;
-              break;
-            }
-          }
-          if (allLive) {
-            console.log(
-              `[IDEMPOTENT] REUSE_EXISTING_DEPLOY=1 -> Reusing live contract suite from ${candidateAddrPath} on chainId=${liveChainId} (Registry=${existing.GenomicsRegistry}).`
+        existing = JSON.parse(fs.readFileSync(candidateAddrPath, "utf8"));
+      } catch (parseErr) {
+        throw new Error(
+          `[IDEMPOTENT] REUSE_EXISTING_DEPLOY=1 failed: unreadable or malformed ${candidateAddrPath}: ${parseErr?.message || parseErr}`
+        );
+      }
+      if (!existing || typeof existing !== "object" || BigInt(existing.chainId ?? -1) !== liveChainIdBigInt) {
+        throw new Error(
+          `[IDEMPOTENT] REUSE_EXISTING_DEPLOY=1 chainId mismatch: manifest=${existing?.chainId ?? "missing"}, live=${liveChainIdBigInt.toString()}.`
+        );
+      }
+      const requiredKeys = ["GenomicToken", "GenomicNFT", "GenomicsRegistry", "GenomicZkVerifier"];
+      for (const key of requiredKeys) {
+        const addr = existing[key];
+        if (!addr || !ethers.isAddress(addr) || ethers.getAddress(addr) === ethers.ZeroAddress) {
+          throw new Error(`[IDEMPOTENT] REUSE_EXISTING_DEPLOY=1 invalid ${key} address: ${addr || "missing"}`);
+        }
+        const code = await ethers.provider.getCode(addr);
+        if (!code || code === "0x") {
+          throw new Error(`[IDEMPOTENT] REUSE_EXISTING_DEPLOY=1 missing on-chain bytecode for ${key} at ${addr}`);
+        }
+      }
+      const sameAddr = (a, b) =>
+        Boolean(a && b && ethers.isAddress(a) && ethers.isAddress(b) && ethers.getAddress(a) === ethers.getAddress(b));
+      const existingToken = await ethers.getContractAt("GenomicToken", existing.GenomicToken);
+      const existingNft = await ethers.getContractAt("GenomicNFT", existing.GenomicNFT);
+      const existingRegistry = await ethers.getContractAt("GenomicsRegistry", existing.GenomicsRegistry);
+      const existingZk = await ethers.getContractAt("GenomicZkVerifier", existing.GenomicZkVerifier);
+
+      let regNft, regToken, regZk, nftReg, zkToken, zkReg;
+      try {
+        [regNft, regToken, regZk, nftReg, zkToken, zkReg] = await Promise.all([
+          existingRegistry.genomicNFT(),
+          existingRegistry.paymentToken(),
+          existingRegistry.zkVerifier(),
+          existingNft.registryContract(),
+          existingZk.paymentToken(),
+          existingZk.genomicsRegistry(),
+        ]);
+      } catch (wiringRpcErr) {
+        throw new Error(
+          `[IDEMPOTENT] REUSE_EXISTING_DEPLOY=1 wiring mismatch / RPC verification failed: ${wiringRpcErr?.shortMessage || wiringRpcErr?.message || wiringRpcErr}`
+        );
+      }
+      if (!sameAddr(regNft, existing.GenomicNFT)) {
+        throw new Error(`[IDEMPOTENT] REUSE_EXISTING_DEPLOY=1 wiring mismatch: registry.genomicNFT()=${regNft} != ${existing.GenomicNFT}`);
+      }
+      if (!sameAddr(regToken, existing.GenomicToken)) {
+        throw new Error(`[IDEMPOTENT] REUSE_EXISTING_DEPLOY=1 wiring mismatch: registry.paymentToken()=${regToken} != ${existing.GenomicToken}`);
+      }
+      if (!sameAddr(regZk, existing.GenomicZkVerifier)) {
+        throw new Error(`[IDEMPOTENT] REUSE_EXISTING_DEPLOY=1 wiring mismatch: registry.zkVerifier()=${regZk} != ${existing.GenomicZkVerifier}`);
+      }
+      if (!sameAddr(nftReg, existing.GenomicsRegistry)) {
+        throw new Error(`[IDEMPOTENT] REUSE_EXISTING_DEPLOY=1 wiring mismatch: nft.registryContract()=${nftReg} != ${existing.GenomicsRegistry}`);
+      }
+      if (!sameAddr(zkToken, existing.GenomicToken)) {
+        throw new Error(`[IDEMPOTENT] REUSE_EXISTING_DEPLOY=1 wiring mismatch: zkVerifier.paymentToken()=${zkToken} != ${existing.GenomicToken}`);
+      }
+      if (!sameAddr(zkReg, existing.GenomicsRegistry)) {
+        throw new Error(`[IDEMPOTENT] REUSE_EXISTING_DEPLOY=1 wiring mismatch: zkVerifier.genomicsRegistry()=${zkReg} != ${existing.GenomicsRegistry}`);
+      }
+
+      // Verify GenomicTimelock presence & governance alignment when enabled or recorded in manifest
+      if (enableTimelock || existing.GenomicTimelock) {
+        const tlAddr = existing.GenomicTimelock;
+        if (!tlAddr || !ethers.isAddress(tlAddr) || ethers.getAddress(tlAddr) === ethers.ZeroAddress) {
+          throw new Error("[IDEMPOTENT] REUSE_EXISTING_DEPLOY=1 requires GenomicTimelock in manifest when ENABLE_TIMELOCK=1.");
+        }
+        const tlCode = await ethers.provider.getCode(tlAddr);
+        if (!tlCode || tlCode === "0x") {
+          throw new Error(`[IDEMPOTENT] REUSE_EXISTING_DEPLOY=1 missing GenomicTimelock bytecode at ${tlAddr}`);
+        }
+        for (const [label, c] of [
+          ["GenomicToken", existingToken],
+          ["GenomicNFT", existingNft],
+          ["GenomicsRegistry", existingRegistry],
+          ["GenomicZkVerifier", existingZk],
+        ]) {
+          const [curOwner, pendOwner] = await Promise.all([c.owner(), c.pendingOwner()]);
+          if (!sameAddr(curOwner, tlAddr) && !sameAddr(pendOwner, tlAddr)) {
+            throw new Error(
+              `[IDEMPOTENT] REUSE_EXISTING_DEPLOY=1 Timelock governance mismatch on ${label}: owner=${curOwner}, pendingOwner=${pendOwner}, expected=${tlAddr}`
             );
-            return;
           }
         }
-      } catch {
-        // Proceed with fresh deployment if existing manifest is unreadable or stale
       }
+
+      // Verify faucet policy consistency
+      const [liveFaucetEnabled, liveFaucetVoucherReq, liveFaucetSigner] = await Promise.all([
+        existingToken.faucetEnabled(),
+        existingToken.faucetVoucherRequired(),
+        existingToken.faucetSigner(),
+      ]);
+      if (disableFaucet && Boolean(liveFaucetEnabled)) {
+        throw new Error("[IDEMPOTENT] REUSE_EXISTING_DEPLOY=1 faucet mismatch: DISABLE_FAUCET=1 requested, but live faucetEnabled=true.");
+      }
+      if (faucetVoucherSigner && (!Boolean(liveFaucetVoucherReq) || !sameAddr(liveFaucetSigner, faucetVoucherSigner))) {
+        throw new Error(
+          `[IDEMPOTENT] REUSE_EXISTING_DEPLOY=1 faucet voucher mismatch: live=(required=${liveFaucetVoucherReq}, signer=${liveFaucetSigner}), expected signer=${faucetVoucherSigner}.`
+        );
+      }
+
+      // Verify Groth16 VK epoch & exact verificationKeyHash() parity
+      if (!skipZkCeremony) {
+        const expectedReuseVkHash = (parsedExternalVk?.vkHash || EXPECTED_VK_HASH).toLowerCase();
+        const [liveVkEpoch, liveVkHash] = await Promise.all([
+          existingZk.vkEpoch(),
+          existingZk.verificationKeyHash(),
+        ]);
+        if (BigInt(liveVkEpoch) <= 0n) {
+          throw new Error(
+            `[IDEMPOTENT] REUSE_EXISTING_DEPLOY=1 ZK VK unconfigured: live vkEpoch=${liveVkEpoch.toString()} (expected > 0).`
+          );
+        }
+        if (String(liveVkHash).toLowerCase() !== expectedReuseVkHash) {
+          throw new Error(
+            `[IDEMPOTENT] REUSE_EXISTING_DEPLOY=1 ZK verificationKeyHash mismatch: live=${liveVkHash}, expected=${expectedReuseVkHash}.`
+          );
+        }
+      }
+
+      console.log(
+        `[IDEMPOTENT] REUSE_EXISTING_DEPLOY=1 -> Reusing live contract suite (verified wiring & VK) from ${candidateAddrPath} on chainId=${liveChainId} (Registry=${existing.GenomicsRegistry}).`
+      );
+      return;
     }
   }
 
@@ -645,25 +783,8 @@ async function main() {
   }
   await (await zkVerifier.connect(deployer).setRequireLabAttestation(true)).wait();
   const defaultProdMaxDurSec = Number(await zkVerifier.DEFAULT_PROD_MAX_BOUNTY_DURATION());
-  const rawMaxBountyDurEnv = String(process.env.MAX_BOUNTY_DURATION_SEC ?? "").trim();
-  let configuredMaxBountyDurSec = defaultProdMaxDurSec;
-  if (rawMaxBountyDurEnv !== "") {
-    if (!/^\d+$/.test(rawMaxBountyDurEnv)) {
-      throw new Error(
-        `[ZK] Invalid MAX_BOUNTY_DURATION_SEC="${rawMaxBountyDurEnv}": expected integer seconds within [3600, ${365 * 86400}].`
-      );
-    }
-    configuredMaxBountyDurSec = Number(rawMaxBountyDurEnv);
-    if (
-      !Number.isSafeInteger(configuredMaxBountyDurSec) ||
-      configuredMaxBountyDurSec < 3600 ||
-      configuredMaxBountyDurSec > 365 * 86400
-    ) {
-      throw new Error(
-        `[ZK] Out-of-range MAX_BOUNTY_DURATION_SEC=${configuredMaxBountyDurSec}: must be within [3600, ${365 * 86400}] seconds.`
-      );
-    }
-  }
+  const configuredMaxBountyDurSec =
+    explicitMaxBountyDurSec !== null ? explicitMaxBountyDurSec : defaultProdMaxDurSec;
   await (await zkVerifier.connect(deployer).setMaxBountyDuration(configuredMaxBountyDurSec)).wait();
   const [actualMaxBountyDur, actualVkEpoch, pinnedVkHash] = await Promise.all([
     zkVerifier.maxBountyDuration(),
@@ -1437,19 +1558,29 @@ async function main() {
     process.env.DEPLOY_HISTORY_DIR || path.join(process.env.LOCAL_VAULT_DIR || ".local", "deploy_history")
   );
   if (fs.existsSync(addressesOutPath)) {
+    // SC-15: Fail closed on DEPLOY_HISTORY_DIR I/O errors BEFORE overwriting contractAddresses.json
+    const prevRaw = fs.readFileSync(addressesOutPath, "utf8");
+    let prevChainTag = "unknown";
     try {
-      const prevRaw = fs.readFileSync(addressesOutPath, "utf8");
       const prevParsed = JSON.parse(prevRaw);
+      if (prevParsed && prevParsed.chainId !== undefined && prevParsed.chainId !== null) {
+        prevChainTag = String(prevParsed.chainId).replace(/[^0-9A-Za-z_-]/g, "") || "unknown";
+      }
+    } catch {
+      prevChainTag = "malformed";
+    }
+    try {
       fs.mkdirSync(historyBaseDir, { recursive: true, mode: 0o700 });
-      const prevChainTag = String(prevParsed?.chainId ?? "unknown");
       const archivePath = path.join(
         historyBaseDir,
         `contractAddresses.chain-${prevChainTag}.${Date.now()}.json`
       );
       fs.writeFileSync(archivePath, prevRaw);
       console.log(`[HISTORY] Archived previous deployment manifest to ${archivePath}`);
-    } catch {
-      // Non-fatal if prior manifest was malformed
+    } catch (archiveErr) {
+      throw new Error(
+        `[HISTORY] Fail-closed abort: unable to archive existing ${addressesOutPath} to ${historyBaseDir} before overwrite: ${archiveErr?.message || archiveErr}`
+      );
     }
   }
   fs.writeFileSync(

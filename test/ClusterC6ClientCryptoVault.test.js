@@ -568,7 +568,7 @@ describe("Cluster C6 — Client Cryptography, Passphrase Policy, Legacy Recovery
       const hugeSalt = "PRIVATE_LONG_SALT_" + "9f8e7d6c5b4a".repeat(55); // > 650 chars (> RSA-OAEP 190B block limit!)
       const entries = [
         { key: "gene", value: "ALDH2" },
-        { key: "ancestry", value: "HANCESTRO:0391" },
+        { key: "ancestry", value: "HANCESTRO:0755" },
       ];
       // Note: walletOther has NO pre-initialized RSA keypair yet — concurrent persistCohortBlindSaltAsync calls share single keypair init with preserveActiveAccount=true!
       await Promise.all([

@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from "react";
+import React, { useState, useEffect, useRef } from "react";
 import { useDatasets } from "../../context/DatasetContext";
 import { useLanguage } from "../../context/LanguageContext";
 import { useWeb3 } from "../../context/Web3Context";
@@ -23,7 +23,11 @@ import {
   ChevronUpIcon,
   SealedCipherIcon
 } from "../../components/icons/GenoIcons";
-import { searchDatasetsByBlindTag } from "../../services/datasetService";
+import {
+  PUBLIC_BLIND_TRAIT_KEYS,
+  getAllCohortBlindSaltsPersistent,
+  searchDatasetsByBlindTag
+} from "../../services/datasetService";
 import DatasetCatalogGrid from "./DatasetCatalogGrid";
 import DatasetCatalogTable from "./DatasetCatalogTable";
 
@@ -75,9 +79,43 @@ export default function GenomicFilterBar({ children, onPurchase }) {
 
   const [blindKey, setBlindKey] = useState("gene");
   const [blindVal, setBlindVal] = useState("");
-  const [blindSalt, setBlindSalt] = useState("GENOCHAIN_COHORT_SALT_V1");
+  const [blindSalt, setBlindSalt] = useState("");
+  const [selectedCohortKeyId, setSelectedCohortKeyId] = useState("");
+  const [savedCohortKeys, setSavedCohortKeys] = useState([]);
   const [blindTagHex, setBlindTagHex] = useState("");
   const [searchingBlind, setSearchingBlind] = useState(false);
+  const activeAccountRef = useRef(String(account || "").toLowerCase());
+
+  // F4-4.2: Hydrate account+cohort-isolated search keys and wipe stale keys on account switch
+  useEffect(() => {
+    const normAcct = String(account || "").toLowerCase();
+    activeAccountRef.current = normAcct;
+    setSavedCohortKeys([]);
+    setSelectedCohortKeyId("");
+    setBlindSalt("");
+    setBlindMatchIds(null);
+    setBlindTagHex("");
+    if (!normAcct) return;
+    let cancelled = false;
+    void getAllCohortBlindSaltsPersistent(account)
+      .then((rows) => {
+        if (cancelled || activeAccountRef.current !== normAcct) return;
+        const cleanRows = (Array.isArray(rows) ? rows : []).filter(
+          (r) => r && r.scopeId && r.salt && String(r.salt).trim() !== "GENOCHAIN_COHORT_SALT_V1"
+        );
+        setSavedCohortKeys(cleanRows);
+      })
+      .catch(() => {
+        if (!cancelled && activeAccountRef.current === normAcct) {
+          setSavedCohortKeys([]);
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [account, setBlindMatchIds]);
+
+  const isPublicBlindKey = PUBLIC_BLIND_TRAIT_KEYS.has(String(blindKey || "").toLowerCase());
 
   const handleBlindSearch = async () => {
     if (!blindVal.trim()) {
@@ -85,12 +123,29 @@ export default function GenomicFilterBar({ children, onPurchase }) {
       setBlindTagHex("");
       return;
     }
+    const trimmedSalt = blindSalt.trim();
+    const selectedScoped = savedCohortKeys.find((r) => String(r.scopeId) === String(selectedCohortKeyId));
+    const effectiveInputSalt = trimmedSalt || (selectedScoped ? String(selectedScoped.salt).trim() : "");
+
+    // F4-4.2: Block public salt fallback in UI for all sensitive attributes (only format/platform may default to public salt)
+    if (!isPublicBlindKey) {
+      if (!effectiveInputSalt) {
+        showToast(t("blindSearchPrivateSaltRequired"), "error");
+        return;
+      }
+      if (effectiveInputSalt === "GENOCHAIN_COHORT_SALT_V1") {
+        showToast(t("blindSearchPublicSaltBlocked"), "error");
+        return;
+      }
+    }
+
     setSearchingBlind(true);
     try {
       const res = await searchDatasetsByBlindTag({
         traitKey: blindKey,
         traitValue: blindVal.trim(),
-        datasetSalt: blindSalt.trim() || "GENOCHAIN_COHORT_SALT_V1",
+        datasetSalt: effectiveInputSalt || (isPublicBlindKey ? "GENOCHAIN_COHORT_SALT_V1" : ""),
+        cohortDataId: selectedCohortKeyId,
         datasets,
         contracts,
         account,
@@ -98,6 +153,21 @@ export default function GenomicFilterBar({ children, onPurchase }) {
       });
       setBlindMatchIds(res.matchingIds);
       setBlindTagHex(res.blindTag);
+      if (res.unwrappedEnvelope && account) {
+        const normAcct = String(account).toLowerCase();
+        void getAllCohortBlindSaltsPersistent(account)
+          .then((rows) => {
+            if (activeAccountRef.current !== normAcct) return;
+            const cleanRows = (Array.isArray(rows) ? rows : []).filter(
+              (r) => r && r.scopeId && r.salt && String(r.salt).trim() !== "GENOCHAIN_COHORT_SALT_V1"
+            );
+            setSavedCohortKeys(cleanRows);
+            if (res.resolvedCohortId) {
+              setSelectedCohortKeyId(String(res.resolvedCohortId));
+            }
+          })
+          .catch(() => {});
+      }
       showToast(
         lang === "vi"
           ? `Tìm kiếm ẩn danh On-Chain: Khớp ${res.matchingIds.length} bộ dữ liệu (${res.blindTag.slice(0, 12)}...)`
@@ -392,15 +462,41 @@ export default function GenomicFilterBar({ children, onPurchase }) {
           value={blindVal}
           onChange={(e) => setBlindVal(e.target.value)}
         />
+        {savedCohortKeys.length > 0 && !isPublicBlindKey && (
+          <select
+            id="blind-search-cohort-select"
+            className="field-select"
+            style={{ width: "auto", minWidth: "150px", maxWidth: "100%", height: "34px", padding: "0 10px", fontSize: "12px" }}
+            aria-label={t("blindSearchCohortKeySelect")}
+            value={selectedCohortKeyId}
+            onChange={(e) => {
+              const nextScope = e.target.value;
+              setSelectedCohortKeyId(nextScope);
+              if (nextScope) {
+                setBlindSalt("");
+              }
+            }}
+          >
+            <option value="">{t("blindSearchCohortKeyManual")}</option>
+            {savedCohortKeys.map((row) => (
+              <option key={row.scopeId} value={row.scopeId}>
+                {`${t("blindSearchCohortPrefix")} #${row.scopeId}`}
+              </option>
+            ))}
+          </select>
+        )}
         <input
           id="blind-search-salt"
           type="text"
           className="field-input"
-          style={{ width: "210px", height: "34px", fontFamily: "var(--font-mono)", fontSize: "11.5px" }}
-          placeholder="GENOCHAIN_COHORT_SALT_V1"
+          style={{ width: "220px", maxWidth: "100%", height: "34px", fontFamily: "var(--font-mono)", fontSize: "11.5px" }}
+          placeholder={isPublicBlindKey ? "GENOCHAIN_COHORT_SALT_V1" : t("blindSearchPrivateSaltPlaceholder")}
           aria-label={t("blindSaltLabel")}
           value={blindSalt}
-          onChange={(e) => setBlindSalt(e.target.value)}
+          onChange={(e) => {
+            setBlindSalt(e.target.value);
+            if (e.target.value.trim()) setSelectedCohortKeyId("");
+          }}
         />
         <button
           id="blind-search-submit-btn"

@@ -79,11 +79,28 @@ export function pseudonymizeSubjectId(subjectId, pseudoSalt = null, options = {}
   return `ANON_${hashPseudoId(rawSubject, pseudoSalt)}`;
 }
 
+// UNC-03: HANCESTRO v2025-04-01 contextual ancestry mapping
+// - 0755: Kinh in Ho Chi Minh City, Vietnam (1000 Genomes KHV)
+// - 0502: Vietnamese
+// - 0007: South East Asian
+// - 0027: Han Chinese
+// - 0021: Chinese
+// - 0022: Korean (preserved strictly for Korean records; NOT Southeast Asian)
+// - 0009: East Asian
+// - 0006: South Asian
+// - 0005: European
+// - 0010: African
+// - 0014: Hispanic or Latin American / Admixed American
+// - 0015: Greater Middle Eastern
+// - 0017: Oceanian
 const HANCESTRO_MAP = [
-  { match: /\b(?:viet(?:namese)?|kinh|khv)\b/i, id: "HANCESTRO:0391" },
-  { match: /southeast\s*asian/i, id: "HANCESTRO:0022" },
+  { match: /\b(?:khv|kinh\s+in\s+ho\s+chi\s+minh|vietnamese\s+kinh|kinh)\b/i, id: "HANCESTRO:0755" },
+  { match: /\bviet(?:namese)?\b/i, id: "HANCESTRO:0502" },
+  { match: /south\s*east\s*asian/i, id: "HANCESTRO:0007" },
+  { match: /\bhan\s*chinese\b|\b(?:chb|chs)\b/i, id: "HANCESTRO:0027" },
   { match: /\bchinese\b/i, id: "HANCESTRO:0021" },
-  { match: /east\s*asian|han|japanese|korean/i, id: "HANCESTRO:0009" },
+  { match: /\bkorean\b/i, id: "HANCESTRO:0022" },
+  { match: /east\s*asian|\bjapanese\b|\bhan\b/i, id: "HANCESTRO:0009" },
   { match: /south\s*asian/i, id: "HANCESTRO:0006" },
   { match: /european|caucasian/i, id: "HANCESTRO:0005" },
   { match: /african/i, id: "HANCESTRO:0010" },
@@ -101,14 +118,30 @@ export function resolveHancestroCurie(ancestryLabel) {
 }
 
 /**
+ * PRIV-05: Determine whether a CURIE represents a confirmed, specific clinical disease diagnosis
+ * (excluding generic placeholder MONDO:0000001, HPO phenotype terms HP:*, and Sequence Ontology SO:*).
+ */
+export function isConfirmedClinicalDiseaseCurie(rawCurie) {
+  const clean = String(rawCurie || "").trim();
+  if (!clean) return false;
+  if (/^(?:HP|SO):/i.test(clean)) return false;
+  if (/^MONDO:0000001$/i.test(clean)) return false;
+  return /^(?:MONDO:\d{7}|OMIM:\d{6}|ORPHA:\d+|DOID:\d+)$/i.test(clean);
+}
+
+/**
  * PRIV-05: Map Sequence Ontology variant-class CURIEs (e.g. SO:0001583, SO:0000694)
- * out of `diseases[]` / `phenotypicFeatures[]` to valid HPO / MONDO trait CURIEs.
+ * out of `diseases[]` / `phenotypicFeatures[]` to valid HPO trait CURIEs.
  */
 export function resolveNonVariantPhenotypeCurie(rawCurie, traitLabel = "") {
   const clean = String(rawCurie || "").trim();
-  if (/^(?:HP:\d{7}|MONDO:\d{7})$/i.test(clean)) {
-    const [pfx, num] = clean.split(":");
-    return `${pfx.toUpperCase()}:${num}`;
+  if (/^HP:\d{7}$/i.test(clean)) {
+    const [, num] = clean.split(":");
+    return `HP:${num}`;
+  }
+  if (/^MONDO:\d{7}$/i.test(clean) && !/^MONDO:0000001$/i.test(clean)) {
+    const [, num] = clean.split(":");
+    return `MONDO:${num}`;
   }
   const lowTrait = String(traitLabel || "").toLowerCase();
   if (/pigment|iris|eye\s*color|melanin/.test(lowTrait)) return "HP:0001000";
@@ -326,7 +359,7 @@ export function buildPhenopacket({
   pseudoSalt = null,
   strict = true,
   disease,
-  diseaseCurie = "MONDO:0000001",
+  diseaseCurie = "",
   clinicalSignificance = "",
   zygosity = "",
   phenotypes = [],
@@ -410,7 +443,79 @@ export function buildPhenopacket({
   const normalizedFormatUpper = resolvedFormatRaw.toUpperCase().replace(/\s*V\d+(\.\d+)?/i, "").trim() || "VCF";
   const fileExt = normalizedFormatUpper.toLowerCase().replace(/[^a-z0-9]/g, "");
 
-  if (rawCid) {
+  // PRIV-05: Normalize & INV-11-validate every variant upfront regardless of whether a clinical diagnosis exists
+  const normalizedVariants = (Array.isArray(variants) ? variants : []).map((v) => {
+    const cleanGene = resolveCleanGeneSymbol(v.symbol || v.gene);
+    const cleanRsId = resolveCleanRsId(v, rsId, cleanGene, disease);
+    const resolvedChrom = resolveChromosome(v, chromosome, cleanGene, disease, normalizedFormatUpper);
+    const resolvedPos = Number(v.pos || pos || 0);
+    const resolvedAssembly = v.genomeAssembly || genomeAssembly || "GRCh38";
+    const resolvedZygosity = String(v.zygosity || cleanDefaultZygosity || "").trim();
+    const normalizedZygosity = resolvedZygosity.toLowerCase();
+    const gtMatch = normalizedZygosity.match(/(?:^|[^0-9])(\d+)[\/|](\d+)(?:[^0-9]|$)/);
+    let allelicStateId;
+    if (gtMatch) {
+      const [, a1, a2] = gtMatch;
+      if (a1 !== a2) {
+        allelicStateId = "GENO:0000135"; // heterozygous (0/1, 1/0, 0|1, 1|0, 0|2, 1|2, ...)
+      } else if (a1 === "0") {
+        allelicStateId = "GENO:0000036"; // reference / homozygous ref (0/0, 0|0)
+      } else {
+        allelicStateId = "GENO:0000136"; // homozygous alt (1/1, 1|1, 2/2, 2|2, ...)
+      }
+    } else if (normalizedZygosity.includes("hetero")) {
+      allelicStateId = "GENO:0000135";
+    } else if (normalizedZygosity.includes("homo") && normalizedZygosity.includes("ref")) {
+      allelicStateId = "GENO:0000036";
+    } else if (normalizedZygosity.includes("homo")) {
+      allelicStateId = "GENO:0000136";
+    } else if (normalizedZygosity.includes("hemi")) {
+      allelicStateId = "GENO:0000134";
+    } else {
+      allelicStateId = "GENO:0000137";
+    }
+    const acmgClassification = normalizeAcmgClassification(
+      v.pathogenicity || v.clinicalSignificance || cleanClinicalSignificance
+    );
+    const rawInterpStatus = String(v.interpretationStatus || "").trim().toUpperCase();
+    if (rawInterpStatus === "CAUSATIVE" || hasProhibitedClinicalTerm(rawInterpStatus)) {
+      throw new Error(
+        `INV-11 fail-closed policy violation: prohibited interpretationStatus '${v.interpretationStatus}' is rejected (non-pathological payloads only).`
+      );
+    }
+    const safeInterpretationStatus =
+      rawInterpStatus &&
+      ["UNKNOWN_STATUS", "REJECTED", "CANDIDATE", "CONTRIBUTORY"].includes(rawInterpStatus)
+        ? rawInterpStatus
+        : "CONTRIBUTORY";
+    const resolvedHgncId = resolveHgncValueId(cleanGene, v.hgncId || v.valueId);
+    return {
+      cleanGene,
+      cleanRsId,
+      resolvedChrom,
+      resolvedPos,
+      resolvedAssembly,
+      resolvedZygosity,
+      allelicStateId,
+      acmgClassification,
+      safeInterpretationStatus,
+      resolvedHgncId,
+    };
+  });
+
+  const trimmedDiseaseCurie = String(diseaseCurie || "").trim();
+  const hasConfirmedClinicalDisease = isConfirmedClinicalDiseaseCurie(trimmedDiseaseCurie);
+  const normalizedDiseaseCurie = hasConfirmedClinicalDisease
+    ? `${trimmedDiseaseCurie.split(":")[0].toUpperCase()}:${trimmedDiseaseCurie.split(":")[1]}`
+    : "";
+  const cleanDiseaseLabel = String(disease || "").trim();
+
+  // PRIV-05: In Layer-2 encrypted Phenopackets without a confirmed clinical disease diagnosis,
+  // store GenoChain's non-diagnostic variant summary keys inside standard GA4GH files[0].fileAttributes
+  // (map<string, string>) instead of inventing placeholder diseases / diagnosis objects.
+  const shouldEmitRawFileEntry =
+    Boolean(rawCid) || (!hasConfirmedClinicalDisease && (normalizedVariants.length > 0 || Boolean(cleanDiseaseLabel)));
+  if (shouldEmitRawFileEntry) {
     const rawFileAttributes = {
       fileFormat: String(resolvedFormatRaw || "VCF"),
       genomeAssembly: String(genomeAssembly || "GRCh38"),
@@ -427,8 +532,44 @@ export function buildPhenopacket({
     if (typeof consequence === "string" && consequence.trim()) {
       rawFileAttributes.variantConsequence = consequence.trim();
     }
+    if (!hasConfirmedClinicalDisease) {
+      if (cleanDiseaseLabel) {
+        rawFileAttributes.cohortTraitLabel = cleanDiseaseLabel;
+      }
+      if (normalizedVariants.length > 0) {
+        const primary = normalizedVariants[0];
+        rawFileAttributes.geneSymbol = primary.cleanGene;
+        if (primary.resolvedHgncId) {
+          rawFileAttributes.hgncId = primary.resolvedHgncId;
+        }
+        rawFileAttributes.variantId = primary.cleanRsId;
+        rawFileAttributes.chromosome = primary.resolvedChrom;
+        if (primary.resolvedPos > 0) {
+          rawFileAttributes.position = String(primary.resolvedPos);
+        }
+        rawFileAttributes.zygosity = primary.resolvedZygosity || "unspecified";
+        rawFileAttributes.allelicStateId = primary.allelicStateId;
+        rawFileAttributes.acmgClassification = primary.acmgClassification;
+        for (let idx = 1; idx < normalizedVariants.length; idx++) {
+          const extra = normalizedVariants[idx];
+          const pfx = `variant${idx + 1}`;
+          rawFileAttributes[`${pfx}_geneSymbol`] = extra.cleanGene;
+          if (extra.resolvedHgncId) {
+            rawFileAttributes[`${pfx}_hgncId`] = extra.resolvedHgncId;
+          }
+          rawFileAttributes[`${pfx}_variantId`] = extra.cleanRsId;
+          rawFileAttributes[`${pfx}_chromosome`] = extra.resolvedChrom;
+          if (extra.resolvedPos > 0) {
+            rawFileAttributes[`${pfx}_position`] = String(extra.resolvedPos);
+          }
+          rawFileAttributes[`${pfx}_zygosity`] = extra.resolvedZygosity || "unspecified";
+          rawFileAttributes[`${pfx}_allelicStateId`] = extra.allelicStateId;
+          rawFileAttributes[`${pfx}_acmgClassification`] = extra.acmgClassification;
+        }
+      }
+    }
     files.push({
-      uri: `ipfs://${rawCid}`,
+      uri: rawCid ? `ipfs://${rawCid}` : `urn:genochain:encrypted-vcf:${safeSubjectId}`,
       individualToFileIdentifiers: { [safeSubjectId]: `${safeSubjectId}.${fileExt || "vcf"}` },
       fileAttributes: rawFileAttributes,
     });
@@ -495,11 +636,11 @@ export function buildPhenopacket({
         if (!rawId && !rawLabel) continue;
         // PRIV-05: Never place Sequence Ontology (SO:) variant consequence CURIEs into phenotypicFeatures[]
         const mappedId = /^SO:/i.test(rawId)
-          ? resolveNonVariantPhenotypeCurie(rawId, rawLabel || disease)
-          : (rawId || resolveNonVariantPhenotypeCurie("", rawLabel || disease));
+          ? resolveNonVariantPhenotypeCurie(rawId, `${rawLabel} ${cleanDiseaseLabel}`.trim())
+          : (rawId || resolveNonVariantPhenotypeCurie("", `${rawLabel} ${cleanDiseaseLabel}`.trim()));
         const mappedLabel = /^SO:/i.test(rawId) && /^(?:missense_variant|stop_gained|synonymous_variant|intron_variant|regulatory_variant|snv_sequencing_read)$/i.test(rawLabel)
-          ? (String(disease || "").trim() || rawLabel)
-          : (rawLabel || String(disease || "").trim() || "Phenotypic trait");
+          ? (cleanDiseaseLabel || rawLabel)
+          : (rawLabel || cleanDiseaseLabel || "Phenotypic trait");
         if (!seenPhenoIds.has(mappedId)) {
           seenPhenoIds.add(mappedId);
           features.push({
@@ -509,6 +650,23 @@ export function buildPhenopacket({
             },
             excluded: false,
           });
+        }
+      }
+      // PRIV-05: When no confirmed clinical disease diagnosis exists, represent benign phenotypic trait under HP: in phenotypicFeatures[]
+      if (!hasConfirmedClinicalDisease && (cleanDiseaseLabel || /^HP:/i.test(trimmedDiseaseCurie))) {
+        const hasNonAncestryPheno = features.some((f) => !String(f.type?.id || "").startsWith("HANCESTRO:"));
+        if (!hasNonAncestryPheno) {
+          const traitHpId = resolveNonVariantPhenotypeCurie(trimmedDiseaseCurie, cleanDiseaseLabel);
+          if (!seenPhenoIds.has(traitHpId)) {
+            seenPhenoIds.add(traitHpId);
+            features.push({
+              type: {
+                id: traitHpId,
+                label: cleanDiseaseLabel || "Phenotypic trait",
+              },
+              excluded: false,
+            });
+          }
         }
       }
       if (!features.some((f) => f.type?.id === ancestryCurie)) {
@@ -523,109 +681,60 @@ export function buildPhenopacket({
       }
       return features;
     })(),
-    diseases: (() => {
-      const safeDiseaseCurie = /^SO:/i.test(String(diseaseCurie || "").trim())
-        ? "MONDO:0000001"
-        : (String(diseaseCurie || "MONDO:0000001").trim() || "MONDO:0000001");
-      return [
-        {
-          term: {
-            id: safeDiseaseCurie,
-            label: disease,
+    diseases: hasConfirmedClinicalDisease
+      ? [
+          {
+            term: {
+              id: normalizedDiseaseCurie,
+              label: cleanDiseaseLabel || normalizedDiseaseCurie,
+            },
           },
-        },
-      ];
-    })(),
-    interpretations: [
-      {
-        id: `interpretation-${safeSubjectId}`,
-        progressStatus: "COMPLETED",
-        diagnosis: {
-          disease: {
-            id: /^SO:/i.test(String(diseaseCurie || "").trim())
-              ? "MONDO:0000001"
-              : (String(diseaseCurie || "MONDO:0000001").trim() || "MONDO:0000001"),
-            label: disease,
-          },
-          genomicInterpretations: variants.map((v) => {
-            const cleanGene = resolveCleanGeneSymbol(v.symbol || v.gene);
-            const cleanRsId = resolveCleanRsId(v, rsId, cleanGene, disease);
-            const resolvedChrom = resolveChromosome(v, chromosome, cleanGene, disease, normalizedFormatUpper);
-            const resolvedPos = Number(v.pos || pos || 0);
-            const resolvedAssembly = v.genomeAssembly || genomeAssembly || "GRCh38";
-            const resolvedZygosity = String(v.zygosity || cleanDefaultZygosity || "").trim();
-            const normalizedZygosity = resolvedZygosity.toLowerCase();
-            const gtMatch = normalizedZygosity.match(/(?:^|[^0-9])(\d+)[\/|](\d+)(?:[^0-9]|$)/);
-            let allelicStateId;
-            if (gtMatch) {
-              const [, a1, a2] = gtMatch;
-              if (a1 !== a2) {
-                allelicStateId = "GENO:0000135"; // heterozygous (0/1, 1/0, 0|1, 1|0, 0|2, 1|2, ...)
-              } else if (a1 === "0") {
-                allelicStateId = "GENO:0000036"; // reference / homozygous ref (0/0, 0|0)
-              } else {
-                allelicStateId = "GENO:0000136"; // homozygous alt (1/1, 1|1, 2/2, 2|2, ...)
-              }
-            } else if (normalizedZygosity.includes("hetero")) {
-              allelicStateId = "GENO:0000135";
-            } else if (normalizedZygosity.includes("homo") && normalizedZygosity.includes("ref")) {
-              allelicStateId = "GENO:0000036";
-            } else if (normalizedZygosity.includes("homo")) {
-              allelicStateId = "GENO:0000136";
-            } else if (normalizedZygosity.includes("hemi")) {
-              allelicStateId = "GENO:0000134";
-            } else {
-              allelicStateId = "GENO:0000137";
-            }
-            const acmgClassification = normalizeAcmgClassification(
-              v.pathogenicity || v.clinicalSignificance || cleanClinicalSignificance
-            );
-            const rawInterpStatus = String(v.interpretationStatus || "").trim().toUpperCase();
-            if (rawInterpStatus === "CAUSATIVE" || hasProhibitedClinicalTerm(rawInterpStatus)) {
-              throw new Error(
-                `INV-11 fail-closed policy violation: prohibited interpretationStatus '${v.interpretationStatus}' is rejected (non-pathological payloads only).`
-              );
-            }
-            const safeInterpretationStatus =
-              rawInterpStatus &&
-              ["UNKNOWN_STATUS", "REJECTED", "CANDIDATE", "CONTRIBUTORY"].includes(rawInterpStatus)
-                ? rawInterpStatus
-                : "CONTRIBUTORY";
-            const resolvedHgncId = resolveHgncValueId(cleanGene, v.hgncId || v.valueId);
-            return {
-              subjectOrBiosampleId: safeSubjectId,
-              interpretationStatus: safeInterpretationStatus,
-              variantInterpretation: {
-                acmgPathogenicityClassification: acmgClassification,
-                variationDescriptor: {
-                  id: cleanRsId,
-                  geneContext: {
-                    ...(resolvedHgncId ? { valueId: resolvedHgncId } : {}),
-                    symbol: cleanGene,
-                  },
-                  vcfRecord: {
-                    genomeAssembly: resolvedAssembly,
-                    chrom: resolvedChrom,
-                    ...(resolvedPos > 0 ? { pos: resolvedPos } : {}),
-                    id: cleanRsId,
-                  },
-                  expressions: [
-                    {
-                      syntax: "hgvs",
-                      value: "[REDACTED_PROTECTED_UNDER_ENCRYPTED_PAYLOAD]",
+        ]
+      : [],
+    interpretations: hasConfirmedClinicalDisease
+      ? [
+          {
+            id: `interpretation-${safeSubjectId}`,
+            progressStatus: "COMPLETED",
+            diagnosis: {
+              disease: {
+                id: normalizedDiseaseCurie,
+                label: cleanDiseaseLabel || normalizedDiseaseCurie,
+              },
+              genomicInterpretations: normalizedVariants.map((nv) => ({
+                subjectOrBiosampleId: safeSubjectId,
+                interpretationStatus: nv.safeInterpretationStatus,
+                variantInterpretation: {
+                  acmgPathogenicityClassification: nv.acmgClassification,
+                  variationDescriptor: {
+                    id: nv.cleanRsId,
+                    geneContext: {
+                      ...(nv.resolvedHgncId ? { valueId: nv.resolvedHgncId } : {}),
+                      symbol: nv.cleanGene,
                     },
-                  ],
-                  allelicState: {
-                    id: allelicStateId,
-                    label: resolvedZygosity || "unspecified",
+                    vcfRecord: {
+                      genomeAssembly: nv.resolvedAssembly,
+                      chrom: nv.resolvedChrom,
+                      ...(nv.resolvedPos > 0 ? { pos: nv.resolvedPos } : {}),
+                      id: nv.cleanRsId,
+                    },
+                    expressions: [
+                      {
+                        syntax: "hgvs",
+                        value: "[REDACTED_PROTECTED_UNDER_ENCRYPTED_PAYLOAD]",
+                      },
+                    ],
+                    allelicState: {
+                      id: nv.allelicStateId,
+                      label: nv.resolvedZygosity || "unspecified",
+                    },
                   },
                 },
-              },
-            };
-          }),
-        },
-      },
-    ],
+              })),
+            },
+          },
+        ]
+      : [],
     metaData: {
       created: typeof created === "string" && created.trim() ? created.trim() : new Date().toISOString(),
       createdBy: "GenomicsBlockchainRegistry_v2",
@@ -650,7 +759,7 @@ export function buildPhenopacket({
           id: "hancestro",
           name: "Human Ancestry Ontology",
           url: "http://purl.obolibrary.org/obo/hancestro.owl",
-          version: "2024-03",
+          version: "2025-04-01",
           namespacePrefix: "HANCESTRO",
           iriPrefix: "http://purl.obolibrary.org/obo/HANCESTRO_",
         },
@@ -876,9 +985,11 @@ export function extractEncryptedPhenopacketHex(phenopacket) {
 /**
  * Validate that a Phenopacket object satisfies strict GA4GH Phenopackets v2 Protobuf requirements
  * @param {Object} phenopacket
+ * @param {{ allowLegacyDiagnosis?: boolean }} [options]
  * @returns {{ valid: boolean, errors: string[] }}
  */
-export function validatePhenopacketSchema(phenopacket) {
+export function validatePhenopacketSchema(phenopacket, options = {}) {
+  const allowLegacyDiagnosis = options?.allowLegacyDiagnosis === true;
   const errors = [];
   if (!phenopacket || typeof phenopacket !== "object") {
     return { valid: false, errors: ["Phenopacket is null or undefined"] };
@@ -929,13 +1040,35 @@ export function validatePhenopacketSchema(phenopacket) {
         for (const [k, v] of Object.entries(f.fileAttributes)) {
           if (typeof v !== "string") {
             errors.push(`files[].fileAttributes.${k} must be a string (Protobuf map<string, string>)`);
+            continue;
+          }
+          // PRIV-05: Validate ACMG enum inside GenoChain Layer-2 fileAttributes
+          if (k === "acmgClassification" || /^variant\d+_acmgClassification$/.test(k)) {
+            const acmgVal = v.trim();
+            if (acmgVal && (acmgVal === "PATHOGENIC" || acmgVal === "LIKELY_PATHOGENIC" || hasProhibitedClinicalTerm(acmgVal))) {
+              errors.push(`INV-11 prohibited pathological ACMG classification in files[${fIdx}].fileAttributes.${k}: ${acmgVal}`);
+            } else if (acmgVal && !VALID_ACMG_CLASSIFICATIONS.has(acmgVal)) {
+              errors.push(`Invalid GA4GH ACMG classification enum in files[${fIdx}].fileAttributes.${k}: ${acmgVal}`);
+            }
           }
         }
       }
     }
   }
   if (Array.isArray(phenopacket.interpretations)) {
-    for (const interp of phenopacket.interpretations) {
+    for (let iIdx = 0; iIdx < phenopacket.interpretations.length; iIdx++) {
+      const interp = phenopacket.interpretations[iIdx];
+      // PRIV-05: GA4GH Phenopacket v2 Diagnosis requires a valid disease OntologyClass
+      if (interp && typeof interp === "object" && "diagnosis" in interp && interp.diagnosis !== undefined) {
+        if (!interp.diagnosis || typeof interp.diagnosis !== "object") {
+          errors.push(`interpretations[${iIdx}].diagnosis must be an object`);
+        } else {
+          const diagDiseaseId = String(interp.diagnosis?.disease?.id || "").trim();
+          if (!diagDiseaseId) {
+            errors.push(`interpretations[${iIdx}].diagnosis is missing required disease.id`);
+          }
+        }
+      }
       const gis = interp?.diagnosis?.genomicInterpretations || [];
       for (const gi of gis) {
         if (!gi?.subjectOrBiosampleId) {
@@ -979,6 +1112,7 @@ export function validatePhenopacketSchema(phenopacket) {
     const STRICT_CURIE_PATTERNS = {
       hgnc: /^HGNC:\d+$/,
       hp: /^HP:\d{7}$/,
+      mondo: /^MONDO:\d{7}$/,
       so: /^SO:\d{7}$/,
       geno: /^GENO:\d{7}$/,
       hancestro: /^HANCESTRO:\d{4}$/,
@@ -1006,6 +1140,25 @@ export function validatePhenopacketSchema(phenopacket) {
       }
     };
     checkCurie(phenopacket.subject?.taxonomy?.id, "subject.taxonomy.id");
+    if (Array.isArray(phenopacket.files)) {
+      phenopacket.files.forEach((f, fIdx) => {
+        if (!f?.fileAttributes || typeof f.fileAttributes !== "object") return;
+        for (const [k, v] of Object.entries(f.fileAttributes)) {
+          if (typeof v !== "string" || !v.trim()) continue;
+          if (k === "hgncId" || /^variant\d+_hgncId$/.test(k)) {
+            checkCurie(v, `files[${fIdx}].fileAttributes.${k}`);
+            if (!/^HGNC:\d+$/.test(v.trim())) {
+              errors.push(`Invalid HGNC CURIE format in files[${fIdx}].fileAttributes.${k} ('${v.trim()}')`);
+            }
+          } else if (k === "allelicStateId" || /^variant\d+_allelicStateId$/.test(k)) {
+            checkCurie(v, `files[${fIdx}].fileAttributes.${k}`);
+            if (!/^GENO:\d{7}$/.test(v.trim())) {
+              errors.push(`Invalid GENO CURIE format in files[${fIdx}].fileAttributes.${k} ('${v.trim()}')`);
+            }
+          }
+        }
+      });
+    }
     if (Array.isArray(phenopacket.measurements)) {
       phenopacket.measurements.forEach((m, idx) => {
         checkCurie(m?.assay?.id, `measurements[${idx}].assay.id`);
@@ -1024,17 +1177,42 @@ export function validatePhenopacketSchema(phenopacket) {
     }
     if (Array.isArray(phenopacket.diseases)) {
       phenopacket.diseases.forEach((d, idx) => {
-        checkCurie(d?.term?.id, `diseases[${idx}].term.id`);
-        if (/^SO:/i.test(String(d?.term?.id || "").trim())) {
+        const dId = String(d?.term?.id || "").trim();
+        checkCurie(dId, `diseases[${idx}].term.id`);
+        if (/^SO:/i.test(dId)) {
           errors.push(
-            `Invalid ontology namespace 'SO' in diseases[${idx}].term.id ('${d.term.id}'): use MONDO: or HP: instead of SO:`
+            `Invalid ontology namespace 'SO' in diseases[${idx}].term.id ('${dId}'): Sequence Ontology variant codes must not be placed in diseases[]`
+          );
+        } else if (!allowLegacyDiagnosis && /^HP:/i.test(dId)) {
+          errors.push(
+            `Invalid ontology namespace 'HP' in diseases[${idx}].term.id ('${dId}'): HPO phenotype terms belong in phenotypicFeatures[], not diseases[]`
+          );
+        } else if (!allowLegacyDiagnosis && /^MONDO:0000001$/i.test(dId)) {
+          errors.push(
+            `Placeholder root term 'MONDO:0000001' is forbidden in diseases[${idx}].term.id (omit diseases[] when no confirmed clinical diagnosis exists)`
           );
         }
       });
     }
     if (Array.isArray(phenopacket.interpretations)) {
       phenopacket.interpretations.forEach((interp, iIdx) => {
-        checkCurie(interp?.diagnosis?.disease?.id, `interpretations[${iIdx}].diagnosis.disease.id`);
+        const diagDiseaseId = String(interp?.diagnosis?.disease?.id || "").trim();
+        if (diagDiseaseId) {
+          checkCurie(diagDiseaseId, `interpretations[${iIdx}].diagnosis.disease.id`);
+          if (/^SO:/i.test(diagDiseaseId)) {
+            errors.push(
+              `Invalid ontology namespace 'SO' in interpretations[${iIdx}].diagnosis.disease.id ('${diagDiseaseId}')`
+            );
+          } else if (!allowLegacyDiagnosis && /^HP:/i.test(diagDiseaseId)) {
+            errors.push(
+              `Invalid ontology namespace 'HP' in interpretations[${iIdx}].diagnosis.disease.id ('${diagDiseaseId}'): HPO phenotype terms belong in phenotypicFeatures[], not diagnosis.disease`
+            );
+          } else if (!allowLegacyDiagnosis && /^MONDO:0000001$/i.test(diagDiseaseId)) {
+            errors.push(
+              `Placeholder root term 'MONDO:0000001' is forbidden in interpretations[${iIdx}].diagnosis.disease.id (omit diagnosis when no confirmed clinical diagnosis exists)`
+            );
+          }
+        }
         const gis = interp?.diagnosis?.genomicInterpretations || [];
         gis.forEach((gi, gIdx) => {
           const vd = gi?.variantInterpretation?.variationDescriptor;

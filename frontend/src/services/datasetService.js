@@ -64,6 +64,7 @@ import {
   buildPhenopacket,
   buildPublicCohortPhenopacket,
   extractEncryptedPhenopacketHex,
+  isConfirmedClinicalDiseaseCurie,
   pseudonymizeSubjectId,
   resolveNonVariantPhenotypeCurie
 } from "../../../ipfs/phenopacket_builder.js";
@@ -823,7 +824,7 @@ export async function publishGenomicDataset({
   const fullPhenopacket = buildPhenopacket({
     subjectId: safeSubjectId,
     disease: safeDiseaseStr,
-    diseaseCurie: safePhenoCurie,
+    diseaseCurie: isConfirmedClinicalDiseaseCurie(rawPhenoCurie) ? rawPhenoCurie : "",
     clinicalSignificance: resolvedClinicalSig,
     consequence: /^SO:\d+$/i.test(rawPhenoCurie) ? safeHpoStr : "",
     zygosity: resolvedZygosity,
@@ -2011,27 +2012,88 @@ export async function searchDatasetsByBlindTag({
   key,
   value,
   salt,
+  cohortDataId = "",
   datasets = [],
   contracts,
   account = "",
   researcherKeyPair = null,
+  saveUnwrappedCohortKey = true,
 }) {
   if (!contracts?.registry) throw new Error("Registry contract not initialized.");
-  const effectiveKey = traitKey ?? key;
-  const effectiveValue = traitValue ?? value;
-  const rawSaltInput = String(datasetSalt ?? salt ?? "GENOCHAIN_COHORT_SALT_V1").trim();
-  let effectiveSalt = rawSaltInput || "GENOCHAIN_COHORT_SALT_V1";
+  const effectiveKey = String(traitKey ?? key ?? "").trim();
+  const effectiveKeyLower = effectiveKey.toLowerCase();
+  const effectiveValue = String(traitValue ?? value ?? "").trim();
+  if (!effectiveKey || !effectiveValue) {
+    throw new Error("Both trait key and trait value are required for on-chain blind-tag search.");
+  }
+  const isPublicAttr = PUBLIC_BLIND_TRAIT_KEYS.has(effectiveKeyLower);
+  let rawSaltInput = String(datasetSalt ?? salt ?? "").trim();
+  let resolvedCohortId = cohortDataId !== null && cohortDataId !== undefined ? String(cohortDataId).trim() : "";
+
+  // F4-4.2: When caller selects a saved (account, cohortDataId) search key without pasting raw salt,
+  // hydrate strictly from that account+cohort scope only (zero cross-account or cross-cohort fallback).
+  if (!rawSaltInput && account && resolvedCohortId) {
+    let scopedRec = loadCohortBlindSaltPersistent(account, resolvedCohortId);
+    if (!scopedRec) {
+      try {
+        const allRows = await getAllCohortBlindSaltsPersistent(account);
+        scopedRec = allRows.find((r) => String(r?.scopeId || "").trim() === resolvedCohortId) || null;
+      } catch {
+        scopedRec = null;
+      }
+    }
+    if (scopedRec?.salt) {
+      rawSaltInput = String(scopedRec.salt).trim();
+    }
+  }
+
+  let effectiveSalt = rawSaltInput;
+  let unwrappedEnvelope = false;
   if (effectiveSalt.startsWith("{") && effectiveSalt.includes("GENO-COHORT-SEARCH-KEY-v1")) {
     const kp = researcherKeyPair || (account ? await loadPersistentKeyPair(account) : null);
     if (!kp?.privateKey) {
       throw new Error("Researcher RSA-OAEP private key in IndexedDB is required to unwrap Cohort Search Key Envelope.");
     }
     const unwrapped = await unwrapCohortSearchKeyEnvelope(effectiveSalt, kp.privateKey);
-    effectiveSalt = unwrapped.cohortSalt;
+    effectiveSalt = String(unwrapped.cohortSalt || "").trim();
+    unwrappedEnvelope = true;
+    const envelopeScope = String(unwrapped.cohortId || resolvedCohortId || "").trim();
+    if (envelopeScope) {
+      resolvedCohortId = envelopeScope;
+      if (account && saveUnwrappedCohortKey && effectiveSalt && effectiveSalt !== "GENOCHAIN_COHORT_SALT_V1") {
+        try {
+          await persistCohortBlindSaltAsync(account, envelopeScope, effectiveSalt, []);
+        } catch {
+          // Best-effort persistence when IndexedDB/keypair is unavailable; search still proceeds
+        }
+      }
+    }
   }
+
+  // F4-4.2: Hard fail-closed block against public salt fallback on sensitive attributes!
+  if (!isPublicAttr) {
+    if (!effectiveSalt) {
+      throw new Error(
+        `Private cohort salt or GENO-COHORT-SEARCH-KEY-v1 envelope is required for sensitive attribute '${effectiveKey}' (public salt fallback is blocked).`
+      );
+    }
+    if (effectiveSalt === "GENOCHAIN_COHORT_SALT_V1") {
+      throw new Error(
+        `Public discovery salt 'GENOCHAIN_COHORT_SALT_V1' is restricted strictly to public attributes (format, platform) and cannot be used for '${effectiveKey}'.`
+      );
+    }
+  } else if (!effectiveSalt) {
+    effectiveSalt = "GENOCHAIN_COHORT_SALT_V1";
+  }
+
   const blindTag = computeBlindTagHex(effectiveKey, effectiveValue, effectiveSalt);
+  const targetDatasets =
+    resolvedCohortId && /^\d+$/.test(resolvedCohortId)
+      ? (datasets || []).filter((d) => String(d?.dataId ?? "") === resolvedCohortId)
+      : (datasets || []);
+  const effectiveDatasets = targetDatasets.length > 0 ? targetDatasets : (datasets || []);
   const checks = await runWithConcurrency(
-    datasets || [],
+    effectiveDatasets,
     async (d) => {
       try {
         const matched = await contracts.registry.matchesBlindTag(d.dataId, blindTag);
@@ -2044,7 +2106,9 @@ export async function searchDatasetsByBlindTag({
   );
   return {
     blindTag,
-    matchingIds: checks.filter((id) => id !== null)
+    matchingIds: checks.filter((id) => id !== null),
+    resolvedCohortId,
+    unwrappedEnvelope,
   };
 }
 

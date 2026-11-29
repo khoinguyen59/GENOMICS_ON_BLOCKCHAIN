@@ -1,6 +1,30 @@
 {
   "id": "phenopacket-ANON_MULTI_ACTN3_R577X",
-  "files": [],
+  "files": [
+    {
+      "uri": "urn:genochain:encrypted-vcf:ANON_MULTI_ACTN3_R577X",
+      "individualToFileIdentifiers": {
+        "ANON_MULTI_ACTN3_R577X": "ANON_MULTI_ACTN3_R577X.vcf"
+      },
+      "fileAttributes": {
+        "fileFormat": "VCF v4.2",
+        "genomeAssembly": "GRCh38",
+        "isEncrypted": "true",
+        "encryptionAlgorithm": "AES-256-GCM",
+        "rawDataHash": "0x00",
+        "variantConsequence": "stop_gained",
+        "cohortTraitLabel": "Fast-Twitch Skeletal Muscle Fiber Polymorphism (ACTN3 rs1815739)",
+        "geneSymbol": "ACTN3",
+        "hgncId": "HGNC:166",
+        "variantId": "rs1815739",
+        "chromosome": "chr11",
+        "position": "66560624",
+        "zygosity": "0/1 Heterozygous",
+        "allelicStateId": "GENO:0000135",
+        "acmgClassification": "BENIGN"
+      }
+    }
+  ],
   "subject": {
     "id": "ANON_MULTI_ACTN3_R577X",
     "sex": "FEMALE",
@@ -43,64 +67,8 @@
       "excluded": false
     }
   ],
-  "diseases": [
-    {
-      "term": {
-        "id": "MONDO:0000001",
-        "label": "Fast-Twitch Skeletal Muscle Fiber Polymorphism (ACTN3 rs1815739)"
-      }
-    }
-  ],
-  "interpretations": [
-    {
-      "id": "interpretation-ANON_MULTI_ACTN3_R577X",
-      "progressStatus": "COMPLETED",
-      "diagnosis": {
-        "disease": {
-          "id": "MONDO:0000001",
-          "label": "Fast-Twitch Skeletal Muscle Fiber Polymorphism (ACTN3 rs1815739)"
-        },
-        "genomicInterpretations": [
-          {
-            "subjectOrBiosampleId": "ANON_MULTI_ACTN3_R577X",
-            "interpretationStatus": "CONTRIBUTORY",
-            "variantInterpretation": {
-              "acmgPathogenicityClassification": "BENIGN",
-              "variationDescriptor": {
-                "id": "rs1815739",
-                "geneContext": {
-                  "valueId": "HGNC:166",
-                  "symbol": "ACTN3"
-                },
-                "vcfRecord": {
-                  "genomeAssembly": "GRCh38",
-                  "chrom": "chr11",
-                  "pos": 66560624,
-                  "id": "rs1815739"
-                },
-                "expressions": [
-                  {
-                    "syntax": "hgvs",
-                    "value": "[REDACTED_PROTECTED_UNDER_ENCRYPTED_PAYLOAD]"
-                  }
-                ],
-                "allelicState": {
-                  "id": "GENO:0000135",
-                  "label": "0/1 Heterozygous"
-                },
-                "molecularConsequences": [
-                  {
-                    "id": "SO:0001587",
-                    "label": "stop_gained"
-                  }
-                ]
-              }
-            }
-          }
-        ]
-      }
-    }
-  ],
+  "diseases": [],
+  "interpretations": [],
   "metaData": {
     "created": "2026-10-29T12:15:00.000Z",
     "createdBy": "GenomicsBlockchainRegistry_v2",
@@ -125,7 +93,7 @@
         "id": "hancestro",
         "name": "Human Ancestry Ontology",
         "url": "http://purl.obolibrary.org/obo/hancestro.owl",
-        "version": "2024-03",
+        "version": "2025-04-01",
         "namespacePrefix": "HANCESTRO",
         "iriPrefix": "http://purl.obolibrary.org/obo/HANCESTRO_"
       },

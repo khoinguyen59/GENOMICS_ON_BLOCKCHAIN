@@ -1007,19 +1007,29 @@ print("W8_ITEM4_L02_S6L01_OK")
 
     const goodPp = buildPhenopacket(validBase);
     expect(validatePhenopacketSchema(goodPp).valid).to.equal(true);
+    expect(goodPp.diseases).to.deep.equal([]);
+    expect(goodPp.interpretations).to.deep.equal([]);
+
+    // Confirmed non-pathological specific MONDO record preserves diagnosis validation checks
+    const goodDiagPp = buildPhenopacket({ ...validBase, diseaseCurie: "MONDO:0012454" });
+    expect(validatePhenopacketSchema(goodDiagPp).valid).to.equal(true);
 
     // Mutate valid packet with NCIT:C16355 / PATHOGENIC / CAUSATIVE and assert validatePhenopacketSchema rejects!
-    const badCuriePp = structuredClone(goodPp);
+    const badCuriePp = structuredClone(goodDiagPp);
     badCuriePp.diseases[0].term.id = "NCIT:C16355";
     const vBadCurie = validatePhenopacketSchema(badCuriePp);
     expect(vBadCurie.valid).to.equal(false);
     expect(vBadCurie.errors.join(" ")).to.include("NCIT:C16355");
 
-    const badAcmgPp = structuredClone(goodPp);
+    const badAcmgPp = structuredClone(goodDiagPp);
     badAcmgPp.interpretations[0].diagnosis.genomicInterpretations[0].variantInterpretation.acmgPathogenicityClassification = "PATHOGENIC";
     expect(validatePhenopacketSchema(badAcmgPp).valid).to.equal(false);
 
-    const badCausPp = structuredClone(goodPp);
+    const badAttrAcmgPp = structuredClone(goodPp);
+    badAttrAcmgPp.files[0].fileAttributes.acmgClassification = "PATHOGENIC";
+    expect(validatePhenopacketSchema(badAttrAcmgPp).valid).to.equal(false);
+
+    const badCausPp = structuredClone(goodDiagPp);
     badCausPp.interpretations[0].diagnosis.genomicInterpretations[0].interpretationStatus = "CAUSATIVE";
     expect(validatePhenopacketSchema(badCausPp).valid).to.equal(false);
 

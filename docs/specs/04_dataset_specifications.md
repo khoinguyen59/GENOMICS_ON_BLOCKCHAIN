@@ -103,7 +103,7 @@ Hợp lệ 100% với bộ kiểm định schema GA4GH Phenopackets v2 nhưng ch
 ```
 
 ### 4.2. Lớp 2 — Gói Lâm Sàng Đầy Đủ Sau Giải Mã (`GENOCHAIN_ENCRYPTED_PHENOPACKET_V2`)
-Chỉ được giải mã trên RAM trình duyệt của người mua hợp lệ sau khi mở khóa `summaryKeyHex` từ RSA-OAEP Key Capsule (`SO:` chỉ đặt tại `variationDescriptor.molecularConsequences`, tuyệt đối không đặt trong `phenotypicFeatures` hay `diseases`):
+Chỉ được giải mã trên RAM trình duyệt của người mua hợp lệ sau khi mở khóa `summaryKeyHex` từ RSA-OAEP Key Capsule. Với hồ sơ đa hình sinh lý lành tính không có chẩn đoán bệnh lý cụ thể (`PRIV-05`), mã kiểu hình `HP:` và tổ tiên `HANCESTRO` (khớp `hancestro.obo` v2025-04-01: `0755` KHV, `0502` Vietnamese, `0007` South East Asian, `0027` Han Chinese, `0021` Chinese, `0022` Korean) được đặt trong `phenotypicFeatures[]`, đặt `diseases: []`, **bỏ hoàn toàn đối tượng `diagnosis`** (`interpretations: []`, không dùng `MONDO:0000001`), và lưu tóm tắt biến thể quy ước của GenoChain trong trường chuẩn GA4GH `files[0].fileAttributes` (`map<string, string>` chỉ ở Lớp 2 mã hóa):
 
 ```json
 {
@@ -117,7 +117,17 @@ Chỉ được giải mã trên RAM trình duyệt của người mua hợp lệ
         "genomeAssembly": "GRCh38",
         "isEncrypted": "true",
         "encryptionAlgorithm": "AES-256-GCM",
-        "rawDataHash": "0x..."
+        "rawDataHash": "0x...",
+        "variantConsequence": "missense_variant",
+        "cohortTraitLabel": "1000 Genomes Project - KHV Cohort WGS",
+        "geneSymbol": "ALDH2",
+        "hgncId": "HGNC:404",
+        "variantId": "rs671",
+        "chromosome": "chr12",
+        "position": "111803962",
+        "zygosity": "0/1 Heterozygous",
+        "allelicStateId": "GENO:0000135",
+        "acmgClassification": "BENIGN"
       }
     }
   ],
@@ -129,37 +139,10 @@ Chỉ được giải mã trên RAM trình duyệt của người mua hợp lệ
   },
   "phenotypicFeatures": [
     { "type": { "id": "HP:0001939", "label": "Abnormality of metabolism/homeostasis" }, "excluded": false },
-    { "type": { "id": "HANCESTRO:0391", "label": "Vietnamese Kinh (1000 Genomes: KHV)" }, "excluded": false }
+    { "type": { "id": "HANCESTRO:0755", "label": "Vietnamese Kinh (1000 Genomes: KHV)" }, "excluded": false }
   ],
-  "diseases": [
-    { "term": { "id": "HP:0001939", "label": "1000 Genomes Project - KHV Cohort WGS" } }
-  ],
-  "interpretations": [
-    {
-      "id": "interpretation-ANON_7f3a1b9c2d4e5f60",
-      "progressStatus": "COMPLETED",
-      "diagnosis": {
-        "disease": { "id": "HP:0001939", "label": "1000 Genomes Project - KHV Cohort WGS" },
-        "genomicInterpretations": [
-          {
-            "subjectOrBiosampleId": "ANON_7f3a1b9c2d4e5f60",
-            "interpretationStatus": "CONTRIBUTORY",
-            "variantInterpretation": {
-              "acmgPathogenicityClassification": "BENIGN",
-              "variationDescriptor": {
-                "id": "rs671",
-                "geneContext": { "valueId": "HGNC:404", "symbol": "ALDH2" },
-                "vcfRecord": { "genomeAssembly": "GRCh38", "chrom": "chr12", "pos": 111803962, "id": "rs671" },
-                "molecularConsequences": [{ "id": "SO:0001583", "label": "missense_variant" }],
-                "expressions": [{ "syntax": "hgvs", "value": "[REDACTED_PROTECTED_UNDER_ENCRYPTED_PAYLOAD]" }],
-                "allelicState": { "id": "GENO:0000135", "label": "0/1 Heterozygous" }
-              }
-            }
-          }
-        ]
-      }
-    }
-  ],
+  "diseases": [],
+  "interpretations": [],
   "metaData": {
     "created": "2024-05-01T00:00:00.000Z",
     "createdBy": "GenomicsBlockchainRegistry_v2",
@@ -176,7 +159,7 @@ Chỉ được giải mã trên RAM trình duyệt của người mua hợp lệ
         "id": "hancestro",
         "name": "Human Ancestry Ontology",
         "url": "http://purl.obolibrary.org/obo/hancestro.owl",
-        "version": "2024-01-15",
+        "version": "2025-04-01",
         "namespacePrefix": "HANCESTRO",
         "iriPrefix": "http://purl.obolibrary.org/obo/HANCESTRO_"
       },

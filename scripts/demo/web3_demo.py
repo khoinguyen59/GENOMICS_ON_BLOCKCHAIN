@@ -589,18 +589,35 @@ def main():
     print("    [OK] getGenomicData(uint256), getArtifactHashes(uint256) & researcherPublicKeys(address)")
     print("    [OK] verifyDatasetBoundTrait(uint256,bytes32) & claimDatasetAttestedZkBounty(...) [Groth16 BN254]")
 
-    if not w3.is_connected():
-        if not offline_allowed:
-            print(
-                f"\n[FAIL] Không thể kết nối RPC Node tại {rpc_url} (fail-closed; truyền --offline-demo nếu chỉ kiểm tra ngoại tuyến).",
-                file=sys.stderr,
-            )
-            sys.exit(1)
-        # Offline cryptographic self-test (PDF multi-line, RSA-OAEP PEM roundtrip, SHA-256 pre-decrypt)
+    if offline_allowed:
+        # DEMO-06: Run full offline cryptographic & schema self-test and return BEFORE touching live RPC (:8545)
         test_pdf = build_iso32000_pdf_summary(["GenoChain Offline Self-Test", "Line 2: Structured ISO 32000 PDF"])
         assert test_pdf.startswith(b"%PDF-1.4") and b"T* (Line 2:" in test_pdf
-        print("[*] Chế độ --offline-demo: Xác nhận ABI binding, PDF-1.4 đa dòng và mật mã học đạt chuẩn 100%.")
+        off_aes_key = AESGCM.generate_key(bit_length=256)
+        off_iv = os.urandom(12)
+        off_plain = b"GENOCHAIN_OFFLINE_AES256GCM_SELF_TEST"
+        off_ct = AESGCM(off_aes_key).encrypt(off_iv, off_plain, b"GENOCHAIN-AES256GCM-SINGLE-V1")
+        assert AESGCM(off_aes_key).decrypt(off_iv, off_ct, b"GENOCHAIN-AES256GCM-SINGLE-V1") == off_plain
+        off_rsa_priv = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        off_oaep = padding.OAEP(mgf=padding.MGF1(algorithm=hashes.SHA256()), algorithm=hashes.SHA256(), label=None)
+        off_wrapped = off_rsa_priv.public_key().encrypt(off_aes_key, off_oaep)
+        assert off_rsa_priv.decrypt(off_wrapped, off_oaep) == off_aes_key
+        off_private_salt = os.urandom(32)
+        off_tag = Web3.keccak(
+            abi_encode(["string", "string", "string", "bytes32"], ["GENOCHAIN_BLIND_TAG_V1", "gene", "ALDH2", off_private_salt])
+        )
+        assert len(off_tag) == 32
+        print(
+            "[*] Chế độ --offline-demo: Xác nhận ABI binding, PDF-1.4 đa dòng, AES-256-GCM, RSA-OAEP-2048 & CSPRNG blind tag đạt chuẩn 100% (0 giao dịch EVM)."
+        )
         return
+
+    if not w3.is_connected():
+        print(
+            f"\n[FAIL] Không thể kết nối RPC Node tại {rpc_url} (fail-closed; truyền --offline-demo nếu chỉ kiểm tra ngoại tuyến).",
+            file=sys.stderr,
+        )
+        sys.exit(1)
 
     chain_id = int(w3.eth.chain_id)
     pnet_status = verify_kubo_pnet_isolation(kubo_rpc, allow_offline=offline_allowed)
@@ -704,7 +721,7 @@ def main():
             f"Generated UTC Timestamp : {now_iso}",
             f"Pseudonymous Subject ID : {pseudonym_subj}",
             "Target Gene / Variant   : ALDH2 / ADH1B (chr12:111803962 rs671, GRCh38)",
-            "Population & HANCESTRO  : Vietnamese Kinh Cohort (HANCESTRO:0391)",
+            "Population & HANCESTRO  : Vietnamese Kinh Cohort (HANCESTRO:0755)",
             f"Ciphertext SHA-256 Hash : 0x{raw_data_hash.hex()}",
             f"Encrypted Raw Size      : {len(encrypted_payload)} bytes (12B IV + AES-256-GCM + 16B GMAC)",
             "Integrity Verification  : Mandatory On-Chain SHA-256 Pre-Decrypt Verification",
@@ -733,7 +750,7 @@ def main():
         "id": "hancestro",
         "name": "Human Ancestry Ontology",
         "url": "http://purl.obolibrary.org/obo/hancestro.owl",
-        "version": "2024-03",
+        "version": "2025-04-01",
         "namespacePrefix": "HANCESTRO",
         "iriPrefix": "http://purl.obolibrary.org/obo/HANCESTRO_",
     }
@@ -745,8 +762,46 @@ def main():
         "namespacePrefix": "HP",
         "iriPrefix": "http://purl.obolibrary.org/obo/HP_",
     }
+    hgnc_res = {
+        "id": "hgnc",
+        "name": "HUGO Gene Nomenclature Committee",
+        "url": "https://www.genenames.org",
+        "version": "2024-04",
+        "namespacePrefix": "HGNC",
+        "iriPrefix": "https://www.genenames.org/data/gene-symbol-report/#!/hgnc_id/HGNC:",
+    }
+    geno_res = {
+        "id": "geno",
+        "name": "Genotype Ontology",
+        "url": "http://purl.obolibrary.org/obo/geno.owl",
+        "version": "2023-10-08",
+        "namespacePrefix": "GENO",
+        "iriPrefix": "http://purl.obolibrary.org/obo/GENO_",
+    }
     clinical_meta_obj = {
         "id": f"clinical-{pseudonym_subj}",
+        "files": [
+            {
+                "uri": f"ipfs://{pinned_raw_cid}",
+                "individualToFileIdentifiers": {pseudonym_subj: f"{pseudonym_subj}.vcf"},
+                "fileAttributes": {
+                    "fileFormat": "VCF v4.2",
+                    "genomeAssembly": "GRCh38",
+                    "isEncrypted": "true",
+                    "encryptionAlgorithm": "AES-256-GCM",
+                    "rawDataHash": f"0x{raw_data_hash.hex()}",
+                    "cohortTraitLabel": "Acetaldehyde Metabolism Polymorphism",
+                    "geneSymbol": "ALDH2",
+                    "hgncId": "HGNC:404",
+                    "variantId": "rs671",
+                    "chromosome": "chr12",
+                    "position": "111803962",
+                    "zygosity": "0/1 Heterozygous",
+                    "allelicStateId": "GENO:0000135",
+                    "acmgClassification": "BENIGN",
+                },
+            }
+        ],
         "subject": {
             "id": pseudonym_subj,
             "sex": "UNKNOWN_SEX",
@@ -754,14 +809,15 @@ def main():
             "taxonomy": {"id": "NCBITaxon:9606", "label": "Homo sapiens"},
         },
         "phenotypicFeatures": [
-            {"type": {"id": "HP:0001939", "label": "Acetaldehyde Metabolism Polymorphism"}},
-            {"type": {"id": "HANCESTRO:0391", "label": "Vietnamese Kinh"}},
+            {"type": {"id": "HP:0001939", "label": "Acetaldehyde Metabolism Polymorphism"}, "excluded": False},
+            {"type": {"id": "HANCESTRO:0755", "label": "Vietnamese Kinh"}, "excluded": False},
         ],
-        "diseases": [{"term": {"id": "HP:0001939", "label": "Acetaldehyde Metabolism Polymorphism"}}],
+        "diseases": [],
+        "interpretations": [],
         "metaData": {
             "created": now_iso,
             "createdBy": "GenomicsBlockchainRegistry_v2",
-            "resources": [ncbitaxon_res, hancestro_res, hp_res],
+            "resources": [ncbitaxon_res, hancestro_res, hp_res, hgnc_res, geno_res],
             "phenopacketSchemaVersion": "2.0.0",
         },
     }
@@ -822,12 +878,20 @@ def main():
 
     # 3. Register Dataset #A (Bundle / Commit-Reveal) AND Dataset #B (Canonical Rubric registerGenomicData + grantAccess)
     print("\n--- Step 3: On-Chain Dataset Registration (Bundle + Rubric registerGenomicData & grantAccess) ---")
-    blind_salt = w3.keccak(text="GENOCHAIN_DEMO_BLIND_SALT_V1")
+    # PRIV-03: Use high-entropy CSPRNG 256-bit salt for sensitive gene attributes; reserve public salt strictly for format/platform
+    private_blind_salt = os.urandom(32)
+    public_format_salt = w3.keccak(text="GENOCHAIN_COHORT_SALT_V1")
     blind_tag_pos = Web3.keccak(
-        abi_encode(["string", "string", "string", "bytes32"], ["GENOCHAIN_BLIND_TAG_V1", "gene", "ALDH2", blind_salt])
+        abi_encode(["string", "string", "string", "bytes32"], ["GENOCHAIN_BLIND_TAG_V1", "gene", "ALDH2", private_blind_salt])
     )
     blind_tag_neg = Web3.keccak(
-        abi_encode(["string", "string", "string", "bytes32"], ["GENOCHAIN_BLIND_TAG_V1", "gene", "UNKNOWN_GENE", blind_salt])
+        abi_encode(["string", "string", "string", "bytes32"], ["GENOCHAIN_BLIND_TAG_V1", "gene", "UNKNOWN_GENE", private_blind_salt])
+    )
+    blind_tag_format = Web3.keccak(
+        abi_encode(["string", "string", "string", "bytes32"], ["GENOCHAIN_BLIND_TAG_V1", "format", "VCF", public_format_salt])
+    )
+    blind_tag_public_gene_dict = Web3.keccak(
+        abi_encode(["string", "string", "string", "bytes32"], ["GENOCHAIN_BLIND_TAG_V1", "gene", "ALDH2", public_format_salt])
     )
     commit_req = bool(registry_contract.functions.commitRevealRequired().call())
     token_uri = f"ipfs://{pinned_meta_cid}"
@@ -847,7 +911,7 @@ def main():
                 price_wei,
                 duration_sec,
                 royalty_bps,
-                [blind_tag_pos],
+                [blind_tag_pos, blind_tag_format],
             ),
         )
     else:
@@ -860,7 +924,7 @@ def main():
                 price_wei,
                 duration_sec,
                 royalty_bps,
-                [blind_tag_pos],
+                [blind_tag_pos, blind_tag_format],
             ),
         )
     target_data_id = int(registry_contract.functions.dataCount().call())
@@ -1209,6 +1273,8 @@ def main():
     assert onchain_meta_hash_bytes == metadata_artifact_hash
     assert registry_contract.functions.matchesBlindTag(target_data_id, blind_tag_pos).call() is True
     assert registry_contract.functions.matchesBlindTag(target_data_id, blind_tag_neg).call() is False
+    assert registry_contract.functions.matchesBlindTag(target_data_id, blind_tag_format).call() is True
+    assert registry_contract.functions.matchesBlindTag(target_data_id, blind_tag_public_gene_dict).call() is False
     reuse_fee_wei = int(registry_contract.functions.quoteReuseFee(target_data_id).call())
     send_signed_tx(w3, researcher_pk, token_contract.functions.approve(registry_addr, reuse_fee_wei))
     study_id = w3.keccak(text=f"{researcher.lower()}:GENOCHAIN_REUSE_STUDY_{target_data_id}")

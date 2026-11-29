@@ -180,7 +180,9 @@ export function useDatasetDecryption({
         if (
           phenopacketJson &&
           typeof phenopacketJson === "object" &&
-          (Array.isArray(phenopacketJson.interpretations) || Array.isArray(phenopacketJson.diseases))
+          (Array.isArray(phenopacketJson.interpretations) ||
+            Array.isArray(phenopacketJson.diseases) ||
+            Array.isArray(phenopacketJson.files))
         ) {
           const extUnlocked = extractSafePhenopacketFields({
             ipfsMeta: phenopacketJson,

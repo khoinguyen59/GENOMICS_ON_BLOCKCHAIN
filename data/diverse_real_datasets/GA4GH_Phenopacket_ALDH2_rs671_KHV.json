@@ -37,7 +37,7 @@
     },
     {
       "type": {
-        "id": "HANCESTRO:0391",
+        "id": "HANCESTRO:0755",
         "label": "Vietnamese Kinh (KHV) / Southeast Asian"
       },
       "excluded": false
@@ -125,7 +125,7 @@
         "id": "hancestro",
         "name": "Human Ancestry Ontology",
         "url": "http://purl.obolibrary.org/obo/hancestro.owl",
-        "version": "2024-03",
+        "version": "2025-04-01",
         "namespacePrefix": "HANCESTRO",
         "iriPrefix": "http://purl.obolibrary.org/obo/HANCESTRO_"
       },

@@ -1607,20 +1607,22 @@ print("FIX70F_REVIEW_PY_OK")
     await (await zkVerifier.connect(seller).claimZkBounty(1n, proofEp2.proof, commitment)).wait();
     expect(await zkVerifier.hasVerifiedTraitVariant(traitId, commitment, seller.address)).to.equal(true);
 
-    // buildPhenopacket deduplicates HANCESTRO:0391 (Vietnamese Kinh, UNC-03) and maps SO: out of phenotypicFeatures (PRIV-05)
+    // buildPhenopacket deduplicates HANCESTRO:0755 (Vietnamese Kinh KHV, UNC-03) and maps SO: out of phenotypicFeatures (PRIV-05)
     const pp = buildPhenopacket({
       subjectId: "ANON_DEDUP_TEST_01",
       disease: "Benign ALDH2 Polymorphism",
       ancestry: "Vietnamese Kinh (KHV)",
       phenotypes: [
         { id: "SO:0001583", label: "missense_variant" },
-        { id: "HANCESTRO:0391", label: "Vietnamese Kinh (KHV)" },
+        { id: "HANCESTRO:0755", label: "Vietnamese Kinh (KHV)" },
       ],
       variants: [{ gene: "ALDH2", rsId: "rs671", chrom: "chr12", pos: 111803962, zygosity: "0/1 Heterozygous" }],
     });
-    const hancestroCount = pp.phenotypicFeatures.filter((f) => f.type?.id === "HANCESTRO:0391").length;
+    const hancestroCount = pp.phenotypicFeatures.filter((f) => f.type?.id === "HANCESTRO:0755").length;
     expect(hancestroCount).to.equal(1);
     expect(pp.phenotypicFeatures.some((f) => String(f.type?.id || "").startsWith("SO:"))).to.equal(false);
+    expect(pp.diseases).to.deep.equal([]);
+    expect(pp.interpretations).to.deep.equal([]);
     expect(validatePhenopacketSchema(pp).valid).to.equal(true);
   });
 

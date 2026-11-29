@@ -56,6 +56,20 @@ function getVariationDescriptor(ipfsMeta) {
   return vd && typeof vd === "object" ? vd : null;
 }
 
+function getPrimaryFileAttributes(ipfsMeta) {
+  const metaFiles = asArray(ipfsMeta?.files);
+  for (const f of metaFiles) {
+    if (!f || typeof f !== "object") continue;
+    const attrs = f.fileAttributes;
+    if (!attrs || typeof attrs !== "object" || Array.isArray(attrs)) continue;
+    if (asSafeString(attrs.fileFormat).trim().toLowerCase() !== "application/pdf") {
+      return attrs;
+    }
+  }
+  const firstAttrs = metaFiles[0]?.fileAttributes;
+  return firstAttrs && typeof firstAttrs === "object" && !Array.isArray(firstAttrs) ? firstAttrs : null;
+}
+
 function extractCleanGeneSymbol(seedMatch, preset, rawPhenoGene) {
   // C-04a: Live verified IPFS Phenopacket ALWAYS takes precedence over static seed/preset fallbacks
   const phenoStr = asSafeString(rawPhenoGene).trim();
@@ -76,16 +90,22 @@ function extractCleanGeneSymbol(seedMatch, preset, rawPhenoGene) {
 }
 
 function extractCleanChromosome(seedMatch, ipfsMeta, geneSym, geneInfo) {
-  // C-04a: Live IPFS Phenopacket vcfRecord.chrom takes precedence; never inject hardcoded preset chromosomes
+  // C-04a + PRIV-05: Live IPFS Phenopacket vcfRecord.chrom or Layer-2 fileAttributes.chromosome takes precedence
   const vd = getVariationDescriptor(ipfsMeta);
-  const vcfChrom = asSafeString(vd?.vcfRecord?.chrom).trim() || asSafeString(vd?.chromosome).trim();
+  const primaryAttrs = getPrimaryFileAttributes(ipfsMeta);
+  const vcfChrom =
+    asSafeString(vd?.vcfRecord?.chrom).trim() ||
+    asSafeString(vd?.chromosome).trim() ||
+    asSafeString(primaryAttrs?.chromosome).trim();
   if (vcfChrom && vcfChrom.toUpperCase() !== "UNSPECIFIED") {
     return vcfChrom;
   }
   const seedChrom = asSafeString(seedMatch?.chromosome).trim();
   if (seedChrom) return seedChrom;
-  const firstDiseaseLabel = asSafeString(asArray(ipfsMeta?.diseases)[0]?.term?.label);
-  const vdId = asSafeString(vd?.id);
+  const firstDiseaseLabel =
+    asSafeString(asArray(ipfsMeta?.diseases)[0]?.term?.label) ||
+    asSafeString(primaryAttrs?.cohortTraitLabel);
+  const vdId = asSafeString(vd?.id) || asSafeString(primaryAttrs?.variantId);
   const combined = `${asSafeString(geneSym)} ${asSafeString(geneInfo)} ${firstDiseaseLabel} ${vdId}`;
   const chromMatch = combined.match(/\b(chr(?:[1-9]|1[0-9]|2[0-2]|X|Y|M|MT))\b/i);
   if (chromMatch) {
@@ -97,9 +117,10 @@ function extractCleanChromosome(seedMatch, ipfsMeta, geneSym, geneInfo) {
 }
 
 function extractCleanRsId(seedMatch, ipfsMeta, geneInfo) {
-  // C-04a: Live IPFS Phenopacket rsID takes precedence; never inject hardcoded preset rsIDs
+  // C-04a + PRIV-05: Live IPFS Phenopacket rsID (variationDescriptor or Layer-2 fileAttributes.variantId) takes precedence
   const vd = getVariationDescriptor(ipfsMeta);
-  const rawId = asSafeString(vd?.id).trim();
+  const primaryAttrs = getPrimaryFileAttributes(ipfsMeta);
+  const rawId = asSafeString(vd?.id).trim() || asSafeString(primaryAttrs?.variantId).trim();
   const vcfId = asSafeString(vd?.vcfRecord?.id).trim();
   const rsFromVcf = vcfId.match(/\b(rs\d+)\b/i);
   if (rsFromVcf) return rsFromVcf[1];
@@ -159,7 +180,8 @@ export function extractSafePhenopacketFields({
   }
 
   const vd = getVariationDescriptor(safeMeta);
-  const phenoGene = asSafeString(vd?.geneContext?.symbol).trim();
+  const primaryAttrs = getPrimaryFileAttributes(safeMeta);
+  const phenoGene = asSafeString(vd?.geneContext?.symbol).trim() || asSafeString(primaryAttrs?.geneSymbol).trim();
   const geneSym = extractCleanGeneSymbol(effectiveSeed, effectivePreset, phenoGene);
   const phenoGeneClean = phenoGene ? phenoGene.replace(/^var-/i, "").trim() : "";
   const seedGeneSym = asSafeString(seedMatch?.geneSymbol).trim();
@@ -196,6 +218,7 @@ export function extractSafePhenopacketFields({
 
   const firstFile = metaFiles[0] && typeof metaFiles[0] === "object" ? metaFiles[0] : null;
   const phenoCons =
+    asSafeString(primaryAttrs?.variantConsequence).trim() ||
     asSafeString(firstFile?.fileAttributes?.variantConsequence).trim() ||
     asSafeString(vd?.variantConsequence).trim() ||
     asSafeString(safeMeta?.consequence).trim();
@@ -204,7 +227,9 @@ export function extractSafePhenopacketFields({
     asSafeString(effectiveSeed?.consequence).trim() ||
     "UNSPECIFIED";
 
-  const rawPhenoZyg = asSafeString(vd?.allelicState?.label).trim();
+  const rawPhenoZyg =
+    asSafeString(vd?.allelicState?.label).trim() ||
+    asSafeString(primaryAttrs?.zygosity).trim();
   const normalizedPhenoZyg = (() => {
     const s = rawPhenoZyg;
     if (!s || s.toLowerCase() === "unspecified" || s.toLowerCase() === "n/a") return "";
@@ -230,11 +255,13 @@ export function extractSafePhenopacketFields({
 
   const refAssembly =
     asSafeString(vd?.vcfRecord?.genomeAssembly).trim() ||
+    asSafeString(primaryAttrs?.genomeAssembly).trim() ||
     asSafeString(firstFile?.fileAttributes?.genomeAssembly).trim() ||
     asSafeString(effectiveSeed?.assembly).trim() ||
     "UNSPECIFIED";
 
   const metaMime = (
+    asSafeString(primaryAttrs?.fileFormat).trim() ||
     asSafeString(firstFile?.fileAttributes?.fileFormat).trim() ||
     asSafeString(safeMeta?.format).trim()
   );
@@ -258,6 +285,7 @@ export function extractSafePhenopacketFields({
     "UNSPECIFIED";
 
   const phenoPlatform =
+    asSafeString(primaryAttrs?.sequencingPlatform).trim() ||
     asSafeString(firstFile?.fileAttributes?.sequencingPlatform).trim() ||
     asSafeString(safeMeta?.platform).trim();
   const seqPlatform =
@@ -270,9 +298,15 @@ export function extractSafePhenopacketFields({
     (f) => f && typeof f === "object" && typeof f.type?.id === "string" && f.type.id.startsWith("HANCESTRO")
   );
   const hancestroLabel = asSafeString(hancestroFeature?.type?.label).trim();
-  const firstDiseaseLabel = asSafeString(asArray(safeMeta?.diseases)[0]?.term?.label).trim();
-  const firstPhenoLabel = asSafeString(phenoFeatures[0]?.type?.label).trim();
-  const firstPhenoId = asSafeString(phenoFeatures[0]?.type?.id).trim();
+  const firstDiseaseLabel =
+    asSafeString(asArray(safeMeta?.diseases)[0]?.term?.label).trim() ||
+    asSafeString(primaryAttrs?.cohortTraitLabel).trim();
+  const firstNonAncestryPheno =
+    phenoFeatures.find(
+      (f) => f && typeof f === "object" && !(typeof f.type?.id === "string" && f.type.id.startsWith("HANCESTRO"))
+    ) || phenoFeatures[0];
+  const firstPhenoLabel = asSafeString(firstNonAncestryPheno?.type?.label).trim();
+  const firstPhenoId = asSafeString(firstNonAncestryPheno?.type?.id).trim();
   const subjectAncestry = asSafeString(safeMeta?.subject?.ancestry).trim();
   const bloodGrp =
     extractPhenopacketBloodGroup(safeMeta) ||
@@ -281,7 +315,10 @@ export function extractSafePhenopacketFields({
     asSafeString(effectivePreset?.bloodGroup).trim() ||
     asSafeString(effectivePreset?.bloodType).trim() ||
     "N/A";
-  const posVal = asSafeNumber(vd?.vcfRecord?.pos, 0) || asSafeNumber(effectiveSeed?.pos, 0);
+  const posVal =
+    asSafeNumber(vd?.vcfRecord?.pos, 0) ||
+    asSafeNumber(primaryAttrs?.position, 0) ||
+    asSafeNumber(effectiveSeed?.pos, 0);
 
   return {
     extractedSummaryHash,
@@ -306,10 +343,11 @@ export function extractSafePhenopacketFields({
 }
 
 /**
- * Pure bilingual display & category resolver for catalog items (R1-C2):
- * - When live verified IPFS Phenopacket matches an unmodified seeded cohort (`firstDiseaseLabel === fallbackSeed.disease`),
+ * Pure bilingual display & category resolver for catalog items (R1-C2 + PRIV-05):
+ * - When live verified IPFS Phenopacket matches an unmodified seeded cohort (via `diseases[0].term.label`,
+ *   Layer-2 `files[0].fileAttributes.cohortTraitLabel`, OR matching non-ancestry `HP:` phenotypicFeature when `diseases: []`),
  *   render English `titleEn`/`traitEn` from `fallbackPreset` in EN mode and Vietnamese `titleVi`/`traitVi` in VI mode.
- * - When live IPFS Phenopacket is genuinely modified OR partial (omitting `diseases`/`phenotypicFeatures`/`clinicalSignificance`),
+ * - When live IPFS Phenopacket is genuinely modified OR partial (omitting `diseases`/`cohortTraitLabel`/`phenotypicFeatures`/`clinicalSignificance`),
  *   live IPFS is strictly authoritative — ZERO silent static backfill from `fallbackPreset`/`fallbackSeed`.
  * - Static `fallbackSeed`/`fallbackPreset` backfill applies ONLY when `ipfsMeta === null` (IPFS offline/unreachable).
  */
@@ -349,8 +387,17 @@ export function resolveCatalogDisplayFields({
     allowedSeedPhenoLabels.length > 0 &&
     allowedSeedPhenoLabels.includes(livePhenoLabel)
   );
+  // PRIV-05: When diseases[] is empty on a benign cohort, allow exact HPO id+label match with fallbackSeed to resolve bilingual titles
+  const liveBenignPhenoOnlyMatchesSeed = Boolean(
+    safeMeta &&
+    !extracted.firstDiseaseLabel &&
+    seedHpoPrefix &&
+    livePhenoId === seedHpoPrefix &&
+    livePhenoLabelMatchesSeed
+  );
+  const liveCohortMatchesSeed = liveDiseaseMatchesSeed || liveBenignPhenoOnlyMatchesSeed;
   const livePhenoMatchesSeed = Boolean(
-    liveDiseaseMatchesSeed &&
+    liveCohortMatchesSeed &&
     seedHpoPrefix &&
     livePhenoId === seedHpoPrefix &&
     livePhenoLabelMatchesSeed
@@ -370,27 +417,29 @@ export function resolveCatalogDisplayFields({
     liveSig === fallbackSeed.clinicalSignificance
   );
 
+  const primaryLiveLabel = extracted.firstDiseaseLabel || extracted.firstPhenoLabel;
+
   const disease =
-    extracted.firstDiseaseLabel ||
+    primaryLiveLabel ||
     asSafeString(staticBioPreset?.titleVi) ||
     asSafeString(staticBioSeed?.disease) ||
     `Molecular Genomic Cohort #${dId}`;
 
-  const titleVi = liveDiseaseMatchesSeed
-    ? (asSafeString(fallbackPreset?.titleVi) || extracted.firstDiseaseLabel || `Mẫu Hệ Gen Phân Tử #${dId}`)
-    : (extracted.firstDiseaseLabel || asSafeString(staticBioPreset?.titleVi) || asSafeString(staticBioSeed?.disease) || `Mẫu Hệ Gen Phân Tử #${dId}`);
+  const titleVi = liveCohortMatchesSeed
+    ? (asSafeString(fallbackPreset?.titleVi) || primaryLiveLabel || `Mẫu Hệ Gen Phân Tử #${dId}`)
+    : (primaryLiveLabel || asSafeString(staticBioPreset?.titleVi) || asSafeString(staticBioSeed?.disease) || `Mẫu Hệ Gen Phân Tử #${dId}`);
 
-  const titleEn = liveDiseaseMatchesSeed
-    ? (asSafeString(fallbackPreset?.titleEn) || extracted.firstDiseaseLabel || `Molecular Genomic Cohort #${dId}`)
-    : (extracted.firstDiseaseLabel || asSafeString(staticBioPreset?.titleEn) || asSafeString(staticBioSeed?.disease) || `Molecular Genomic Cohort #${dId}`);
+  const titleEn = liveCohortMatchesSeed
+    ? (asSafeString(fallbackPreset?.titleEn) || primaryLiveLabel || `Molecular Genomic Cohort #${dId}`)
+    : (primaryLiveLabel || asSafeString(staticBioPreset?.titleEn) || asSafeString(staticBioSeed?.disease) || `Molecular Genomic Cohort #${dId}`);
 
   const traitVi = livePhenoMatchesSeed
     ? (asSafeString(fallbackPreset?.traitVi) || extracted.firstPhenoLabel || titleVi)
-    : (extracted.firstPhenoLabel || (liveDiseaseMatchesSeed ? titleVi : extracted.firstDiseaseLabel) || asSafeString(staticBioPreset?.traitVi) || asSafeString(staticBioSeed?.disease) || `Đặc Tính Hệ Gen #${dId}`);
+    : (extracted.firstPhenoLabel || (liveCohortMatchesSeed ? titleVi : extracted.firstDiseaseLabel) || asSafeString(staticBioPreset?.traitVi) || asSafeString(staticBioSeed?.disease) || `Đặc Tính Hệ Gen #${dId}`);
 
   const traitEn = livePhenoMatchesSeed
     ? (asSafeString(fallbackPreset?.traitEn) || extracted.firstPhenoLabel || titleEn)
-    : (extracted.firstPhenoLabel || (liveDiseaseMatchesSeed ? titleEn : extracted.firstDiseaseLabel) || asSafeString(staticBioPreset?.traitEn) || asSafeString(staticBioSeed?.disease) || `Genomic Trait #${dId}`);
+    : (extracted.firstPhenoLabel || (liveCohortMatchesSeed ? titleEn : extracted.firstDiseaseLabel) || asSafeString(staticBioPreset?.traitEn) || asSafeString(staticBioSeed?.disease) || `Genomic Trait #${dId}`);
 
   const category =
     liveCatGeneric ||

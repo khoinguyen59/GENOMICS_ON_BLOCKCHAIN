@@ -96,14 +96,17 @@ export function parseVcfMetadata(content, filename = "", lang = "vi") {
   if (cleanFilename.endsWith(".json") || safeContent.trim().startsWith("{")) {
     try {
       const obj = JSON.parse(safeContent);
+      const firstAttrs = Array.isArray(obj?.files) ? obj.files[0]?.fileAttributes : null;
       const gene =
         safeStr(
           obj?.interpretations?.[0]?.diagnosis?.genomicInterpretations?.[0]?.variantInterpretation?.variationDescriptor?.geneContext?.symbol
         ) ||
+        safeStr(firstAttrs?.geneSymbol) ||
         safeStr(obj?.genes?.[0]) ||
         "GA4GH Target Gene";
       const trait =
         safeStr(obj?.diseases?.[0]?.term?.label) ||
+        safeStr(firstAttrs?.cohortTraitLabel) ||
         safeStr(obj?.phenotypicFeatures?.[0]?.type?.label) ||
         "GA4GH Phenopacket Genomic Characterization";
       const candidateSubj = safeStr(obj?.subject?.id);
@@ -114,12 +117,14 @@ export function parseVcfMetadata(content, filename = "", lang = "vi") {
         const bgLabel = safeStr(bgMeas?.value?.ontologyClass?.label).toUpperCase();
         if (/^(?:O|A|B|AB)[+-]$/.test(bgLabel)) detectedBg = bgLabel;
       }
-      const rawAllelic = safeStr(
-        obj?.interpretations?.[0]?.diagnosis?.genomicInterpretations?.[0]?.variantInterpretation?.variationDescriptor?.allelicState?.label
-      );
-      const rawAcmg = safeStr(
-        obj?.interpretations?.[0]?.diagnosis?.genomicInterpretations?.[0]?.variantInterpretation?.acmgPathogenicityClassification
-      );
+      const rawAllelic =
+        safeStr(
+          obj?.interpretations?.[0]?.diagnosis?.genomicInterpretations?.[0]?.variantInterpretation?.variationDescriptor?.allelicState?.label
+        ) || safeStr(firstAttrs?.zygosity);
+      const rawAcmg =
+        safeStr(
+          obj?.interpretations?.[0]?.diagnosis?.genomicInterpretations?.[0]?.variantInterpretation?.acmgPathogenicityClassification
+        ) || safeStr(firstAttrs?.acmgClassification);
       const normAcmgUpper = rawAcmg.toUpperCase();
       const mappedClinicalSig =
         normAcmgUpper === "BENIGN" || normAcmgUpper === "LIKELY_BENIGN"

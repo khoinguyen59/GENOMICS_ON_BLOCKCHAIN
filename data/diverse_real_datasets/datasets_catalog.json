@@ -1,21 +1,21 @@
 [
   {
     "name": "GA4GH_Phenopacket_ALDH2_rs671_KHV.json",
-    "size": 5442,
+    "size": 5445,
     "category": "GA4GH Phenopacket v2 (Molecular Trait)",
     "gene": "ALDH2",
     "url": "/datasets/GA4GH_Phenopacket_ALDH2_rs671_KHV.json"
   },
   {
     "name": "GA4GH_Phenopacket_ACTN3_rs1815739_Sprint.json",
-    "size": 5466,
+    "size": 4608,
     "category": "GA4GH Phenopacket v2 (Molecular Trait)",
     "gene": "ACTN3",
     "url": "/datasets/GA4GH_Phenopacket_ACTN3_rs1815739_Sprint.json"
   },
   {
     "name": "GA4GH_Phenopacket_TAS2R38_rs713598_Taste.json",
-    "size": 5466,
+    "size": 4598,
     "category": "GA4GH Phenopacket v2 (Molecular Trait)",
     "gene": "TAS2R38",
     "url": "/datasets/GA4GH_Phenopacket_TAS2R38_rs713598_Taste.json"

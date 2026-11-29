@@ -106,11 +106,15 @@ describe("Cluster C7 — Two-Layer Phenopacket Privacy, Ontology Accuracy, Hones
     clearVaultMemoryCache();
   });
 
-  it("PRIV-02, PRIV-05, ADD-02 & UNC-03: enforces INV-11 PATHOGENIC block, non-fabricated ACMG/sex/date/PDF defaults, HPO/MONDO mapping & HANCESTRO Vietnamese/SEA split", function () {
-    // UNC-03: Accurate HANCESTRO lookup (Vietnamese/Kinh=0391, Southeast Asian=0022, Chinese=0021, Oceanian=0017)
-    expect(resolveHancestroCurie("Vietnamese Kinh (1000 Genomes: KHV)")).to.equal("HANCESTRO:0391");
-    expect(resolveHancestroCurie("Southeast Asian Population")).to.equal("HANCESTRO:0022");
-    expect(resolveHancestroCurie("Han Chinese")).to.equal("HANCESTRO:0021");
+  it("PRIV-02, PRIV-05, ADD-02 & UNC-03: enforces INV-11 PATHOGENIC block, non-fabricated ACMG/sex/date/PDF defaults, omitted diagnosis on benign records, Layer-2 fileAttributes & HANCESTRO v2025-04-01 contextual mapping", function () {
+    // UNC-03: Accurate HANCESTRO v2025-04-01 contextual lookup
+    expect(resolveHancestroCurie("Vietnamese Kinh (1000 Genomes: KHV)")).to.equal("HANCESTRO:0755");
+    expect(resolveHancestroCurie("Vietnamese Population")).to.equal("HANCESTRO:0502");
+    expect(resolveHancestroCurie("Southeast Asian Population")).to.equal("HANCESTRO:0007");
+    expect(resolveHancestroCurie("Han Chinese")).to.equal("HANCESTRO:0027");
+    expect(resolveHancestroCurie("Chinese Population")).to.equal("HANCESTRO:0021");
+    expect(resolveHancestroCurie("Korean Population")).to.equal("HANCESTRO:0022");
+    expect(resolveHancestroCurie("East Asian")).to.equal("HANCESTRO:0009");
     expect(resolveHancestroCurie("Oceanian")).to.equal("HANCESTRO:0017");
 
     // PRIV-05: Sequence Ontology variant codes mapped out of phenotypes/diseases to valid HPO CURIEs
@@ -118,23 +122,57 @@ describe("Cluster C7 — Two-Layer Phenopacket Privacy, Ontology Accuracy, Hones
     expect(resolveNonVariantPhenotypeCurie("SO:0000694", "Population Cohort")).to.equal("HP:0000005");
     expect(resolveNonVariantPhenotypeCurie("HP:0001000", "Iris Pigmentation")).to.equal("HP:0001000");
 
-    // F-01: buildPhenopacket maps SO: out of phenotypicFeatures/diseases, validatePhenopacketSchema rejects SO: there, and 0 "2026-01-01" fabrications exist
+    // PRIV-05: Benign non-diagnostic buildPhenopacket omits diseases[] & diagnosis, stores GenoChain variant keys ONLY in Layer-2 files[0].fileAttributes
     const pktSoMapped = buildPhenopacket({
       subjectId: "DONOR_SO_MAP_01",
       disease: "ALDH2 Alcohol Metabolism",
       diseaseCurie: "SO:0001583",
+      ancestry: "Vietnamese Kinh (KHV)",
       phenotypes: [{ id: "SO:0001583", label: "missense_variant" }],
-      variants: [{ gene: "ALDH2", rsId: "rs671" }],
+      variants: [{ gene: "ALDH2", rsId: "rs671", chrom: "chr12", pos: 111803962, zygosity: "0/1 Heterozygous" }],
     });
     expect(pktSoMapped.phenotypicFeatures.some((f) => String(f.type?.id || "").startsWith("SO:"))).to.equal(false);
-    expect(pktSoMapped.diseases.some((d) => String(d.term?.id || "").startsWith("SO:"))).to.equal(false);
+    expect(pktSoMapped.phenotypicFeatures.some((f) => f.type?.id === "HP:0001939")).to.equal(true);
+    expect(pktSoMapped.phenotypicFeatures.some((f) => f.type?.id === "HANCESTRO:0755")).to.equal(true);
+    expect(pktSoMapped.diseases).to.deep.equal([]);
+    expect(pktSoMapped.interpretations).to.deep.equal([]);
+    expect(JSON.stringify(pktSoMapped)).to.not.include("MONDO:0000001");
     expect(JSON.stringify(pktSoMapped)).to.not.include("2026-01-01");
+    expect(pktSoMapped.files[0].fileAttributes.geneSymbol).to.equal("ALDH2");
+    expect(pktSoMapped.files[0].fileAttributes.hgncId).to.equal("HGNC:404");
+    expect(pktSoMapped.files[0].fileAttributes.variantId).to.equal("rs671");
+    expect(pktSoMapped.files[0].fileAttributes.chromosome).to.equal("chr12");
+    expect(pktSoMapped.files[0].fileAttributes.position).to.equal("111803962");
+    expect(pktSoMapped.files[0].fileAttributes.allelicStateId).to.equal("GENO:0000135");
     expect(validatePhenopacketSchema(pktSoMapped).valid).to.equal(true);
+
+    // Reject SO: in phenotypicFeatures, diagnosis missing disease, HP:/MONDO:0000001 in diseases/diagnosis; accept legacy with allowLegacyDiagnosis
     const tamperedSoPkt = structuredClone(pktSoMapped);
     tamperedSoPkt.phenotypicFeatures[0].type.id = "SO:0001583";
     expect(validatePhenopacketSchema(tamperedSoPkt).valid).to.equal(false);
+
+    const diagMissingDisease = structuredClone(pktSoMapped);
+    diagMissingDisease.interpretations = [{ id: "i-1", progressStatus: "COMPLETED", diagnosis: { genomicInterpretations: [] } }];
+    expect(validatePhenopacketSchema(diagMissingDisease).valid).to.equal(false);
+
+    const legacyMondoRootPkt = structuredClone(pktSoMapped);
+    legacyMondoRootPkt.diseases = [{ term: { id: "MONDO:0000001", label: "Legacy Benign Trait" } }];
+    legacyMondoRootPkt.interpretations = [
+      { id: "i-legacy", progressStatus: "COMPLETED", diagnosis: { disease: { id: "MONDO:0000001", label: "Legacy Benign Trait" }, genomicInterpretations: [] } },
+    ];
+    expect(validatePhenopacketSchema(legacyMondoRootPkt).valid).to.equal(false);
+    expect(validatePhenopacketSchema(legacyMondoRootPkt, { allowLegacyDiagnosis: true }).valid).to.equal(true);
+
+    const hpInDiseasesPkt = structuredClone(pktSoMapped);
+    hpInDiseasesPkt.diseases = [{ term: { id: "HP:0001939", label: "Metabolism" } }];
+    expect(validatePhenopacketSchema(hpInDiseasesPkt).valid).to.equal(false);
+    expect(validatePhenopacketSchema(hpInDiseasesPkt, { allowLegacyDiagnosis: true }).valid).to.equal(true);
+
+    // Layer-1 public cohort Phenopacket exposes ZERO variant/trait attributes
     const pubCohortPkt = buildPublicCohortPhenopacket({ cohortId: "SEED_01", rawCid: "QmYwAPJzv5CZsnA625s3Xf2nemtYgPpHdWEz79ojWnPbdG" });
     expect(JSON.stringify(pubCohortPkt)).to.not.include("2026-01-01");
+    expect(pubCohortPkt.files[0].fileAttributes).to.not.have.property("geneSymbol");
+    expect(pubCohortPkt.files[0].fileAttributes).to.not.have.property("cohortTraitLabel");
 
     // PRIV-02: Missing sex -> UNKNOWN_SEX / UNKNOWN_KARYOTYPE; missing ACMG -> NOT_PROVIDED; unrecognized ACMG -> UNCERTAIN_SIGNIFICANCE; real timestamp
     const pktMissing = buildPhenopacket({
@@ -144,8 +182,7 @@ describe("Cluster C7 — Two-Layer Phenopacket Privacy, Ontology Accuracy, Hones
     });
     expect(pktMissing.subject.sex).to.equal("UNKNOWN_SEX");
     expect(pktMissing.subject.karyotypicSex).to.equal("UNKNOWN_KARYOTYPE");
-    const giMissing = pktMissing.interpretations[0].diagnosis.genomicInterpretations[0];
-    expect(giMissing.variantInterpretation.acmgPathogenicityClassification).to.equal("NOT_PROVIDED");
+    expect(pktMissing.files[0].fileAttributes.acmgClassification).to.equal("NOT_PROVIDED");
     expect(pktMissing.metaData.created).to.not.match(/-01-01T00:00:00\.000Z$/);
     expect(validatePhenopacketSchema(pktMissing).valid).to.equal(true);
 
@@ -155,9 +192,7 @@ describe("Cluster C7 — Two-Layer Phenopacket Privacy, Ontology Accuracy, Hones
       clinicalSignificance: "Physiological Traits",
       variants: [{ gene: "ALDH2", rsId: "rs671" }],
     });
-    expect(
-      pktUnrec.interpretations[0].diagnosis.genomicInterpretations[0].variantInterpretation.acmgPathogenicityClassification
-    ).to.equal("UNCERTAIN_SIGNIFICANCE");
+    expect(pktUnrec.files[0].fileAttributes.acmgClassification).to.equal("UNCERTAIN_SIGNIFICANCE");
 
     // INV-11: PATHOGENIC / LIKELY_PATHOGENIC / CAUSATIVE remain strictly blocked
     expect(() =>
@@ -357,13 +392,14 @@ describe("Cluster C7 — Two-Layer Phenopacket Privacy, Ontology Accuracy, Hones
         researcherKeyPair: researcherKp,
       });
       expect(validatePhenopacketSchema(decryptedClinicalPheno).valid).to.equal(true);
+      expect(decryptedClinicalPheno.diseases).to.deep.equal([]);
+      expect(decryptedClinicalPheno.interpretations).to.deep.equal([]);
+      expect(decryptedClinicalPheno.files[0].fileAttributes.geneSymbol).to.equal("ALDH2");
       expect(
-        decryptedClinicalPheno.interpretations[0].diagnosis.genomicInterpretations[0].variantInterpretation
-          .variationDescriptor.geneContext.symbol
-      ).to.equal("ALDH2");
-      expect(decryptedClinicalPheno.diseases[0].term.id).to.equal("HP:0001939");
+        decryptedClinicalPheno.phenotypicFeatures.some((f) => f.type?.id === "HP:0001939")
+      ).to.equal(true);
       expect(
-        decryptedClinicalPheno.phenotypicFeatures.some((f) => f.type?.id === "HANCESTRO:0391")
+        decryptedClinicalPheno.phenotypicFeatures.some((f) => f.type?.id === "HANCESTRO:0755")
       ).to.equal(true);
 
       const decryptedPdf = await decryptSummaryReport({
@@ -736,14 +772,88 @@ describe("Cluster C7 — Two-Layer Phenopacket Privacy, Ontology Accuracy, Hones
       const publicFormatTag = computeBlindTagHex("format", "VCF v4.2", "GENOCHAIN_COHORT_SALT_V1");
       expect(await registry.matchesBlindTag(1n, publicFormatTag)).to.equal(true);
 
-      // Sibling UI sweep: PatientSovereignVault never defaults private blind tags to public salt, and GenomicFilterBar exposes format/platform
+      // Sibling UI sweep: PatientSovereignVault never defaults private blind tags to public salt, and GenomicFilterBar blocks public salt fallback & exposes format/platform
       const vaultUiSrc = fs.readFileSync(path.resolve("frontend/src/features/donor/PatientSovereignVault.jsx"), "utf8");
       const filterBarSrc = fs.readFileSync(path.resolve("frontend/src/features/researcher/GenomicFilterBar.jsx"), "utf8");
       expect(vaultUiSrc).to.not.include("useState(DEFAULT_PUBLIC_COHORT_SALT)");
       expect(vaultUiSrc).to.not.include("cleanSalt || DEFAULT_PUBLIC_COHORT_SALT");
       expect(vaultUiSrc).to.include("PUBLIC_BLIND_TRAIT_KEYS");
+      expect(filterBarSrc).to.not.include('useState("GENOCHAIN_COHORT_SALT_V1")');
+      expect(filterBarSrc).to.not.include('blindSalt.trim() || "GENOCHAIN_COHORT_SALT_V1"');
+      expect(filterBarSrc).to.include("blind-search-cohort-select");
       expect(filterBarSrc).to.include('<option value="format">');
       expect(filterBarSrc).to.include('<option value="platform">');
+
+      // F4-4.2: searchDatasetsByBlindTag strictly rejects blank or public salt on sensitive attributes, while permitting public salt on format/platform
+      for (const badSalt of ["", "   ", "GENOCHAIN_COHORT_SALT_V1"]) {
+        let threw = false;
+        try {
+          await searchDatasetsByBlindTag({
+            traitKey: "gene",
+            traitValue: "ALDH2",
+            datasetSalt: badSalt,
+            datasets: [{ dataId: 1 }],
+            contracts: { registry },
+            account: donor.address,
+          });
+        } catch (err) {
+          threw = /Private cohort salt|Public discovery salt/i.test(err.message);
+        }
+        expect(threw, `Expected searchDatasetsByBlindTag to reject salt=${JSON.stringify(badSalt)} for gene`).to.equal(true);
+      }
+      const pubFormatSearch = await searchDatasetsByBlindTag({
+        traitKey: "format",
+        traitValue: "VCF v4.2",
+        datasetSalt: "",
+        datasets: [{ dataId: 1 }],
+        contracts: { registry },
+      });
+      expect(pubFormatSearch.matchingIds).to.deep.equal([1]);
+
+      // PRIV-05: phenopacketSafeParser reads benign non-diagnostic Layer-2 fileAttributes AND resolves EN/VI bilingual titles when diseases === []
+      const { extractSafePhenopacketFields, resolveCatalogDisplayFields } = await import(
+        "../frontend/src/utils/phenopacketSafeParser.js"
+      );
+      const { PRESET_CATALOG } = await import("../frontend/src/services/vcf/presetCatalog.js");
+      const benignLayer2 = buildPhenopacket({
+        subjectId: "SEED_COHORT_01",
+        disease: PRESET_CATALOG.KHV_1000G.genomicTrait,
+        ancestry: "Vietnamese Kinh (1000 Genomes: KHV)",
+        phenotypes: [{ id: "HP:0000005", label: "Population SNP Callset" }],
+        variants: [{ gene: "ALDH2", chrom: "chr12", pos: 111803962, rsId: "rs671", zygosity: "0/1 Heterozygous" }],
+        rawCid: resumedPub.rawCid,
+        rawDataHash: resumedPub.rawDataHash,
+      });
+      expect(benignLayer2.diseases).to.deep.equal([]);
+      expect(benignLayer2.interpretations).to.deep.equal([]);
+      const extBenign = extractSafePhenopacketFields({
+        ipfsMeta: benignLayer2,
+        raw: { rawCiphertextCid: resumedPub.rawCid },
+        seedMatch: {
+          disease: PRESET_CATALOG.KHV_1000G.genomicTrait,
+          hpoTerm: "HP:0000005 (Population SNP Callset)",
+          phenotypeLabel: "Population SNP Callset",
+          geneSymbol: "KHV_1000G",
+        },
+        preset: PRESET_CATALOG.KHV_1000G,
+      });
+      expect(extBenign.geneSym).to.equal("ALDH2");
+      expect(extBenign.chrom).to.equal("chr12");
+      expect(extBenign.cleanRsId).to.equal("rs671");
+      expect(extBenign.posVal).to.equal(111803962);
+      const dispBenign = resolveCatalogDisplayFields({
+        ipfsMeta: benignLayer2,
+        extracted: extBenign,
+        fallbackSeed: {
+          disease: PRESET_CATALOG.KHV_1000G.genomicTrait,
+          hpoTerm: "HP:0000005 (Population SNP Callset)",
+          phenotypeLabel: "Population SNP Callset",
+        },
+        fallbackPreset: PRESET_CATALOG.KHV_1000G,
+        dId: 1,
+      });
+      expect(dispBenign.titleEn).to.equal(PRESET_CATALOG.KHV_1000G.titleEn);
+      expect(dispBenign.titleVi).to.equal(PRESET_CATALOG.KHV_1000G.titleVi);
     } finally {
       if (prevKubo === undefined) delete process.env.KUBO_RPC;
       else process.env.KUBO_RPC = prevKubo;

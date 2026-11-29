@@ -153,10 +153,24 @@ describe("Wave 2 Remediation Verification Suite (F27..F47 & Gates 19/22)", funct
       expect(resolveHgncValueId("UNKNOWN_GENE")).to.equal(null);
       expect(resolveHgncValueId("")).to.equal(null);
 
-      const pkt = await buildPhenopacket({
+      // F28 + PRIV-05: Both non-diagnostic Layer-2 fileAttributes AND confirmed-diagnosis (MONDO:0012454) omit non-numeric HGNC:*
+      const pktBenign = await buildPhenopacket({
         subjectId: "DONOR_F28_TEST",
         gene: "SAMTOOLS",
         disease: "Multi-sample Benchmark Callset",
+        variants: [{ gene: "SAMTOOLS", chrom: "chr20", pos: 76962, rsId: "rs6111385", zygosity: "0/1" }],
+      });
+      expect(pktBenign.diseases).to.deep.equal([]);
+      expect(pktBenign.interpretations).to.deep.equal([]);
+      expect(pktBenign.files[0].fileAttributes.geneSymbol).to.equal("SAMTOOLS");
+      expect(pktBenign.files[0].fileAttributes).to.not.have.property("hgncId");
+      expect(validatePhenopacketSchema(pktBenign).valid).to.equal(true);
+
+      const pkt = await buildPhenopacket({
+        subjectId: "DONOR_F28_TEST",
+        gene: "SAMTOOLS",
+        disease: "Confirmed Specific Non-Pathological Trait",
+        diseaseCurie: "MONDO:0012454",
         variants: [{ gene: "SAMTOOLS", chrom: "chr20", pos: 76962, rsId: "rs6111385", zygosity: "0/1" }],
       });
       const geneCtx = pkt.interpretations[0].diagnosis.genomicInterpretations[0].variantInterpretation.variationDescriptor.geneContext;
@@ -165,12 +179,16 @@ describe("Wave 2 Remediation Verification Suite (F27..F47 & Gates 19/22)", funct
       const validRes = validatePhenopacketSchema(pkt);
       expect(validRes.valid, validRes.errors.join("; ")).to.equal(true);
 
-      // Inject invalid non-numeric HGNC CURIE -> must fail validation
+      // Inject invalid non-numeric HGNC CURIE -> must fail validation (both diagnosis and fileAttributes)
       const badHgnc = structuredClone(pkt);
       badHgnc.interpretations[0].diagnosis.genomicInterpretations[0].variantInterpretation.variationDescriptor.geneContext.valueId = "HGNC:SAMTOOLS";
       const badHgncRes = validatePhenopacketSchema(badHgnc);
       expect(badHgncRes.valid).to.equal(false);
       expect(badHgncRes.errors.join(" ")).to.match(/HGNC/i);
+
+      const badAttrHgnc = structuredClone(pktBenign);
+      badAttrHgnc.files[0].fileAttributes.hgncId = "HGNC:SAMTOOLS";
+      expect(validatePhenopacketSchema(badAttrHgnc).valid).to.equal(false);
 
       // Inject invalid subject.sex enum -> must fail validation
       const badSex = structuredClone(pkt);
@@ -230,8 +248,16 @@ describe("Wave 2 Remediation Verification Suite (F27..F47 & Gates 19/22)", funct
           disease: "Alcohol Metabolism",
           variants: [{ gene: "ALDH2", chrom: "chr12", pos: 111803962, rsId: "rs671", zygosity: gt }],
         });
-        const allelic = pkt.interpretations[0].diagnosis.genomicInterpretations[0].variantInterpretation.variationDescriptor.allelicState;
-        expect(allelic.id, `GT ${gt} mapped to wrong GENO term`).to.equal(expectedGeno);
+        expect(pkt.files[0].fileAttributes.allelicStateId, `GT ${gt} mapped to wrong GENO term`).to.equal(expectedGeno);
+        const pktDiag = await buildPhenopacket({
+          subjectId: "DONOR_GT_TEST",
+          gene: "ALDH2",
+          disease: "Alcohol Sensitivity",
+          diseaseCurie: "MONDO:0012454",
+          variants: [{ gene: "ALDH2", chrom: "chr12", pos: 111803962, rsId: "rs671", zygosity: gt }],
+        });
+        const allelic = pktDiag.interpretations[0].diagnosis.genomicInterpretations[0].variantInterpretation.variationDescriptor.allelicState;
+        expect(allelic.id, `GT ${gt} mapped to wrong GENO term in diagnosis`).to.equal(expectedGeno);
       }
     });
   });
@@ -1470,9 +1496,8 @@ with tempfile.TemporaryDirectory() as td:
           { gene: "ACTN3", zygosity: "2|2", pathogenicity: "BENIGN" },
         ],
       });
-      const gis = okPkt.interpretations[0].diagnosis.genomicInterpretations;
-      expect(gis[0].variantInterpretation.variationDescriptor.allelicState.id).to.equal("GENO:0000135");
-      expect(gis[1].variantInterpretation.variationDescriptor.allelicState.id).to.equal("GENO:0000136");
+      expect(okPkt.files[0].fileAttributes.allelicStateId).to.equal("GENO:0000135");
+      expect(okPkt.files[0].fileAttributes.variant2_allelicStateId).to.equal("GENO:0000136");
 
       // Valid urn:uuid passes, broken single-slash ipfs:/ fails
       const validUrn = validatePhenopacketSchema({ ...okPkt, files: [{ uri: "urn:uuid:1234-5678-90ab" }] });

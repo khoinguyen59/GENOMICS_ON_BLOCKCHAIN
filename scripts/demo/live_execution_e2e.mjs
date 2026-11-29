@@ -247,7 +247,7 @@ async function main() {
     platform: "1000 Genomes WGS",
     zygosity: "0/1 (Heterozygous)",
     bloodGroup: "O+",
-    ancestry: "Vietnamese Kinh (1000 Genomes: KHV, HANCESTRO:0391)",
+    ancestry: "Vietnamese Kinh (1000 Genomes: KHV, HANCESTRO:0755)",
     fileFormat: "VCF v4.2",
     format: "VCF v4.2",
     chromosome: "chr12",

@@ -1,6 +1,30 @@
 {
   "id": "phenopacket-ANON_EA_TAS2R38_PTC",
-  "files": [],
+  "files": [
+    {
+      "uri": "urn:genochain:encrypted-vcf:ANON_EA_TAS2R38_PTC",
+      "individualToFileIdentifiers": {
+        "ANON_EA_TAS2R38_PTC": "ANON_EA_TAS2R38_PTC.vcf"
+      },
+      "fileAttributes": {
+        "fileFormat": "VCF v4.2",
+        "genomeAssembly": "GRCh38",
+        "isEncrypted": "true",
+        "encryptionAlgorithm": "AES-256-GCM",
+        "rawDataHash": "0x00",
+        "variantConsequence": "missense_variant",
+        "cohortTraitLabel": "Phenylthiocarbamide Bitter Taste Sensory Polymorphism (TAS2R38 rs713598)",
+        "geneSymbol": "TAS2R38",
+        "hgncId": "HGNC:9584",
+        "variantId": "rs713598",
+        "chromosome": "chr7",
+        "position": "141972804",
+        "zygosity": "0/1 Heterozygous",
+        "allelicStateId": "GENO:0000135",
+        "acmgClassification": "BENIGN"
+      }
+    }
+  ],
   "subject": {
     "id": "ANON_EA_TAS2R38_PTC",
     "sex": "FEMALE",
@@ -43,64 +67,8 @@
       "excluded": false
     }
   ],
-  "diseases": [
-    {
-      "term": {
-        "id": "MONDO:0000001",
-        "label": "Phenylthiocarbamide Bitter Taste Sensory Polymorphism (TAS2R38 rs713598)"
-      }
-    }
-  ],
-  "interpretations": [
-    {
-      "id": "interpretation-ANON_EA_TAS2R38_PTC",
-      "progressStatus": "COMPLETED",
-      "diagnosis": {
-        "disease": {
-          "id": "MONDO:0000001",
-          "label": "Phenylthiocarbamide Bitter Taste Sensory Polymorphism (TAS2R38 rs713598)"
-        },
-        "genomicInterpretations": [
-          {
-            "subjectOrBiosampleId": "ANON_EA_TAS2R38_PTC",
-            "interpretationStatus": "CONTRIBUTORY",
-            "variantInterpretation": {
-              "acmgPathogenicityClassification": "BENIGN",
-              "variationDescriptor": {
-                "id": "rs713598",
-                "geneContext": {
-                  "valueId": "HGNC:9584",
-                  "symbol": "TAS2R38"
-                },
-                "vcfRecord": {
-                  "genomeAssembly": "GRCh38",
-                  "chrom": "chr7",
-                  "pos": 141972804,
-                  "id": "rs713598"
-                },
-                "expressions": [
-                  {
-                    "syntax": "hgvs",
-                    "value": "[REDACTED_PROTECTED_UNDER_ENCRYPTED_PAYLOAD]"
-                  }
-                ],
-                "allelicState": {
-                  "id": "GENO:0000135",
-                  "label": "0/1 Heterozygous"
-                },
-                "molecularConsequences": [
-                  {
-                    "id": "SO:0001583",
-                    "label": "missense_variant"
-                  }
-                ]
-              }
-            }
-          }
-        ]
-      }
-    }
-  ],
+  "diseases": [],
+  "interpretations": [],
   "metaData": {
     "created": "2026-10-29T12:25:00.000Z",
     "createdBy": "GenomicsBlockchainRegistry_v2",
@@ -125,7 +93,7 @@
         "id": "hancestro",
         "name": "Human Ancestry Ontology",
         "url": "http://purl.obolibrary.org/obo/hancestro.owl",
-        "version": "2024-03",
+        "version": "2025-04-01",
         "namespacePrefix": "HANCESTRO",
         "iriPrefix": "http://purl.obolibrary.org/obo/HANCESTRO_"
       },

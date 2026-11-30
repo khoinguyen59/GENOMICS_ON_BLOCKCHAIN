@@ -548,6 +548,35 @@ export function collectProductionConnectOrigins(env) {
   return Array.from(origins);
 }
 
+export function collectProductionImgOrigins(env = {}) {
+  const rawList = [
+    process.env.VITE_CSP_IMG_ALLOWLIST ?? env.VITE_CSP_IMG_ALLOWLIST ?? "",
+    process.env.VITE_CSP_IMG_ORIGINS ?? env.VITE_CSP_IMG_ORIGINS ?? "",
+    process.env.VITE_KUBO_GATEWAY ?? env.VITE_KUBO_GATEWAY ?? "",
+    process.env.VITE_GATEWAY_URL ?? env.VITE_GATEWAY_URL ?? "",
+    process.env.VITE_PRIVATE_GATEWAY_URL ?? env.VITE_PRIVATE_GATEWAY_URL ?? "",
+    process.env.VITE_IPFS_GATEWAY_URL ?? env.VITE_IPFS_GATEWAY_URL ?? "",
+    process.env.VITE_IPFS_ACCESS_GATEWAY_URL ?? env.VITE_IPFS_ACCESS_GATEWAY_URL ?? "",
+  ]
+    .join(",")
+    .split(/[\s,]+/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+
+  const origins = new Set();
+  for (const item of rawList) {
+    try {
+      const parsed = new URL(item);
+      if (parsed.protocol === "https:" && !isLoopbackHost(parsed.hostname)) {
+        origins.add(parsed.origin);
+      }
+    } catch {
+      // Ignore malformed origin entries so CSP directives can never be injected
+    }
+  }
+  return Array.from(origins);
+}
+
 export function collectLocalConnectOrigins(env = {}) {
   const rawList = [
     process.env.VITE_CSP_CONNECT_ALLOWLIST ?? env.VITE_CSP_CONNECT_ALLOWLIST ?? "",
@@ -576,8 +605,13 @@ export function collectLocalConnectOrigins(env = {}) {
   return Array.from(origins);
 }
 
-function stripLoopbackCspForNonLocalChains(chainIdOrFlag, connectAllowlist = [], localExtraOrigins = []) {
-  // R2-L4 / F76 / FE-04: Fail closed (strip ALL loopback CSP origins AND remove wildcard `https:` from connect-src)
+function stripLoopbackCspForNonLocalChains(
+  chainIdOrFlag,
+  connectAllowlist = [],
+  localExtraOrigins = [],
+  imgAllowlist = []
+) {
+  // R2-L4 / F76 / FE-04: Fail closed (strip ALL loopback CSP origins AND remove wildcard `https:` from connect-src/img-src)
   // whenever chainId is non-31337 OR unknown/missing, and strip public seed directories from non-local dist/ (FE-01).
   const isNonLocal =
     typeof chainIdOrFlag === "boolean"
@@ -614,11 +648,17 @@ function stripLoopbackCspForNonLocalChains(chainIdOrFlag, connectAllowlist = [],
             .replace(/\s{2,}/g, " ")
             .replace(/;\s+/g, "; ")
             .trim();
-          const narrowed =
+          const narrowedConnect =
             Array.isArray(connectAllowlist) && connectAllowlist.length > 0
               ? `connect-src 'self' ${connectAllowlist.join(" ")}`
               : "connect-src 'self'";
-          cleaned = cleaned.replace(/connect-src\s+[^;]+/i, narrowed);
+          const narrowedImg =
+            Array.isArray(imgAllowlist) && imgAllowlist.length > 0
+              ? `img-src 'self' data: blob: ${imgAllowlist.join(" ")}`
+              : "img-src 'self' data: blob:";
+          cleaned = cleaned
+            .replace(/connect-src\s+[^;]+/i, narrowedConnect)
+            .replace(/img-src\s+[^;]+/i, narrowedImg);
           return `${prefix}${cleaned}${suffix}`;
         }
       );
@@ -670,13 +710,16 @@ export default defineConfig(({ mode }) => {
       `Update contractAddresses.json for chain ${envChainId} before production deployment ` +
       `(set STRICT_CHAIN_ADDRESS_CHECK=1 to abort builds on mismatch).`;
     console.warn(mismatchMsg);
-    const strictCheck =
-      String(process.env.STRICT_CHAIN_ADDRESS_CHECK ?? env.STRICT_CHAIN_ADDRESS_CHECK ?? "").trim() === "1";
+    const rawStrictFlag = String(
+      process.env.STRICT_CHAIN_ADDRESS_CHECK ?? env.STRICT_CHAIN_ADDRESS_CHECK ?? ""
+    ).trim();
+    const strictCheck = rawStrictFlag === "1" || (mode === "release" && rawStrictFlag !== "0");
     if (strictCheck) {
       throw new Error(mismatchMsg);
     }
   }
   const connectAllowlist = isNonLocal ? collectProductionConnectOrigins(env) : [];
+  const imgAllowlist = isNonLocal ? collectProductionImgOrigins(env) : [];
   const localExtraOrigins = isNonLocal ? [] : collectLocalConnectOrigins(env);
   return {
     define: {
@@ -688,7 +731,7 @@ export default defineConfig(({ mode }) => {
     plugins: [
       react(),
       createCeremonyArtifactLockPlugin(),
-      stripLoopbackCspForNonLocalChains(isNonLocal, connectAllowlist, localExtraOrigins),
+      stripLoopbackCspForNonLocalChains(isNonLocal, connectAllowlist, localExtraOrigins, imgAllowlist),
     ],
     resolve: {
       alias: {

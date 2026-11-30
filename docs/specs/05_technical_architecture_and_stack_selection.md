@@ -33,8 +33,9 @@ flowchart TD
         WebCrypto --> Capsule["Khóa phiên đã bọc\n(Encrypted Capsule)"]
     end
 
-    subgraph Storage ["Tầng Lưu Trữ Phi Tập Trung"]
-        Ciphertext --> IPFS["IPFS Dual-Engine\n(Pinata Cloud + Kubo Node)"]
+    subgraph Storage ["Tầng Lưu Trữ Phi Tập Trung & Cổng Bảo Vệ"]
+        Ciphertext --> Gateway["Private SIWE IPFS Access Gateway (:8090)\n(EIP-4361 SIWE + Quota/WAL + GDPR GC)"]
+        Gateway --> IPFS["Private Kubo PNET (:5001)\n(+ Tùy chọn 2-chiều Pinata Dual-Mode)"]
         IPFS --> CID["IPFS CIDv0/CIDv1\n(Content Multihash)"]
     end
 
@@ -47,10 +48,11 @@ flowchart TD
         Capsule -.->|Lưu buyerCapsules| Registry
         NFT -.->|Xác nhận quyền sở hữu| Registry
         Token -.->|Thanh toán phí nghiên cứu| Registry
+        Gateway -.->|Kiểm tra hasActiveAccess()| Registry
     end
 
     subgraph Consumer ["Nhà Nghiên Cứu Mua Dữ Liệu"]
-        Registry --> Fetch["Tải Ciphertext từ IPFS"]
+        Registry --> Fetch["Ký SIWE & Tải Ciphertext qua Gateway (:8090)"]
         Fetch --> Decrypt["Giải mã cục bộ bằng Private Key\n(Client-Side Decryption)"]
     end
 ```
@@ -208,7 +210,7 @@ Dưới đây là bảng phân rã từng kỹ thuật chuyên biệt trong hệ
 | **Kỹ thuật yêu cầu** | Đảm bảo mã nguồn miễn nhiễm với các lỗi bảo mật Web3 (Reentrancy, Front-running, Sybil, Mocking), kiểm thử tự động toàn diện và đạt chuẩn liêm chính học thuật. |
 | **Kiểm thử Đơn vị** | **Mocha & Chai** qua Hardhat — 703 test cases trên 54 tệp (bao gồm `EscrowPauseInvariantFuzz.test.js` kiểm chứng `E1`–`E8`, `RbacAccessControlMatrix.test.js` 4 test, `ClusterC3..ClusterC10*.test.js` `3/4/6/10/4/11/7/4/8` test, `RubricAndSecurityAudit.test.js` 13 test đối chiếu đề bài, `RemediationRegression.test.js` 56 test, cùng `Wave1..Wave9RemediationVerification.test.js` phủ trọn Waves 1–10 + C1–C12 và Gates 19–22) bao phủ 100% hàm smart contract, mật mã, Gateway, Dispatcher và Frontend. *(Ghi chú trung thực: 84 test `FIX-01..FIX-70b` cũ đã bị mất trong sự cố xóa dữ liệu 2026-11-23 07:29 AM và đã được bù đắp bằng các bộ hồi quy hiện hành.)* |
 | **Kiểm thử Đối kháng** | Bộ script độc lập [`scripts/audit/independent_stress_suite.mjs`](../../scripts/audit/independent_stress_suite.mjs) (24/24 bài test bảo mật passed) cùng toàn bộ 23/23 script kiểm định đối kháng trong `scripts/audit/*.mjs` và `check_architecture_budget.py` / `verify_gateway_split_ast.py`. |
-| **Kiểm thử Giao diện & E2E Toàn Ngăn Xếp** | Bộ script [`scripts/audit/ui_ux_adversarial_suite.mjs`](../../scripts/audit/ui_ux_adversarial_suite.mjs) (15 tiêu chuẩn tĩnh, `11/11` modal dialogs trên 5 component), `i18n_parity.mjs` (817/817 khóa VI/EN, `711` khóa tĩnh `t()`/`tRef.current()`, 0 khóa thiếu), [`scripts/audit/audit_ui_ux_axe.py`](../../scripts/audit/audit_ui_ux_axe.py) (`75/75` kịch bản offline gồm `45` nền + `30` modal & `90/90` kịch bản online gồm `60` nền + `30` modal 3 giai đoạn `opened`/`transitioning 50%`/`settled` trên `1280×800`, `1366×768`, `1440×900`, `1024×768`, `390×844` WCAG 2.2 AA / axe-core 0 lỗi chặn, báo cáo trung thực `incomplete`, SC 1.4.11 SVG icon-only, `:hover`, `#dev-signer-confirm-modal`, `#navbar-dev-signer-badge`, `#ipfs-degraded-banner`) và [`scripts/audit/e2e_fullstack_playwright.py`](../../scripts/audit/e2e_fullstack_playwright.py) (4/4 luồng Chromium E2E sống đạt 100%, 0 lỗi console). |
+| **Kiểm thử Giao diện & E2E Toàn Ngăn Xếp** | Bộ script [`scripts/audit/ui_ux_adversarial_suite.mjs`](../../scripts/audit/ui_ux_adversarial_suite.mjs) (`15` tiêu chuẩn tĩnh, `11/11` modal dialogs trên 5 component), `i18n_parity.mjs` (818/818 khóa VI/EN, `712` khóa tĩnh `t()`/`tRef.current()`, 0 khóa thiếu), [`scripts/audit/audit_ui_ux_axe.py`](../../scripts/audit/audit_ui_ux_axe.py) (`75/75` kịch bản offline gồm `45` nền + `30` modal & `90/90` kịch bản online gồm `60` nền + `30` modal 3 giai đoạn `opened`/`transitioning 50%`/`settled` trên `1280×800`, `1366×768`, `1440×900`, `1024×768`, `390×844` WCAG 2.2 AA / axe-core 0 lỗi chặn, báo cáo trung thực `incomplete`, SC 1.4.11 SVG icon-only, `:hover`, `#dev-signer-confirm-modal`, `#navbar-dev-signer-badge`, `#ipfs-degraded-banner`) và [`scripts/audit/e2e_fullstack_playwright.py`](../../scripts/audit/e2e_fullstack_playwright.py) (4/4 luồng Chromium E2E sống đạt 100%, 0 lỗi console). |
 | **Phân tích Tĩnh (Static Analysis)** | **Solhint** (`--max-warnings 0`: `0` errors, `0` warnings) & **Slither** (`0` lỗi High/Medium trên toàn bộ hợp đồng sản xuất). |
 | **Thẩm định Backend Độc lập & CI/CD** | **Web3.py** (`scripts/demo/web3_demo.py`, `capsule_dispatcher.py --watch`, `live_chain_audit.py`), cổng EIP-4361 SIWE [`deploy/ipfs_access_gateway.py`](../../deploy/ipfs_access_gateway.py) (facade 162 dòng trên gói 15 tệp `deploy/genochain_gateway/` [`__init__.py` + 14 module gồm `download_guard.py`] & `ProvenanceStore` DAO), bộ công cụ liêm chính học thuật `academic_hygiene_toolkit.py` và quy trình CI `.github/workflows/ci.yml` + `security_ci.yml` (`check_architecture_budget.py`). |
 

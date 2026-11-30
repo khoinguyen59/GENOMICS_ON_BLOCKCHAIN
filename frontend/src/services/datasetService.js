@@ -3350,17 +3350,23 @@ export async function exportSovereignVault({
   datasets = null,
   extraBuyerCapsules = [],
   includeMeta = false,
+  verifyDeterministicSignature,
 }) {
   const harvested = contracts?.registry
     ? await collectActiveBuyerCapsulesForAccount({ account, contracts, datasets })
     : [];
   const mergedExtra = [...harvested, ...(Array.isArray(extraBuyerCapsules) ? extraBuyerCapsules : [])];
+  const shouldVerifyDetSig =
+    typeof verifyDeterministicSignature === "boolean"
+      ? verifyDeterministicSignature
+      : Boolean(signer && (password === undefined || password === null));
   return await exportSovereignKeyVault({
     signer,
     account,
     password,
     extraBuyerCapsules: mergedExtra,
     includeMeta: Boolean(includeMeta),
+    verifyDeterministicSignature: shouldVerifyDetSig,
   });
 }
 

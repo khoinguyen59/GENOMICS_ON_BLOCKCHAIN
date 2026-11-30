@@ -320,7 +320,7 @@ export const vi = {
   btnMetadataTampered: "Đã Khóa: Metadata Bị Giả Mạo", btnMetadataMalformed: "Đã Khóa: Metadata Sai Định Dạng",
   purchaseBlockedMalformedErr: "Đã chặn giao dịch: metadata JSON trên IPFS sai định dạng và không thể xác thực an toàn.",
   copySummaryHash: "Sao chép mã băm SHA-256 tóm tắt", copyMetadataHash: "Sao chép mã băm SHA-256 metadata",
-  zkDatasetBoundVerifiedBadge: "Đã Xác Minh ZK (Chứng Thực Phòng Lab Gắn Bộ Dữ Liệu)", zkDonorLevelVerifiedBadge: "Đã Xác Minh ZK (Bằng Chứng Biến Thể Người Hiến)",
+  zkDatasetBoundVerifiedBadge: "Đã Xác Minh ZK (Chứng Thực Phòng Lab Gắn Bộ Dữ Liệu)", zkDonorLevelVerifiedBadge: "Đã Xác Minh ZK (Tiền Ảnh Cấp Người Hiến — Chưa Gắn Bộ Dữ Liệu)",
   ipfsKuboGatewayLabel: "URL Cổng Gateway Kubo IPFS", adminTimelockBannerTitle: "Quản Trị Timelock Chủ Quyền Đang Bật",
   adminTimelockMinDelayLabel: "Độ Trễ Tối Thiểu", adminTimelockBannerDesc: "Các lệnh chủ sở hữu đi qua GenomicTimelock; mã hóa và lập lịch đề xuất bên dưới.",
   adminTimelockActionLabel: "Chọn Tác Vụ Quản Trị Timelock", adminTimelockEncodeBtn: "Mã Hóa Calldata Timelock",
@@ -442,7 +442,7 @@ export const vi = {
   auditLeakDetectedVal: "Phát Hiện Rò Rỉ Chữ Ký Bản Rõ!", auditStagePayloadPreparedVal: "Đã Đóng Gói Bản Mã Trong RAM (Chưa Truyền)", auditStagePreviewRamVal: "Mô Phỏng Cục Bộ Trong RAM (Chưa Truyền)",
   vaultExportPickerBtn: "Lưu Két Ra Đĩa...", btnConfirmVaultSaved: "Tôi đã lưu tệp sao lưu an toàn", vaultExportCancelledNotice: "Đã hủy lưu tệp két khóa; trạng thái sao lưu vẫn chưa được xác nhận.",
   vaultBackupUnconfirmedBanner: "Chưa xác nhận sao lưu Két Khóa: Hãy lưu và xác nhận bản sao lưu Két Khóa V2 mới nhất để bảo vệ mọi khóa DEK vừa tạo.", vaultConfirmSavedPrompt: "Sau khi kiểm tra tệp .json đã tải về an toàn, hãy bấm 'Tôi đã lưu tệp sao lưu an toàn'.",
-  vaultBackupConfirmedToast: "Đã xác nhận sao lưu Két Khóa V2 khớp dấu vân tay két hiện tại.", vaultNewKeyAddedDuringSaveNotice: "Két khóa vừa phát sinh thêm khóa DEK mới trong lúc lưu — bản vừa tải đã được xác nhận nhưng vui lòng sao lưu bản mới để bao gồm khóa vừa thêm.", appPublishIpfsMissing: "Đã đăng ký on-chain, dữ liệu IPFS chưa khả dụng", appPublishIpfsUnverified: "Đã đăng ký on-chain, chưa xác minh được trạng thái IPFS", txAuditNotYetInspected: "Chưa kiểm tra",
+  vaultBackupConfirmedToast: "Đã xác nhận sao lưu Két Khóa V2 khớp dấu vân tay két hiện tại.", vaultNewKeyAddedDuringSaveNotice: "Két khóa vừa phát sinh thêm khóa DEK mới trong lúc lưu — bản vừa tải đã được xác nhận nhưng vui lòng sao lưu bản mới để bao gồm khóa vừa thêm.", appPublishIpfsMissing: "Đã đăng ký on-chain, dữ liệu IPFS chưa khả dụng", appPublishIpfsUnverified: "Đã đăng ký on-chain, chưa xác minh được trạng thái IPFS", txAuditNotYetInspected: "Chưa kiểm tra", vaultWalletSigNonDeterministicErr: "Ví trả về chữ ký không tất định (smart/MPC wallet); hãy nhập cụm mật khẩu PBKDF2 mạnh ở trên để sao lưu an toàn.",
 };
 
 export default vi;

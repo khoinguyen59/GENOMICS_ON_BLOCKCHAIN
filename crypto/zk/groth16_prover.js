@@ -31,6 +31,8 @@ export const CIRCUIT_WIRES = 370;    // 0:ONE, 1..3:pubIn, 4..5:prvIn, 6..368:91
 export const CIRCUIT_CONSTRAINTS = 366; // 1 non-zero guard + 91*4 MiMC-7 gates + 1 domainBind gate
 // ZK-04: Canonical Mainnet chain IDs (Ethereum, Base, OP Mainnet, Arbitrum One, Polygon PoS) where single-process dev VK is strictly forbidden
 export const MAINNET_CHAIN_IDS = new Set([1n, 8453n, 10n, 42161n, 137n]);
+// ZK-04: Explicit staging testnet allowlist where ALLOW_DEV_ZK_VK_ON_NONLOCAL=1 may permit the local dev VK with a warning
+export const STAGING_TESTNET_CHAIN_IDS = new Set([11155111n, 84532n, 11155420n, 421614n, 80002n, 17000n]);
 // ZK-04: Immutable digest of the repository's single-process local dev Groth16 VK (NEVER modified by ceremony sync)
 export const KNOWN_DEV_LOCAL_VK_HASH = "0x58def4da0f0b911935a00233b1062c60411f09a937ad4d2204d0f232a7847ffd";
 // F77: SHA-256 digest of frontend/public/zk/genomic_variant.zkey (209,343 B) verified before browser/Node proving
@@ -52,34 +54,48 @@ export function evaluateVkChainPolicy(params) {
   const parsedChainId = parseStrictUint256(chainId, "chainId", { min: 1n });
   const isLocal = parsedChainId === 31337n;
   const isMainnet = MAINNET_CHAIN_IDS.has(parsedChainId);
+  const isStagingTestnet = STAGING_TESTNET_CHAIN_IDS.has(parsedChainId);
   const isKnownDevVk = normVk === KNOWN_DEV_LOCAL_VK_HASH.toLowerCase();
   if (!isKnownDevVk || isLocal) {
-    return { allowed: true, warn: false, isMainnet, isKnownDevVk, reason: "" };
+    return { allowed: true, warn: false, isMainnet, isStagingTestnet, isKnownDevVk, reason: "" };
   }
   if (isMainnet) {
     return {
       allowed: false,
       warn: false,
       isMainnet: true,
+      isStagingTestnet: false,
       isKnownDevVk: true,
       reason: `Refusing single-process local dev Groth16 VK (${KNOWN_DEV_LOCAL_VK_HASH}) — strictly prohibited on mainnet chainId=${parsedChainId.toString()} even when ALLOW_DEV_ZK_VK_ON_NONLOCAL=1.`,
     };
   }
-  if (Boolean(allowDevVkOnNonLocal)) {
+  if (Boolean(allowDevVkOnNonLocal) && isStagingTestnet) {
     return {
       allowed: true,
       warn: true,
       isMainnet: false,
+      isStagingTestnet: true,
       isKnownDevVk: true,
-      reason: `Non-mainnet testnet chainId=${parsedChainId.toString()} uses single-process local dev Groth16 VK (${KNOWN_DEV_LOCAL_VK_HASH}) under ALLOW_DEV_ZK_VK_ON_NONLOCAL=1 (staging only).`,
+      reason: `Allowlisted staging testnet chainId=${parsedChainId.toString()} uses single-process local dev Groth16 VK (${KNOWN_DEV_LOCAL_VK_HASH}) under ALLOW_DEV_ZK_VK_ON_NONLOCAL=1 (staging only).`,
+    };
+  }
+  if (Boolean(allowDevVkOnNonLocal) && !isStagingTestnet) {
+    return {
+      allowed: false,
+      warn: false,
+      isMainnet: false,
+      isStagingTestnet: false,
+      isKnownDevVk: true,
+      reason: `Refusing single-process local dev Groth16 VK (${KNOWN_DEV_LOCAL_VK_HASH}) on non-allowlisted chainId=${parsedChainId.toString()}; ALLOW_DEV_ZK_VK_ON_NONLOCAL=1 is restricted to explicit STAGING_TESTNET_CHAIN_IDS.`,
     };
   }
   return {
     allowed: false,
     warn: false,
     isMainnet: false,
+    isStagingTestnet,
     isKnownDevVk: true,
-    reason: `Single-process local dev Groth16 VK (${KNOWN_DEV_LOCAL_VK_HASH}) is forbidden on non-local chainId=${parsedChainId.toString()}; provide an audited multi-party ceremony VK via VERIFIED_ZK_CEREMONY_VK_PATH or set ALLOW_DEV_ZK_VK_ON_NONLOCAL=1 on staging testnets.`,
+    reason: `Single-process local dev Groth16 VK (${KNOWN_DEV_LOCAL_VK_HASH}) is forbidden on non-local chainId=${parsedChainId.toString()}; provide an audited multi-party ceremony VK via VERIFIED_ZK_CEREMONY_VK_PATH or set ALLOW_DEV_ZK_VK_ON_NONLOCAL=1 on allowlisted staging testnets.`,
   };
 }
 

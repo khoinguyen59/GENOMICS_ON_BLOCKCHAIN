@@ -75,7 +75,11 @@ async function runRound3AdversarialSuite() {
   // 1.2 Web3.py 0x Prefix Preservation (INVARIANT-12)
   const patternTxHexWithout0x = /print\(.*[^\w]receipt\.transactionHash\.hex\(\)/;
   const usesRawHexInWeb3Demo = patternTxHexWithout0x.test(web3DemoContent);
-  const usesWeb3ToHex = web3DemoContent.includes("w3.to_hex(receipt.transactionHash)") || web3DemoContent.includes("w3.to_hex(");
+  const usesWeb3ToHex =
+    web3DemoContent.includes("Web3.to_hex(receipt.transactionHash)") ||
+    web3DemoContent.includes("w3.to_hex(receipt.transactionHash)") ||
+    web3DemoContent.includes("w3.to_hex(") ||
+    web3DemoContent.includes("Web3.to_hex(");
 
   assertTest(
     "INVARIANT-12 Web3.py Hex Integrity: Transaction hashes formatted with w3.to_hex() preserving 0x prefix",
@@ -219,6 +223,9 @@ async function runRound3AdversarialSuite() {
   await (await token.connect(deployer).transfer(buyer.address, ethers.parseEther("5000"))).wait();
   await (await token.connect(buyer).approve(registry.target, ethers.parseEther("5000"))).wait();
 
+  const buyerKp = await generateAsymmetricKeyPair(false);
+  await (await registry.connect(buyer).registerResearcherPublicKey(JSON.stringify(await exportPublicKey(buyerKp.publicKey)))).wait();
+
   // Register Dataset 1
   const rawHash = ethers.keccak256(ethers.toUtf8Bytes("SAMPLE_GENOMIC_DATA_CHUM_1"));
   const regTx = await registry.connect(seller).registerGenomicData(
@@ -228,7 +235,7 @@ async function runRound3AdversarialSuite() {
     "QmPZ9qBzzyAtRaQQQUZr6xHS6wVfETRR249s63UME18znJ",
     "ipfs://QmPZ9qBzzyAtRaQQQUZr6xHS6wVfETRR249s63UME18znJ",
     ethers.parseEther("100"),
-    3600, // 1 hour
+    86400, // 24 hours (allows 7200s = 2h disputeWindow <= accessDuration)
     1000 // 10%
   );
   await regTx.wait();
@@ -251,7 +258,7 @@ async function runRound3AdversarialSuite() {
   // 3.2 Escrow Timelock Window Boundaries
   let shortWindowReverted = false;
   try {
-    await registry.connect(buyer).grantAccessWithEscrow(dataId, 1800); // 30 mins < 1 hour
+    await registry.connect(buyer).grantAccessWithEscrow(dataId, 1800, ethers.parseEther("100")); // 30 mins < 1 hour
   } catch (err) {
     shortWindowReverted = err.message.includes("InvalidDisputeWindow");
   }
@@ -263,7 +270,7 @@ async function runRound3AdversarialSuite() {
   );
 
   // Buy access via Escrow
-  await (await registry.connect(buyer).grantAccessWithEscrow(dataId, 7200)).wait();
+  await (await registry.connect(buyer).grantAccessWithEscrow(dataId, 7200, ethers.parseEther("100"))).wait();
 
   // 3.3 State Symmetry: buyerCapsules before delivery strictly reverts with AccessNotGranted()
   let preDeliveryReverted = false;
@@ -279,9 +286,9 @@ async function runRound3AdversarialSuite() {
     "DEF3-6-04"
   );
 
-  // Store capsule
+  // Store capsule (authorized NFT owner = seller)
   const sampleCapsule = '{"keyCipher":"' + "a".repeat(512) + '"}';
-  await (await registry.connect(deployer).storeTransformedCapsule(dataId, buyer.address, sampleCapsule)).wait();
+  await (await registry.connect(seller).storeTransformedCapsule(dataId, buyer.address, sampleCapsule)).wait();
 
   const retrievedCapsule = await registry.connect(buyer).buyerCapsules(dataId, buyer.address);
   assertTest(

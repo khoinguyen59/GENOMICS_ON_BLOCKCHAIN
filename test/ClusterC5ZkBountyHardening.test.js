@@ -8,6 +8,7 @@ import {
   EXPECTED_ZKEY_SHA256,
   KNOWN_DEV_LOCAL_VK_HASH,
   MAINNET_CHAIN_IDS,
+  STAGING_TESTNET_CHAIN_IDS,
   computeDonorWitnessCommitment,
   computeVerificationKeyHash,
   evaluateVkChainPolicy,
@@ -413,13 +414,23 @@ describe("Cluster C5 — ZK Groth16 Verification Key Pinning, Dataset Attestatio
       expect(resWithFlag.allowed, `Mainnet ${mainnetId} must reject dev VK even with flag`).to.equal(false);
     }
 
-    // 2. Testnets (Sepolia 11155111, Base Sepolia 84532): reject without flag, allow with warn=true when flag set
+    // 2. Allowlisted staging testnets (Sepolia 11155111, Base Sepolia 84532): reject without flag, allow with warn=true when flag set
+    expect(STAGING_TESTNET_CHAIN_IDS.has(11155111n)).to.equal(true);
+    expect(STAGING_TESTNET_CHAIN_IDS.has(84532n)).to.equal(true);
     for (const testnetId of [11155111n, 84532n]) {
       const resNoFlag = evaluateVkChainPolicy({ vkHash: KNOWN_DEV_LOCAL_VK_HASH, chainId: testnetId, allowDevVkOnNonLocal: false });
       const resWithFlag = evaluateVkChainPolicy({ vkHash: KNOWN_DEV_LOCAL_VK_HASH, chainId: testnetId, allowDevVkOnNonLocal: true });
       expect(resNoFlag.allowed).to.equal(false);
       expect(resWithFlag.allowed).to.equal(true);
       expect(resWithFlag.warn).to.equal(true);
+      expect(resWithFlag.isStagingTestnet).to.equal(true);
+    }
+
+    // 2b. Unlisted non-local chains (e.g., BNB 56, Avalanche 43114, custom L2s) MUST fail closed even with allowDevVkOnNonLocal=true
+    for (const unlistedChainId of [56n, 43114n, 999999n]) {
+      const resUnlisted = evaluateVkChainPolicy({ vkHash: KNOWN_DEV_LOCAL_VK_HASH, chainId: unlistedChainId, allowDevVkOnNonLocal: true });
+      expect(resUnlisted.allowed, `Unlisted chain ${unlistedChainId} must reject dev VK`).to.equal(false);
+      expect(resUnlisted.isStagingTestnet).to.equal(false);
     }
 
     // 3. Non-dev ceremony VK hash is permitted on Mainnet without warnings

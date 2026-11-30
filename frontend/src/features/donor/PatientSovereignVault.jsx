@@ -544,7 +544,8 @@ export default function PatientSovereignVault({
       password: effectivePass,
       contracts,
       datasets,
-      includeMeta: true
+      includeMeta: true,
+      verifyDeterministicSignature: !effectivePass
     });
     const payloadJson = typeof exportResult === "string" ? exportResult : exportResult.payloadJson;
     const vaultFingerprint = typeof exportResult === "object" && exportResult ? (exportResult.vaultFingerprint || "") : "";
@@ -610,7 +611,15 @@ export default function PatientSovereignVault({
           showToast?.(cancelMsg, "info");
         } else {
           console.error("Vault picker export error:", err);
-          setVaultFeedback({ type: "error", msg: err.message || t("vaultExportError") });
+          if (/non-deterministic wallet signature/i.test(String(err?.message || ""))) {
+            setShowPassphraseInput(true);
+            setUseWalletSigVaultKdf(false);
+            const detMsg = t("vaultWalletSigNonDeterministicErr");
+            setVaultFeedback({ type: "error", msg: detMsg });
+            showToast?.(detMsg, "error");
+          } else {
+            setVaultFeedback({ type: "error", msg: err.message || t("vaultExportError") });
+          }
         }
       }
       try {
@@ -661,7 +670,15 @@ export default function PatientSovereignVault({
     } catch (err) {
       if ((activeAccountRef.current || "").toLowerCase() === (exportAccount || "").toLowerCase()) {
         console.error("Vault export error:", err);
-        setVaultFeedback({ type: "error", msg: err.message || t("vaultExportError") });
+        if (/non-deterministic wallet signature/i.test(String(err?.message || ""))) {
+          setShowPassphraseInput(true);
+          setUseWalletSigVaultKdf(false);
+          const detMsg = t("vaultWalletSigNonDeterministicErr");
+          setVaultFeedback({ type: "error", msg: detMsg });
+          showToast?.(detMsg, "error");
+        } else {
+          setVaultFeedback({ type: "error", msg: err.message || t("vaultExportError") });
+        }
       }
     } finally {
       setVaultLoading(false);

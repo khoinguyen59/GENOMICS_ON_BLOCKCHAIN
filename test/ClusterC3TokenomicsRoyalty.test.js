@@ -175,7 +175,7 @@ describe("Cluster C3 Verification: Tokenomics, Royalty Vault Attribution (ADD-01
       DEPLOY_HISTORY_DIR: historyDir,
     };
 
-    const out1 = execFileSync(process.execPath, [hhCli, "run", "scripts/deploy/deploy.js"], {
+    const out1 = execFileSync(process.execPath, [hhCli, "run", "--no-compile", "scripts/deploy/deploy.js"], {
       encoding: "utf8",
       timeout: 60000,
       env: baseEnv,
@@ -185,7 +185,7 @@ describe("Cluster C3 Verification: Tokenomics, Royalty Vault Attribution (ADD-01
     expect(manifest1.Treasury).to.equal(treasuryAddr);
 
     // Second run archives manifest1 into historyDir before writing manifest2
-    const out2 = execFileSync(process.execPath, [hhCli, "run", "scripts/deploy/deploy.js"], {
+    const out2 = execFileSync(process.execPath, [hhCli, "run", "--no-compile", "scripts/deploy/deploy.js"], {
       encoding: "utf8",
       timeout: 60000,
       env: baseEnv,
@@ -230,7 +230,7 @@ describe("Cluster C3 Verification: Tokenomics, Royalty Vault Attribution (ADD-01
           OUTPUT_CONTRACTS_DIR: liveDir,
           ENABLE_COMMIT_REVEAL: "1",
         };
-        execFileSync(process.execPath, [hhCli, "run", "scripts/deploy/deploy.js", "--network", "localhost"], {
+        execFileSync(process.execPath, [hhCli, "run", "--no-compile", "scripts/deploy/deploy.js", "--network", "localhost"], {
           encoding: "utf8",
           timeout: 60000,
           env: liveEnv,
@@ -240,7 +240,7 @@ describe("Cluster C3 Verification: Tokenomics, Royalty Vault Attribution (ADD-01
         // Re-run with REUSE_EXISTING_DEPLOY=1 -> reuses exact same live contract addresses!
         const reuseOut = execFileSync(
           process.execPath,
-          [hhCli, "run", "scripts/deploy/deploy.js", "--network", "localhost"],
+          [hhCli, "run", "--no-compile", "scripts/deploy/deploy.js", "--network", "localhost"],
           {
             encoding: "utf8",
             timeout: 60000,
@@ -254,7 +254,7 @@ describe("Cluster C3 Verification: Tokenomics, Royalty Vault Attribution (ADD-01
         // Run verify_deployment.js -> checks default royalty, faucetSigner, deployer gas/GENO, and Treasury reserve!
         const verifyOut = execFileSync(
           process.execPath,
-          [hhCli, "run", "scripts/deploy/verify_deployment.js", "--network", "localhost"],
+          [hhCli, "run", "--no-compile", "scripts/deploy/verify_deployment.js", "--network", "localhost"],
           {
             encoding: "utf8",
             timeout: 60000,
@@ -282,7 +282,7 @@ describe("Cluster C3 Verification: Tokenomics, Royalty Vault Attribution (ADD-01
         for (const badVal of ["not_a_number", "99", String(366 * 86400)]) {
           let badDurFailed = false;
           try {
-            execFileSync(process.execPath, [hhCli, "run", "scripts/deploy/deploy.js", "--network", "localhost"], {
+            execFileSync(process.execPath, [hhCli, "run", "--no-compile", "scripts/deploy/deploy.js", "--network", "localhost"], {
               encoding: "utf8",
               timeout: 30000,
               env: { ...liveEnv, MAX_BOUNTY_DURATION_SEC: badVal },
@@ -304,7 +304,7 @@ describe("Cluster C3 Verification: Tokenomics, Royalty Vault Attribution (ADD-01
         );
         let driftedReuseErr = "";
         try {
-          execFileSync(process.execPath, [hhCli, "run", "scripts/deploy/deploy.js", "--network", "localhost"], {
+          execFileSync(process.execPath, [hhCli, "run", "--no-compile", "scripts/deploy/deploy.js", "--network", "localhost"], {
             encoding: "utf8",
             timeout: 30000,
             env: { ...liveEnv, OUTPUT_CONTRACTS_DIR: driftedDir, REUSE_EXISTING_DEPLOY: "1" },
@@ -320,7 +320,7 @@ describe("Cluster C3 Verification: Tokenomics, Royalty Vault Attribution (ADD-01
         const origManifestBeforeIoErr = fs.readFileSync(path.join(liveDir, "contractAddresses.json"), "utf8");
         let histIoErr = "";
         try {
-          execFileSync(process.execPath, [hhCli, "run", "scripts/deploy/deploy.js", "--network", "localhost"], {
+          execFileSync(process.execPath, [hhCli, "run", "--no-compile", "scripts/deploy/deploy.js", "--network", "localhost"], {
             encoding: "utf8",
             timeout: 60000,
             env: { ...liveEnv, DEPLOY_HISTORY_DIR: badHistFile },
@@ -332,14 +332,14 @@ describe("Cluster C3 Verification: Tokenomics, Royalty Vault Attribution (ADD-01
         expect(fs.readFileSync(path.join(liveDir, "contractAddresses.json"), "utf8")).to.equal(origManifestBeforeIoErr);
 
         const unconfigVkDir = path.join(tmpDir, "unconfig_vk_contracts");
-        execFileSync(process.execPath, [hhCli, "run", "scripts/deploy/deploy.js", "--network", "localhost"], {
+        execFileSync(process.execPath, [hhCli, "run", "--no-compile", "scripts/deploy/deploy.js", "--network", "localhost"], {
           encoding: "utf8",
           timeout: 60000,
           env: { ...liveEnv, OUTPUT_CONTRACTS_DIR: unconfigVkDir, SKIP_ZK_CEREMONY: "1" },
         });
         let reuseUnconfigVkErr = "";
         try {
-          execFileSync(process.execPath, [hhCli, "run", "scripts/deploy/deploy.js", "--network", "localhost"], {
+          execFileSync(process.execPath, [hhCli, "run", "--no-compile", "scripts/deploy/deploy.js", "--network", "localhost"], {
             encoding: "utf8",
             timeout: 30000,
             env: { ...liveEnv, OUTPUT_CONTRACTS_DIR: unconfigVkDir, SKIP_ZK_CEREMONY: "0", REUSE_EXISTING_DEPLOY: "1" },
@@ -357,7 +357,7 @@ describe("Cluster C3 Verification: Tokenomics, Royalty Vault Attribution (ADD-01
         fs.writeFileSync(altVkPath, JSON.stringify(altVkObj, null, 2));
         let reuseVkMismatchErr = "";
         try {
-          execFileSync(process.execPath, [hhCli, "run", "scripts/deploy/deploy.js", "--network", "localhost"], {
+          execFileSync(process.execPath, [hhCli, "run", "--no-compile", "scripts/deploy/deploy.js", "--network", "localhost"], {
             encoding: "utf8",
             timeout: 30000,
             env: {
@@ -374,7 +374,7 @@ describe("Cluster C3 Verification: Tokenomics, Royalty Vault Attribution (ADD-01
 
         let numsVkRejected = false;
         try {
-          execFileSync(process.execPath, [hhCli, "run", "scripts/deploy/verify_deployment.js", "--network", "localhost"], {
+          execFileSync(process.execPath, [hhCli, "run", "--no-compile", "scripts/deploy/verify_deployment.js", "--network", "localhost"], {
             encoding: "utf8",
             timeout: 30000,
             env: { ...liveEnv, OUTPUT_CONTRACTS_DIR: unconfigVkDir, SKIP_ZK_CEREMONY: "0" },
@@ -467,7 +467,7 @@ describe("Cluster C3 Verification: Tokenomics, Royalty Vault Attribution (ADD-01
 
           const { stdout: sepVerifyWarn, stderr: sepVerifyStderr } = await execFileAsync(
             process.execPath,
-            [hhCli, "run", "scripts/deploy/verify_deployment.js", "--network", "sepolia"],
+            [hhCli, "run", "--no-compile", "scripts/deploy/verify_deployment.js", "--network", "sepolia"],
             {
               encoding: "utf8",
               timeout: 30000,
@@ -481,7 +481,7 @@ describe("Cluster C3 Verification: Tokenomics, Royalty Vault Attribution (ADD-01
           try {
             await execFileAsync(
               process.execPath,
-              [hhCli, "run", "scripts/deploy/verify_deployment.js", "--network", "sepolia"],
+              [hhCli, "run", "--no-compile", "scripts/deploy/verify_deployment.js", "--network", "sepolia"],
               {
                 encoding: "utf8",
                 timeout: 30000,
@@ -501,7 +501,7 @@ describe("Cluster C3 Verification: Tokenomics, Royalty Vault Attribution (ADD-01
           // ZK-04: Sepolia testnet WITH ALLOW_DEV_ZK_VK_ON_NONLOCAL=1 and dev VK via VERIFIED_ZK_CEREMONY_VK_PATH passes with [WARN]
           const { stdout: sepCeremonyDevWarn, stderr: sepCeremonyDevStderr } = await execFileAsync(
             process.execPath,
-            [hhCli, "run", "scripts/deploy/verify_deployment.js", "--network", "sepolia"],
+            [hhCli, "run", "--no-compile", "scripts/deploy/verify_deployment.js", "--network", "sepolia"],
             {
               encoding: "utf8",
               timeout: 30000,
@@ -520,7 +520,7 @@ describe("Cluster C3 Verification: Tokenomics, Royalty Vault Attribution (ADD-01
           try {
             await execFileAsync(
               process.execPath,
-              [hhCli, "run", "scripts/deploy/verify_deployment.js", "--network", "sepolia"],
+              [hhCli, "run", "--no-compile", "scripts/deploy/verify_deployment.js", "--network", "sepolia"],
               {
                 encoding: "utf8",
                 timeout: 30000,
@@ -542,7 +542,7 @@ describe("Cluster C3 Verification: Tokenomics, Royalty Vault Attribution (ADD-01
           try {
             await execFileAsync(
               process.execPath,
-              [hhCli, "run", "scripts/deploy/verify_deployment.js", "--network", "base"],
+              [hhCli, "run", "--no-compile", "scripts/deploy/verify_deployment.js", "--network", "base"],
               {
                 encoding: "utf8",
                 timeout: 30000,
@@ -568,7 +568,7 @@ describe("Cluster C3 Verification: Tokenomics, Royalty Vault Attribution (ADD-01
           try {
             await execFileAsync(
               process.execPath,
-              [hhCli, "run", "scripts/deploy/deploy.js", "--network", "base"],
+              [hhCli, "run", "--no-compile", "scripts/deploy/deploy.js", "--network", "base"],
               {
                 encoding: "utf8",
                 timeout: 30000,

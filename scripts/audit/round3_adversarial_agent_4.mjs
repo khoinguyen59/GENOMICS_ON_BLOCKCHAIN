@@ -115,14 +115,16 @@ async function runAdversarialAgent4Suite() {
   );
   await regTx1.wait();
 
+  const buyer1KeyPair = await generateAsymmetricKeyPair(true);
+  const buyer1PubJwk = await exportPublicKey(buyer1KeyPair.publicKey);
+  await registry.connect(buyer1).registerResearcherPublicKey(JSON.stringify(buyer1PubJwk));
+
   // Buyer 1 purchases access with Escrow
   await token.connect(buyer1).approve(registry.target, samplePrice);
-  const escrowTx = await registry.connect(buyer1).grantAccessWithEscrow(1, 86400);
+  const escrowTx = await registry.connect(buyer1).grantAccessWithEscrow(1, 86400, samplePrice);
   await escrowTx.wait();
 
   // Generate real RSA key capsule
-  const buyer1KeyPair = await generateAsymmetricKeyPair(true);
-  const buyer1PubJwk = await exportPublicKey(buyer1KeyPair.publicKey);
   const capsule1 = await packageKeyCapsule(encSample.activeKey, buyer1KeyPair.publicKey, buyer1.address, creator.address);
 
   // Measure gas of storeTransformedCapsule (storage write)
@@ -143,10 +145,11 @@ async function runAdversarialAgent4Suite() {
     1000
   );
 
-  await token.connect(buyer2).approve(registry.target, samplePrice);
-  await registry.connect(buyer2).grantAccessWithEscrow(2, 86400);
-
   const buyer2KeyPair = await generateAsymmetricKeyPair(true);
+  await registry.connect(buyer2).registerResearcherPublicKey(JSON.stringify(await exportPublicKey(buyer2KeyPair.publicKey)));
+  await token.connect(buyer2).approve(registry.target, samplePrice);
+  await registry.connect(buyer2).grantAccessWithEscrow(2, 86400, samplePrice);
+
   const capsule2 = await packageKeyCapsule(encSample.activeKey, buyer2KeyPair.publicKey, buyer2.address, creator.address);
 
   // Measure gas of emitTransformedCapsule (persists capsule idempotently + broadcasts CapsuleStored event)
@@ -172,7 +175,7 @@ async function runAdversarialAgent4Suite() {
   await ethers.provider.send("evm_increaseTime", [accessDuration + 1]);
   await ethers.provider.send("evm_mine", []);
 
-  const directBuyTx = await registry.connect(buyer1)["grantAccess(uint256)"](1);
+  const directBuyTx = await registry.connect(buyer1)["grantAccess(uint256,uint256)"](1, samplePrice);
   const directBuyReceipt = await directBuyTx.wait();
   const balanceAfterBuy = await token.balanceOf(creator.address);
 
@@ -255,6 +258,8 @@ async function runAdversarialAgent4Suite() {
     b: [[301n, 401n], [501n, 601n]],
     c: [701n, 801n]
   };
+  // 3.1 Verify: GenomicZkVerifier Synthetic Test Fallback Completely Eliminated (DEF3-4-02 Remediated)
+  await zkVerifier.connect(deployer).setRequireLabAttestation(false);
   const traitHash = ethers.keccak256(ethers.toUtf8Bytes("ALDH2_rs671_A_heterozygous"));
   // Create bounty
   await token.connect(deployer).approve(zkVerifier.target, ethers.parseEther("100"));
@@ -266,13 +271,12 @@ async function runAdversarialAgent4Suite() {
     86400
   );
 
-  // 3.1 Verify: GenomicZkVerifier Synthetic Test Fallback Completely Eliminated (DEF3-4-02 Remediated)
   const commitment = ethers.keccak256(ethers.toUtf8Bytes("DONOR_COMMITMENT_1"));
   let fakeProofReverted = false;
   try {
     await zkVerifier.connect(buyer1).claimZkBounty(1, fakeProof, commitment);
   } catch (err) {
-    fakeProofReverted = /InvalidZkProof|InvalidCurvePoint|VerificationKeyNotSet|InvalidVerificationKey/.test(err.message);
+    fakeProofReverted = /InvalidZkProof|InvalidCurvePoint|ZkCeremonyNotInitialized|VerificationKeyNotSet|InvalidVerificationKey|LabAttestationRequired/.test(err.message);
   }
   expect(fakeProofReverted).to.be.true;
   recordPass(

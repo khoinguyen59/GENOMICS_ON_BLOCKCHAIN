@@ -1449,19 +1449,62 @@ export async function uploadToPrivateGateway(
   throw upErr;
 }
 
+let lastKuboUploadDiagnostic = null;
+
+export function getLastKuboUploadDiagnostic() {
+  return lastKuboUploadDiagnostic ? { ...lastKuboUploadDiagnostic } : null;
+}
+
+function recordKuboUploadDiagnostic(options, diagnostic) {
+  const cleanDiag = {
+    operation: String(diagnostic?.operation || "kubo-upload"),
+    endpoint: String(diagnostic?.endpoint || ""),
+    reason: String(diagnostic?.reason || "unknown_error"),
+    status: Number.isInteger(diagnostic?.status) ? diagnostic.status : null,
+    message: String(diagnostic?.message || "").slice(0, 240),
+    timestamp: new Date().toISOString(),
+  };
+  lastKuboUploadDiagnostic = cleanDiag;
+  if (
+    options &&
+    typeof options === "object" &&
+    options.diagnostics &&
+    typeof options.diagnostics === "object"
+  ) {
+    Object.assign(options.diagnostics, cleanDiag);
+  }
+  return cleanDiag;
+}
+
 /**
- * Upload binary file bytes to Local IPFS Kubo Daemon (/api/v0/add)
+ * Upload raw/binary bytes to Local IPFS Kubo Daemon (POST /api/v0/add)
  * @param {Uint8Array} fileBytes 
  * @param {string} fileName 
  * @param {string} mimeType 
  * @param {string|null} [customRpc] 
+ * @param {object|null} [options]
  * @returns {Promise<{ cid: string, pinnedOn: string }|null>}
  */
-export async function pinFileToKubo(fileBytes, fileName, mimeType, customRpc = null) {
-  if (typeof fetch === "undefined") return null;
+export async function pinFileToKubo(fileBytes, fileName, mimeType, customRpc = null, options = null) {
+  if (typeof fetch === "undefined") {
+    recordKuboUploadDiagnostic(options, {
+      operation: "pinFileToKubo",
+      reason: "fetch_unavailable",
+      message: "Global fetch API is unavailable in this runtime.",
+    });
+    return null;
+  }
   const rawRpc = customRpc !== null && customRpc !== undefined ? customRpc : getKuboRpcEndpoint();
   const kuboRpc = normalizeKuboEndpoint(rawRpc, null);
-  if (!kuboRpc) return null;
+  if (!kuboRpc) {
+    recordKuboUploadDiagnostic(options, {
+      operation: "pinFileToKubo",
+      reason: "invalid_kubo_rpc",
+      message: "Invalid or unconfigured Kubo RPC endpoint.",
+    });
+    return null;
+  }
+  const rpcBase = stripTrailingKuboApiV0(kuboRpc);
   try {
     const safeFileName = sanitizeNonPiiUploadFilename(fileName, "payload");
     const buildFormData = () => {
@@ -1473,7 +1516,6 @@ export async function pinFileToKubo(fileBytes, fileName, mimeType, customRpc = n
 
     const isBrowser = typeof window !== "undefined";
     const isLocalDefault = isLocalRawKuboRpc(kuboRpc);
-    const rpcBase = stripTrailingKuboApiV0(kuboRpc);
     const kuboUrl = (isBrowser && isLocalDefault)
       ? "/ipfs-rpc/add"
       : `${rpcBase}/api/v0/add`;
@@ -1487,13 +1529,15 @@ export async function pinFileToKubo(fileBytes, fileName, mimeType, customRpc = n
       Math.min(300_000, 15_000 + Math.ceil((payloadSize || 0) / 65536) * 500)
     );
     let res = null;
+    let firstFetchErr = null;
     try {
       res = await fetch(kuboUrl, {
         method: "POST",
         body: buildFormData(),
         signal: AbortSignal.timeout(uploadTimeoutMs),
       });
-    } catch (_) {
+    } catch (fetchErr) {
+      firstFetchErr = fetchErr;
       res = null;
     }
     const isHtmlFallback =
@@ -1501,6 +1545,7 @@ export async function pinFileToKubo(fileBytes, fileName, mimeType, customRpc = n
       kuboUrl.startsWith("/ipfs-rpc/") &&
       (res.headers?.get?.("content-type") || "").toLowerCase().includes("text/html");
     if ((!res || res.status === 404 || res.status === 405 || res.status === 501 || isHtmlFallback) && kuboUrl !== directUrl) {
+      firstFetchErr = null;
       res = await fetch(directUrl, {
         method: "POST",
         body: buildFormData(),
@@ -1509,7 +1554,19 @@ export async function pinFileToKubo(fileBytes, fileName, mimeType, customRpc = n
     }
 
     if (res && res.ok) {
-      const json = await readResponseJsonBounded(res, MAX_IPFS_CONTROL_JSON_BYTES);
+      let json;
+      try {
+        json = await readResponseJsonBounded(res, MAX_IPFS_CONTROL_JSON_BYTES);
+      } catch (parseErr) {
+        recordKuboUploadDiagnostic(options, {
+          operation: "pinFileToKubo",
+          endpoint: kuboUrl,
+          status: res.status,
+          reason: "invalid_json",
+          message: `Malformed JSON response from Kubo: ${parseErr?.message || parseErr}`,
+        });
+        return null;
+      }
       if (json && typeof json.Hash === "string" && isValidCanonicalIpfsCid(json.Hash)) {
         const trimmedHash = json.Hash.trim();
         const matchesBytes = await verifyUploadedCidMatchesBytes(trimmedHash, fileBytes);
@@ -1523,9 +1580,39 @@ export async function pinFileToKubo(fileBytes, fileName, mimeType, customRpc = n
         clearKuboLocalRefsCache();
         return { cid: trimmedHash, pinnedOn: "local-kubo" };
       }
+      recordKuboUploadDiagnostic(options, {
+        operation: "pinFileToKubo",
+        endpoint: kuboUrl,
+        status: res.status,
+        reason: "invalid_response_cid",
+        message: "Kubo returned HTTP 200 without a canonical IPFS CID Hash.",
+      });
+      return null;
+    }
+    if (res) {
+      recordKuboUploadDiagnostic(options, {
+        operation: "pinFileToKubo",
+        endpoint: kuboUrl,
+        status: res.status,
+        reason: "http_error",
+        message: `Kubo HTTP ${res.status} ${res.statusText || ""}`.trim(),
+      });
+    } else if (firstFetchErr) {
+      recordKuboUploadDiagnostic(options, {
+        operation: "pinFileToKubo",
+        endpoint: kuboUrl,
+        reason: firstFetchErr?.name === "TimeoutError" || firstFetchErr?.name === "AbortError" ? "timeout" : "network_error",
+        message: firstFetchErr?.message || String(firstFetchErr),
+      });
     }
   } catch (err) {
     if (err?.tampered) throw err;
+    recordKuboUploadDiagnostic(options, {
+      operation: "pinFileToKubo",
+      endpoint: rpcBase,
+      reason: err?.name === "TimeoutError" || err?.name === "AbortError" ? "timeout" : "request_exception",
+      message: err?.message || String(err),
+    });
   }
   return null;
 }
@@ -1535,13 +1622,29 @@ export async function pinFileToKubo(fileBytes, fileName, mimeType, customRpc = n
  * @param {Object|string} jsonData 
  * @param {string} [fileName] 
  * @param {string|null} [customRpc] 
+ * @param {object|null} [options]
  * @returns {Promise<{ cid: string, pinnedOn: string }|null>}
  */
-export async function pinJsonToKubo(jsonData, fileName = "metadata.json", customRpc = null) {
-  if (typeof fetch === "undefined") return null;
+export async function pinJsonToKubo(jsonData, fileName = "metadata.json", customRpc = null, options = null) {
+  if (typeof fetch === "undefined") {
+    recordKuboUploadDiagnostic(options, {
+      operation: "pinJsonToKubo",
+      reason: "fetch_unavailable",
+      message: "Global fetch API is unavailable in this runtime.",
+    });
+    return null;
+  }
   const rawRpc = customRpc !== null && customRpc !== undefined ? customRpc : getKuboRpcEndpoint();
   const kuboRpc = normalizeKuboEndpoint(rawRpc, null);
-  if (!kuboRpc) return null;
+  if (!kuboRpc) {
+    recordKuboUploadDiagnostic(options, {
+      operation: "pinJsonToKubo",
+      reason: "invalid_kubo_rpc",
+      message: "Invalid or unconfigured Kubo RPC endpoint.",
+    });
+    return null;
+  }
+  const rpcBase = stripTrailingKuboApiV0(kuboRpc);
   try {
     const safeFileName = sanitizeNonPiiUploadFilename(fileName, "metadata", ".json");
     const jsonString = typeof jsonData === "string" ? jsonData : JSON.stringify(jsonData, null, 2);
@@ -1555,7 +1658,6 @@ export async function pinJsonToKubo(jsonData, fileName = "metadata.json", custom
 
     const isBrowser = typeof window !== "undefined";
     const isLocalDefault = isLocalRawKuboRpc(kuboRpc);
-    const rpcBase = stripTrailingKuboApiV0(kuboRpc);
     const kuboUrl = (isBrowser && isLocalDefault)
       ? "/ipfs-rpc/add"
       : `${rpcBase}/api/v0/add`;
@@ -1564,13 +1666,15 @@ export async function pinJsonToKubo(jsonData, fileName = "metadata.json", custom
       ? (DEFAULT_KUBO_RPC ? `${DEFAULT_KUBO_RPC}/api/v0/add` : "/ipfs-rpc/add")
       : `${rpcBase}/api/v0/add`;
     let res = null;
+    let firstFetchErr = null;
     try {
       res = await fetch(kuboUrl, {
         method: "POST",
         body: buildFormData(),
         signal: AbortSignal.timeout(15_000),
       });
-    } catch (_) {
+    } catch (fetchErr) {
+      firstFetchErr = fetchErr;
       res = null;
     }
     const isHtmlFallback =
@@ -1578,6 +1682,7 @@ export async function pinJsonToKubo(jsonData, fileName = "metadata.json", custom
       kuboUrl.startsWith("/ipfs-rpc/") &&
       (res.headers?.get?.("content-type") || "").toLowerCase().includes("text/html");
     if ((!res || res.status === 404 || res.status === 405 || res.status === 501 || isHtmlFallback) && kuboUrl !== directUrl) {
+      firstFetchErr = null;
       res = await fetch(directUrl, {
         method: "POST",
         body: buildFormData(),
@@ -1586,7 +1691,19 @@ export async function pinJsonToKubo(jsonData, fileName = "metadata.json", custom
     }
 
     if (res && res.ok) {
-      const json = await readResponseJsonBounded(res, MAX_IPFS_CONTROL_JSON_BYTES);
+      let json;
+      try {
+        json = await readResponseJsonBounded(res, MAX_IPFS_CONTROL_JSON_BYTES);
+      } catch (parseErr) {
+        recordKuboUploadDiagnostic(options, {
+          operation: "pinJsonToKubo",
+          endpoint: kuboUrl,
+          status: res.status,
+          reason: "invalid_json",
+          message: `Malformed JSON response from Kubo: ${parseErr?.message || parseErr}`,
+        });
+        return null;
+      }
       if (json && typeof json.Hash === "string" && isValidCanonicalIpfsCid(json.Hash)) {
         const trimmedHash = json.Hash.trim();
         const matchesBytes = await verifyUploadedCidMatchesBytes(trimmedHash, jsonBytes);
@@ -1600,9 +1717,39 @@ export async function pinJsonToKubo(jsonData, fileName = "metadata.json", custom
         clearKuboLocalRefsCache();
         return { cid: trimmedHash, pinnedOn: "local-kubo" };
       }
+      recordKuboUploadDiagnostic(options, {
+        operation: "pinJsonToKubo",
+        endpoint: kuboUrl,
+        status: res.status,
+        reason: "invalid_response_cid",
+        message: "Kubo returned HTTP 200 without a canonical IPFS CID Hash.",
+      });
+      return null;
+    }
+    if (res) {
+      recordKuboUploadDiagnostic(options, {
+        operation: "pinJsonToKubo",
+        endpoint: kuboUrl,
+        status: res.status,
+        reason: "http_error",
+        message: `Kubo HTTP ${res.status} ${res.statusText || ""}`.trim(),
+      });
+    } else if (firstFetchErr) {
+      recordKuboUploadDiagnostic(options, {
+        operation: "pinJsonToKubo",
+        endpoint: kuboUrl,
+        reason: firstFetchErr?.name === "TimeoutError" || firstFetchErr?.name === "AbortError" ? "timeout" : "network_error",
+        message: firstFetchErr?.message || String(firstFetchErr),
+      });
     }
   } catch (err) {
     if (err?.tampered) throw err;
+    recordKuboUploadDiagnostic(options, {
+      operation: "pinJsonToKubo",
+      endpoint: rpcBase,
+      reason: err?.name === "TimeoutError" || err?.name === "AbortError" ? "timeout" : "request_exception",
+      message: err?.message || String(err),
+    });
   }
   return null;
 }

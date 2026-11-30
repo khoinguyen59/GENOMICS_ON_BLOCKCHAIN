@@ -1126,7 +1126,7 @@ print("W3_F62_F63_OK")
     const runDeployExpectFail = async (envOverrides, expectedSubstr) => {
       let failedMsg = "";
       try {
-        await execFileAsync(process.execPath, [hhCli, "run", "scripts/deploy/deploy.js", "--network", "base"], {
+        await execFileAsync(process.execPath, [hhCli, "run", "--no-compile", "scripts/deploy/deploy.js", "--network", "base"], {
           encoding: "utf8",
           timeout: 60000,
           env: {
@@ -1200,7 +1200,7 @@ print("W3_F62_F63_OK")
       const vaultFile = path.join(vaultDir, "dispatcher_seed_vault.json");
       fs.writeFileSync(vaultFile, JSON.stringify(sentinelVault, null, 2));
 
-      const out = execFileSync(process.execPath, [hhCli, "run", "scripts/deploy/deploy.js"], {
+      const out = execFileSync(process.execPath, [hhCli, "run", "--no-compile", "scripts/deploy/deploy.js"], {
         encoding: "utf8",
         timeout: 60000,
         env: {
@@ -1221,7 +1221,7 @@ print("W3_F62_F63_OK")
       // Part C: Seeded deploy WITH ENABLE_COMMIT_REVEAL=1 MUST NOT crash with CommitmentNotFound()!
       const vaultDirSeeded = path.join(tmpDir, "vault_seeded");
       const outContractsSeeded = path.join(tmpDir, "contracts_seeded");
-      const outSeeded = execFileSync(process.execPath, [hhCli, "run", "scripts/deploy/deploy.js"], {
+      const outSeeded = execFileSync(process.execPath, [hhCli, "run", "--no-compile", "scripts/deploy/deploy.js"], {
         encoding: "utf8",
         timeout: 60000,
         env: {

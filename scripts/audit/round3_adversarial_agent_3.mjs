@@ -51,9 +51,43 @@ async function main() {
   // ---------------------------------------------------------------------------
   console.log("\n--- TEST 1: ZkVerifier Groth16 Proof Bypass / Mock Backdoor (DEF3-3-01) ---");
   try {
+    await registry.connect(deployer).setZkVerifier(zkVerifier.target);
+    await zkVerifier.connect(deployer).setGenomicsRegistry(registry.target);
+    const dataset1Hash = ethers.keccak256(ethers.toUtf8Bytes("AGENT3_DATASET_BOUND_ALDH2"));
+    await token.connect(deployer).transfer(patientOwner.address, ethers.parseUnits("500", 18));
+    await registry.connect(patientOwner).registerGenomicData(
+      dataset1Hash,
+      "QmXoypizjW3WknFiJnKLwHCnL72vedxjQkDDP1mXWo6uco",
+      "QmZ4tDuvesekSs4qM5ZBKpXiZGun7S2CYtEZRB3DYXkjGx",
+      "QmPZ9qBzzyAtRaQQQUZr6xHS6wVfETRR249s63UME18znJ",
+      "ipfs://token-metadata-agent3-zk",
+      ethers.parseUnits("10", 18),
+      86400,
+      1000
+    );
+
+    const vkJson = JSON.parse(
+      fs.readFileSync(path.resolve("frontend/public/zk/verification_key.json"), "utf8")
+    );
+    await zkVerifier.connect(deployer).setupVerificationKeyV2(
+      [BigInt(vkJson.vk_alpha_1[0]), BigInt(vkJson.vk_alpha_1[1])],
+      [
+        [BigInt(vkJson.vk_beta_2[0][1]), BigInt(vkJson.vk_beta_2[0][0])],
+        [BigInt(vkJson.vk_beta_2[1][1]), BigInt(vkJson.vk_beta_2[1][0])]
+      ],
+      [
+        [BigInt(vkJson.vk_gamma_2[0][1]), BigInt(vkJson.vk_gamma_2[0][0])],
+        [BigInt(vkJson.vk_gamma_2[1][1]), BigInt(vkJson.vk_gamma_2[1][0])]
+      ],
+      [
+        [BigInt(vkJson.vk_delta_2[0][1]), BigInt(vkJson.vk_delta_2[0][0])],
+        [BigInt(vkJson.vk_delta_2[1][1]), BigInt(vkJson.vk_delta_2[1][0])]
+      ],
+      ...vkJson.IC.map((pt) => [BigInt(pt[0]), BigInt(pt[1])])
+    );
+
     // Fund sponsor and create a lab-attested bounty of 500 GENO (5 claims of 100 GENO, Wave-1 F04 strict default)
     await zkVerifier.connect(deployer).setApprovedLabAttestor(deployer.address, true);
-    await token.connect(deployer).transfer(patientOwner.address, ethers.parseUnits("500", 18));
     await token.connect(patientOwner).approve(zkVerifier.target, ethers.parseUnits("500", 18));
     
     const traitId = ethers.keccak256(ethers.toUtf8Bytes("ALDH2_rs671_A_heterozygous"));
@@ -86,21 +120,22 @@ async function main() {
     const chainId = Number((await ethers.provider.getNetwork()).chainId);
     const attDigest = ethers.keccak256(
       ethers.AbiCoder.defaultAbiCoder().encode(
-        ["string", "uint256", "address", "uint256", "bytes32", "address", "bytes32", "uint256"],
-        ["GENOCHAIN_LAB_ATTESTATION_V1", BigInt(chainId), zkVerifier.target, BigInt(bountyId), traitId, maliciousAttacker.address, fakeCommitment, BigInt(deadline)]
+        ["string", "uint256", "address", "uint256", "bytes32", "address", "bytes32", "bytes32", "uint256"],
+        ["GENOCHAIN_LAB_DATASET_ATTESTATION_V1", BigInt(chainId), zkVerifier.target, BigInt(bountyId), traitId, maliciousAttacker.address, fakeCommitment, dataset1Hash, BigInt(deadline)]
       )
     );
     const validLabSig = await deployer.signMessage(ethers.getBytes(attDigest));
 
     const attackerBalBefore = await token.balanceOf(maliciousAttacker.address);
 
-    // Call claimAttestedZkBounty with the bogus proof
-    await zkVerifier.connect(maliciousAttacker).claimAttestedZkBounty(
+    // Call claimDatasetAttestedZkBounty with the bogus proof
+    await zkVerifier.connect(maliciousAttacker).claimDatasetAttestedZkBounty(
       bountyId,
       bogusProof.a,
       bogusProof.b,
       bogusProof.c,
       fakeCommitment,
+      dataset1Hash,
       deadline,
       validLabSig
     );

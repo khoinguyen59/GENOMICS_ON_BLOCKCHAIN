@@ -140,9 +140,13 @@ export async function encryptGenomicDataChunked(data, options = {}) {
   }
 
   try {
+    const knownKeyHex = typeof safeOptions.key === "string" ? safeOptions.key : null;
     const activeKey =
       typeof safeOptions.key === "string"
-        ? await importKeyFromHex(safeOptions.key)
+        ? await importKeyFromHex(safeOptions.key, {
+            extractable: false,
+            usages: ["encrypt", "decrypt"],
+          })
         : safeOptions.key || (await generateSymmetricKey());
 
     if (totalBytes > MAX_ALLOWED_PLAIN_BYTES) {
@@ -159,6 +163,7 @@ export async function encryptGenomicDataChunked(data, options = {}) {
       keyHex,
     } = await consumeKeyInvocationBudget(activeKey, chunkCount, {
       includeKeyHex: safeOptions.includeKeyHex !== false,
+      knownKeyHex,
     });
 
     // Header: MAGIC (4) "GNC2" + ChunkSize (4) + ChunkCount (4) + TotalPlaintextSize (8) = 20 bytes

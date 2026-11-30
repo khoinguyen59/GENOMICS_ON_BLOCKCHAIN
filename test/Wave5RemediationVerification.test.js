@@ -347,7 +347,7 @@ describe("Wave 5 Final Polish Remediation Verification Suite (8 H/M Blockers + 1
       const vkPath = path.resolve("frontend/public/zk/verification_key.json");
       const okRun = spawnSync(
         process.execPath,
-        [hhBin, "run", "scripts/deploy/deploy.js", "--network", "default"],
+        [hhBin, "run", "--no-compile", "scripts/deploy/deploy.js", "--network", "default"],
         {
           encoding: "utf8",
           env: {
@@ -375,7 +375,7 @@ describe("Wave 5 Final Polish Remediation Verification Suite (8 H/M Blockers + 1
       fs.writeFileSync(badVkPath, JSON.stringify(badVk));
       const badRun = spawnSync(
         process.execPath,
-        [hhBin, "run", "scripts/deploy/deploy.js", "--network", "default"],
+        [hhBin, "run", "--no-compile", "scripts/deploy/deploy.js", "--network", "default"],
         {
           encoding: "utf8",
           env: {
@@ -521,7 +521,7 @@ print("PY_WAVE5_OK")
   // 4. S4-NEW-02 + BOOST-V4-04: VITE_KUBO_GATEWAY in CSP + Unified Loopback Rejection
   // =========================================================================
   it("S4-NEW-02/BOOST-V4-04: includes VITE_KUBO_GATEWAY & VITE_KUBO_RPC in prod CSP and rejects all IPv4/IPv6/SIIT/NAT64 loopback hosts uniformly", async function () {
-    const { isLoopbackHost, collectProductionConnectOrigins } = await import("../frontend/vite.config.js");
+    const { isLoopbackHost, collectProductionConnectOrigins, collectProductionImgOrigins } = await import("../frontend/vite.config.js");
 
     const origins = collectProductionConnectOrigins({
       VITE_KUBO_GATEWAY: "https://ipfs.genochain.example.com/ipfs",
@@ -531,6 +531,32 @@ print("PY_WAVE5_OK")
     expect(origins).to.include("https://ipfs.genochain.example.com");
     expect(origins).to.include("https://rpc-kubo.genochain.example.com");
     expect(origins).to.include("https://sepolia.base.org");
+
+    const imgOrigins = collectProductionImgOrigins({
+      VITE_CSP_IMG_ALLOWLIST: "https://cdn.genochain.example.com/assets, http://127.0.0.1:8080",
+      VITE_IPFS_ACCESS_GATEWAY_URL: "https://ipfs.genochain.example.com",
+    });
+    expect(imgOrigins).to.include("https://cdn.genochain.example.com");
+    expect(imgOrigins).to.include("https://ipfs.genochain.example.com");
+    expect(imgOrigins.some((o) => o.includes("127.0.0.1"))).to.equal(false);
+
+    const { default: buildViteCfg } = await import("../frontend/vite.config.js");
+    const nonLocalCfg = buildViteCfg({ mode: "production" });
+    const prevViteChain = process.env.VITE_CHAIN_ID;
+    let transformedHtml = "";
+    try {
+      process.env.VITE_CHAIN_ID = "11155111";
+      const sepCfg = buildViteCfg({ mode: "production" });
+      const cspPlugin = sepCfg.plugins.find((p) => p && p.name === "genochain-prod-csp-hardening");
+      const baseHtml = fs.readFileSync(path.resolve("frontend/index.html"), "utf8");
+      transformedHtml = cspPlugin.transformIndexHtml(baseHtml);
+      expect(transformedHtml).to.include("img-src 'self' data: blob:;");
+      expect(transformedHtml).to.not.match(/img-src[^;]*https:/);
+    } finally {
+      if (prevViteChain === undefined) delete process.env.VITE_CHAIN_ID;
+      else process.env.VITE_CHAIN_ID = prevViteChain;
+    }
+    expect(nonLocalCfg).to.be.an("object");
 
     const loopbackHosts = [
       "127.0.0.1",

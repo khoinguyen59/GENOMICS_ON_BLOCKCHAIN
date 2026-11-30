@@ -437,7 +437,7 @@ async function runRound3Audit() {
 
   const web3DemoPath = path.join(ROOT_DIR, "scripts", "demo", "web3_demo.py");
   const web3DemoCode = fs.readFileSync(web3DemoPath, "utf-8");
-  const toHexCalls = web3DemoCode.match(/w3\.to_hex\([^)]*transactionHash\)/g) || [];
+  const toHexCalls = web3DemoCode.match(/(?:w3|Web3)\.to_hex\([^)]*transactionHash\)/g) || [];
   const bareHexTxCalls = web3DemoCode.match(/transactionHash\.hex\(\)/g) || [];
   const usesWeb3ToHex = toHexCalls.length >= 2 && bareHexTxCalls.length === 0;
 

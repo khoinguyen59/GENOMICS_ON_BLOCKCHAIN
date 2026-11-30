@@ -120,7 +120,7 @@ Enable `capsule-dispatcher` ONLY when operating an institutional biobank vault w
 
 ## 4. Frontend Build & Cloudflare Pages Deployment
 
-Build a clean production bundle targeted at Base Sepolia (or Sepolia):
+Build a clean release production bundle targeted at Base Sepolia (or Sepolia), enforcing strict `VITE_CHAIN_ID` vs `contractAddresses.json` manifest verification via `build:release`:
 ```bash
 cd frontend
 VITE_RPC_URL="https://sepolia.base.org" \
@@ -128,7 +128,7 @@ VITE_CHAIN_ID="84532" \
 VITE_CHAIN_NAME="Base Sepolia" \
 VITE_KUBO_GATEWAY="https://ipfs.genochain.example.com" \
 VITE_KUBO_RPC="" \
-npm run build
+npm run build:release
 ```
 
 Verify zero local-dev artifacts:

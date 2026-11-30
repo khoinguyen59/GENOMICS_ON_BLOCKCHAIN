@@ -7,6 +7,7 @@
     "dev": "vite",
     "clean": "node scripts/clean.js",
     "build": "node scripts/clean.js && vite build",
+    "build:release": "node scripts/clean.js && vite build --mode release",
     "preview": "vite preview"
   },
   "dependencies": {

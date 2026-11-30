@@ -261,22 +261,32 @@ export async function consumeKeyInvocationBudget(activeKey, invocations = 1, opt
     throw new TypeError("Valid AES-GCM CryptoKey is required for invocation budget tracking.");
   }
   const includeKeyHex = options?.includeKeyHex !== false;
+  const rawKnownHex =
+    typeof options?.knownKeyHex === "string"
+      ? options.knownKeyHex.trim().replace(/^0x/i, "").toLowerCase()
+      : "";
   let keyHex = "";
   let keyId = "";
   let rawBytes = null;
   let fpBytes = null;
   try {
-    const rawBuf = await cryptoObj.subtle.exportKey("raw", activeKey);
-    rawBytes = new Uint8Array(rawBuf);
+    if (/^[0-9a-f]{64}$/.test(rawKnownHex)) {
+      rawBytes = new Uint8Array(rawKnownHex.match(/.{1,2}/g).map((b) => parseInt(b, 16)));
+    } else {
+      const rawBuf = await cryptoObj.subtle.exportKey("raw", activeKey);
+      rawBytes = new Uint8Array(rawBuf);
+    }
     if (rawBytes.length > 0) {
       fpBytes = new Uint8Array(KEY_FINGERPRINT_PREFIX.length + rawBytes.length);
       fpBytes.set(KEY_FINGERPRINT_PREFIX, 0);
       fpBytes.set(rawBytes, KEY_FINGERPRINT_PREFIX.length);
       keyId = await computeDataHash(fpBytes);
       if (includeKeyHex) {
-        keyHex = Array.from(rawBytes)
-          .map((b) => b.toString(16).padStart(2, "0"))
-          .join("");
+        keyHex = rawKnownHex
+          ? rawKnownHex
+          : Array.from(rawBytes)
+              .map((b) => b.toString(16).padStart(2, "0"))
+              .join("");
       }
     }
   } catch {
@@ -332,9 +342,13 @@ export async function encryptGenomicData(data, key = null, options = {}) {
   });
 
   let activeKey = key;
+  const knownKeyHex = typeof key === "string" ? key : null;
   try {
     if (typeof key === "string") {
-      activeKey = await importKeyFromHex(key);
+      activeKey = await importKeyFromHex(key, {
+        extractable: false,
+        usages: ["encrypt", "decrypt"],
+      });
     } else if (!activeKey) {
       activeKey = await generateSymmetricKey();
     }
@@ -345,6 +359,7 @@ export async function encryptGenomicData(data, key = null, options = {}) {
       keyHex,
     } = await consumeKeyInvocationBudget(activeKey, 1, {
       includeKeyHex: safeOptions.includeKeyHex !== false,
+      knownKeyHex,
     });
 
     // Generate 96-bit CSPRNG IV avoiding "GNC" magic prefix (0x47 0x4E 0x43) to eliminate

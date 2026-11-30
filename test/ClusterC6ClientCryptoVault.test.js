@@ -259,6 +259,39 @@ describe("Cluster C6 — Client Cryptography, Passphrase Policy, Legacy Recovery
       expectedRawDataHash: enc.rawDataHash,
     });
     expect(decFromNonExtractable).to.equal(sampleText);
+
+    // #5: String hex key passed to encryptGenomicData & encryptGenomicDataChunked produces extractable=false CryptoKey
+    // while keeping knownKeyHex NIST 2^32 invocation-budget tracking and keyHex intact.
+    const fixedHexKey = "ab".repeat(32);
+    const encHexSingle = await encryptGenomicData("ALDH2_rs671_HEX_NON_EXT", fixedHexKey);
+    expect(encHexSingle.activeKey.extractable).to.equal(false);
+    expect(encHexSingle.keyHex).to.equal(fixedHexKey);
+    expect(encHexSingle.invocationSequence).to.be.greaterThanOrEqual(1);
+
+    const encHexChunk = await encryptGenomicDataChunked(sampleText, { key: fixedHexKey });
+    expect(encHexChunk.activeKey.extractable).to.equal(false);
+    expect(encHexChunk.keyHex).to.equal(fixedHexKey);
+    expect(encHexChunk.invocationSequence).to.be.greaterThan(encHexSingle.invocationSequence);
+    expect(await decryptGenomicDataChunked(encHexChunk.payload, encHexChunk.activeKey)).to.equal(sampleText);
+
+    // #8: exportSovereignVault defaults verifyDeterministicSignature=true for passwordless wallet-signature backups
+    const { exportSovereignVault } = await import("../frontend/src/services/datasetService.js");
+    let signCallCount = 0;
+    const nonDetSigner = {
+      address: "0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC",
+      async signMessage() {
+        signCallCount += 1;
+        return "0x" + (signCallCount % 2 === 1 ? "11" : "22").repeat(65);
+      },
+    };
+    let nonDetRejected = false;
+    try {
+      await exportSovereignVault({ signer: nonDetSigner, account: nonDetSigner.address });
+    } catch (e) {
+      nonDetRejected = /Non-deterministic wallet signature detected/i.test(String(e?.message || ""));
+    }
+    expect(nonDetRejected).to.equal(true);
+    expect(signCallCount).to.equal(2);
   });
 
   it("PRIV-04 & CRY-06: rotates DEK on post-revocation successor dataset (blocking prior DEK holders) and eliminates FIPS 140-3 / GENO_DATA_KEY_ remnants", async function () {

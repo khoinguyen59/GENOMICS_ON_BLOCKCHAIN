@@ -45,6 +45,7 @@ import {
   uploadToPrivateGateway,
   pinFileToKubo,
   pinJsonToKubo,
+  getLastKuboUploadDiagnostic,
   verifyUploadedCidMatchesBytes,
   verifyKuboPrivateNetworkConfig,
   recordStagedOrphanUpload,
@@ -96,7 +97,7 @@ export {
   getExplicitKuboRpcEndpoint, getExplicitKuboGatewayEndpoint,
   getKuboRpcEndpoint, setKuboRpcEndpoint, getKuboGatewayEndpoint, setKuboGatewayEndpoint,
   buildSiweGatewayHeaders, uploadToPrivateGateway,
-  pinFileToKubo, pinJsonToKubo, verifyUploadedCidMatchesBytes, verifyKuboPrivateNetworkConfig,
+  pinFileToKubo, pinJsonToKubo, getLastKuboUploadDiagnostic, verifyUploadedCidMatchesBytes, verifyKuboPrivateNetworkConfig,
   recordStagedOrphanUpload, clearStagedOrphanUpload, getStagedOrphanUploads, gcUnreferencedOrphanPins,
   withMultihashPinMutex, recordMintSessionUploadReceipt, clearMintSessionUploadReceipt,
   listMintSessionUploadReceipts, hasActiveLocalMintSessionForMultihash,
@@ -198,15 +199,22 @@ async function pinBytesToIpfsNetwork(fileBytes, fileName, mimeType, customJwt = 
   const gatewayRes = await uploadToPrivateGateway(fileBytes, fileName, mimeType, uploadOptions || {});
   if (gatewayRes) return gatewayRes;
 
-  const kuboRes = await pinFileToKubo(fileBytes, fileName, mimeType, uploadOptions?.kuboRpc || null);
+  const kuboDiagnostics = {};
+  const kuboRes = await pinFileToKubo(fileBytes, fileName, mimeType, uploadOptions?.kuboRpc || null, {
+    diagnostics: kuboDiagnostics,
+  });
   if (kuboRes) return kuboRes;
 
   const kuboRpc = uploadOptions?.kuboRpc || getKuboRpcEndpoint() || getKuboGatewayEndpoint();
+  const diagSuffix = kuboDiagnostics?.reason
+    ? ` [diagnostic: ${kuboDiagnostics.reason}${kuboDiagnostics.status ? ` HTTP ${kuboDiagnostics.status}` : ""}${kuboDiagnostics.message ? ` - ${kuboDiagnostics.message}` : ""}]`
+    : "";
   if (!isPinataDualEngineActive(uploadOptions)) {
     const kuboFailErr = new Error(
-      `IPFS connection error (Lỗi kết nối IPFS): Local Private Kubo Daemon (${kuboRpc}) failed or is unreachable; silent Pinata Cloud fallback is disabled in private mode. Start your local PNET Kubo daemon or explicitly enable 2-way Pinata Dual Mode in IPFS Settings.`
+      `IPFS connection error (Lỗi kết nối IPFS): Local Private Kubo Daemon (${kuboRpc}) failed or is unreachable; silent Pinata Cloud fallback is disabled in private mode. Start your local PNET Kubo daemon or explicitly enable 2-way Pinata Dual Mode in IPFS Settings.${diagSuffix}`
     );
     kuboFailErr.privateGatewayFailClosed = true;
+    kuboFailErr.kuboDiagnostic = kuboDiagnostics;
     throw kuboFailErr;
   }
 
@@ -214,7 +222,7 @@ async function pinBytesToIpfsNetwork(fileBytes, fileName, mimeType, customJwt = 
   if (pinataRes) return pinataRes;
 
   throw new Error(
-    `IPFS connection error (Lỗi kết nối IPFS): Unable to upload encrypted payload to decentralized storage. Local Kubo Daemon (${kuboRpc}) and opted-in Pinata Cloud API are unavailable.`
+    `IPFS connection error (Lỗi kết nối IPFS): Unable to upload encrypted payload to decentralized storage. Local Kubo Daemon (${kuboRpc}) and opted-in Pinata Cloud API are unavailable.${diagSuffix}`
   );
 }
 
@@ -254,15 +262,24 @@ export async function uploadPhenopacketMetadata(phenopacketJson, pinataJwt = nul
 
   // F46 & IPFS-01: Symmetric Upload <-> Retrieve source policy
   const jsonBytes = new TextEncoder().encode(jsonString);
+  const kuboDiagnostics = {};
   let res = await uploadToPrivateGateway(jsonBytes, name, "application/json", uploadOptions || {});
-  if (!res) res = await pinJsonToKubo(phenopacketJson, name, uploadOptions?.kuboRpc || null);
+  if (!res) {
+    res = await pinJsonToKubo(phenopacketJson, name, uploadOptions?.kuboRpc || null, {
+      diagnostics: kuboDiagnostics,
+    });
+  }
 
   const kuboRpc = uploadOptions?.kuboRpc || getKuboRpcEndpoint() || getKuboGatewayEndpoint();
+  const diagSuffix = kuboDiagnostics?.reason
+    ? ` [diagnostic: ${kuboDiagnostics.reason}${kuboDiagnostics.status ? ` HTTP ${kuboDiagnostics.status}` : ""}${kuboDiagnostics.message ? ` - ${kuboDiagnostics.message}` : ""}]`
+    : "";
   if (!res && !isPinataDualEngineActive(uploadOptions)) {
     const kuboMetaErr = new Error(
-      `IPFS connection error (Lỗi kết nối IPFS): Local Private Kubo Daemon (${kuboRpc}) failed to pin Phenopacket metadata; silent Pinata Cloud fallback is disabled in private mode.`
+      `IPFS connection error (Lỗi kết nối IPFS): Local Private Kubo Daemon (${kuboRpc}) failed to pin Phenopacket metadata; silent Pinata Cloud fallback is disabled in private mode.${diagSuffix}`
     );
     kuboMetaErr.privateGatewayFailClosed = true;
+    kuboMetaErr.kuboDiagnostic = kuboDiagnostics;
     throw kuboMetaErr;
   }
 
@@ -273,7 +290,7 @@ export async function uploadPhenopacketMetadata(phenopacketJson, pinataJwt = nul
   }
 
   throw new Error(
-    `IPFS connection error (Lỗi kết nối IPFS): Unable to upload Phenopacket metadata to decentralized storage. Local Kubo Daemon (${kuboRpc}) and opted-in Pinata Cloud API are unavailable.`
+    `IPFS connection error (Lỗi kết nối IPFS): Unable to upload Phenopacket metadata to decentralized storage. Local Kubo Daemon (${kuboRpc}) and opted-in Pinata Cloud API are unavailable.${diagSuffix}`
   );
 }
 

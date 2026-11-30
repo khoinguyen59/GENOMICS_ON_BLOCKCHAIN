@@ -373,13 +373,15 @@ def load_dispatcher_vault_key(
     if env_vault_dir:
         candidate_paths.append(os.path.join(os.path.abspath(env_vault_dir), "keys", "dispatcher_vault.key"))
         candidate_paths.append(os.path.join(os.path.abspath(env_vault_dir), "dispatcher_vault.key"))
+    default_local_dir_norm = os.path.normcase(os.path.abspath(os.path.join(base_dir, ".local")))
     if vault_file:
         vault_parent = os.path.dirname(os.path.abspath(vault_file))
-        if vault_parent:
+        if vault_parent and os.path.normcase(vault_parent) != default_local_dir_norm:
             candidate_paths.append(os.path.join(vault_parent, "keys", "dispatcher_vault.key"))
             candidate_paths.append(os.path.join(vault_parent, "dispatcher_vault.key"))
-    # DISP-01: Default user-private key directory separated outside `.local/`
+    # DISP-01: Default user-private key directory separated outside `.local/` (matches deploy.js resolveDefaultVaultKeyDir)
     candidate_paths.append(os.path.join(os.path.expanduser("~"), ".genochain_vault_keys", "dispatcher_vault.key"))
+    candidate_paths.append(os.path.join(base_dir, ".local", "keys", "dispatcher_vault.key"))
     candidate_paths.append(os.path.join(base_dir, ".local", "dispatcher_vault.key"))
 
     seen: set[str] = set()

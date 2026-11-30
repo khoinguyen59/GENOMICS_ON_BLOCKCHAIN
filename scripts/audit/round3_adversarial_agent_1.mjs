@@ -75,9 +75,15 @@ async function main() {
 
   // Register a benchmark molecular genetics dataset (ACTN3 muscle performance)
   const price = ethers.parseEther("100");
-  const accessDuration = 3600; // 1 hour duration
-  const disputeWindow = 7200;  // 2 hours dispute window (disputeWindow > accessDuration)
+  const accessDuration = 86400; // 24 hours (>= disputeWindow 7200)
+  const disputeWindow = 7200;  // 2 hours dispute window
   const rawDataHash = ethers.keccak256(ethers.toUtf8Bytes("ACTN3_GENOMIC_RAW_CIPHERTEXT"));
+
+  const initKp = await generateAsymmetricKeyPair(false);
+  const initPubStr = JSON.stringify(initKp.publicKey);
+  await registry.connect(buyer).registerResearcherPublicKey(initPubStr);
+  await registry.connect(secondaryBuyer).registerResearcherPublicKey(initPubStr);
+  await registry.connect(attacker).registerResearcherPublicKey(initPubStr);
 
   await token.connect(seller).approve(registry.target, ethers.parseEther("1000"));
   await token.connect(buyer).approve(registry.target, ethers.parseEther("1000"));
@@ -111,7 +117,7 @@ async function main() {
     );
 
     // Buyer deposits into escrow
-    await registry.connect(buyer).grantAccessWithEscrow(dataId, disputeWindow);
+    await registry.connect(buyer).grantAccessWithEscrow(dataId, disputeWindow, price);
     
     // Fast forward time past accessDuration (e.g. 4000 seconds), but BEFORE disputeWindow (7200 seconds)
     await ethers.provider.send("evm_increaseTime", [4000]);
@@ -149,7 +155,7 @@ async function main() {
     const dataId2 = 2n;
 
     // Secondary buyer creates an escrow deposit while seller owns NFT #2
-    await registry.connect(secondaryBuyer).grantAccessWithEscrow(dataId2, 86400);
+    await registry.connect(secondaryBuyer).grantAccessWithEscrow(dataId2, 86400, price);
 
     // Now seller transfers the NFT (tokenId 2) to newNftOwner!
     await nft.connect(seller).transferFrom(seller.address, newNftOwner.address, 2n);
@@ -181,13 +187,14 @@ async function main() {
     expect(oldSellerBlocked).to.be.true;
 
     // New NFT owner delivers capsule for pre-transfer escrow and buyer releases it cleanly
+    // Wait until secondaryBuyer settles, then open post-transfer escrow with attacker -> splits 90% newNftOwner + 10% creator!
     await registry.connect(newNftOwner).storeTransformedCapsule(dataId2, secondaryBuyer.address, validCapsuleNewOwner);
     await registry.connect(secondaryBuyer).confirmCapsuleAndReleaseEscrow(dataId2);
 
-    // Now test post-transfer secondary-market purchase: buyer opens escrow with newNftOwner as live NFT owner!
+    // Wait past accessDuration? No, secondaryBuyer bought on dataId2; attacker is a different buyer!
     await token.transfer(attacker.address, ethers.parseEther("500"));
     await token.connect(attacker).approve(registry.target, ethers.parseEther("500"));
-    await registry.connect(attacker).grantAccessWithEscrow(dataId2, 86400);
+    await registry.connect(attacker).grantAccessWithEscrow(dataId2, 86400, price);
 
     const sellerOldBal = await token.balanceOf(seller.address);
     const newOwnerBalBefore = await token.balanceOf(newNftOwner.address);
@@ -227,6 +234,7 @@ async function main() {
     const GenomicZkVerifier = await ethers.getContractFactory("GenomicZkVerifier");
     const zkVerifier = await GenomicZkVerifier.deploy(token.target);
     await zkVerifier.waitForDeployment();
+    await zkVerifier.connect(deployer).setRequireLabAttestation(false);
 
     // Sponsor creates bounty
     await token.transfer(seller.address, ethers.parseEther("500"));
@@ -273,17 +281,17 @@ async function main() {
     }
     expect(offCurveRejected).to.be.true;
 
-    // 3b. Valid on-curve points BEFORE VK ceremony setup -> MUST fail closed with InvalidZkProof (alpha/ic1 == 0)
+    // 3b. Valid on-curve points BEFORE VK ceremony setup -> MUST fail closed (InvalidZkProof / ZkCeremonyNotInitialized)
     let vkUnsetRejected = false;
     try {
       await zkVerifier.connect(attacker).claimZkBounty(1n, forgedOnCurveProof, traitCommitment);
     } catch (err) {
       vkUnsetRejected = true;
-      expect(err.message).to.include("InvalidZkProof");
+      expect(err.message).to.match(/InvalidZkProof|ZkCeremonyNotInitialized|VerificationKeyNotSet/);
     }
     expect(vkUnsetRejected).to.be.true;
 
-    // 3c. Configure genuine Groth16 V2 VK (IC=4) from compiled ceremony artifact
+    // 3c. Configure genuine Groth16 V2 VK (IC=4) from compiled ceremony artifact (bumps vkEpoch 0 -> 1)
     await zkVerifier.connect(deployer).setupVerificationKeyV2(
       [BigInt(vkJson.vk_alpha_1[0]), BigInt(vkJson.vk_alpha_1[1])],
       [
@@ -301,10 +309,19 @@ async function main() {
       ...vkJson.IC.map((pt) => [BigInt(pt[0]), BigInt(pt[1])])
     );
 
+    // Create fresh bounty #2 under active vkEpoch=1 so 3d exercises real Groth16 pairing rejection
+    await zkVerifier.connect(seller).createZkBounty(
+      traitId,
+      "ALDH2 Alcohol Flush Variant Bounty (Epoch 1)",
+      ethers.parseEther("50"),
+      5n,
+      86400
+    );
+
     // 3d. Valid BN254 curve points forming a forged proof after VK setup -> MUST revert InvalidZkProof via pairing precompile
     let forgedPairingRejected = false;
     try {
-      await zkVerifier.connect(attacker).claimZkBounty(1n, forgedOnCurveProof, traitCommitment);
+      await zkVerifier.connect(attacker).claimZkBounty(2n, forgedOnCurveProof, traitCommitment);
     } catch (err) {
       forgedPairingRejected = true;
       expect(err.message).to.include("InvalidZkProof");

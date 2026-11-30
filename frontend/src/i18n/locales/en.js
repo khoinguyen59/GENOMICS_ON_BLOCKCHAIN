@@ -320,7 +320,7 @@ export const en = {
   btnMetadataTampered: "Blocked: Metadata Tampered", btnMetadataMalformed: "Blocked: Malformed Metadata",
   purchaseBlockedMalformedErr: "Purchase blocked: IPFS metadata JSON is malformed and could not be safely verified.",
   copySummaryHash: "Copy summary SHA-256 hash", copyMetadataHash: "Copy metadata SHA-256 hash",
-  zkDatasetBoundVerifiedBadge: "ZK Verified (Dataset-Bound Lab Attestation)", zkDonorLevelVerifiedBadge: "ZK Verified (Donor Variant Proof)",
+  zkDatasetBoundVerifiedBadge: "ZK Verified (Dataset-Bound Lab Attestation)", zkDonorLevelVerifiedBadge: "ZK Verified (Donor-Level Preimage — Not Dataset-Bound)",
   ipfsKuboGatewayLabel: "Kubo IPFS Gateway URL", adminTimelockBannerTitle: "Sovereign Timelock Governance Active",
   adminTimelockMinDelayLabel: "Minimum Delay", adminTimelockBannerDesc: "Direct owner calls are gated behind GenomicTimelock; encode & schedule proposals below.",
   adminTimelockActionLabel: "Select Timelock Governance Action", adminTimelockEncodeBtn: "Encode Timelock Calldata",
@@ -442,7 +442,7 @@ export const en = {
   auditLeakDetectedVal: "Plaintext Signature Leak Detected!", auditStagePayloadPreparedVal: "Payload Prepared in RAM (0B Transmitted)", auditStagePreviewRamVal: "Local RAM Preview (Not Transmitted)",
   vaultExportPickerBtn: "Save Vault to Disk...", btnConfirmVaultSaved: "I Have Safely Saved the Backup File", vaultExportCancelledNotice: "Vault file save was cancelled; backup remains unconfirmed.",
   vaultBackupUnconfirmedBanner: "Unconfirmed Vault Backup: Save and confirm your latest encrypted Sovereign Key Vault V2 backup so newly minted DEKs are protected.", vaultConfirmSavedPrompt: "After verifying the downloaded .json file is stored safely, click 'I Have Safely Saved the Backup File'.",
-  vaultBackupConfirmedToast: "Encrypted Sovereign Key Vault V2 backup confirmed for your current vault fingerprint.", vaultNewKeyAddedDuringSaveNotice: "A new dataset key was added while saving — your previous backup was confirmed, but please export a fresh backup to cover the newly added DEK.", appPublishIpfsMissing: "Registered on-chain, IPFS data unavailable", appPublishIpfsUnverified: "Registered on-chain, IPFS status could not be verified", txAuditNotYetInspected: "Not Yet Inspected",
+  vaultBackupConfirmedToast: "Encrypted Sovereign Key Vault V2 backup confirmed for your current vault fingerprint.", vaultNewKeyAddedDuringSaveNotice: "A new dataset key was added while saving — your previous backup was confirmed, but please export a fresh backup to cover the newly added DEK.", appPublishIpfsMissing: "Registered on-chain, IPFS data unavailable", appPublishIpfsUnverified: "Registered on-chain, IPFS status could not be verified", txAuditNotYetInspected: "Not Yet Inspected", vaultWalletSigNonDeterministicErr: "Wallet returned a non-deterministic signature (smart/MPC wallet); switch to a strong PBKDF2 passphrase above to back up safely.",
 };
 
 export default en;

@@ -2350,6 +2350,46 @@ describe("Cluster C8 — IPFS Client Pipeline, Vite Proxy CSRF & Pinata RAM Isol
       expect(row203?.salt).to.equal(saltB);
       expect(row203?.entries.some((e) => e.value === "HERC2")).to.equal(true);
       expect(row203?.entries.some((e) => e.value === "ALDH2")).to.equal(false);
+
+      // #6: Kubo upload failures (HTTP 503 / malformed JSON) preserve structured diagnostics while failing closed
+      const { getLastKuboUploadDiagnostic } = await import("../ipfs/kubo_client.js");
+      let diagMode = "http_503";
+      const failKubo = http.createServer((_req, res) => {
+        if (diagMode === "http_503") {
+          res.writeHead(503, "Service Unavailable", { "Content-Type": "text/plain" });
+          res.end("upstream overloaded");
+        } else {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end("{not-valid-json");
+        }
+      });
+      await new Promise((r) => failKubo.listen(0, "127.0.0.1", r));
+      try {
+        const failRpc = `http://127.0.0.1:${failKubo.address().port}`;
+        const bag1 = {};
+        const nullRes = await pinFileToKubo(new Uint8Array([1, 2, 3]), "payload.enc", "application/octet-stream", failRpc, { diagnostics: bag1 });
+        expect(nullRes).to.equal(null);
+        expect(bag1.reason).to.equal("http_error");
+        expect(bag1.status).to.equal(503);
+        expect(getLastKuboUploadDiagnostic()?.reason).to.equal("http_error");
+
+        let errMsg503 = "";
+        try {
+          await uploadEncryptedRawData(new Uint8Array([1, 2, 3]), "payload.enc", null, { kuboRpc: failRpc });
+        } catch (err) {
+          errMsg503 = String(err?.message || "");
+        }
+        expect(errMsg503).to.include("diagnostic: http_error HTTP 503");
+
+        diagMode = "bad_json";
+        const { pinJsonToKubo } = await import("../ipfs/kubo_client.js");
+        const bag2 = {};
+        const badJsonRes = await pinJsonToKubo({ a: 1 }, "meta.json", failRpc, { diagnostics: bag2 });
+        expect(badJsonRes).to.equal(null);
+        expect(bag2.reason).to.equal("invalid_json");
+      } finally {
+        await new Promise((r) => failKubo.close(r));
+      }
     } finally {
       clearVaultMemoryCache();
       clearBlindTagsMemoryStore();

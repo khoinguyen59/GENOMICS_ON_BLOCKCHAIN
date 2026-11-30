@@ -40,8 +40,14 @@ import {
   encryptGenomicData,
   exportPublicKey,
   generateAsymmetricKeyPair,
+  getAllCohortBlindSaltsPersistent,
+  loadCohortBlindSaltPersistent,
   savePersistentKeyPair,
 } from "../crypto/client_crypto.js";
+import {
+  clearBlindTagsMemoryStore,
+  loadBlindTagsFromMemory,
+} from "../frontend/src/utils/blindTagMemoryStore.js";
 import {
   publishGenomicDataset,
   buildInflightMintScopeKey,
@@ -1870,6 +1876,496 @@ describe("Cluster C8 — IPFS Client Pipeline, Vite Proxy CSRF & Pinata RAM Isol
       await clearMintSessionUploadReceipt({ account: donor1.address, mintSessionId: "expired_hold_ro" }).catch(() => {});
       await new Promise((r) => kuboRo.close(r));
       await new Promise((r) => gwStub.close(r));
+    }
+  });
+
+  it("IPFS-06 (Direct Mint Pending Hold & Cross-Dataset Form B Isolation): Direct Mint receipt timeout keeps pin holds alive within ceiling without sending cancelled, and reconciling Dataset A while Form B is open never mixes A/B across reloads", async function () {
+    const lsMap = new Map();
+    const fakePersistStore = {
+      getItem: (k) => (lsMap.has(k) ? lsMap.get(k) : null),
+      setItem: (k, v) => lsMap.set(k, String(v)),
+      removeItem: (k) => lsMap.delete(k),
+    };
+    const idbStores = { key_pairs: new Map(), vault_capsules: new Map() };
+    const prevIdb = globalThis.indexedDB;
+    globalThis.indexedDB = {
+      open: () => {
+        const openReq = { result: null, error: null, onupgradeneeded: null, onsuccess: null, onerror: null };
+        queueMicrotask(() => {
+          const db = {
+            objectStoreNames: { contains: () => true },
+            createObjectStore: () => ({}),
+            close: () => {},
+            transaction: (storeName) => {
+              const storeMap = idbStores[storeName] || (idbStores[storeName] = new Map());
+              const tx = { error: null, oncomplete: null, onerror: null, onabort: null, abort: () => {} };
+              tx.objectStore = () => ({
+                put: (val, key) => {
+                  const r = { result: key, error: null, onsuccess: null, onerror: null };
+                  storeMap.set(key, val);
+                  queueMicrotask(() => {
+                    r.onsuccess?.();
+                    tx.oncomplete?.();
+                  });
+                  return r;
+                },
+                get: (key) => {
+                  const r = { result: storeMap.get(key), error: null, onsuccess: null, onerror: null };
+                  queueMicrotask(() => {
+                    r.onsuccess?.();
+                    tx.oncomplete?.();
+                  });
+                  return r;
+                },
+                openCursor: () => {
+                  const entries = Array.from(storeMap.entries());
+                  let idx = 0;
+                  const r = { result: null, error: null, onsuccess: null, onerror: null };
+                  const step = () => {
+                    if (idx < entries.length) {
+                      const [k, v] = entries[idx++];
+                      const cursor = { key: k, value: v, continue: () => queueMicrotask(step) };
+                      r.result = cursor;
+                      r.onsuccess?.({ target: { result: cursor } });
+                    } else {
+                      r.result = null;
+                      r.onsuccess?.({ target: { result: null } });
+                      tx.oncomplete?.();
+                    }
+                  };
+                  queueMicrotask(step);
+                  return r;
+                },
+              });
+              return tx;
+            },
+          };
+          openReq.result = db;
+          openReq.onsuccess?.();
+        });
+        return openReq;
+      },
+    };
+
+    const pinnedBlobs = new Map();
+    const kuboServer = http.createServer(async (req, res) => {
+      const url = new URL(req.url, "http://127.0.0.1");
+      if (url.pathname === "/api/v0/add") {
+        const chunks = [];
+        for await (const c of req) chunks.push(c);
+        const body = Buffer.concat(chunks);
+        const ct = String(req.headers["content-type"] || "");
+        const bMatch = ct.match(/boundary=(?:"([^"]+)"|([^;]+))/i);
+        let payload = body;
+        if (bMatch) {
+          const boundary = `--${(bMatch[1] || bMatch[2]).trim()}`;
+          const hEnd = body.indexOf("\r\n\r\n");
+          if (hEnd !== -1) {
+            const pStart = hEnd + 4;
+            const cIdx = body.indexOf(`\r\n${boundary}`, pStart);
+            if (cIdx !== -1) payload = body.subarray(pStart, cIdx);
+          }
+        }
+        const cid = await computeIpfsCidV0(new Uint8Array(payload));
+        pinnedBlobs.set(cid, Buffer.from(payload));
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ Hash: cid, Size: String(payload.length) }));
+        return;
+      }
+      if (url.pathname === "/api/v0/pin/ls") {
+        const Keys = {};
+        for (const c of pinnedBlobs.keys()) Keys[c] = { Type: "recursive" };
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ Keys }));
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+
+    const gwMintStages = [];
+    const gwSessions = new Map();
+    let gwNowMs = 1_750_000_000_000;
+    const gwMaxHoldMs = 60_000;
+    const gwServer = http.createServer(async (req, res) => {
+      const url = new URL(req.url, "http://127.0.0.1");
+      if (url.pathname === "/api/v0/upload") {
+        const chunks = [];
+        for await (const c of req) chunks.push(c);
+        const body = Buffer.concat(chunks);
+        const cid = await computeIpfsCidV0(new Uint8Array(body));
+        pinnedBlobs.set(cid, body);
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ cid, size: body.length }));
+        return;
+      }
+      if (url.pathname === "/api/v0/upload/mint-state") {
+        // Real Gateway GC runs whenever now > orig_created + max_commit_hold_sec
+        for (const [k, s] of gwSessions.entries()) {
+          if (gwNowMs > s.origCreatedMs + gwMaxHoldMs) {
+            for (const c of s.cids) pinnedBlobs.delete(c);
+            gwSessions.delete(k);
+          }
+        }
+        const chunks = [];
+        for await (const c of req) chunks.push(c);
+        const body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+        const action = String(body.action || "state");
+        const sid = String(body.mintSessionId || "");
+        if (action === "state") {
+          const st = String(body.mintStage || "");
+          gwMintStages.push(st);
+          if (st === "cancelled" || st === "registered" || st === "failed" || st === "abandoned") {
+            gwSessions.delete(sid);
+          } else {
+            const prev = gwSessions.get(sid);
+            gwSessions.set(sid, {
+              cids: Array.isArray(body.cids) ? body.cids : prev?.cids || [],
+              origCreatedMs: prev ? prev.origCreatedMs : gwNowMs,
+              stage: st,
+              registerTxHash: body.registerTxHash || prev?.registerTxHash || "",
+            });
+          }
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ ok: true }));
+          return;
+        }
+        if (action === "check_registered_pins") {
+          const cids = Array.isArray(body.cids) ? body.cids : [];
+          const missing = cids.filter((c) => !pinnedBlobs.has(c));
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(
+            JSON.stringify({
+              ipfsStatus: missing.length === 0 ? "available" : "missing",
+              pinsAlive: missing.length === 0,
+              missingCids: missing,
+            })
+          );
+          return;
+        }
+      }
+      res.writeHead(404);
+      res.end();
+    });
+
+    await new Promise((r) => kuboServer.listen(0, "127.0.0.1", r));
+    await new Promise((r) => gwServer.listen(0, "127.0.0.1", r));
+    const kuboUrl = `http://127.0.0.1:${kuboServer.address().port}`;
+    const gwUrl = `http://127.0.0.1:${gwServer.address().port}`;
+
+    const prevEnv = {
+      KUBO_RPC: process.env.KUBO_RPC,
+      IPFS_RPC: process.env.IPFS_RPC,
+      KUBO_GATEWAY: process.env.KUBO_GATEWAY,
+      IPFS_GATEWAY: process.env.IPFS_GATEWAY,
+    };
+    process.env.KUBO_RPC = kuboUrl;
+    delete process.env.IPFS_RPC;
+    process.env.KUBO_GATEWAY = gwUrl;
+    delete process.env.IPFS_GATEWAY;
+    setKuboRpcEndpoint(kuboUrl);
+    setKuboGatewayEndpoint(gwUrl);
+
+    try {
+      clearVaultMemoryCache();
+      clearBlindTagsMemoryStore();
+      const kp = await generateAsymmetricKeyPair(false);
+      await savePersistentKeyPair(donor1.address, kp);
+
+      const txHashDirectTimeout = "0x" + "d1".repeat(32);
+      const txHashConfirmA = "0x" + "a1".repeat(32);
+      const txHashConfirmB = "0x" + "b2".repeat(32);
+      const txHashMissingRec = "0x" + "e3".repeat(32);
+      const minedReceipts = new Map();
+      let sentDirectTxCalls = 0;
+      const directRegSig = registry.interface.getFunction("registerGenomicDataBundle").selector;
+      const regLogFor = (id, rawHash, metaCid) =>
+        registry.interface.encodeEventLog("GenomicDataRegistered", [
+          BigInt(id),
+          BigInt(id),
+          donor1.address,
+          rawHash,
+          ethers.parseEther("25"),
+          metaCid,
+        ]);
+
+      const mockSignerA = {
+        getAddress: async () => donor1.address,
+        signMessage: async (m) => donor1.signMessage(m),
+        provider: {
+          getNetwork: async () => ({ chainId: 31337n }),
+          getBlockNumber: async () => 20,
+          getCode: async () => "0x1234",
+          call: async () => ethers.AbiCoder.defaultAbiCoder().encode(["bool"], [false]),
+          getTransactionReceipt: async (h) => minedReceipts.get(h) || null,
+          getTransaction: async () => ({ hash: txHashDirectTimeout, from: donor1.address, nonce: 0 }),
+          getTransactionCount: async () => 0,
+        },
+        sendTransaction: async (txReq) => {
+          sentDirectTxCalls += 1;
+          expect(String(txReq?.data || "").startsWith(directRegSig)).to.equal(true);
+          return {
+            hash: txHashDirectTimeout,
+            nonce: 0,
+            wait: async () => null,
+          };
+        },
+      };
+
+      const vcfA = "##fileformat=VCFv4.2\n#CHROM\tPOS\tID\tREF\tALT\nchr12\t111803962\trs671\tG\tA\n";
+      const saltA = "SALT_DATASET_A_001";
+      let directTimedOutErr = null;
+      try {
+        await publishGenomicDataset({
+          rawFileText: vcfA,
+          subjectId: "DONOR_DIRECT_A",
+          disease: "Alcohol Flush Polymorphism",
+          geneSymbol: "ALDH2",
+          hpoCode: "HP:0001939",
+          ancestryRegion: "Vietnamese Kinh",
+          priceGeno: "25",
+          durationDays: "30",
+          blindTagSalt: saltA,
+          account: donor1.address,
+          signer: mockSignerA,
+          registryAddress: registry.target,
+          persistStore: fakePersistStore,
+          pendingWaitTimeoutMs: 40,
+        });
+      } catch (err) {
+        directTimedOutErr = err;
+      }
+
+      // (16-A) Direct Mint broadcast & timed out -> txBroadcastPending=true, Gateway got uploaded+registering and ZERO cancelled!
+      expect(directTimedOutErr?.txBroadcastPending).to.equal(true);
+      expect(sentDirectTxCalls).to.equal(1);
+      expect(gwMintStages).to.deep.equal(["uploaded", "registering"]);
+      expect(gwMintStages).to.not.include("cancelled");
+      expect(gwSessions.size).to.equal(1);
+      const pendingRecA = readInflightMintTxRecord(
+        fakePersistStore,
+        buildInflightMintScopeKey({ chainId: 31337, registryAddress: registry.target, account: donor1.address })
+      );
+      expect(pendingRecA?.registerTxHash).to.equal(txHashDirectTimeout);
+      expect(hasActiveLocalMintSessionForMultihash(pendingRecA.rawCid)).to.equal(true);
+
+      // Advance simulated Gateway clock past max_commit_hold_sec ceiling, then mine Direct Mint tx late
+      gwNowMs += gwMaxHoldMs + 5_000;
+      minedReceipts.set(txHashDirectTimeout, {
+        status: 1,
+        hash: txHashDirectTimeout,
+        logs: [regLogFor(200, pendingRecA.rawDataHash, pendingRecA.metadataCid)],
+      });
+      // Reconcile while Gateway pins were GC'd past ceiling -> honest ipfsStatus="missing"!
+      clearVaultMemoryCache();
+      clearBlindTagsMemoryStore();
+      const vcfB = "##fileformat=VCFv4.2\n#CHROM\tPOS\tID\tREF\tALT\nchr15\t28365618\trs12913832\tA\tG\n";
+      const saltB = "SALT_DATASET_B_002";
+      const recLateA = await publishGenomicDataset({
+        rawFileText: vcfB,
+        subjectId: "DONOR_FORM_B",
+        disease: "Iris Pigmentation Variation",
+        geneSymbol: "HERC2",
+        hpoCode: "HP:0000505",
+        ancestryRegion: "Global Reference",
+        priceGeno: "40",
+        durationDays: "60",
+        blindTagSalt: saltB,
+        account: donor1.address,
+        signer: mockSignerA,
+        registryAddress: registry.target,
+        persistStore: fakePersistStore,
+        pendingWaitTimeoutMs: 40,
+      });
+      expect(sentDirectTxCalls).to.equal(1); // Did NOT mint Form B in the same click!
+      expect(recLateA.reconciledInflight).to.equal(true);
+      expect(recLateA.dataId).to.equal(200);
+      expect(recLateA.ipfsStatus).to.equal("missing");
+      expect(recLateA.warningCode).to.equal("REGISTERED_ONCHAIN_IPFS_UNAVAILABLE");
+      expect(recLateA.blindTagRecoveryStatus).to.equal("recovered");
+
+      // Reload & inspect IDB: Dataset 200 MUST have saltA + ALDH2, NEVER saltB / HERC2!
+      clearVaultMemoryCache();
+      clearBlindTagsMemoryStore();
+      const hydratedAfterA = await getAllCohortBlindSaltsPersistent(donor1.address);
+      const row200 = hydratedAfterA.find((r) => r.scopeId === "200");
+      expect(row200?.salt).to.equal(saltA);
+      expect(row200?.entries.some((e) => e.value === "ALDH2")).to.equal(true);
+      expect(row200?.entries.some((e) => e.value === "HERC2")).to.equal(false);
+
+      // (16-B) Switch to Raw Kubo mode for clean 3-artifact mint A (pinned) -> reload -> Form B reconciles A -> reload -> submit Form B
+      delete process.env.KUBO_GATEWAY;
+      setKuboGatewayEndpoint("");
+      const mockSignerAB = {
+        ...mockSignerA,
+        sendTransaction: async () => {
+          sentDirectTxCalls += 1;
+          const h = sentDirectTxCalls === 2 ? txHashConfirmA : txHashConfirmB;
+          const nonce = sentDirectTxCalls - 1;
+          if (h === txHashConfirmB) {
+            minedReceipts.set(txHashConfirmB, {
+              status: 1,
+              hash: txHashConfirmB,
+              logs: [regLogFor(203, "0x" + "02".repeat(32), "QmMetaB")],
+            });
+          }
+          // Dataset A (#201) times out at broadcast -> mines immediately after; Form B (#203) mines right away
+          return {
+            hash: h,
+            nonce,
+            wait: async () => minedReceipts.get(h) || null,
+          };
+        },
+      };
+      try {
+        await publishGenomicDataset({
+          rawFileText: vcfA,
+          subjectId: "DONOR_ISOLATE_A",
+          disease: "Alcohol Flush Polymorphism",
+          geneSymbol: "ALDH2",
+          hpoCode: "HP:0001939",
+          ancestryRegion: "Vietnamese Kinh",
+          priceGeno: "25",
+          durationDays: "30",
+          blindTagSalt: saltA,
+          account: donor1.address,
+          signer: mockSignerAB,
+          registryAddress: registry.target,
+          persistStore: fakePersistStore,
+          pendingWaitTimeoutMs: 40,
+        });
+      } catch (e) {
+        expect(e?.txBroadcastPending).to.equal(true);
+      }
+      const pendingA2 = readInflightMintTxRecord(
+        fakePersistStore,
+        buildInflightMintScopeKey({ chainId: 31337, registryAddress: registry.target, account: donor1.address })
+      );
+      minedReceipts.set(txHashConfirmA, {
+        status: 1,
+        hash: txHashConfirmA,
+        logs: [regLogFor(201, pendingA2.rawDataHash, pendingA2.metadataCid)],
+      });
+
+      // Tab reload BEFORE opening Form B and reconciling A
+      clearVaultMemoryCache();
+      clearBlindTagsMemoryStore();
+      const recA2 = await publishGenomicDataset({
+        rawFileText: vcfB,
+        subjectId: "DONOR_ISOLATE_B",
+        disease: "Iris Pigmentation Variation",
+        geneSymbol: "HERC2",
+        hpoCode: "HP:0000505",
+        ancestryRegion: "Global Reference",
+        priceGeno: "40",
+        durationDays: "60",
+        blindTagSalt: saltB,
+        account: donor1.address,
+        signer: mockSignerAB,
+        registryAddress: registry.target,
+        persistStore: fakePersistStore,
+        pendingWaitTimeoutMs: 40,
+      });
+      expect(recA2.reconciledInflight).to.equal(true);
+      expect(recA2.dataId).to.equal(201);
+      expect(recA2.ipfsStatus).to.equal("available");
+      expect(recA2.blindTagRecoveryStatus).to.equal("recovered");
+      expect(loadBlindTagsFromMemory(donor1.address)["201"]?.salt).to.equal(saltA);
+      expect(loadBlindTagsFromMemory(donor1.address)["201"]?.entries.some((e) => e.value === "HERC2")).to.equal(false);
+
+      // Missing local recovery case (#202): must NOT overwrite Dataset 202 with Form B's saltB/HERC2
+      const cidMissing = await computeIpfsCidV0(new TextEncoder().encode("MISSING_LOCAL_RAW"));
+      writeInflightMintTxRecord(
+        fakePersistStore,
+        buildInflightMintScopeKey({ chainId: 31337, registryAddress: registry.target, account: donor1.address }),
+        {
+          mintSessionId: "ms_missing_rec",
+          registerTxHash: txHashMissingRec,
+          rawCid: cidMissing,
+          summaryCid: pendingA2.summaryCid,
+          metadataCid: pendingA2.metadataCid,
+          blindTagsCount: 3,
+          status: "pending",
+        }
+      );
+      minedReceipts.set(txHashMissingRec, {
+        status: 1,
+        hash: txHashMissingRec,
+        logs: [regLogFor(202, "0x" + "44".repeat(32), pendingA2.metadataCid)],
+      });
+      clearVaultMemoryCache();
+      clearBlindTagsMemoryStore();
+      const recMissing = await publishGenomicDataset({
+        rawFileText: vcfB,
+        subjectId: "DONOR_ISOLATE_B",
+        disease: "Iris Pigmentation Variation",
+        geneSymbol: "HERC2",
+        hpoCode: "HP:0000505",
+        ancestryRegion: "Global Reference",
+        priceGeno: "40",
+        durationDays: "60",
+        blindTagSalt: saltB,
+        account: donor1.address,
+        signer: mockSignerAB,
+        registryAddress: registry.target,
+        persistStore: fakePersistStore,
+        pendingWaitTimeoutMs: 40,
+      });
+      expect(recMissing.reconciledInflight).to.equal(true);
+      expect(recMissing.dataId).to.equal(202);
+      expect(recMissing.blindTagRecoveryStatus).to.equal("missing_local_recovery");
+      expect(loadBlindTagsFromMemory(donor1.address)["202"]).to.equal(undefined);
+
+      // Submit Form B separately now that pending queue is empty -> mints Dataset 203 with saltB & HERC2
+      const mintB = await publishGenomicDataset({
+        rawFileText: vcfB,
+        subjectId: "DONOR_ISOLATE_B",
+        disease: "Iris Pigmentation Variation",
+        geneSymbol: "HERC2",
+        hpoCode: "HP:0000505",
+        ancestryRegion: "Global Reference",
+        priceGeno: "40",
+        durationDays: "60",
+        blindTagSalt: saltB,
+        account: donor1.address,
+        signer: mockSignerAB,
+        registryAddress: registry.target,
+        persistStore: fakePersistStore,
+        pendingWaitTimeoutMs: 500,
+      });
+      expect(mintB.resumed).to.equal(false);
+      expect(mintB.dataId).to.equal(203);
+
+      // Final reload check: IDB preserves BOTH Dataset 201 (saltA + ALDH2) AND Dataset 203 (saltB + HERC2), 0 cross-write on 202!
+      clearVaultMemoryCache();
+      clearBlindTagsMemoryStore();
+      const finalIdbRows = await getAllCohortBlindSaltsPersistent(donor1.address);
+      const row201 = finalIdbRows.find((r) => r.scopeId === "201");
+      const row202 = finalIdbRows.find((r) => r.scopeId === "202");
+      const row203 = finalIdbRows.find((r) => r.scopeId === "203");
+      expect(row201?.salt).to.equal(saltA);
+      expect(row201?.entries.some((e) => e.value === "ALDH2")).to.equal(true);
+      expect(row201?.entries.some((e) => e.value === "HERC2")).to.equal(false);
+      expect(row202).to.equal(undefined);
+      expect(row203?.salt).to.equal(saltB);
+      expect(row203?.entries.some((e) => e.value === "HERC2")).to.equal(true);
+      expect(row203?.entries.some((e) => e.value === "ALDH2")).to.equal(false);
+    } finally {
+      clearVaultMemoryCache();
+      clearBlindTagsMemoryStore();
+      clearStagedOrphanUpload(donor1.address);
+      if (prevIdb === undefined) delete globalThis.indexedDB;
+      else globalThis.indexedDB = prevIdb;
+      if (prevEnv.KUBO_RPC === undefined) delete process.env.KUBO_RPC;
+      else process.env.KUBO_RPC = prevEnv.KUBO_RPC;
+      if (prevEnv.IPFS_RPC === undefined) delete process.env.IPFS_RPC;
+      else process.env.IPFS_RPC = prevEnv.IPFS_RPC;
+      if (prevEnv.KUBO_GATEWAY === undefined) delete process.env.KUBO_GATEWAY;
+      else process.env.KUBO_GATEWAY = prevEnv.KUBO_GATEWAY;
+      if (prevEnv.IPFS_GATEWAY === undefined) delete process.env.IPFS_GATEWAY;
+      else process.env.IPFS_GATEWAY = prevEnv.IPFS_GATEWAY;
+      await new Promise((r) => kuboServer.close(r));
+      await new Promise((r) => gwServer.close(r));
     }
   });
 });

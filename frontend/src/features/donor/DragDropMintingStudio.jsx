@@ -30,6 +30,7 @@ export default function DragDropMintingStudio({ onPublishSuccess }) {
   const [postMintPassphrase, setPostMintPassphrase] = useState("");
   const [postMintExporting, setPostMintExporting] = useState(false);
   const [postMintPendingFingerprint, setPostMintPendingFingerprint] = useState("");
+  const [reconciledSessionBanner, setReconciledSessionBanner] = useState(null);
   const postMintConfirmAccountRef = useRef("");
   const activeAccountRef = useRef(account);
   activeAccountRef.current = account;
@@ -39,6 +40,7 @@ export default function DragDropMintingStudio({ onPublishSuccess }) {
     setPostMintPendingFingerprint("");
     setPostMintPassphrase("");
     setNeedsPostMintBackup(false);
+    setReconciledSessionBanner(null);
   }, [account]);
 
   // Drag & Drop State
@@ -638,7 +640,17 @@ export default function DragDropMintingStudio({ onPublishSuccess }) {
         }
       });
       const publishAccount = account;
-      if (mintRes !== false && publishAccount) {
+      if (mintRes?.reconciledInflight) {
+        setReconciledSessionBanner({
+          dataId: mintRes?.dataId ?? null,
+          rawCid: mintRes?.rawCid || "",
+          ipfsStatus: mintRes?.ipfsStatus || "available",
+          blindTagRecoveryStatus: mintRes?.blindTagRecoveryStatus || "recovered",
+        });
+      } else if (mintRes && mintRes !== false) {
+        setReconciledSessionBanner(null);
+      }
+      if (mintRes !== false && !mintRes?.reconciledInflight && publishAccount) {
         try {
           if (
             !(await hasConfirmedVaultBackupAsync(publishAccount)) &&
@@ -1305,6 +1317,43 @@ export default function DragDropMintingStudio({ onPublishSuccess }) {
                 {uploadedFileSize > MAX_PREVIEW_SIZE ? t("providerModeLocked") : isChunkedMode ? t("providerModeActive") : t("providerModeStandard")}
               </span>
             </div>
+
+            {reconciledSessionBanner && (
+              <div
+                id="reconciled-inflight-banner"
+                role="status"
+                style={{
+                  margin: "0 0 12px 0",
+                  padding: "10px 14px",
+                  borderRadius: "var(--radius-sm)",
+                  background: "rgba(56, 189, 248, 0.1)",
+                  border: "1px solid rgba(56, 189, 248, 0.45)",
+                  color: "var(--text-primary)",
+                  fontSize: "12px",
+                  lineHeight: "1.45"
+                }}
+              >
+                <strong>
+                  {lang === "vi"
+                    ? `Đã hoàn tất đối soát giao dịch trước đó cho Dataset #${reconciledSessionBanner.dataId ?? "?"}`
+                    : `Reconciled prior pending transaction for Dataset #${reconciledSessionBanner.dataId ?? "?"}`}
+                </strong>
+                {reconciledSessionBanner.rawCid ? ` (${reconciledSessionBanner.rawCid.slice(0, 14)}...)` : ""}
+                {". "}
+                <span>
+                  {lang === "vi"
+                    ? "Nội dung biểu mẫu hiện tại vẫn được giữ nguyên (0 dữ liệu biểu mẫu này bị ghi lẫn vào dataset đã đối soát)."
+                    : "Your current form fields remain intact (zero form fields were written into the reconciled dataset)."}
+                </span>
+                {reconciledSessionBanner.blindTagRecoveryStatus === "missing_local_recovery" && (
+                  <div style={{ marginTop: "4px", color: "var(--accent-amber-text)" }}>
+                    {lang === "vi"
+                      ? "Lưu ý: không tìm thấy khóa phục hồi nhãn ẩn cục bộ của phiên cũ nên nhãn/muối của dataset đó không bị ghi đè."
+                      : "Notice: local blind-tag recovery data for that prior dataset was unavailable, so its stored tags/salt were left untouched."}
+                  </div>
+                )}
+              </div>
+            )}
 
             <button
               id="btn-mint-submit"

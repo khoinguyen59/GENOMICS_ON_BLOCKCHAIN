@@ -1287,7 +1287,7 @@ assert wd.validate_ga4gh_phenopacket_v2_schema(pub)[0] is True
 assert wd.validate_genochain_demo_policy(clin, layer="clinical")[0] is True
 assert wd.validate_genochain_demo_policy(pub, layer="public")[0] is True
 
-# Pure GA4GH v2 schema allows omitting optional subject & taxonomy while requiring created, createdBy & non-empty resources
+# Pure GA4GH v2 schema allows omitting optional subject, taxonomy & phenotypicFeatures while requiring created, createdBy & non-empty resources
 for ver in ("2.0", "2.0.0"):
     minimal = {
         "id": "ga4gh-min",
@@ -1300,6 +1300,24 @@ for ver in ("2.0", "2.0.0"):
         },
     }
     assert wd.validate_ga4gh_phenopacket_v2_schema(minimal)[0] is True
+
+# Positive: phenotypicFeatures omitted altogether (0..* in GA4GH v2) + leap-year calendar date + omitted progressStatus non-mutating default
+min_no_pf = {
+    "id": "ga4gh-min-no-pf",
+    "interpretations": [{"id": "i-default"}],
+    "metaData": {
+        "created": "2024-02-29T12:00:00Z",
+        "createdBy": "GenoChain-Test",
+        "phenopacketSchemaVersion": "2.0.0",
+        "resources": [clin["metaData"]["resources"][0]],
+    },
+}
+assert wd.validate_ga4gh_phenopacket_v2_schema(min_no_pf)[0] is True
+assert "progressStatus" not in min_no_pf["interpretations"][0]  # non-mutating validator!
+assert wd.resolve_ga4gh_interpretation_progress_status(min_no_pf["interpretations"][0]) == (True, "UNKNOWN_PROGRESS")
+norm_pkt = wd.normalize_ga4gh_phenopacket_v2(min_no_pf)
+assert norm_pkt["interpretations"][0]["progressStatus"] == "UNKNOWN_PROGRESS"
+assert "progressStatus" not in min_no_pf["interpretations"][0]
 
 # Negative 1: Layer-1 PII / trait leak rejected by GenoChain policy (while pure GA4GH schema may allow fileAttributes)
 bad_pub = copy.deepcopy(pub)
@@ -1335,6 +1353,38 @@ assert wd.validate_ga4gh_phenopacket_v2_schema(bad_empty_res)[0] is False
 bad_diag_no_disease = copy.deepcopy(clin)
 bad_diag_no_disease["interpretations"] = [{"id": "i1", "diagnosis": {"genomicInterpretations": []}}]
 assert wd.validate_ga4gh_phenopacket_v2_schema(bad_diag_no_disease)[0] is False
+
+# Negative 4 (#5 DEMO-06 separate cases): invalid enum, CURIE missing localId ("TEST:"), missing disease label, undeclared disease CURIE prefix, impossible calendar dates
+bad_prog_enum = copy.deepcopy(min_no_pf)
+bad_prog_enum["interpretations"] = [{"id": "i-bad-enum", "progressStatus": "INVALID_ENUM"}]
+assert wd.validate_ga4gh_phenopacket_v2_schema(bad_prog_enum)[0] is False
+
+test_res = {
+    "id": "test",
+    "name": "Test Ont",
+    "url": "https://example.org/test",
+    "version": "1",
+    "namespacePrefix": "TEST",
+    "iriPrefix": "https://example.org/TEST_",
+}
+bad_curie_empty_local = copy.deepcopy(min_no_pf)
+bad_curie_empty_local["metaData"]["resources"].append(test_res)
+bad_curie_empty_local["interpretations"] = [{"id": "i1", "progressStatus": "COMPLETED", "diagnosis": {"disease": {"id": "TEST:", "label": "Dummy"}}}]
+assert wd.validate_ga4gh_phenopacket_v2_schema(bad_curie_empty_local)[0] is False
+
+bad_diag_no_label = copy.deepcopy(min_no_pf)
+bad_diag_no_label["metaData"]["resources"].append(test_res)
+bad_diag_no_label["interpretations"] = [{"id": "i1", "progressStatus": "COMPLETED", "diagnosis": {"disease": {"id": "TEST:0001"}}}]
+assert wd.validate_ga4gh_phenopacket_v2_schema(bad_diag_no_label)[0] is False
+
+bad_diag_undeclared = copy.deepcopy(min_no_pf)
+bad_diag_undeclared["interpretations"] = [{"id": "i1", "progressStatus": "COMPLETED", "diagnosis": {"disease": {"id": "MONDO:0000001", "label": "Test Trait"}}}]
+assert wd.validate_ga4gh_phenopacket_v2_schema(bad_diag_undeclared)[0] is False
+
+for bad_date in ("2024-02-31T00:00:00Z", "2025-02-29T12:00:00Z"):
+    bad_ts = copy.deepcopy(min_no_pf)
+    bad_ts["metaData"]["created"] = bad_date
+    assert wd.validate_ga4gh_phenopacket_v2_schema(bad_ts)[0] is False
 print("DEMO06_VALIDATORS_OK")
 `;
     expect(runPy(demo06Py)).to.include("DEMO06_VALIDATORS_OK");

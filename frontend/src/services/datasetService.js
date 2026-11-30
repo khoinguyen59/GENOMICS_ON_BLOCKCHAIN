@@ -916,6 +916,7 @@ async function broadcastAndAwaitMintTx({
   scopeKey,
   persistStore,
   provider,
+  signer = null,
   chainId = 31337,
   registryAddress = "",
   account,
@@ -969,6 +970,20 @@ async function broadcastAndAwaitMintTx({
         stage: "registering",
         registerTxHash: waitedTxHash,
       }).catch(() => {});
+      if (isPrivateIpfsGatewayConfigured() && signer) {
+        await syncPrivateGatewayMintState({
+          gatewayUrl: getExplicitKuboGatewayEndpoint(),
+          signer,
+          account,
+          chainId,
+          registryAddress,
+          mintSessionId,
+          action: "state",
+          mintStage: "registering",
+          cids: recCids,
+          registerTxHash: waitedTxHash,
+        }).catch(() => {});
+      }
     }
   }
 
@@ -994,7 +1009,7 @@ async function broadcastAndAwaitMintTx({
     return rx;
   }
 
-  // Timed out waiting for receipt: check final receipt, otherwise KEEP pending record for Nonce/RBF reconciliation!
+  // Timed out waiting for receipt: check final receipt, otherwise KEEP pending record & pin hold for Nonce/RBF reconciliation!
   if (waitedTxHash) {
     const rxRetry = await safeGetTransactionReceipt(provider, waitedTxHash);
     if (rxRetry !== null) {
@@ -1004,9 +1019,13 @@ async function broadcastAndAwaitMintTx({
       }
       return rxRetry;
     }
-    throw new Error(
+    const pendingErr = new Error(
       `Registration transaction (${waitedTxHash}) is still pending on-chain after ${pendingWaitTimeoutMs}ms. Retry publish to reconcile without re-uploading.`
     );
+    pendingErr.txBroadcastPending = true;
+    pendingErr.registerTxHash = waitedTxHash;
+    pendingErr.mintSessionId = mintSessionId;
+    throw pendingErr;
   }
   throw new Error("Registration transaction did not return a receipt.");
 }
@@ -1281,7 +1300,7 @@ export async function publishGenomicDataset({
   }
   const blindTags = Array.from(blindTagSet);
 
-  const persistMintedBlindTagsToSession = (receipt, saltOverride = effectiveBlindTagSalt) => {
+  const extractMintedDataIdFromReceipt = (receipt) => {
     let mintedDataId = null;
     try {
       const logs = receipt?.logs || [];
@@ -1298,9 +1317,18 @@ export async function publishGenomicDataset({
         } catch {}
       }
     } catch {}
+    return mintedDataId;
+  };
+
+  const persistMintedBlindTagsToSession = (
+    receipt,
+    saltOverride = effectiveBlindTagSalt,
+    entriesOverride = blindTagEntries
+  ) => {
+    const mintedDataId = extractMintedDataIdFromReceipt(receipt);
     if (account && mintedDataId && Number.isSafeInteger(mintedDataId) && mintedDataId > 0) {
       recordMintedBlindTagsInMemory(account, mintedDataId, {
-        entries: blindTagEntries.slice(0, 16),
+        entries: Array.isArray(entriesOverride) ? entriesOverride.slice(0, 16) : [],
         salt: saltOverride,
         customSaltUsed: saltOverride !== "GENOCHAIN_COHORT_SALT_V1",
       });
@@ -1371,7 +1399,28 @@ export async function publishGenomicDataset({
       const recCids = [rec.rawCid, rec.summaryCid, rec.metadataCid].filter(Boolean);
       if (sessionStore) {
         try {
-          sessionStore.removeItem(commitStorageKey);
+          const prefix = `GENO_COMMIT_REVEAL:${String(account).toLowerCase()}:`;
+          const keysToClear = [];
+          if (typeof sessionStore.length === "number" && typeof sessionStore.key === "function") {
+            for (let idx = 0; idx < sessionStore.length; idx += 1) {
+              const k = sessionStore.key(idx);
+              if (k && k.startsWith(prefix)) keysToClear.push(k);
+            }
+          }
+          for (const k of keysToClear) {
+            try {
+              const parsedCommit = JSON.parse(sessionStore.getItem(k) || "null");
+              if (
+                parsedCommit &&
+                ((rec.mintSessionId && parsedCommit.mintSessionId === rec.mintSessionId) ||
+                  (rec.rawDataHash &&
+                    typeof parsedCommit.rawDataHash === "string" &&
+                    parsedCommit.rawDataHash.toLowerCase() === String(rec.rawDataHash).toLowerCase()))
+              ) {
+                sessionStore.removeItem(k);
+              }
+            } catch {}
+          }
         } catch {}
       }
       if (recCids.length > 0) {
@@ -1398,20 +1447,67 @@ export async function publishGenomicDataset({
           }
         }
       }
-      const parsedMintedDataId = persistMintedBlindTagsToSession(reconcileRes.receipt);
+      // IPFS-06: Reconcile confirmed Dataset A strictly from Dataset A's own persisted record (`rec.rawCid` or `mintedDataId`),
+      // NEVER inheriting salt or blind tags from an unrelated Form B currently open in the UI!
+      const parsedMintedDataId = extractMintedDataIdFromReceipt(reconcileRes.receipt);
       const mintedDataId = parsedMintedDataId ?? reconcileRes.dataId ?? null;
-      if (account && rec.rawCid) {
-        let recSalt = userProvidedSalt;
-        if (!recSalt) {
-          const memRec = loadCohortBlindSaltPersistent(account, rec.rawCid);
-          if (memRec?.salt) recSalt = memRec.salt;
+      let recoveredCohortRec = null;
+      if (account) {
+        let allCohortRows = null;
+        const loadAllCohortRowsOnce = async () => {
+          if (allCohortRows !== null) return allCohortRows;
+          try {
+            allCohortRows = await getAllCohortBlindSaltsPersistent(account);
+          } catch {
+            allCohortRows = [];
+          }
+          return allCohortRows;
+        };
+        if (rec.rawCid) {
+          recoveredCohortRec = loadCohortBlindSaltPersistent(account, rec.rawCid);
+          if (!recoveredCohortRec) {
+            const rows = await loadAllCohortRowsOnce();
+            recoveredCohortRec =
+              (Array.isArray(rows) ? rows.find((r) => r && r.scopeId === rec.rawCid && r.salt) : null) || null;
+          }
         }
-        const scopeKey =
-          mintedDataId !== null && mintedDataId !== undefined ? String(mintedDataId) : rec.rawCid;
-        try {
-          await persistCohortBlindSaltAsync(account, scopeKey, recSalt || effectiveBlindTagSalt, blindTagEntries);
-        } catch (idbWarn) {
-          console.warn("Post-reconcile IndexedDB cohort salt re-key warning:", idbWarn);
+        if (!recoveredCohortRec && mintedDataId !== null && mintedDataId !== undefined) {
+          const dataIdScope = String(mintedDataId);
+          recoveredCohortRec = loadCohortBlindSaltPersistent(account, dataIdScope);
+          if (!recoveredCohortRec) {
+            const rows = await loadAllCohortRowsOnce();
+            recoveredCohortRec =
+              (Array.isArray(rows) ? rows.find((r) => r && r.scopeId === dataIdScope && r.salt) : null) || null;
+          }
+        }
+      }
+      let blindTagRecoveryStatus = "missing_local_recovery";
+      let recoveredEntriesCount = 0;
+      if (recoveredCohortRec?.salt) {
+        blindTagRecoveryStatus = "recovered";
+        const recoveredSalt = String(recoveredCohortRec.salt).trim();
+        const recoveredEntries = Array.isArray(recoveredCohortRec.entries)
+          ? recoveredCohortRec.entries.slice(0, 16)
+          : [];
+        recoveredEntriesCount = recoveredEntries.length;
+        if (account && mintedDataId !== null && mintedDataId !== undefined) {
+          if (Number.isSafeInteger(Number(mintedDataId)) && Number(mintedDataId) > 0) {
+            recordMintedBlindTagsInMemory(account, Number(mintedDataId), {
+              entries: recoveredEntries,
+              salt: recoveredSalt,
+              customSaltUsed: recoveredSalt !== "GENOCHAIN_COHORT_SALT_V1",
+            });
+          }
+          try {
+            await persistCohortBlindSaltAsync(
+              account,
+              String(mintedDataId),
+              recoveredSalt,
+              recoveredEntries
+            );
+          } catch (idbWarn) {
+            console.warn("Post-reconcile IndexedDB cohort salt re-key warning:", idbWarn);
+          }
         }
       }
       const availability = await verifyRegisteredBundleAvailabilityReadOnly({
@@ -1434,8 +1530,13 @@ export async function publishGenomicDataset({
         rawCid: rec.rawCid || null,
         summaryCid: rec.summaryCid || null,
         metadataCid: rec.metadataCid || null,
-        blindTagsCount: Number(rec.blindTagsCount ?? blindTags.length),
+        blindTagsCount: Number.isInteger(Number(rec.blindTagsCount))
+          ? Number(rec.blindTagsCount)
+          : recoveredEntriesCount,
         resumed: true,
+        reconciledInflight: true,
+        reconciledMintSessionId: rec.mintSessionId || null,
+        blindTagRecoveryStatus,
         ipfsAvailable: availability.ipfsAvailable,
         ipfsStatus: availability.ipfsStatus,
         ...(availability.warningCode ? { warningCode: availability.warningCode } : {}),
@@ -1515,17 +1616,22 @@ export async function publishGenomicDataset({
         const resumedCidsBundle = [resumed.rawCid, resumed.summaryCid, resumed.metadataCid, resumed.tokenURI];
         const resumedBlindTags = resumed.blindTags.length > 0 ? resumed.blindTags : blindTags;
         let recoveredCohortSalt = userProvidedSalt;
-        if (!recoveredCohortSalt && account) {
+        let recoveredCohortEntries = blindTagEntries;
+        if (account) {
           const memRec = loadCohortBlindSaltPersistent(account, resumed.rawCid);
           if (memRec?.salt) {
-            recoveredCohortSalt = memRec.salt;
+            if (!recoveredCohortSalt) recoveredCohortSalt = memRec.salt;
+            if (Array.isArray(memRec.entries) && memRec.entries.length > 0) recoveredCohortEntries = memRec.entries;
           } else {
             try {
               const allRows = await getAllCohortBlindSaltsPersistent(account);
               const matchRow = Array.isArray(allRows)
                 ? allRows.find((r) => r && r.scopeId === resumed.rawCid)
                 : null;
-              if (matchRow?.salt) recoveredCohortSalt = matchRow.salt;
+              if (matchRow?.salt && !recoveredCohortSalt) recoveredCohortSalt = matchRow.salt;
+              if (Array.isArray(matchRow?.entries) && matchRow.entries.length > 0) {
+                recoveredCohortEntries = matchRow.entries;
+              }
             } catch {}
           }
         }
@@ -1535,6 +1641,7 @@ export async function publishGenomicDataset({
           scopeKey: inflightScopeKey,
           persistStore,
           provider: signer.provider,
+          signer,
           chainId: resolvedChainId,
           registryAddress: targetRegistryAddress,
           account,
@@ -1579,12 +1686,21 @@ export async function publishGenomicDataset({
             registerTxHash: resumedReceipt?.hash || "",
           }).catch(() => {});
         }
-        const mintedDataId = persistMintedBlindTagsToSession(resumedReceipt, finalResumedSalt);
+        const mintedDataId = persistMintedBlindTagsToSession(
+          resumedReceipt,
+          finalResumedSalt,
+          recoveredCohortEntries
+        );
         if (account) {
           const scopeKey =
             mintedDataId !== null && mintedDataId !== undefined ? String(mintedDataId) : resumed.rawCid;
           try {
-            await persistCohortBlindSaltAsync(account, scopeKey, finalResumedSalt, blindTagEntries);
+            await persistCohortBlindSaltAsync(
+              account,
+              scopeKey,
+              finalResumedSalt,
+              recoveredCohortEntries
+            );
           } catch (idbWarn) {
             console.warn("Post-resume IndexedDB cohort salt re-key warning:", idbWarn);
           }
@@ -2005,6 +2121,7 @@ export async function publishGenomicDataset({
         scopeKey: inflightScopeKey,
         persistStore,
         provider: signer.provider,
+        signer,
         chainId: activeChainId,
         registryAddress: targetRegistryAddress,
         account,
@@ -2032,6 +2149,7 @@ export async function publishGenomicDataset({
         scopeKey: inflightScopeKey,
         persistStore,
         provider: signer.provider,
+        signer,
         chainId: activeChainId,
         registryAddress: targetRegistryAddress,
         account,
@@ -2053,6 +2171,7 @@ export async function publishGenomicDataset({
         scopeKey: inflightScopeKey,
         persistStore,
         provider: signer.provider,
+        signer,
         chainId: activeChainId,
         registryAddress: targetRegistryAddress,
         account,
@@ -2073,9 +2192,8 @@ export async function publishGenomicDataset({
       });
     }
   } catch (txErr) {
-    // IPFS-06: If aborted BEFORE commit, release ONLY this mintSessionId's hold (never touching concurrent sessions!);
-    // if commit succeeded and reveal failed, keep committed hold active (bounded by maxCommitHoldSec) for clean resume!
-    if (!committedOnChain) {
+    // IPFS-06: Release ONLY when aborted pre-broadcast/commit or definitely reverted (NOT when committed OR broadcast & still pending!).
+    if (!committedOnChain && !txErr?.txBroadcastPending) {
       await clearMintSessionUploadReceipt({ account, mintSessionId, cids: uploadedThreeCids }).catch(() => {});
       if (isPrivateIpfsGatewayConfigured()) {
         await syncPrivateGatewayMintState({

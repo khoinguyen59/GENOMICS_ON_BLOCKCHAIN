@@ -81,17 +81,29 @@ function AppContent() {
         account,
         signer
       });
+      const dataIdLabel = publishRes?.dataId ?? "?";
+      const missingRecoverySuffix =
+        publishRes?.reconciledInflight && publishRes?.blindTagRecoveryStatus === "missing_local_recovery"
+          ? lang === "vi"
+            ? " (lưu ý: mất salt tìm kiếm cục bộ của phiên cũ nên dữ liệu nhãn ẩn cũ được giữ nguyên)"
+            : " (notice: local cohort salt recovery missing; prior dataset tags left untouched)"
+          : "";
       if (
         publishRes?.ipfsStatus === "missing" ||
         publishRes?.warningCode === "REGISTERED_ONCHAIN_IPFS_UNAVAILABLE"
       ) {
         const rawMissing = t("appPublishIpfsMissing");
-        const missingMsg =
+        const baseMissing =
           rawMissing && rawMissing !== "appPublishIpfsMissing"
             ? rawMissing
             : lang === "vi"
               ? "Đã đăng ký on-chain, dữ liệu IPFS chưa khả dụng"
               : "Registered on-chain, IPFS data unavailable";
+        const missingMsg = publishRes?.reconciledInflight
+          ? lang === "vi"
+            ? `Dataset #${dataIdLabel}: ${baseMissing}. Biểu mẫu hiện tại được giữ nguyên.${missingRecoverySuffix}`
+            : `Dataset #${dataIdLabel}: ${baseMissing}. Current Mint Studio form preserved.${missingRecoverySuffix}`
+          : baseMissing;
         showToast(missingMsg, "warning");
         try {
           window.sessionStorage?.setItem(
@@ -109,12 +121,17 @@ function AppContent() {
         publishRes?.warningCode === "REGISTERED_ONCHAIN_IPFS_UNVERIFIED"
       ) {
         const rawUnverified = t("appPublishIpfsUnverified");
-        const unverifiedMsg =
+        const baseUnverified =
           rawUnverified && rawUnverified !== "appPublishIpfsUnverified"
             ? rawUnverified
             : lang === "vi"
               ? "Đã đăng ký on-chain, chưa xác minh được trạng thái IPFS"
               : "Registered on-chain, IPFS status could not be verified";
+        const unverifiedMsg = publishRes?.reconciledInflight
+          ? lang === "vi"
+            ? `Dataset #${dataIdLabel}: ${baseUnverified}. Biểu mẫu hiện tại được giữ nguyên.${missingRecoverySuffix}`
+            : `Dataset #${dataIdLabel}: ${baseUnverified}. Current Mint Studio form preserved.${missingRecoverySuffix}`
+          : baseUnverified;
         showToast(unverifiedMsg, "warning");
         try {
           window.sessionStorage?.setItem(
@@ -131,11 +148,22 @@ function AppContent() {
         try {
           window.sessionStorage?.removeItem("GENO_POST_MINT_IPFS_STATUS");
         } catch {}
-        showToast(t("appPublishSuccess"));
+        if (publishRes?.reconciledInflight) {
+          showToast(
+            lang === "vi"
+              ? `Đã đối soát xác nhận giao dịch đang chờ trước đó cho Dataset #${dataIdLabel}. Biểu mẫu hiện tại vẫn được giữ nguyên để bạn gửi riêng nếu cần.${missingRecoverySuffix}`
+              : `Reconciled prior pending transaction for Dataset #${dataIdLabel}. Current Mint Studio form remains intact for separate submission.${missingRecoverySuffix}`,
+            publishRes?.blindTagRecoveryStatus === "missing_local_recovery" ? "warning" : "success"
+          );
+        } else {
+          showToast(t("appPublishSuccess"));
+        }
       }
       await fetchOnChainDatasets(account);
       await refreshBalance(account);
-      setDonorTab("vault");
+      if (!publishRes?.reconciledInflight) {
+        setDonorTab("vault");
+      }
       return publishRes;
     } catch (err) {
       showToast(`${t("appPublishFailedPrefix")}${err.shortMessage || err.message}`, "error");

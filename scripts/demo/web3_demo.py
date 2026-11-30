@@ -16,6 +16,7 @@ Thực hiện 100% giao dịch ký số raw transaction thật (eth-account) tr�
 7. Sinh & xác minh bằng chứng không tiết lộ tri thức Groth16 BN254 thật qua CLI prover zk_prover_cli.mjs (hợp lệ PASS, giả mạo REVERT).
 """
 
+import copy
 import json
 import os
 import re
@@ -487,6 +488,17 @@ VALID_GA4GH_KARYOTYPE_ENUMS = {
     "XYY",
     "OTHER_KARYOTYPE",
 }
+VALID_GA4GH_PROGRESS_STATUS_ENUMS = {
+    "UNKNOWN_PROGRESS",
+    "IN_PROGRESS",
+    "COMPLETED",
+    "SOLVED",
+    "UNSOLVED",
+}
+GA4GH_CURIE_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_.-]*:[A-Za-z0-9_.:-]+$")
+GA4GH_ISO8601_CREATED_RE = re.compile(
+    r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$"
+)
 ALLOWED_GENOCHAIN_SCHEMA_VERSIONS = {"2.0", "2.0.0"}
 LAYER1_FORBIDDEN_FILE_ATTR_KEYS = {
     "geneSymbol",
@@ -656,8 +668,44 @@ def build_demo_phenopacket_pair(
     return clinical_meta_obj, public_meta_obj
 
 
+def resolve_ga4gh_interpretation_progress_status(interp: dict) -> tuple[bool, str]:
+    """Resolve proto3 Interpretation.progressStatus without mutating caller input (omitted -> UNKNOWN_PROGRESS)."""
+    if not isinstance(interp, dict):
+        return False, "Interpretation must be an object"
+    if "progressStatus" not in interp or interp["progressStatus"] is None:
+        return True, "UNKNOWN_PROGRESS"
+    raw = interp["progressStatus"]
+    if not isinstance(raw, str) or raw not in VALID_GA4GH_PROGRESS_STATUS_ENUMS:
+        return False, f"Invalid GA4GH interpretations[].progressStatus enum: {raw!r}"
+    return True, raw
+
+
+def normalize_ga4gh_phenopacket_v2(phenopacket: dict) -> dict:
+    """Return a deep copy with GA4GH proto3 Interpretation.progressStatus defaults materialized as UNKNOWN_PROGRESS."""
+    normalized = copy.deepcopy(phenopacket)
+    if isinstance(normalized, dict) and isinstance(normalized.get("interpretations"), list):
+        for interp in normalized["interpretations"]:
+            if isinstance(interp, dict) and ("progressStatus" not in interp or interp["progressStatus"] is None):
+                interp["progressStatus"] = "UNKNOWN_PROGRESS"
+    return normalized
+
+
+def _validate_ga4gh_ontology_class(obj, field_path: str, errors: list[str], curies_out: list[str]) -> None:
+    if not isinstance(obj, dict):
+        errors.append(f"{field_path} must be an OntologyClass object")
+        return
+    oid = obj.get("id")
+    if not isinstance(oid, str) or not GA4GH_CURIE_RE.match(oid):
+        errors.append(f"{field_path}.id must be a valid non-empty CURIE (prefix:localId), got {oid!r}")
+    else:
+        curies_out.append(oid)
+    lbl = obj.get("label")
+    if not isinstance(lbl, str) or not lbl.strip():
+        errors.append(f"{field_path}.label must be a non-empty string")
+
+
 def validate_ga4gh_phenopacket_v2_schema(phenopacket: dict) -> tuple[bool, list[str]]:
-    """Pure GA4GH Phenopackets v2 protobuf schema validator (subject & taxonomy are optional per GA4GH v2 proto)."""
+    """Pure, non-mutating GA4GH Phenopackets v2 protobuf schema validator."""
     errors: list[str] = []
     if not isinstance(phenopacket, dict):
         return False, ["Phenopacket must be a JSON object"]
@@ -667,6 +715,8 @@ def validate_ga4gh_phenopacket_v2_schema(phenopacket: dict) -> tuple[bool, list[
         errors.append("Top-level 'diagnosis' is invalid in GA4GH v2 (use interpretations[].diagnosis)")
     if not isinstance(phenopacket.get("id"), str) or not phenopacket["id"].strip():
         errors.append("Missing required non-empty string field: id")
+
+    curies_to_check: list[str] = []
 
     # subject and subject.taxonomy are OPTIONAL in the GA4GH Phenopackets v2 proto
     subj = phenopacket.get("subject")
@@ -688,26 +738,23 @@ def validate_ga4gh_phenopacket_v2_schema(phenopacket: dict) -> tuple[bool, list[
                 errors.append("subject must not contain non-standard 'bloodGroup' field")
             tax = subj.get("taxonomy")
             if tax is not None:
-                if not isinstance(tax, dict) or not isinstance(tax.get("id"), str) or not tax["id"].strip():
-                    errors.append("subject.taxonomy must be an OntologyClass with non-empty id when present")
+                _validate_ga4gh_ontology_class(tax, "subject.taxonomy", errors, curies_to_check)
 
-    pheno_features = phenopacket.get("phenotypicFeatures")
-    if not isinstance(pheno_features, list):
-        errors.append("phenotypicFeatures must be a list")
-    else:
-        for idx, feat in enumerate(pheno_features):
-            if not isinstance(feat, dict) or not isinstance(feat.get("type"), dict):
-                errors.append(f"phenotypicFeatures[{idx}].type must be an OntologyClass object")
-                continue
-            ftype = feat["type"]
-            if not isinstance(ftype.get("id"), str) or ":" not in ftype["id"]:
-                errors.append(f"phenotypicFeatures[{idx}].type.id must be a CURIE string")
-            if not isinstance(ftype.get("label"), str) or not ftype["label"].strip():
-                errors.append(f"phenotypicFeatures[{idx}].type.label must be a non-empty string")
-            if "excluded" in feat and not isinstance(feat["excluded"], bool):
-                errors.append(f"phenotypicFeatures[{idx}].excluded must be a boolean")
+    # phenotypicFeatures is OPTIONAL (0..*) in GA4GH Phenopackets v2; validate list & elements ONLY when present
+    if "phenotypicFeatures" in phenopacket and phenopacket["phenotypicFeatures"] is not None:
+        pheno_features = phenopacket["phenotypicFeatures"]
+        if not isinstance(pheno_features, list):
+            errors.append("phenotypicFeatures must be a list when provided")
+        else:
+            for idx, feat in enumerate(pheno_features):
+                if not isinstance(feat, dict):
+                    errors.append(f"phenotypicFeatures[{idx}] must be an object")
+                    continue
+                _validate_ga4gh_ontology_class(feat.get("type"), f"phenotypicFeatures[{idx}].type", errors, curies_to_check)
+                if "excluded" in feat and not isinstance(feat["excluded"], bool):
+                    errors.append(f"phenotypicFeatures[{idx}].excluded must be a boolean")
 
-    if "files" in phenopacket:
+    if "files" in phenopacket and phenopacket["files"] is not None:
         files = phenopacket["files"]
         if not isinstance(files, list):
             errors.append("files must be a list when provided")
@@ -722,23 +769,16 @@ def validate_ga4gh_phenopacket_v2_schema(phenopacket: dict) -> tuple[bool, list[
                     ):
                         errors.append(f"files[{idx}].fileAttributes must be map<string, string>")
 
-    extra_curies: list[str] = []
     if "diseases" in phenopacket and phenopacket["diseases"] is not None:
         diseases = phenopacket["diseases"]
         if not isinstance(diseases, list):
             errors.append("diseases must be a list when provided")
         else:
             for idx, dentry in enumerate(diseases):
-                if not isinstance(dentry, dict) or not isinstance(dentry.get("term"), dict):
-                    errors.append(f"diseases[{idx}].term must be an OntologyClass object")
+                if not isinstance(dentry, dict):
+                    errors.append(f"diseases[{idx}] must be an object")
                     continue
-                dterm = dentry["term"]
-                if not isinstance(dterm.get("id"), str) or ":" not in dterm["id"] or not dterm["id"].strip():
-                    errors.append(f"diseases[{idx}].term.id must be a non-empty CURIE string")
-                else:
-                    extra_curies.append(dterm["id"])
-                if not isinstance(dterm.get("label"), str) or not dterm["label"].strip():
-                    errors.append(f"diseases[{idx}].term.label must be a non-empty string")
+                _validate_ga4gh_ontology_class(dentry.get("term"), f"diseases[{idx}].term", errors, curies_to_check)
 
     if "interpretations" in phenopacket and phenopacket["interpretations"] is not None:
         interps = phenopacket["interpretations"]
@@ -751,32 +791,38 @@ def validate_ga4gh_phenopacket_v2_schema(phenopacket: dict) -> tuple[bool, list[
                     continue
                 if not isinstance(interp.get("id"), str) or not interp["id"].strip():
                     errors.append(f"interpretations[{idx}].id must be a non-empty string")
+                ok_prog, prog_or_err = resolve_ga4gh_interpretation_progress_status(interp)
+                if not ok_prog:
+                    errors.append(f"interpretations[{idx}]: {prog_or_err}")
                 if "diagnosis" in interp and interp["diagnosis"] is not None:
                     diag = interp["diagnosis"]
                     if not isinstance(diag, dict):
                         errors.append(f"interpretations[{idx}].diagnosis must be an object")
                     else:
-                        diag_dis = diag.get("disease")
-                        if (
-                            not isinstance(diag_dis, dict)
-                            or not isinstance(diag_dis.get("id"), str)
-                            or ":" not in diag_dis["id"]
-                            or not diag_dis["id"].strip()
-                        ):
-                            errors.append(f"interpretations[{idx}].diagnosis missing required disease OntologyClass")
-                        else:
-                            extra_curies.append(diag_dis["id"])
+                        _validate_ga4gh_ontology_class(
+                            diag.get("disease"),
+                            f"interpretations[{idx}].diagnosis.disease",
+                            errors,
+                            curies_to_check,
+                        )
 
     meta = phenopacket.get("metaData")
     if not isinstance(meta, dict):
         errors.append("metaData object is required")
     else:
         created_val = meta.get("created")
-        if not isinstance(created_val, str) or not re.match(
-            r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$",
-            created_val.strip(),
-        ):
-            errors.append("Missing or invalid ISO-8601 metaData.created timestamp")
+        created_ok = False
+        if isinstance(created_val, str):
+            trimmed_created = created_val.strip()
+            if GA4GH_ISO8601_CREATED_RE.match(trimmed_created):
+                try:
+                    iso_candidate = trimmed_created[:-1] + "+00:00" if trimmed_created.endswith("Z") else trimmed_created
+                    datetime.fromisoformat(iso_candidate)
+                    created_ok = True
+                except ValueError:
+                    created_ok = False
+        if not created_ok:
+            errors.append("Missing or invalid calendar ISO-8601 metaData.created timestamp")
         created_by_val = meta.get("createdBy")
         if not isinstance(created_by_val, str) or not created_by_val.strip():
             errors.append("Missing required non-empty metaData.createdBy string")
@@ -798,14 +844,6 @@ def validate_ga4gh_phenopacket_v2_schema(phenopacket: dict) -> tuple[bool, list[
                 if isinstance(res.get("namespacePrefix"), str) and res["namespacePrefix"].strip():
                     declared_prefixes.add(res["namespacePrefix"].strip())
 
-            # Check CURIE prefixes used in phenotypicFeatures, optional subject.taxonomy, diseases & interpretations
-            curies_to_check: list[str] = list(extra_curies)
-            if isinstance(subj, dict) and isinstance(subj.get("taxonomy"), dict) and isinstance(subj["taxonomy"].get("id"), str):
-                curies_to_check.append(subj["taxonomy"]["id"])
-            if isinstance(pheno_features, list):
-                for feat in pheno_features:
-                    if isinstance(feat, dict) and isinstance(feat.get("type"), dict) and isinstance(feat["type"].get("id"), str):
-                        curies_to_check.append(feat["type"]["id"])
             for curie in curies_to_check:
                 if ":" in curie:
                     ns = curie.split(":", 1)[0]

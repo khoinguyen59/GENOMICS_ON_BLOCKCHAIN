@@ -827,7 +827,7 @@ def validate_ga4gh_phenopacket_v2_schema(phenopacket: dict) -> tuple[bool, list[
         if not isinstance(created_by_val, str) or not created_by_val.strip():
             errors.append("Missing required non-empty metaData.createdBy string")
         schema_ver = meta.get("phenopacketSchemaVersion")
-        if schema_ver not in ALLOWED_GENOCHAIN_SCHEMA_VERSIONS:
+        if not isinstance(schema_ver, str) or schema_ver not in ALLOWED_GENOCHAIN_SCHEMA_VERSIONS:
             errors.append(f"Invalid metaData.phenopacketSchemaVersion: {schema_ver!r}")
         resources = meta.get("resources")
         if not isinstance(resources, list) or len(resources) == 0:
@@ -853,52 +853,116 @@ def validate_ga4gh_phenopacket_v2_schema(phenopacket: dict) -> tuple[bool, list[
     return (len(errors) == 0), errors
 
 
+def _redact_encrypted_refs_for_text(value):
+    """Deep-copy arbitrary JSON/Python objects safely while redacting encrypted Phenopacket envelopes."""
+    def _norm(node):
+        if isinstance(node, dict):
+            return {str(k): _norm(v) for k, v in node.items()}
+        if isinstance(node, (list, tuple)):
+            return [_norm(v) for v in node]
+        if isinstance(node, (str, int, float, bool)) or node is None:
+            return node
+        return repr(node)
+
+    sanitized = _norm(value)
+    if isinstance(sanitized, dict):
+        meta = sanitized.get("metaData")
+        if isinstance(meta, dict):
+            ext_refs = meta.get("externalReferences")
+            if isinstance(ext_refs, list):
+                for ref in ext_refs:
+                    if isinstance(ref, dict) and ref.get("id") == "GENOCHAIN_ENCRYPTED_PHENOPACKET_V2":
+                        ref["description"] = "AES-256-GCM:<CIPHERTEXT_REDACTED>"
+    return sanitized
+
+
 def validate_genochain_demo_policy(phenopacket: dict, *, layer: Optional[str] = None) -> tuple[bool, list[str]]:
     """GenoChain project policy validator (2.0/2.0.0 compat, HANCESTRO:0755 clinical, benign omits diagnosis, Layer-1 0 PII, INV-11)."""
     errors: list[str] = []
     if not isinstance(phenopacket, dict):
         return False, ["Phenopacket must be a JSON object"]
 
-    meta = phenopacket.get("metaData") if isinstance(phenopacket.get("metaData"), dict) else {}
+    raw_meta = phenopacket.get("metaData")
+    if not isinstance(raw_meta, dict):
+        errors.append("GenoChain policy requires metaData object")
+        meta = {}
+    else:
+        meta = raw_meta
+
     schema_ver = meta.get("phenopacketSchemaVersion")
-    if schema_ver not in ALLOWED_GENOCHAIN_SCHEMA_VERSIONS:
+    if not isinstance(schema_ver, str) or schema_ver not in ALLOWED_GENOCHAIN_SCHEMA_VERSIONS:
         errors.append(f"GenoChain policy requires metaData.phenopacketSchemaVersion in {sorted(ALLOWED_GENOCHAIN_SCHEMA_VERSIONS)}, got {schema_ver!r}")
 
-    ext_refs = meta.get("externalReferences") if isinstance(meta.get("externalReferences"), list) else []
+    raw_ext_refs = meta.get("externalReferences")
+    if raw_ext_refs is not None and not isinstance(raw_ext_refs, list):
+        errors.append("metaData.externalReferences must be a list when provided")
+        ext_refs = []
+    else:
+        ext_refs = raw_ext_refs or []
+
     has_enc_ref = any(isinstance(r, dict) and r.get("id") == "GENOCHAIN_ENCRYPTED_PHENOPACKET_V2" for r in ext_refs)
-    pkt_id = str(phenopacket.get("id") or "")
-    resolved_layer = layer if layer in ("clinical", "public") else (
+    raw_id = phenopacket.get("id")
+    if not isinstance(raw_id, str) or not raw_id.strip():
+        errors.append("GenoChain policy requires non-empty string id")
+        pkt_id = ""
+    else:
+        pkt_id = raw_id
+    resolved_layer = layer if (isinstance(layer, str) and layer in ("clinical", "public")) else (
         "public" if (pkt_id.startswith("public-cohort-") or has_enc_ref) else "clinical"
     )
 
     # Benign sample policy: omit diagnosis & diseases
-    if phenopacket.get("diseases"):
+    diseases_raw = phenopacket.get("diseases")
+    if diseases_raw is not None and (not isinstance(diseases_raw, list) or len(diseases_raw) > 0):
         errors.append("Benign GenoChain demo Phenopacket must omit non-empty diseases[]")
     if "diagnosis" in phenopacket:
         errors.append("Benign GenoChain demo Phenopacket must omit diagnosis")
-    for idx, interp in enumerate(phenopacket.get("interpretations") or []):
-        if isinstance(interp, dict) and "diagnosis" in interp:
-            errors.append(f"Benign GenoChain demo Phenopacket interpretations[{idx}] must omit diagnosis")
+    interps_raw = phenopacket.get("interpretations")
+    if interps_raw is not None:
+        if not isinstance(interps_raw, list):
+            errors.append("interpretations must be a list when provided")
+        else:
+            for idx, interp in enumerate(interps_raw):
+                if not isinstance(interp, dict):
+                    errors.append(f"interpretations[{idx}] must be an object")
+                    continue
+                if "diagnosis" in interp:
+                    errors.append(f"Benign GenoChain demo Phenopacket interpretations[{idx}] must omit diagnosis")
 
     # INV-11: zero pathological / causative disease claims
-    sanitized_for_text = json.loads(json.dumps(phenopacket))
-    for ref in (sanitized_for_text.get("metaData") or {}).get("externalReferences") or []:
-        if isinstance(ref, dict) and ref.get("id") == "GENOCHAIN_ENCRYPTED_PHENOPACKET_V2":
-            ref["description"] = "AES-256-GCM:<CIPHERTEXT_REDACTED>"
-    plaintext_dump = json.dumps(sanitized_for_text)
+    sanitized_for_text = _redact_encrypted_refs_for_text(phenopacket)
+    plaintext_dump = json.dumps(sanitized_for_text, allow_nan=True)
     if INV11_PATHOLOGICAL_RE.search(plaintext_dump):
         errors.append("INV-11 violation: pathological or clinical-cancer term detected in Phenopacket")
 
-    files = phenopacket.get("files") if isinstance(phenopacket.get("files"), list) else []
+    raw_files = phenopacket.get("files")
+    if raw_files is not None and not isinstance(raw_files, list):
+        errors.append("files must be a list when provided")
+        files = []
+    else:
+        files = raw_files or []
     for fidx, fentry in enumerate(files):
         if not isinstance(fentry, dict):
+            errors.append(f"files[{fidx}] must be an object")
             continue
-        attrs = fentry.get("fileAttributes") if isinstance(fentry.get("fileAttributes"), dict) else {}
-        acmg = str(attrs.get("acmgClassification") or "").strip().upper()
-        if acmg in {"PATHOGENIC", "LIKELY_PATHOGENIC"}:
-            errors.append(f"INV-11 violation: files[{fidx}].fileAttributes.acmgClassification={acmg!r} is forbidden")
+        raw_attrs = fentry.get("fileAttributes")
+        if "fileAttributes" in fentry and raw_attrs is not None and not isinstance(raw_attrs, dict):
+            errors.append(f"files[{fidx}].fileAttributes must be an object")
+            attrs = {}
+        else:
+            attrs = raw_attrs if isinstance(raw_attrs, dict) else {}
+        raw_acmg = attrs.get("acmgClassification")
+        if raw_acmg is not None and not isinstance(raw_acmg, str):
+            errors.append(f"files[{fidx}].fileAttributes.acmgClassification must be a string")
+        elif isinstance(raw_acmg, str) and raw_acmg.strip().upper() in {"PATHOGENIC", "LIKELY_PATHOGENIC"}:
+            errors.append(f"INV-11 violation: files[{fidx}].fileAttributes.acmgClassification={raw_acmg.strip().upper()!r} is forbidden")
 
-    pheno_features = phenopacket.get("phenotypicFeatures") if isinstance(phenopacket.get("phenotypicFeatures"), list) else []
+    raw_pf = phenopacket.get("phenotypicFeatures")
+    if raw_pf is not None and not isinstance(raw_pf, list):
+        errors.append("phenotypicFeatures must be a list when provided")
+        pheno_features = []
+    else:
+        pheno_features = raw_pf or []
 
     if resolved_layer == "clinical":
         if not any(
@@ -921,18 +985,22 @@ def validate_genochain_demo_policy(phenopacket: dict, *, layer: Optional[str] = 
         # Layer-1 public shell: 0 PII / 0 sensitive clinical traits
         if len(pheno_features) > 0:
             errors.append("Layer-1 public Phenopacket must have empty phenotypicFeatures[]")
-        subj = phenopacket.get("subject")
-        if isinstance(subj, dict):
-            sid = str(subj.get("id") or "")
-            if not (sid.startswith("ANON_") or sid.startswith("COHORT_")):
-                errors.append(f"Layer-1 subject.id must be pseudonymous (ANON_*/COHORT_*), got {sid!r}")
+        if "subject" in phenopacket and phenopacket["subject"] is not None:
+            subj = phenopacket["subject"]
+            if not isinstance(subj, dict):
+                errors.append("Layer-1 subject must be an object when provided")
+            else:
+                raw_sid = subj.get("id")
+                sid = raw_sid if isinstance(raw_sid, str) else ""
+                if not isinstance(raw_sid, str) or not (sid.startswith("ANON_") or sid.startswith("COHORT_")):
+                    errors.append(f"Layer-1 subject.id must be pseudonymous (ANON_*/COHORT_*), got {raw_sid!r}")
         for fidx, fentry in enumerate(files):
             if not isinstance(fentry, dict):
                 continue
             if "individualToFileIdentifiers" in fentry:
                 errors.append(f"Layer-1 files[{fidx}] must omit individualToFileIdentifiers")
             attrs = fentry.get("fileAttributes") if isinstance(fentry.get("fileAttributes"), dict) else {}
-            leaked_keys = sorted(LAYER1_FORBIDDEN_FILE_ATTR_KEYS.intersection(attrs.keys()))
+            leaked_keys = sorted(k for k in attrs.keys() if isinstance(k, str) and k in LAYER1_FORBIDDEN_FILE_ATTR_KEYS)
             if leaked_keys:
                 errors.append(f"Layer-1 files[{fidx}].fileAttributes leaked sensitive keys: {leaked_keys}")
         for marker in LAYER1_FORBIDDEN_PLAINTEXT_MARKERS:
@@ -940,9 +1008,9 @@ def validate_genochain_demo_policy(phenopacket: dict, *, layer: Optional[str] = 
                 errors.append(f"Layer-1 public Phenopacket leaked sensitive plaintext marker {marker!r}")
         enc_desc = next(
             (
-                str(r.get("description") or "")
+                r.get("description")
                 for r in ext_refs
-                if isinstance(r, dict) and r.get("id") == "GENOCHAIN_ENCRYPTED_PHENOPACKET_V2"
+                if isinstance(r, dict) and r.get("id") == "GENOCHAIN_ENCRYPTED_PHENOPACKET_V2" and isinstance(r.get("description"), str)
             ),
             "",
         )

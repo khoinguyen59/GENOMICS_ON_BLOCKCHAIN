@@ -1385,6 +1385,36 @@ for bad_date in ("2024-02-31T00:00:00Z", "2025-02-29T12:00:00Z"):
     bad_ts = copy.deepcopy(min_no_pf)
     bad_ts["metaData"]["created"] = bad_date
     assert wd.validate_ga4gh_phenopacket_v2_schema(bad_ts)[0] is False
+
+# Negative 5 (#5 DEMO-06 unhashable/container fuzz): must return (False, errors) cleanly with zero TypeError/AttributeError
+for bad_ver in ([], {}, {"v": "2.0.0"}, set(), 2.0, True, None, ""):
+    fuzz_ver_pkt = copy.deepcopy(clin)
+    fuzz_ver_pkt["metaData"]["phenopacketSchemaVersion"] = bad_ver
+    ok_s, err_s = wd.validate_ga4gh_phenopacket_v2_schema(fuzz_ver_pkt)
+    assert ok_s is False and len(err_s) > 0, f"Schema accepted/crashed on version={bad_ver!r}"
+    for lyr in (None, "clinical", "public", []):
+        ok_p, err_p = wd.validate_genochain_demo_policy(fuzz_ver_pkt, layer=lyr)
+        assert ok_p is False and len(err_p) > 0, f"Policy({lyr!r}) accepted/crashed on version={bad_ver!r}"
+
+bad_containers = [
+    {"id": "bad-meta-list", "metaData": []},
+    {"id": "bad-meta-int", "metaData": 123},
+    {"id": "bad-extrefs-int", "metaData": {"phenopacketSchemaVersion": "2.0.0", "externalReferences": 123}},
+    {"id": "bad-interps-int", "interpretations": 123, "metaData": {"phenopacketSchemaVersion": "2.0.0"}},
+    {"id": "bad-interps-dict", "interpretations": {"diagnosis": {}}, "metaData": {"phenopacketSchemaVersion": "2.0.0"}},
+    {"id": "bad-diseases-int", "diseases": 123, "metaData": {"phenopacketSchemaVersion": "2.0.0"}},
+    {"id": "bad-files-str", "files": "bad", "metaData": {"phenopacketSchemaVersion": "2.0.0"}},
+    {"id": "bad-fileattrs-list", "files": [{"uri": "ipfs://QmYwAPJzv5CZsnA625s3Xf2nemtYgPpHdWEz79ojWnPbdG", "fileAttributes": []}], "metaData": {"phenopacketSchemaVersion": "2.0.0"}},
+    {"id": "bad-acmg-list", "files": [{"uri": "ipfs://QmYwAPJzv5CZsnA625s3Xf2nemtYgPpHdWEz79ojWnPbdG", "fileAttributes": {"acmgClassification": ["PATHOGENIC"]}}], "metaData": {"phenopacketSchemaVersion": "2.0.0"}},
+    {"id": "bad-pf-int", "phenotypicFeatures": 123, "metaData": {"phenopacketSchemaVersion": "2.0.0"}},
+    {"id": "public-cohort-bad-subj", "subject": ["RAW_PATIENT_123"], "metaData": {"phenopacketSchemaVersion": "2.0.0", "externalReferences": 123}},
+]
+for idx_bad, pkt_bad in enumerate(bad_containers):
+    ok_s, err_s = wd.validate_ga4gh_phenopacket_v2_schema(pkt_bad)
+    assert ok_s is False and len(err_s) > 0, f"Schema unexpectedly passed container #{idx_bad}"
+    for lyr in (None, "clinical", "public", []):
+        ok_p, err_p = wd.validate_genochain_demo_policy(pkt_bad, layer=lyr)
+        assert ok_p is False and len(err_p) > 0, f"Policy({lyr!r}) unexpectedly passed container #{idx_bad}"
 print("DEMO06_VALIDATORS_OK")
 `;
     expect(runPy(demo06Py)).to.include("DEMO06_VALIDATORS_OK");

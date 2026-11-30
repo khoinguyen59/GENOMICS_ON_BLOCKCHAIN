@@ -1828,11 +1828,25 @@ class UploadRateLimiter:
             if (mh not in allowed_mhs) and (clean_c not in allowed_cids):
                 raise PermissionError("Requested CID does not belong to this registered dataset.")
 
+        ds_valid_cids: list[tuple[str, str]] = []
+        seen_ds_mhs: set[str] = set()
+        for dc in ds_cids:
+            if not dc:
+                continue
+            dmh = _try_canonical_multihash(dc)
+            if not dmh:
+                raise self._UpstreamStorageError("Incomplete or malformed on-chain dataset CID bundle.")
+            if dmh not in seen_ds_mhs:
+                seen_ds_mhs.add(dmh)
+                ds_valid_cids.append((dc, dmh))
+        if len(ds_valid_cids) < 3:
+            raise self._UpstreamStorageError("Incomplete on-chain dataset CID bundle (expected 3 distinct CIDs).")
+
         adapter = kubo_adapter if kubo_adapter is not None else self._kubo_adapter
         if adapter is None:
             raise self._UpstreamStorageError("Upstream storage unavailable.")
 
-        sorted_mhs = sorted({mh for _, mh in valid_cids})
+        sorted_mhs = sorted({mh for _, mh in ds_valid_cids} | {mh for _, mh in valid_cids})
         with self.pin_lock_pool.acquire_multihashes(sorted_mhs):
             live_pin_cids: set[str] | None = None
             live_pin_mhs: set[str] | None = None
@@ -1854,7 +1868,7 @@ class UploadRateLimiter:
                 raise self._UpstreamStorageError("Upstream storage unavailable.")
 
             missing: list[str] = []
-            for clean_c, mh in valid_cids:
+            for clean_c, mh in ds_valid_cids:
                 if live_pin_cids is not None:
                     if clean_c not in live_pin_cids and (live_pin_mhs is None or mh not in live_pin_mhs):
                         missing.append(clean_c)

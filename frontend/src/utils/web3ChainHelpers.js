@@ -135,6 +135,10 @@ export function measureCiphertextWireTelemetry({
   tagHex = "",
   dataHash = "",
   rawCid = "",
+  summaryCid = "",
+  metadataCid = "",
+  uploadedArtifactCount = null,
+  totalArtifactCount = 3,
   encryptionFormat = "AES-256-GCM",
   sessionStage = "PAYLOAD_PREPARED"
 } = {}) {
@@ -202,7 +206,21 @@ export function measureCiphertextWireTelemetry({
         : 0;
 
   const normalizedStage = String(sessionStage || "PAYLOAD_PREPARED");
+  const resolvedTotalArtifacts = Number.isInteger(Number(totalArtifactCount)) && Number(totalArtifactCount) > 0
+    ? Number(totalArtifactCount)
+    : 3;
+  const resolvedUploadedCount =
+    Number.isInteger(uploadedArtifactCount) && uploadedArtifactCount >= 0
+      ? uploadedArtifactCount
+      : normalizedStage === "WIRE_TRANSMITTED" || normalizedStage === "UPLOAD_SESSION_VERIFIED"
+        ? resolvedTotalArtifacts
+        : normalizedStage === "SUMMARY_UPLOADED"
+          ? 2
+          : normalizedStage === "RAW_UPLOADED"
+            ? 1
+            : 0;
   const cidSuffix = rawCid ? `, cid=${String(rawCid).slice(0, 12)}...` : "";
+  const uploadSuffix = resolvedUploadedCount > 0 ? `, ipfs=${resolvedUploadedCount}/${resolvedTotalArtifacts}` : "";
 
   return {
     plaintextSizeInRam: resolvedPlainSize,
@@ -211,17 +229,21 @@ export function measureCiphertextWireTelemetry({
     executedWindowProbes,
     executedMarkerProbes,
     executedProbeCount,
+    uploadedArtifactCount: resolvedUploadedCount,
+    totalArtifactCount: resolvedTotalArtifacts,
     ivHex: String(ivHex || ""),
     tagHex: String(tagHex || ""),
     dataHash: String(dataHash || ""),
     ...(rawCid ? { rawCid: String(rawCid) } : {}),
+    ...(summaryCid ? { summaryCid: String(summaryCid) } : {}),
+    ...(metadataCid ? { metadataCid: String(metadataCid) } : {}),
     encryptionFormat: String(encryptionFormat || "AES-256-GCM"),
     sessionStage: normalizedStage,
     status:
       leakedPlaintextBytes > 0
         ? `SECURITY_ALERT: Detected ${leakedPlaintextBytes} unencrypted bytes in wire payload`
         : executedProbeCount === 0
-          ? `${normalizedStage}: ${encryptionFormat} (${wireBytes.byteLength.toLocaleString()} bytes, Not Yet Inspected${cidSuffix})`
-          : `${normalizedStage}: ${encryptionFormat} (${wireBytes.byteLength.toLocaleString()} bytes, 0 leaked plaintext bytes${cidSuffix})`
+          ? `${normalizedStage}: ${encryptionFormat} (${wireBytes.byteLength.toLocaleString()} bytes, Not Yet Inspected${uploadSuffix}${cidSuffix})`
+          : `${normalizedStage}: ${encryptionFormat} (${wireBytes.byteLength.toLocaleString()} bytes, 0/${executedProbeCount} raw sample probes matched${uploadSuffix}${cidSuffix})`
   };
 }

@@ -84,6 +84,39 @@ async function acquireViteCeremonySyncLock(
   }
 }
 
+function sha256HexViteFile(filePath) {
+  if (!filePath || !fs.existsSync(filePath)) return null;
+  const st = fs.statSync(filePath);
+  if (!st.isFile()) return null;
+  return `0x${crypto.createHash("sha256").update(fs.readFileSync(filePath)).digest("hex")}`.toLowerCase();
+}
+
+function moveViteStagedToTarget(stagedPath, targetPath) {
+  fs.mkdirSync(path.dirname(targetPath), { recursive: true });
+  try {
+    fs.renameSync(stagedPath, targetPath);
+  } catch (err) {
+    if (err?.code === "EXDEV") {
+      fs.copyFileSync(stagedPath, targetPath);
+      fs.unlinkSync(stagedPath);
+    } else {
+      throw err;
+    }
+  }
+}
+
+function cleanupViteRecoveryDirs(absStateDir, journal) {
+  for (const key of ["stagingDir", "backupDir"]) {
+    const rawDir = journal?.[key];
+    if (rawDir) {
+      const absDir = path.resolve(String(rawDir));
+      if (absDir.startsWith(absStateDir + path.sep) && fs.existsSync(absDir)) {
+        fs.rmSync(absDir, { recursive: true, force: true });
+      }
+    }
+  }
+}
+
 function checkAndRecoverViteCeremonyJournal(stateDir) {
   const absStateDir = path.resolve(stateDir);
   const journalPath = path.join(absStateDir, "journal.json");
@@ -98,29 +131,79 @@ function checkAndRecoverViteCeremonyJournal(stateDir) {
   if (entries.length === 0) {
     throw new Error(`Unfinished ceremony sync journal detected at ${journalPath} without recoverable backups.`);
   }
-  for (const entry of entries) {
-    const targetPath = path.resolve(String(entry?.targetPath || ""));
-    if (!targetPath) {
-      throw new Error(`Invalid targetPath in ceremony sync journal: ${journalPath}`);
-    }
-    if (entry.existedBefore) {
-      const backupPath = path.resolve(String(entry?.backupPath || ""));
-      if (!backupPath.startsWith(absStateDir + path.sep) || !fs.existsSync(backupPath)) {
-        throw new Error(`Missing backup artifact ${backupPath} for unfinished ceremony sync journal ${journalPath}`);
+
+  const hasAllTargetChecksums = entries.every(
+    (e) => typeof e?.targetSha256 === "string" && e.targetSha256.startsWith("0x")
+  );
+  if (hasAllTargetChecksums) {
+    const inspected = entries.map((entry) => {
+      const targetPath = path.resolve(String(entry?.targetPath || ""));
+      const stagedPath = entry?.stagedPath ? path.resolve(String(entry.stagedPath)) : "";
+      const diskSha = targetPath ? sha256HexViteFile(targetPath) : null;
+      const stagedSha =
+        stagedPath && stagedPath.startsWith(absStateDir + path.sep) ? sha256HexViteFile(stagedPath) : null;
+      return {
+        entry,
+        targetPath,
+        stagedPath,
+        alreadyAtTarget: Boolean(diskSha && diskSha === entry.targetSha256.toLowerCase()),
+        stageReady: Boolean(stagedSha && stagedSha === entry.targetSha256.toLowerCase()),
+      };
+    });
+    const anyTargetUpdated = inspected.some((x) => x.alreadyAtTarget);
+    const allDone = inspected.every((x) => x.alreadyAtTarget);
+    const canRollForward = allDone || (anyTargetUpdated && inspected.every((x) => x.alreadyAtTarget || x.stageReady));
+    if (canRollForward) {
+      for (const item of inspected) {
+        if (!item.alreadyAtTarget) {
+          moveViteStagedToTarget(item.stagedPath, item.targetPath);
+        }
+        const postSha = sha256HexViteFile(item.targetPath);
+        if (!postSha || postSha !== item.entry.targetSha256.toLowerCase()) {
+          throw new Error(`Roll-forward checksum verification failed for ${item.targetPath}`);
+        }
       }
-      const tmpRestore = `${targetPath}.restore.${process.pid}.${crypto.randomBytes(4).toString("hex")}`;
-      fs.writeFileSync(tmpRestore, fs.readFileSync(backupPath));
-      fs.renameSync(tmpRestore, targetPath);
-    } else if (fs.existsSync(targetPath)) {
-      fs.unlinkSync(targetPath);
+      cleanupViteRecoveryDirs(absStateDir, journal);
+      fs.unlinkSync(journalPath);
+      return { recovered: true, mode: "rolled_forward", journalPath };
     }
   }
-  if (journal.backupDir) {
-    const absBackupDir = path.resolve(String(journal.backupDir));
-    if (absBackupDir.startsWith(absStateDir + path.sep) && fs.existsSync(absBackupDir)) {
-      fs.rmSync(absBackupDir, { recursive: true, force: true });
+
+  const restoreStageDir = path.join(absStateDir, "staging", `vite-recover-${process.pid}-${crypto.randomBytes(4).toString("hex")}`);
+  fs.mkdirSync(restoreStageDir, { recursive: true });
+  try {
+    for (let idx = 0; idx < entries.length; idx += 1) {
+      const entry = entries[idx];
+      const targetPath = path.resolve(String(entry?.targetPath || ""));
+      if (!targetPath) {
+        throw new Error(`Invalid targetPath in ceremony sync journal: ${journalPath}`);
+      }
+      if (entry.existedBefore) {
+        const backupPath = path.resolve(String(entry?.backupPath || ""));
+        if (!backupPath.startsWith(absStateDir + path.sep) || !fs.existsSync(backupPath)) {
+          throw new Error(`Missing backup artifact ${backupPath} for unfinished ceremony sync journal ${journalPath}`);
+        }
+        const expectedPrevSha = typeof entry.prevSha256 === "string" ? entry.prevSha256.toLowerCase() : "";
+        const actualBackupSha = sha256HexViteFile(backupPath);
+        if (expectedPrevSha && actualBackupSha !== expectedPrevSha) {
+          throw new Error(`Backup checksum mismatch for ${backupPath} (${actualBackupSha} != ${expectedPrevSha})`);
+        }
+        const diskSha = sha256HexViteFile(targetPath);
+        if (!diskSha || diskSha !== actualBackupSha) {
+          const stagedRestore = path.join(restoreStageDir, `${idx}_${path.basename(targetPath)}.restore`);
+          fs.copyFileSync(backupPath, stagedRestore);
+          moveViteStagedToTarget(stagedRestore, targetPath);
+        }
+      } else if (fs.existsSync(targetPath)) {
+        fs.unlinkSync(targetPath);
+      }
+    }
+  } finally {
+    if (fs.existsSync(restoreStageDir)) {
+      fs.rmSync(restoreStageDir, { recursive: true, force: true });
     }
   }
+  cleanupViteRecoveryDirs(absStateDir, journal);
   fs.unlinkSync(journalPath);
   return { recovered: true, mode: "restored_backups", journalPath };
 }
@@ -130,9 +213,47 @@ export function createCeremonyArtifactLockPlugin(options = {}) {
   const proverPath = path.resolve(options.proverPath || path.join(REPO_ROOT, "crypto", "zk", "groth16_prover.js"));
   const lockTimeoutMs = options.lockTimeoutMs ?? 30000;
   let resolvedPublicDir = path.resolve(options.publicDir || path.join(__dirname, "public"));
+  let resolvedOutDir = path.resolve(options.outDir || path.join(__dirname, "dist"));
   let command = "build";
   let activeLock = null;
   let exitCleanup = null;
+  let expectedZkeySha = "";
+  let expectedVkHashStr = "";
+  let computeVkHashFn = null;
+  let hadBuildError = false;
+
+  const verifyZkDirectoryParity = (baseDir, label) => {
+    const zkeyPath = path.join(baseDir, "zk", "genomic_variant.zkey");
+    const vkPath = path.join(baseDir, "zk", "verification_key.json");
+    if (!fs.existsSync(zkeyPath)) {
+      throw new Error(`Missing ZK proving key artifact in ${label}: ${zkeyPath}`);
+    }
+    if (!fs.existsSync(vkPath)) {
+      throw new Error(`Missing ZK verification key artifact in ${label}: ${vkPath}`);
+    }
+    const zkeyBytes = fs.readFileSync(zkeyPath);
+    const actualZkeySha256 = `0x${crypto.createHash("sha256").update(zkeyBytes).digest("hex")}`.toLowerCase();
+    if (actualZkeySha256 !== expectedZkeySha) {
+      throw new Error(
+        `ZK-04 ${label} parity mismatch: genomic_variant.zkey SHA-256 (${actualZkeySha256}) != EXPECTED_ZKEY_SHA256 (${expectedZkeySha})`
+      );
+    }
+    let vkObj;
+    let actualVkHash = "";
+    try {
+      vkObj = JSON.parse(fs.readFileSync(vkPath, "utf8"));
+      actualVkHash = computeVkHashFn(vkObj).toLowerCase();
+    } catch (vkErr) {
+      throw new Error(
+        `ZK-04 ${label} parity mismatch: invalid verification_key.json (${vkErr?.message || String(vkErr)})`
+      );
+    }
+    if (actualVkHash !== expectedVkHashStr) {
+      throw new Error(
+        `ZK-04 ${label} parity mismatch: verification_key.json Keccak hash (${actualVkHash}) != EXPECTED_VK_HASH (${expectedVkHashStr})`
+      );
+    }
+  };
 
   const releaseActiveLock = () => {
     if (exitCleanup) {
@@ -156,11 +277,15 @@ export function createCeremonyArtifactLockPlugin(options = {}) {
       if (resolvedCfg?.publicDir) {
         resolvedPublicDir = path.resolve(resolvedCfg.publicDir);
       }
+      if (resolvedCfg?.build?.outDir) {
+        resolvedOutDir = path.resolve(resolvedCfg.root || __dirname, resolvedCfg.build.outDir);
+      }
       if (resolvedCfg?.command) {
         command = resolvedCfg.command;
       }
     },
     async buildStart() {
+      hadBuildError = false;
       activeLock = await acquireViteCeremonySyncLock(stateDir, {
         role: `vite-${command}`,
         timeoutMs: lockTimeoutMs,
@@ -174,30 +299,13 @@ export function createCeremonyArtifactLockPlugin(options = {}) {
           EXPECTED_VK_HASH,
           computeVerificationKeyHash,
         } = await import(`${pathToFileURL(proverPath).href}?v=${Date.now()}`);
+        expectedZkeySha = String(EXPECTED_ZKEY_SHA256 || "").toLowerCase();
+        expectedVkHashStr = String(EXPECTED_VK_HASH || "").toLowerCase();
+        computeVkHashFn = computeVerificationKeyHash;
 
-        const zkeyPath = path.join(resolvedPublicDir, "zk", "genomic_variant.zkey");
-        const vkPath = path.join(resolvedPublicDir, "zk", "verification_key.json");
-        if (!fs.existsSync(zkeyPath)) {
-          throw new Error(`Missing ZK proving key artifact during Vite build: ${zkeyPath}`);
-        }
-        if (!fs.existsSync(vkPath)) {
-          throw new Error(`Missing ZK verification key artifact during Vite build: ${vkPath}`);
-        }
-        const zkeyBytes = fs.readFileSync(zkeyPath);
-        const actualZkeySha256 = `0x${crypto.createHash("sha256").update(zkeyBytes).digest("hex")}`.toLowerCase();
-        if (actualZkeySha256 !== String(EXPECTED_ZKEY_SHA256 || "").toLowerCase()) {
-          throw new Error(
-            `ZK-04 build parity mismatch: genomic_variant.zkey SHA-256 (${actualZkeySha256}) != EXPECTED_ZKEY_SHA256 (${EXPECTED_ZKEY_SHA256})`
-          );
-        }
-        const vkObj = JSON.parse(fs.readFileSync(vkPath, "utf8"));
-        const actualVkHash = computeVerificationKeyHash(vkObj).toLowerCase();
-        if (actualVkHash !== String(EXPECTED_VK_HASH || "").toLowerCase()) {
-          throw new Error(
-            `ZK-04 build parity mismatch: verification_key.json Keccak hash (${actualVkHash}) != EXPECTED_VK_HASH (${EXPECTED_VK_HASH})`
-          );
-        }
+        verifyZkDirectoryParity(resolvedPublicDir, "build");
       } catch (err) {
+        hadBuildError = true;
         releaseActiveLock();
         throw err;
       } finally {
@@ -208,6 +316,7 @@ export function createCeremonyArtifactLockPlugin(options = {}) {
     },
     buildEnd(err) {
       if (err) {
+        hadBuildError = true;
         try {
           // Error path must always release sync.lock even if closeBundle is skipped
         } finally {
@@ -217,7 +326,9 @@ export function createCeremonyArtifactLockPlugin(options = {}) {
     },
     closeBundle() {
       try {
-        // Hold sync.lock continuously through bundle emission, then release in finally
+        if (command === "build" && !hadBuildError && computeVkHashFn) {
+          verifyZkDirectoryParity(resolvedOutDir, "dist");
+        }
       } finally {
         releaseActiveLock();
       }

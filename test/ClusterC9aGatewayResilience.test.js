@@ -1616,6 +1616,7 @@ with tempfile.TemporaryDirectory() as td:
         assert sess_cnt == 0, f"check_registered_pins MUST NOT mutate pending_upload_sessions, got {sess_cnt}"
 
         # 2. Missing pin on Kubo -> 200 {"ipfsStatus": "missing", "pinsAlive": False, "missingCids": [CID3]}
+        # Even if client submits only [CID1], Gateway MUST check all 3 on-chain dataset CIDs and report CID3 missing!
         kubo.pins.remove(CID3)
         st_m, b_m = lim.handle_mint_state_payload(
             ALICE.address,
@@ -1624,6 +1625,13 @@ with tempfile.TemporaryDirectory() as td:
             registry_adapter=reg,
         )
         assert st_m == 200 and b_m["ipfsStatus"] == "missing" and b_m["pinsAlive"] is False and b_m["missingCids"] == [CID3], f"Missing failed: {(st_m, b_m)}"
+        st_sub, b_sub = lim.handle_mint_state_payload(
+            ALICE.address,
+            {"action": "check_registered_pins", "dataId": 1, "cids": [CID1]},
+            kubo_adapter=kubo,
+            registry_adapter=reg,
+        )
+        assert st_sub == 200 and b_sub["ipfsStatus"] == "missing" and b_sub["pinsAlive"] is False and b_sub["missingCids"] == [CID3], f"Subset CID check masked missing CID3: {(st_sub, b_sub)}"
         kubo.pins.add(CID3)
 
         # 3. Unauthorized CAROL & foreign CID MUST fail 403 BEFORE touching Kubo (0 Kubo oracle calls!)

@@ -1211,12 +1211,15 @@ describe("Cluster C8 — IPFS Client Pipeline, Vite Proxy CSRF & Pinata RAM Isol
       setItem: (k, v) => lsMap.set(k, String(v)),
       removeItem: (k) => lsMap.delete(k),
     };
+    // 0. buildInflightMintScopeKey MUST exclude plaintextFingerprint (0 plaintext fingerprint in localStorage!)
     const scopeKey = buildInflightMintScopeKey({
       chainId: 31337,
       registryAddress: registry.target,
       account: donor1.address,
       plaintextFingerprint: "0x" + "ab".repeat(32),
     });
+    expect(scopeKey).to.equal(`31337:${registry.target.toLowerCase()}:${donor1.address.toLowerCase()}`);
+    expect(scopeKey).to.not.include("abab");
 
     // 1. CAS conflict: Tab A waits on waitForTransaction (lock MUST be released!) while Tab B replaces record with txHashB.
     const txHashA = "0x" + "aa".repeat(32);
@@ -1340,10 +1343,14 @@ describe("Cluster C8 — IPFS Client Pipeline, Vite Proxy CSRF & Pinata RAM Isol
     expect(revStep3.status).to.equal("reverted");
     expect(readInflightMintTxRecord(fakePersistStore, scopeKey)).to.equal(null);
 
-    // 5. Pending mempool tx keeps record intact; dropped tx clears record cleanly
+    // 5. Pending mempool tx keeps record intact; null getTransaction + null receipt with latestNonce <= txNonce ALSO stays "pending" (NEVER drops!)
     writeInflightMintTxRecord(fakePersistStore, scopeKey, {
       mintSessionId: "sess_pend",
       registerTxHash: txHashA,
+      account: donor1.address,
+      registryAddress: registry.target,
+      txNonce: 4,
+      txBlockFloor: 10,
       status: "pending",
     });
     const pendRes = await reconcileInflightMintTx({
@@ -1359,17 +1366,123 @@ describe("Cluster C8 — IPFS Client Pipeline, Vite Proxy CSRF & Pinata RAM Isol
     expect(pendRes.status).to.equal("pending");
     expect(readInflightMintTxRecord(fakePersistStore, scopeKey)?.registerTxHash).to.equal(txHashA);
 
-    const dropRes = await reconcileInflightMintTx({
+    const nullNoNonceAdvanceRes = await reconcileInflightMintTx({
       provider: {
         getTransactionReceipt: async () => null,
         waitForTransaction: async () => null,
         getTransaction: async () => null,
+        getBlockNumber: async () => 15,
+        getTransactionCount: async () => 4, // latestNonce === txNonce (still not mined!)
       },
       persistStore: fakePersistStore,
       scopeKey,
       pendingWaitTimeoutMs: 60,
     });
-    expect(dropRes.status).to.equal("dropped");
+    expect(nullNoNonceAdvanceRes.status).to.equal("pending");
+    expect(readInflightMintTxRecord(fakePersistStore, scopeKey)?.registerTxHash).to.equal(txHashA);
+
+    // 5b. Nonce/RBF reconciliation: latestNonce > txNonce + matching GenomicDataRegistered on targetRegistry with tx.nonce === txNonce -> confirmed (replacedByRbf)
+    const rbfCidA = await computeIpfsCidV0(new TextEncoder().encode("RBF_RAW"));
+    const rbfCidB = await computeIpfsCidV0(new TextEncoder().encode("RBF_SUM"));
+    const rbfCidC = await computeIpfsCidV0(new TextEncoder().encode("RBF_META"));
+    const rbfRawHash = "0x" + "55".repeat(32);
+    const rbfHashB = "0x" + "cc".repeat(32);
+    writeInflightMintTxRecord(fakePersistStore, scopeKey, {
+      mintSessionId: "sess_rbf_ok",
+      registerTxHash: txHashA,
+      account: donor1.address,
+      registryAddress: registry.target,
+      txNonce: 4,
+      txBlockFloor: 10,
+      rawDataHash: rbfRawHash,
+      rawCid: rbfCidA,
+      summaryCid: rbfCidB,
+      metadataCid: rbfCidC,
+      status: "pending",
+    });
+    const rbfRegLog = {
+      ...registry.interface.encodeEventLog("GenomicDataRegistered", [
+        88n,
+        88n,
+        donor1.address,
+        rbfRawHash,
+        ethers.parseEther("10"),
+        rbfCidC,
+      ]),
+      address: registry.target,
+      transactionHash: txHashB,
+      blockNumber: 12,
+      index: 0,
+      args: { dataId: 88n },
+    };
+    const rbfMockReg = {
+      target: registry.target,
+      filters: { GenomicDataRegistered: () => ({}) },
+      queryFilter: async () => [rbfRegLog],
+      getGenomicData: async (id) =>
+        Number(id) === 88
+          ? {
+              rawDataHash: rbfRawHash,
+              rawCiphertextCid: rbfCidA,
+              summaryCiphertextCid: rbfCidB,
+              metadataCid: rbfCidC,
+            }
+          : null,
+    };
+    const rbfConfirmedRes = await reconcileInflightMintTx({
+      provider: {
+        getTransactionReceipt: async (h) => (h === txHashB ? { status: 1, hash: txHashB, logs: [rbfRegLog] } : null),
+        waitForTransaction: async () => null,
+        getTransaction: async (h) => (h === txHashB ? { hash: txHashB, from: donor1.address, nonce: 4 } : null),
+        getBlockNumber: async () => 15,
+        getTransactionCount: async () => 5, // latestNonce > txNonce (4)
+      },
+      registryContract: rbfMockReg,
+      targetRegistryAddress: registry.target,
+      account: donor1.address,
+      persistStore: fakePersistStore,
+      scopeKey,
+      pendingWaitTimeoutMs: 60,
+    });
+    expect(rbfConfirmedRes.status).to.equal("confirmed");
+    expect(rbfConfirmedRes.replacedByRbf).to.equal(true);
+    expect(rbfConfirmedRes.dataId).to.equal(88);
+    expect(readInflightMintTxRecord(fakePersistStore, scopeKey)).to.equal(null);
+
+    // 5c. Nonce consumed by an unrelated non-mint tx with same txNonce in finite window -> clears cleanly as nonce_replaced_other
+    writeInflightMintTxRecord(fakePersistStore, scopeKey, {
+      mintSessionId: "sess_nonce_other",
+      registerTxHash: txHashA,
+      account: donor1.address,
+      registryAddress: registry.target,
+      txNonce: 4,
+      txBlockFloor: 10,
+      status: "pending",
+    });
+    const otherNonceRes = await reconcileInflightMintTx({
+      provider: {
+        getTransactionReceipt: async () => null,
+        waitForTransaction: async () => null,
+        getTransaction: async () => null,
+        getBlockNumber: async () => 12,
+        getTransactionCount: async () => 5,
+        getBlock: async (bn) =>
+          bn === 11
+            ? { prefetchedTransactions: [{ hash: txHashB, from: donor1.address, nonce: 4 }] }
+            : { prefetchedTransactions: [] },
+      },
+      registryContract: {
+        target: registry.target,
+        filters: { GenomicDataRegistered: () => ({}) },
+        queryFilter: async () => [],
+      },
+      targetRegistryAddress: registry.target,
+      account: donor1.address,
+      persistStore: fakePersistStore,
+      scopeKey,
+      pendingWaitTimeoutMs: 60,
+    });
+    expect(otherNonceRes.status).to.equal("nonce_replaced_other");
     expect(readInflightMintTxRecord(fakePersistStore, scopeKey)).to.equal(null);
 
     // 6. publishGenomicDataset reconciles a pre-confirmed GENO_INFLIGHT_MINT_TX_V1 tx with 0 uploads and 0 new txs!
@@ -1571,6 +1684,39 @@ describe("Cluster C8 — IPFS Client Pipeline, Vite Proxy CSRF & Pinata RAM Isol
         cids: [cid1, cid2, cid3],
       });
       expect(vAvail).to.deep.equal({ ipfsAvailable: true, ipfsStatus: "available", missingCids: [] });
+
+      // Partial CID list (< 3 distinct CIDs) MUST NOT report "available" (never mask missing siblings!)
+      const vPartial = await verifyRegisteredBundleAvailabilityReadOnly({
+        kuboRpc: kuboUrl,
+        cids: [cid1],
+      });
+      expect(vPartial.ipfsAvailable).to.equal(null);
+      expect(vPartial.ipfsStatus).to.equal("unverified");
+
+      // In HTTP browser context, checkLocalKuboPinsReadOnly routes via same-origin /ipfs-rpc/pin/ls (no direct :5001 CORS!)
+      const origWin = globalThis.window;
+      const origFetch = globalThis.fetch;
+      const requestedUrls = [];
+      try {
+        globalThis.window = { location: { origin: "http://127.0.0.1:4173" } };
+        globalThis.fetch = async (url) => {
+          requestedUrls.push(String(url));
+          return new Response(
+            JSON.stringify({ Keys: { [cid1]: {}, [cid2]: {}, [cid3]: {} } }),
+            { status: 200, headers: { "Content-Type": "application/json" } }
+          );
+        };
+        const browserProxyRo = await checkLocalKuboPinsReadOnly({
+          cids: [cid1, cid2, cid3],
+          kuboRpc: "http://127.0.0.1:5001",
+        });
+        expect(browserProxyRo.ipfsStatus).to.equal("available");
+        expect(requestedUrls).to.deep.equal(["/ipfs-rpc/pin/ls?type=recursive"]);
+      } finally {
+        if (origWin === undefined) delete globalThis.window;
+        else globalThis.window = origWin;
+        globalThis.fetch = origFetch;
+      }
 
       kuboMode = "missing_one";
       const vMissing = await verifyRegisteredBundleAvailabilityReadOnly({

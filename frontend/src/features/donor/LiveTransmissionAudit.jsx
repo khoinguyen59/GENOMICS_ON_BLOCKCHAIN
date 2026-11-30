@@ -22,22 +22,37 @@ export default function LiveTransmissionAudit({ liveTransmissionAudit, rawFileTe
         ? "Chưa kiểm tra"
         : "Not Yet Inspected";
   const stage = String(liveTransmissionAudit.sessionStage || "PREVIEW_RAM");
+  const uploadedArtifactCount = Number(
+    liveTransmissionAudit.uploadedArtifactCount ??
+      (stage === "WIRE_TRANSMITTED" || stage === "UPLOAD_SESSION_VERIFIED"
+        ? 3
+        : stage === "SUMMARY_UPLOADED"
+          ? 2
+          : stage === "RAW_UPLOADED"
+            ? 1
+            : 0)
+  );
+  const totalArtifactCount = Number(liveTransmissionAudit.totalArtifactCount ?? 3);
+  const isWireStage = stage === "WIRE_TRANSMITTED" || stage === "UPLOAD_SESSION_VERIFIED";
+  const isPartialUploadStage = stage === "RAW_UPLOADED" || stage === "SUMMARY_UPLOADED";
   const wireExposureLabel =
     leakedBytes > 0
       ? `${leakedBytes.toLocaleString()} B (${t("auditLeakDetectedVal")})`
       : !isInspected
         ? notYetInspectedLabel
-        : stage === "WIRE_TRANSMITTED" || stage === "UPLOAD_SESSION_VERIFIED"
-          ? t("auditZeroLeakageVal")
-          : stage === "PAYLOAD_PREPARED"
-            ? t("auditStagePayloadPreparedVal")
-            : t("auditStagePreviewRamVal");
+        : isWireStage
+          ? `0/${executedProbeCount} · ${t("auditZeroLeakageVal")} (IPFS ${uploadedArtifactCount}/${totalArtifactCount})`
+          : isPartialUploadStage
+            ? `0/${executedProbeCount} · ${t("auditZeroLeakageVal")} (IPFS ${uploadedArtifactCount}/${totalArtifactCount})`
+            : stage === "PAYLOAD_PREPARED"
+              ? `0/${executedProbeCount} · ${t("auditStagePayloadPreparedVal")}`
+              : `0/${executedProbeCount} · ${t("auditStagePreviewRamVal")}`;
   const wireExposureColor =
     leakedBytes > 0
       ? "var(--accent-rose-text, #f43f5e)"
       : !isInspected
         ? "var(--accent-amber-text)"
-        : stage === "WIRE_TRANSMITTED" || stage === "UPLOAD_SESSION_VERIFIED"
+        : isWireStage
           ? "var(--accent-emerald-text)"
           : "var(--accent-amber-text)";
 
@@ -139,7 +154,7 @@ export default function LiveTransmissionAudit({ liveTransmissionAudit, rawFileTe
           </div>
           <div className="audit-seq-preview">
             <code>
-              {`{\n  "alg": "${liveTransmissionAudit.encryptionFormat || "AES-256-GCM"}",\n  "stage": "${stage}",\n  "probes": ${executedProbeCount},\n  "iv": "${liveTransmissionAudit.ivHex || ""}",\n  "tag": "${(liveTransmissionAudit.tagHex || "").substring(0, 16)}...",\n  "ciphertext_len": ${liveTransmissionAudit.ciphertextSize || 0}${liveTransmissionAudit.rawCid ? `,\n  "cid": "${liveTransmissionAudit.rawCid}"` : ""}\n}`}
+              {`{\n  "alg": "${liveTransmissionAudit.encryptionFormat || "AES-256-GCM"}",\n  "stage": "${stage}",\n  "ipfs_upload": "${uploadedArtifactCount}/${totalArtifactCount}",\n  "raw_probes": ${executedProbeCount},\n  "iv": "${liveTransmissionAudit.ivHex || ""}",\n  "tag": "${(liveTransmissionAudit.tagHex || "").substring(0, 16)}...",\n  "ciphertext_len": ${liveTransmissionAudit.ciphertextSize || 0}${liveTransmissionAudit.rawCid ? `,\n  "cid": "${liveTransmissionAudit.rawCid}"` : ""}\n}`}
             </code>
           </div>
         </div>
@@ -151,10 +166,20 @@ export default function LiveTransmissionAudit({ liveTransmissionAudit, rawFileTe
           <span className="summary-label">{t("auditWireExposure")}</span>
           <span
             id="audit-wire-exposure-value"
-            className={`summary-val ${isInspected && leakedBytes === 0 && (stage === "WIRE_TRANSMITTED" || stage === "UPLOAD_SESSION_VERIFIED") ? "zero-leakage" : ""}`}
+            className={`summary-val ${isInspected && leakedBytes === 0 && isWireStage ? "zero-leakage" : ""}`}
             style={{ color: wireExposureColor }}
           >
             {wireExposureLabel}
+          </span>
+        </div>
+        <div className="summary-metric-item">
+          <span className="summary-label">{lang === "vi" ? "Tiến độ tải tệp IPFS" : "IPFS Bundle Upload"}</span>
+          <span
+            id="ipfs-bundle-upload-progress"
+            className="summary-val"
+            style={{ color: uploadedArtifactCount >= totalArtifactCount ? "var(--accent-emerald-text)" : "var(--accent-amber-text)" }}
+          >
+            {uploadedArtifactCount}/{totalArtifactCount}
           </span>
         </div>
         <div className="summary-metric-item">

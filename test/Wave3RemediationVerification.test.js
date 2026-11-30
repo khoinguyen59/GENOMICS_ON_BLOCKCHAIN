@@ -1287,9 +1287,18 @@ assert wd.validate_ga4gh_phenopacket_v2_schema(pub)[0] is True
 assert wd.validate_genochain_demo_policy(clin, layer="clinical")[0] is True
 assert wd.validate_genochain_demo_policy(pub, layer="public")[0] is True
 
-# Pure GA4GH v2 schema allows omitting optional subject & taxonomy and accepts "2.0" / "2.0.0"
+# Pure GA4GH v2 schema allows omitting optional subject & taxonomy while requiring created, createdBy & non-empty resources
 for ver in ("2.0", "2.0.0"):
-    minimal = {"id": "ga4gh-min", "phenotypicFeatures": [], "metaData": {"phenopacketSchemaVersion": ver, "resources": []}}
+    minimal = {
+        "id": "ga4gh-min",
+        "phenotypicFeatures": [],
+        "metaData": {
+            "created": "2026-11-30T00:00:00Z",
+            "createdBy": "GenoChain-Test",
+            "phenopacketSchemaVersion": ver,
+            "resources": [clin["metaData"]["resources"][0]],
+        },
+    }
     assert wd.validate_ga4gh_phenopacket_v2_schema(minimal)[0] is True
 
 # Negative 1: Layer-1 PII / trait leak rejected by GenoChain policy (while pure GA4GH schema may allow fileAttributes)
@@ -1306,10 +1315,26 @@ bad_clin_diag = copy.deepcopy(clin)
 bad_clin_diag["interpretations"] = [{"id": "i1", "progressStatus": "COMPLETED", "diagnosis": {"disease": {"id": "MONDO:0000001", "label": "X"}}}]
 assert wd.validate_genochain_demo_policy(bad_clin_diag, layer="clinical")[0] is False
 
-# Negative 3: Undeclared CURIE prefix rejected by pure GA4GH v2 schema validator
+# Negative 3: Undeclared CURIE prefix, missing created/createdBy, empty resources, or diagnosis missing disease rejected by GA4GH v2 schema
 bad_curie = copy.deepcopy(clin)
 bad_curie["metaData"]["resources"] = [r for r in bad_curie["metaData"]["resources"] if r["namespacePrefix"] != "HP"]
 assert wd.validate_ga4gh_phenopacket_v2_schema(bad_curie)[0] is False
+
+bad_no_created = copy.deepcopy(clin)
+del bad_no_created["metaData"]["created"]
+assert wd.validate_ga4gh_phenopacket_v2_schema(bad_no_created)[0] is False
+
+bad_no_created_by = copy.deepcopy(clin)
+del bad_no_created_by["metaData"]["createdBy"]
+assert wd.validate_ga4gh_phenopacket_v2_schema(bad_no_created_by)[0] is False
+
+bad_empty_res = copy.deepcopy(clin)
+bad_empty_res["metaData"]["resources"] = []
+assert wd.validate_ga4gh_phenopacket_v2_schema(bad_empty_res)[0] is False
+
+bad_diag_no_disease = copy.deepcopy(clin)
+bad_diag_no_disease["interpretations"] = [{"id": "i1", "diagnosis": {"genomicInterpretations": []}}]
+assert wd.validate_ga4gh_phenopacket_v2_schema(bad_diag_no_disease)[0] is False
 print("DEMO06_VALIDATORS_OK")
 `;
     expect(runPy(demo06Py)).to.include("DEMO06_VALIDATORS_OK");

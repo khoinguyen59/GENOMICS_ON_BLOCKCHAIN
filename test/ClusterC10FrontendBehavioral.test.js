@@ -493,20 +493,60 @@ describe("Cluster C10 — Frontend Behavioral Unit Suite (FE-01..06, ADD-03a..e,
       dataHash: enc.rawDataHash,
       sessionStage: "PAYLOAD_PREPARED",
     });
+    const telRawUploaded = measureCiphertextWireTelemetry({
+      plaintextBytes: largeVcf,
+      encryptedBytes: enc.payload,
+      ivHex: enc.ivHex,
+      tagHex,
+      dataHash: enc.rawDataHash,
+      rawCid: "QmZ4tDuvesekSs4qM5ZBKpXiZGun7S2CYtEZRB3DYXkjGx",
+      uploadedArtifactCount: 1,
+      totalArtifactCount: 3,
+      sessionStage: "RAW_UPLOADED",
+    });
+    const telSummaryUploaded = measureCiphertextWireTelemetry({
+      plaintextBytes: largeVcf,
+      encryptedBytes: enc.payload,
+      ivHex: enc.ivHex,
+      tagHex,
+      dataHash: enc.rawDataHash,
+      rawCid: "QmZ4tDuvesekSs4qM5ZBKpXiZGun7S2CYtEZRB3DYXkjGx",
+      summaryCid: "QmPZ9qBzzyAtRaQQQUZr6xHS6wVfETRR249s63UME18znJ",
+      uploadedArtifactCount: 2,
+      totalArtifactCount: 3,
+      sessionStage: "SUMMARY_UPLOADED",
+    });
     const telTransmitted = measureCiphertextWireTelemetry({
       plaintextBytes: largeVcf,
       encryptedBytes: enc.payload,
       ivHex: enc.ivHex,
       tagHex,
       dataHash: enc.rawDataHash,
+      rawCid: "QmZ4tDuvesekSs4qM5ZBKpXiZGun7S2CYtEZRB3DYXkjGx",
+      summaryCid: "QmPZ9qBzzyAtRaQQQUZr6xHS6wVfETRR249s63UME18znJ",
+      metadataCid: "QmYwAPJzv5CZsnA625s3Xf2nemtYgPpHdWEz79ojWnPbdG",
+      uploadedArtifactCount: 3,
+      totalArtifactCount: 3,
       sessionStage: "WIRE_TRANSMITTED",
     });
 
     expect(telPreview.sessionStage).to.equal("PREVIEW_RAM");
+    expect(telPreview.uploadedArtifactCount).to.equal(0);
     expect(telPreview.plaintextBytesOverWire).to.equal(0);
     expect(telPrepared.sessionStage).to.equal("PAYLOAD_PREPARED");
+    expect(telPrepared.uploadedArtifactCount).to.equal(0);
     expect(telPrepared.plaintextBytesOverWire).to.equal(0);
+    expect(telRawUploaded.sessionStage).to.equal("RAW_UPLOADED");
+    expect(telRawUploaded.uploadedArtifactCount).to.equal(1);
+    expect(telRawUploaded.status).to.include("1/3");
+    expect(telSummaryUploaded.sessionStage).to.equal("SUMMARY_UPLOADED");
+    expect(telSummaryUploaded.uploadedArtifactCount).to.equal(2);
+    expect(telSummaryUploaded.status).to.include("2/3");
     expect(telTransmitted.sessionStage).to.equal("WIRE_TRANSMITTED");
+    expect(telTransmitted.uploadedArtifactCount).to.equal(3);
+    expect(telTransmitted.status).to.include("3/3");
+    expect(telTransmitted.status).to.include("raw sample probes matched");
+    expect(telTransmitted.status).to.not.include("0 leaked plaintext bytes");
     expect(telTransmitted.plaintextBytesOverWire).to.equal(0);
 
     // Interior sliding-window leak: inject a plaintext slice from the MIDDLE of largeVcf into the MIDDLE of ciphertext
@@ -543,13 +583,20 @@ describe("Cluster C10 — Frontend Behavioral Unit Suite (FE-01..06, ADD-03a..e,
     const auditUiSrc = fs.readFileSync(path.resolve("frontend/src/features/donor/LiveTransmissionAudit.jsx"), "utf8");
     const monitorUiSrc = fs.readFileSync(path.resolve("frontend/src/features/donor/PipelineProgressMonitor.jsx"), "utf8");
     const studioUiSrc = fs.readFileSync(path.resolve("frontend/src/features/donor/DragDropMintingStudio.jsx"), "utf8");
+    const dsServiceSrc = fs.readFileSync(path.resolve("frontend/src/services/datasetService.js"), "utf8");
     expect(auditUiSrc).to.include("WIRE_TRANSMITTED");
+    expect(auditUiSrc).to.include("RAW_UPLOADED");
+    expect(auditUiSrc).to.include("SUMMARY_UPLOADED");
     expect(auditUiSrc).to.include("PAYLOAD_PREPARED");
     expect(auditUiSrc).to.include("PREVIEW_RAM");
     expect(auditUiSrc).to.include("auditLeakDetectedVal");
     expect(auditUiSrc).to.include("executedProbeCount");
     expect(auditUiSrc).to.include("txAuditNotYetInspected");
+    expect(auditUiSrc).to.include('id="ipfs-bundle-upload-progress"');
     expect(auditUiSrc).to.include('data-telemetry-scope="raw-payload-probe"');
+    expect(dsServiceSrc).to.include('sessionStage: "RAW_UPLOADED"');
+    expect(dsServiceSrc).to.include('sessionStage: "SUMMARY_UPLOADED"');
+    expect(dsServiceSrc).to.include('sessionStage: "WIRE_TRANSMITTED"');
     expect(auditUiSrc).to.not.match(/<div className="summary-val zero-leakage">\s*\{t\("statZeroLeakage"\)\}\s*<\/div>/);
     expect(monitorUiSrc).to.include("executedProbeCount");
     expect(monitorUiSrc).to.include("txAuditNotYetInspected");

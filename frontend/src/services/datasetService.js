@@ -452,13 +452,11 @@ export function buildInflightMintScopeKey({
   chainId = 31337,
   registryAddress = "",
   account = "",
-  plaintextFingerprint = "",
 } = {}) {
   const cId = String(chainId ?? 31337).trim();
   const regL = String(registryAddress || "").trim().toLowerCase();
   const acctL = String(account || "").trim().toLowerCase();
-  const fpL = String(plaintextFingerprint || "").trim().toLowerCase();
-  return `${cId}:${regL}:${acctL}:${fpL}`;
+  return `${cId}:${regL}:${acctL}`;
 }
 
 function resolveInflightMintStorageKey(scopeKey) {
@@ -565,6 +563,89 @@ async function safeGetTransactionReceipt(provider, txHash) {
   }
 }
 
+async function safeGetTransactionWithStatus(provider, txHash) {
+  if (!provider || typeof provider.getTransaction !== "function" || !txHash) {
+    return { tx: null, error: true };
+  }
+  try {
+    const tx = await provider.getTransaction(txHash);
+    return { tx: tx && typeof tx === "object" ? tx : null, error: false };
+  } catch {
+    return { tx: null, error: true };
+  }
+}
+
+async function safeGetBlockNumber(provider) {
+  if (!provider || typeof provider.getBlockNumber !== "function") return 0;
+  try {
+    const bn = Number(await provider.getBlockNumber());
+    return Number.isInteger(bn) && bn >= 0 ? bn : 0;
+  } catch {
+    return 0;
+  }
+}
+
+function bundleMatchesInflightRecord(ds, rec) {
+  if (!ds || !rec) return false;
+  const rawHash = String(ds.rawDataHash ?? ds[1] ?? "").trim().toLowerCase();
+  const rawCid = String(ds.rawCiphertextCid ?? ds.rawCid ?? ds[2] ?? "").trim();
+  const sumCid = String(ds.summaryCiphertextCid ?? ds.summaryCid ?? ds[3] ?? "").trim();
+  const metaCid = String(ds.metadataCid ?? ds[4] ?? "").trim();
+  if (rec.rawDataHash && rawHash !== String(rec.rawDataHash).trim().toLowerCase()) return false;
+  if (rec.rawCid && rawCid !== String(rec.rawCid).trim()) return false;
+  if (rec.summaryCid && sumCid !== String(rec.summaryCid).trim()) return false;
+  if (rec.metadataCid && metaCid !== String(rec.metadataCid).trim()) return false;
+  return Boolean(rawCid && sumCid && metaCid);
+}
+
+const MAX_NONCE_SCAN_BLOCK_SPAN = 256;
+
+async function verifyTxNonceConsumedByOtherTx({
+  provider,
+  recAccount,
+  txNonce,
+  fromBlk,
+  confirmBlk,
+}) {
+  if (confirmBlk < fromBlk || confirmBlk - fromBlk > MAX_NONCE_SCAN_BLOCK_SPAN) {
+    return { verified: false };
+  }
+  if (!provider || typeof provider.getBlock !== "function") {
+    return { verified: false };
+  }
+  const acctLower = recAccount.toLowerCase();
+  for (let b = fromBlk; b <= confirmBlk; b += 1) {
+    let blk = null;
+    try {
+      blk = await provider.getBlock(b, true);
+    } catch {
+      return { verified: false };
+    }
+    const txs = Array.isArray(blk?.prefetchedTransactions)
+      ? blk.prefetchedTransactions
+      : Array.isArray(blk?.transactions)
+        ? blk.transactions
+        : [];
+    for (const entry of txs) {
+      let txObj = entry && typeof entry === "object" ? entry : null;
+      if (!txObj && typeof entry === "string" && typeof provider.getTransaction === "function") {
+        try {
+          txObj = await provider.getTransaction(entry);
+        } catch {
+          return { verified: false };
+        }
+      }
+      if (!txObj) continue;
+      const fromL = String(txObj.from || "").trim().toLowerCase();
+      const nonceNum = Number(txObj.nonce);
+      if (fromL === acctLower && Number.isInteger(nonceNum) && nonceNum === txNonce) {
+        return { verified: true, tx: txObj };
+      }
+    }
+  }
+  return { verified: false };
+}
+
 async function waitForTxReceiptWithTimeout(provider, txOrHash, timeoutMs = DEFAULT_PENDING_WAIT_TIMEOUT_MS) {
   const effectiveTimeout = Math.max(50, Number(timeoutMs) || DEFAULT_PENDING_WAIT_TIMEOUT_MS);
   const txObj = txOrHash && typeof txOrHash === "object" ? txOrHash : null;
@@ -633,6 +714,9 @@ async function casClearInflightIfSameTx(persistStore, scopeKey, waitedTxHash, wa
  */
 export async function reconcileInflightMintTx({
   provider,
+  registryContract = null,
+  targetRegistryAddress = "",
+  account = "",
   persistStore = typeof window !== "undefined" ? window.localStorage : null,
   scopeKey,
   pendingWaitTimeoutMs = DEFAULT_PENDING_WAIT_TIMEOUT_MS,
@@ -681,18 +765,56 @@ export async function reconcileInflightMintTx({
     return { status: "confirmed", receipt: rx2, record: cas.latestRec || initialRec, sameTx: true };
   }
 
-  // Step 3 (outside lock): check mempool + final receipt retry
-  let txInMempool = null;
-  let mempoolQueryFailed = false;
-  if (provider && typeof provider.getTransaction === "function") {
-    try {
-      txInMempool = await provider.getTransaction(waitedTxHash);
-    } catch {
-      mempoolQueryFailed = true;
+  // Step 3 (outside lock): final receipt retry + mempool check + fail-closed Nonce/RBF reconciliation
+  const rxRetry0 = await safeGetTransactionReceipt(provider, waitedTxHash);
+  if (rxRetry0 !== null) {
+    const cas = await casClearInflightIfSameTx(persistStore, scopeKey, waitedTxHash, waitedMintSessionId);
+    if (!cas.sameTx) {
+      return { status: "superseded", receipt: null, record: cas.latestRec, sameTx: false };
     }
-  } else {
-    mempoolQueryFailed = true;
+    if (Number(rxRetry0.status) === 0) {
+      return { status: "reverted", receipt: rxRetry0, record: cas.latestRec || initialRec, sameTx: true };
+    }
+    return { status: "confirmed", receipt: rxRetry0, record: cas.latestRec || initialRec, sameTx: true };
   }
+
+  const txLookup3 = await safeGetTransactionWithStatus(provider, waitedTxHash);
+  if (txLookup3.error || txLookup3.tx !== null) {
+    return { status: "pending", receipt: null, record: initialRec, sameTx: true };
+  }
+
+  // NEVER clear pending solely on getTransaction === null & getTransactionReceipt === null!
+  // Reconcile confirmBlk + latestNonce > txNonce + GenomicDataRegistered RBF replacement.
+  const recAccount = String(initialRec.account || account || "").trim();
+  const txNonce = Number(initialRec.txNonce);
+  if (
+    !recAccount ||
+    !Number.isInteger(txNonce) ||
+    txNonce < 0 ||
+    !provider ||
+    typeof provider.getBlockNumber !== "function" ||
+    typeof provider.getTransactionCount !== "function"
+  ) {
+    return { status: "pending", receipt: null, record: initialRec, sameTx: true };
+  }
+
+  let confirmBlk = 0;
+  let latestNonce = -1;
+  try {
+    confirmBlk = Number(await provider.getBlockNumber());
+    if (!Number.isInteger(confirmBlk) || confirmBlk < 0) {
+      return { status: "pending", receipt: null, record: initialRec, sameTx: true };
+    }
+    latestNonce = Number(await provider.getTransactionCount(recAccount, confirmBlk));
+  } catch {
+    return { status: "pending", receipt: null, record: initialRec, sameTx: true };
+  }
+
+  if (!Number.isInteger(latestNonce) || latestNonce <= txNonce) {
+    return { status: "pending", receipt: null, record: initialRec, sameTx: true };
+  }
+
+  // latestNonce > txNonce -> nonce was consumed on-chain! Check final receipt for original txHash first.
   const rxRetry = await safeGetTransactionReceipt(provider, waitedTxHash);
   if (rxRetry !== null) {
     const cas = await casClearInflightIfSameTx(persistStore, scopeKey, waitedTxHash, waitedMintSessionId);
@@ -705,22 +827,97 @@ export async function reconcileInflightMintTx({
     return { status: "confirmed", receipt: rxRetry, record: cas.latestRec || initialRec, sameTx: true };
   }
 
-  if (mempoolQueryFailed || txInMempool !== null) {
-    return { status: "pending", receipt: null, record: initialRec, sameTx: true };
+  const regAddr = String(initialRec.registryAddress || targetRegistryAddress || registryContract?.target || "").trim();
+  const fromBlk = Math.max(0, Number(initialRec.txBlockFloor) || 0);
+  if (regAddr && fromBlk <= confirmBlk) {
+    const regReader =
+      registryContract &&
+      String(registryContract.target || registryContract.address || "").trim().toLowerCase() === regAddr.toLowerCase() &&
+      typeof registryContract.queryFilter === "function"
+        ? registryContract
+        : new ethers.Contract(regAddr, GenomicsRegistryABI, provider);
+    try {
+      const evFilter = regReader.filters.GenomicDataRegistered(null, null, recAccount);
+      const logs = await queryFilterChunked(regReader, evFilter, fromBlk, confirmBlk);
+      for (const log of logs) {
+        if (String(log?.address || "").trim().toLowerCase() !== regAddr.toLowerCase()) continue;
+        const candHash = String(log.transactionHash || "").trim();
+        if (!candHash) continue;
+        const candTxRes = await safeGetTransactionWithStatus(provider, candHash);
+        if (candTxRes.error || !candTxRes.tx) {
+          return { status: "pending", receipt: null, record: initialRec, sameTx: true };
+        }
+        if (
+          String(candTxRes.tx.from || "").trim().toLowerCase() !== recAccount.toLowerCase() ||
+          Number(candTxRes.tx.nonce) !== txNonce
+        ) {
+          continue;
+        }
+        const candRx = await safeGetTransactionReceipt(provider, candHash);
+        if (!candRx) {
+          return { status: "pending", receipt: null, record: initialRec, sameTx: true };
+        }
+        if (Number(candRx.status) === 0) {
+          const cas = await casClearInflightIfSameTx(persistStore, scopeKey, waitedTxHash, waitedMintSessionId);
+          if (!cas.sameTx) {
+            return { status: "superseded", receipt: null, record: cas.latestRec, sameTx: false };
+          }
+          return { status: "reverted", receipt: candRx, record: cas.latestRec || initialRec, sameTx: true };
+        }
+        const mintedId = Number(log?.args?.dataId ?? log?.args?.[0] ?? 0);
+        if (Number.isInteger(mintedId) && mintedId > 0 && typeof regReader.getGenomicData === "function") {
+          const ds = await regReader.getGenomicData(mintedId);
+          if (bundleMatchesInflightRecord(ds, initialRec)) {
+            const cas = await casClearInflightIfSameTx(persistStore, scopeKey, waitedTxHash, waitedMintSessionId);
+            if (!cas.sameTx) {
+              return { status: "superseded", receipt: null, record: cas.latestRec, sameTx: false };
+            }
+            return {
+              status: "confirmed",
+              replacedByRbf: true,
+              dataId: mintedId,
+              receipt: candRx,
+              record: cas.latestRec || initialRec,
+              sameTx: true,
+            };
+          }
+        }
+        const casOther = await casClearInflightIfSameTx(persistStore, scopeKey, waitedTxHash, waitedMintSessionId);
+        if (!casOther.sameTx) {
+          return { status: "superseded", receipt: null, record: casOther.latestRec, sameTx: false };
+        }
+        return { status: "nonce_replaced_other", receipt: candRx, record: casOther.latestRec || initialRec, sameTx: true };
+      }
+    } catch {
+      return { status: "pending", receipt: null, record: initialRec, sameTx: true };
+    }
   }
 
-  // Explicitly dropped (getTransaction === null && getTransactionReceipt === null): CAS-clear
-  const cas = await casClearInflightIfSameTx(persistStore, scopeKey, waitedTxHash, waitedMintSessionId);
-  if (!cas.sameTx) {
-    return { status: "superseded", receipt: null, record: cas.latestRec, sameTx: false };
+  // Fallback within finite 256-block window: directly verify a non-matching tx consumed (recAccount, txNonce)
+  const verifiedOther = await verifyTxNonceConsumedByOtherTx({
+    provider,
+    recAccount,
+    txNonce,
+    fromBlk,
+    confirmBlk,
+  });
+  if (verifiedOther.verified) {
+    const cas = await casClearInflightIfSameTx(persistStore, scopeKey, waitedTxHash, waitedMintSessionId);
+    if (!cas.sameTx) {
+      return { status: "superseded", receipt: null, record: cas.latestRec, sameTx: false };
+    }
+    return { status: "nonce_replaced_other", receipt: null, record: cas.latestRec || initialRec, sameTx: true };
   }
-  return { status: "dropped", receipt: null, record: cas.latestRec || initialRec, sameTx: true };
+
+  return { status: "pending", receipt: null, record: initialRec, sameTx: true };
 }
 
 async function broadcastAndAwaitMintTx({
   scopeKey,
   persistStore,
   provider,
+  chainId = 31337,
+  registryAddress = "",
   account,
   mintSessionId,
   bundleMeta,
@@ -729,20 +926,28 @@ async function broadcastAndAwaitMintTx({
 }) {
   let tx = null;
   let waitedTxHash = "";
+  const txBlockFloor = await safeGetBlockNumber(provider);
   await executeSerializedTx(account, async () => {
     await withInflightMintTxLock(scopeKey, async () => {
       const existing = readInflightMintTxRecord(persistStore, scopeKey);
       if (existing && existing.registerTxHash) {
         throw new Error(
-          `In-flight registration transaction (${existing.registerTxHash}) is already pending for this dataset.`
+          `In-flight registration transaction (${existing.registerTxHash}) is already pending for this account/registry.`
         );
       }
       tx = await broadcastTxFn();
       waitedTxHash = String(tx?.hash || "").trim();
+      const txNonce = Number(tx?.nonce);
       if (waitedTxHash) {
         writeInflightMintTxRecord(persistStore, scopeKey, {
           mintSessionId,
+          chainId: Number(chainId || 31337),
+          registryAddress: String(registryAddress || "").trim().toLowerCase(),
+          account: String(account || "").trim().toLowerCase(),
           registerTxHash: waitedTxHash,
+          txNonce: Number.isInteger(txNonce) && txNonce >= 0 ? txNonce : null,
+          txBlockFloor,
+          txSubmittedAt: Date.now(),
           status: "pending",
           updatedAt: Date.now(),
           ...bundleMeta,
@@ -750,6 +955,22 @@ async function broadcastAndAwaitMintTx({
       }
     });
   });
+
+  if (waitedTxHash && mintSessionId && bundleMeta?.rawCid) {
+    const recCids = [bundleMeta.rawCid, bundleMeta.summaryCid, bundleMeta.metadataCid].filter(Boolean);
+    if (recCids.length > 0) {
+      await recordMintSessionUploadReceipt({
+        account,
+        chainId,
+        registryAddress,
+        kuboOrigin: getKuboRpcEndpoint(),
+        mintSessionId,
+        cids: recCids,
+        stage: "registering",
+        registerTxHash: waitedTxHash,
+      }).catch(() => {});
+    }
+  }
 
   // Lock is strictly released BEFORE awaiting waitForTransaction!
   let rx = null;
@@ -773,7 +994,7 @@ async function broadcastAndAwaitMintTx({
     return rx;
   }
 
-  // Timed out waiting for receipt: verify final receipt / mempool without clearing still-pending tx
+  // Timed out waiting for receipt: check final receipt, otherwise KEEP pending record for Nonce/RBF reconciliation!
   if (waitedTxHash) {
     const rxRetry = await safeGetTransactionReceipt(provider, waitedTxHash);
     if (rxRetry !== null) {
@@ -782,21 +1003,6 @@ async function broadcastAndAwaitMintTx({
         throw new Error(`Registration transaction reverted on-chain (${waitedTxHash}).`);
       }
       return rxRetry;
-    }
-    let txObj = null;
-    let mempoolErr = false;
-    if (provider && typeof provider.getTransaction === "function") {
-      try {
-        txObj = await provider.getTransaction(waitedTxHash);
-      } catch {
-        mempoolErr = true;
-      }
-    } else {
-      mempoolErr = true;
-    }
-    if (!mempoolErr && txObj === null) {
-      await casClearInflightIfSameTx(persistStore, scopeKey, waitedTxHash, mintSessionId);
-      throw new Error(`Registration transaction (${waitedTxHash}) was dropped from mempool before confirmation.`);
     }
     throw new Error(
       `Registration transaction (${waitedTxHash}) is still pending on-chain after ${pendingWaitTimeoutMs}ms. Retry publish to reconcile without re-uploading.`
@@ -807,16 +1013,13 @@ async function broadcastAndAwaitMintTx({
 
 /**
  * IPFS-06: Read-only 3-CID pin verification AFTER receipt `status === 1`.
- * NEVER calls `resume_check_and_hold` or `checkAndHoldLocalKuboMintSessionPins`.
- * Distinguishes:
- *  - Available: `{ ipfsAvailable: true, ipfsStatus: "available", missingCids: [] }`
- *  - Missing: `{ ipfsAvailable: false, ipfsStatus: "missing", warningCode: "REGISTERED_ONCHAIN_IPFS_UNAVAILABLE", missingCids }`
- *  - Unverified (429/502/timeout/network/SIWE reject): `{ ipfsAvailable: null, ipfsStatus: "unverified", warningCode: "REGISTERED_ONCHAIN_IPFS_UNVERIFIED", missingCids: [] }`
+ * Requires ALL 3 distinct CIDs (raw, summary, metadata); never marks partial CID subsets "available".
  */
 export async function verifyRegisteredBundleAvailabilityReadOnly({
   gatewayUrl = "",
   kuboRpc = null,
   signer = null,
+  registryContract = null,
   account = "",
   chainId = 31337,
   registryAddress = "",
@@ -824,10 +1027,30 @@ export async function verifyRegisteredBundleAvailabilityReadOnly({
   mintSessionId = "",
   cids = [],
 } = {}) {
-  const cleanCids = Array.isArray(cids)
-    ? cids.map((c) => (typeof c === "string" ? c.trim() : "")).filter(Boolean)
+  let cleanCids = Array.isArray(cids)
+    ? Array.from(new Set(cids.map((c) => (typeof c === "string" ? c.trim() : "")).filter(Boolean)))
     : [];
-  if (cleanCids.length === 0) {
+  const parsedDataId = Number(dataId);
+  if (
+    cleanCids.length < 3 &&
+    registryContract &&
+    typeof registryContract.getGenomicData === "function" &&
+    Number.isInteger(parsedDataId) &&
+    parsedDataId > 0
+  ) {
+    try {
+      const ds = await registryContract.getGenomicData(parsedDataId);
+      const onChainCids = [
+        ds?.rawCiphertextCid ?? ds?.[2] ?? "",
+        ds?.summaryCiphertextCid ?? ds?.[3] ?? "",
+        ds?.metadataCid ?? ds?.[4] ?? "",
+      ]
+        .map((c) => (typeof c === "string" ? c.trim() : ""))
+        .filter(Boolean);
+      cleanCids = Array.from(new Set([...cleanCids, ...onChainCids]));
+    } catch {}
+  }
+  if (cleanCids.length < 3) {
     return {
       ipfsAvailable: null,
       ipfsStatus: "unverified",
@@ -837,7 +1060,6 @@ export async function verifyRegisteredBundleAvailabilityReadOnly({
   }
   const hasPrivateGw = isPrivateIpfsGatewayConfigured(gatewayUrl || null);
   if (hasPrivateGw) {
-    const parsedDataId = Number(dataId);
     if (!signer || typeof signer.signMessage !== "function" || !Number.isInteger(parsedDataId) || parsedDataId <= 0) {
       return {
         ipfsAvailable: null,
@@ -1122,12 +1344,14 @@ export async function publishGenomicDataset({
     chainId: resolvedChainIdForScope,
     registryAddress: targetRegistryAddress,
     account,
-    plaintextFingerprint,
   });
 
   if (persistStore) {
     const reconcileRes = await reconcileInflightMintTx({
       provider: signer.provider,
+      registryContract: registryWithSigner,
+      targetRegistryAddress,
+      account,
       persistStore,
       scopeKey: inflightScopeKey,
       pendingWaitTimeoutMs,
@@ -1174,7 +1398,8 @@ export async function publishGenomicDataset({
           }
         }
       }
-      const mintedDataId = persistMintedBlindTagsToSession(reconcileRes.receipt);
+      const parsedMintedDataId = persistMintedBlindTagsToSession(reconcileRes.receipt);
+      const mintedDataId = parsedMintedDataId ?? reconcileRes.dataId ?? null;
       if (account && rec.rawCid) {
         let recSalt = userProvidedSalt;
         if (!recSalt) {
@@ -1193,6 +1418,7 @@ export async function publishGenomicDataset({
         gatewayUrl: getExplicitKuboGatewayEndpoint(),
         kuboRpc: getKuboRpcEndpoint(),
         signer,
+        registryContract: registryWithSigner,
         account,
         chainId: resolvedChainIdForScope,
         registryAddress: targetRegistryAddress,
@@ -1309,6 +1535,8 @@ export async function publishGenomicDataset({
           scopeKey: inflightScopeKey,
           persistStore,
           provider: signer.provider,
+          chainId: resolvedChainId,
+          registryAddress: targetRegistryAddress,
           account,
           mintSessionId: resumedSessionId,
           bundleMeta: {
@@ -1365,6 +1593,7 @@ export async function publishGenomicDataset({
           gatewayUrl: getExplicitKuboGatewayEndpoint(),
           kuboRpc: getKuboRpcEndpoint(),
           signer,
+          registryContract: registryWithSigner,
           account,
           chainId: resolvedChainId,
           registryAddress: targetRegistryAddress,
@@ -1512,13 +1741,15 @@ export async function publishGenomicDataset({
     uploadAuthCtx
   );
   const rawCid = rawUpload?.cid || rawUpload;
-  // FE-02: Emit WIRE_TRANSMITTED only AFTER encrypted raw ciphertext has actually finished transmitting over HTTP
+  // FE-02: Emit 1/3 RAW_UPLOADED after raw payload HTTP upload; hold WIRE_TRANSMITTED until 3/3 metaUpload completes!
   if (typeof onEncryptionTelemetry === "function" && preparedTelemetryParams) {
     onEncryptionTelemetry(
       measureCiphertextWireTelemetry({
         ...preparedTelemetryParams,
         rawCid,
-        sessionStage: "WIRE_TRANSMITTED"
+        uploadedArtifactCount: 1,
+        totalArtifactCount: 3,
+        sessionStage: "RAW_UPLOADED"
       })
     );
   }
@@ -1530,6 +1761,18 @@ export async function publishGenomicDataset({
     uploadAuthCtx
   );
   const summaryCid = summaryUpload?.cid || summaryUpload;
+  if (typeof onEncryptionTelemetry === "function" && preparedTelemetryParams) {
+    onEncryptionTelemetry(
+      measureCiphertextWireTelemetry({
+        ...preparedTelemetryParams,
+        rawCid,
+        summaryCid,
+        uploadedArtifactCount: 2,
+        totalArtifactCount: 3,
+        sessionStage: "SUMMARY_UPLOADED"
+      })
+    );
+  }
 
   const actualFileSize = fileSize || (rawFileBlob ? rawFileBlob.size : (encryptedRaw.totalPlaintextSize || (typeof rawFileText === "string" ? new TextEncoder().encode(rawFileText).length : 0)));
 
@@ -1579,6 +1822,19 @@ export async function publishGenomicDataset({
   });
   const metaUpload = await uploadPhenopacketMetadata(phenopacket, null, uploadAuthCtx);
   const metadataCid = metaUpload?.cid || metaUpload;
+  if (typeof onEncryptionTelemetry === "function" && preparedTelemetryParams) {
+    onEncryptionTelemetry(
+      measureCiphertextWireTelemetry({
+        ...preparedTelemetryParams,
+        rawCid,
+        summaryCid,
+        metadataCid,
+        uploadedArtifactCount: 3,
+        totalArtifactCount: 3,
+        sessionStage: "WIRE_TRANSMITTED"
+      })
+    );
+  }
   const phenopacketBytes = new TextEncoder().encode(JSON.stringify(phenopacket, null, 2));
   const metadataHash = await computeDataHash(phenopacketBytes);
 
@@ -1749,6 +2005,8 @@ export async function publishGenomicDataset({
         scopeKey: inflightScopeKey,
         persistStore,
         provider: signer.provider,
+        chainId: activeChainId,
+        registryAddress: targetRegistryAddress,
         account,
         mintSessionId,
         bundleMeta: freshBundleMeta,
@@ -1774,6 +2032,8 @@ export async function publishGenomicDataset({
         scopeKey: inflightScopeKey,
         persistStore,
         provider: signer.provider,
+        chainId: activeChainId,
+        registryAddress: targetRegistryAddress,
         account,
         mintSessionId,
         bundleMeta: freshBundleMeta,
@@ -1793,6 +2053,8 @@ export async function publishGenomicDataset({
         scopeKey: inflightScopeKey,
         persistStore,
         provider: signer.provider,
+        chainId: activeChainId,
+        registryAddress: targetRegistryAddress,
         account,
         mintSessionId,
         bundleMeta: freshBundleMeta,
@@ -1867,6 +2129,7 @@ export async function publishGenomicDataset({
     gatewayUrl: getExplicitKuboGatewayEndpoint(),
     kuboRpc: getKuboRpcEndpoint(),
     signer,
+    registryContract: registryWithSigner,
     account,
     chainId: activeChainId,
     registryAddress: targetRegistryAddress,

@@ -1630,7 +1630,7 @@ export async function verifyKuboPrivateNetworkConfig(customRpc = null, options =
   const rpcBase = stripTrailingKuboApiV0(kuboRpc);
   let cfgRes;
   try {
-    cfgRes = await fetch(`${rpcBase}/api/v0/config/show`, {
+    cfgRes = await fetchLocalKuboRpcApi(rpcBase, "config/show", {
       method: "POST",
       signal: AbortSignal.timeout(Number(options?.timeoutMs) > 0 ? Number(options.timeoutMs) : 4000),
     });
@@ -1665,7 +1665,7 @@ export async function verifyKuboPrivateNetworkConfig(customRpc = null, options =
   let peersCheckOk = false;
   let peersErrorDetail = "";
   try {
-    const peersRes = await fetch(`${rpcBase}/api/v0/swarm/peers`, {
+    const peersRes = await fetchLocalKuboRpcApi(rpcBase, "swarm/peers", {
       method: "POST",
       signal: AbortSignal.timeout(3000),
     });
@@ -1860,6 +1860,7 @@ export async function recordMintSessionUploadReceipt({
   cids = [],
   stage = "uploaded",
   commitHash = "",
+  registerTxHash = "",
   holdSec = DEFAULT_LOCAL_KUBO_HOLD_SEC,
   maxCommitHoldSec = DEFAULT_LOCAL_KUBO_MAX_COMMIT_HOLD_SEC,
   nowMs = null,
@@ -1905,6 +1906,7 @@ export async function recordMintSessionUploadReceipt({
         multihash: canonicalPinMutexKey(cid),
         stage: String(stage || "uploaded"),
         commitHash: String(commitHash || existing?.commitHash || ""),
+        registerTxHash: String(registerTxHash || existing?.registerTxHash || ""),
         createdAt,
         updatedAt: now,
         holdUntil,
@@ -2021,11 +2023,54 @@ function createCombinedAbortSignal(timeoutMs, externalSignal = null) {
   return { signal: controller.signal, cleanup };
 }
 
+function isHttpBrowserOrigin() {
+  return (
+    typeof window !== "undefined" &&
+    Boolean(window.location) &&
+    typeof window.location.origin === "string" &&
+    /^https?:\/\//i.test(window.location.origin)
+  );
+}
+
+async function fetchLocalKuboRpcApi(rpcBase, apiSubpath, fetchInit = {}) {
+  const cleanSubpath = String(apiSubpath || "").replace(/^\/+/, "");
+  const directUrl = rpcBase === "/ipfs-rpc"
+    ? (DEFAULT_KUBO_RPC ? `${DEFAULT_KUBO_RPC}/api/v0/${cleanSubpath}` : `/ipfs-rpc/${cleanSubpath}`)
+    : `${rpcBase}/api/v0/${cleanSubpath}`;
+  const isBrowser = typeof window !== "undefined";
+  const isLocalDefault = isLocalRawKuboRpc(rpcBase);
+  if (!isBrowser || !isLocalDefault) {
+    return await fetch(directUrl, fetchInit);
+  }
+  const proxyUrl = `/ipfs-rpc/${cleanSubpath}`;
+  let res = null;
+  let proxyErr = null;
+  try {
+    res = await fetch(proxyUrl, fetchInit);
+  } catch (err) {
+    proxyErr = err;
+    res = null;
+  }
+  if (proxyErr) {
+    if (!isHttpBrowserOrigin() && directUrl !== proxyUrl) {
+      return await fetch(directUrl, fetchInit);
+    }
+    throw proxyErr;
+  }
+  const isHtmlFallback =
+    Boolean(res?.ok) &&
+    (res.headers?.get?.("content-type") || "").toLowerCase().includes("text/html");
+  if ((res.status === 404 || res.status === 405 || res.status === 501 || isHtmlFallback) && directUrl !== proxyUrl) {
+    return await fetch(directUrl, fetchInit);
+  }
+  return res;
+}
+
 async function queryLocalKuboRecursivePinSet(rpcBase, options = {}) {
   const { signal, cleanup } = createCombinedAbortSignal(8000, options?.signal || null);
   let res;
   try {
-    res = await fetch(`${rpcBase}/api/v0/pin/ls?type=recursive`, {
+    res = await fetchLocalKuboRpcApi(rpcBase, "pin/ls?type=recursive", {
       method: "POST",
       signal,
     });
@@ -2523,7 +2568,7 @@ export async function gcUnreferencedOrphanPins({
       if (typeof preUnpinHook === "function") {
         await preUnpinHook(cid);
       }
-      const rmRes = await fetch(`${rpcBase}/api/v0/pin/rm?arg=${encodeURIComponent(cid)}`, {
+      const rmRes = await fetchLocalKuboRpcApi(rpcBase, `pin/rm?arg=${encodeURIComponent(cid)}`, {
         method: "POST",
         signal: AbortSignal.timeout(10_000),
       });

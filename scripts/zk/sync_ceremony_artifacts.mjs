@@ -103,6 +103,65 @@ export async function acquireCeremonySyncLock(
   }
 }
 
+function sha256HexFile(filePath) {
+  if (!filePath || !fs.existsSync(filePath)) return null;
+  const st = fs.statSync(filePath);
+  if (!st.isFile()) return null;
+  return `0x${crypto.createHash("sha256").update(fs.readFileSync(filePath)).digest("hex")}`.toLowerCase();
+}
+
+function writeFileFsyncSync(filePath, content) {
+  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  const fd = fs.openSync(filePath, "w");
+  try {
+    fs.writeFileSync(fd, content);
+    fs.fsyncSync(fd);
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+function writeJsonInsideStateDirSync(destPath, obj) {
+  const dir = path.dirname(destPath);
+  fs.mkdirSync(dir, { recursive: true });
+  const tmpPath = path.join(dir, `.${path.basename(destPath)}.tmp.${process.pid}.${crypto.randomBytes(6).toString("hex")}`);
+  try {
+    writeFileFsyncSync(tmpPath, JSON.stringify(obj, null, 2));
+    fs.renameSync(tmpPath, destPath);
+  } catch (err) {
+    try {
+      if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+    } catch {}
+    throw err;
+  }
+}
+
+function moveStagedFileToTarget(stagedPath, targetPath) {
+  fs.mkdirSync(path.dirname(targetPath), { recursive: true });
+  try {
+    fs.renameSync(stagedPath, targetPath);
+  } catch (err) {
+    if (err?.code === "EXDEV") {
+      fs.copyFileSync(stagedPath, targetPath);
+      fs.unlinkSync(stagedPath);
+    } else {
+      throw err;
+    }
+  }
+}
+
+function cleanupRecoveryDirs(absStateDir, journal) {
+  for (const key of ["stagingDir", "backupDir"]) {
+    const rawDir = journal?.[key];
+    if (rawDir) {
+      const absDir = path.resolve(String(rawDir));
+      if (absDir.startsWith(absStateDir + path.sep) && fs.existsSync(absDir)) {
+        fs.rmSync(absDir, { recursive: true, force: true });
+      }
+    }
+  }
+}
+
 export function checkAndRecoverCeremonyJournal(
   stateDir = DEFAULT_CEREMONY_SYNC_STATE_DIR,
   { allowClearUnbacked = false } = {}
@@ -130,45 +189,83 @@ export function checkAndRecoverCeremonyJournal(
     }
     throw new Error(`Unfinished ceremony sync journal detected at ${journalPath} without recoverable backups.`);
   }
-  for (const entry of entries) {
-    const targetPath = path.resolve(String(entry?.targetPath || ""));
-    if (!targetPath) {
-      throw new Error(`Invalid targetPath in ceremony sync journal: ${journalPath}`);
-    }
-    if (entry.existedBefore) {
-      const backupPath = path.resolve(String(entry?.backupPath || ""));
-      if (!backupPath.startsWith(absStateDir + path.sep) || !fs.existsSync(backupPath)) {
-        throw new Error(`Missing backup artifact ${backupPath} for unfinished ceremony sync journal ${journalPath}`);
+
+  // Checksum-based roll-forward vs roll-back decision
+  const hasAllTargetChecksums = entries.every(
+    (e) => typeof e?.targetSha256 === "string" && e.targetSha256.startsWith("0x")
+  );
+  if (hasAllTargetChecksums) {
+    const inspected = entries.map((entry) => {
+      const targetPath = path.resolve(String(entry?.targetPath || ""));
+      const stagedPath = entry?.stagedPath ? path.resolve(String(entry.stagedPath)) : "";
+      const diskSha = targetPath ? sha256HexFile(targetPath) : null;
+      const stagedSha =
+        stagedPath && stagedPath.startsWith(absStateDir + path.sep) ? sha256HexFile(stagedPath) : null;
+      return {
+        entry,
+        targetPath,
+        stagedPath,
+        alreadyAtTarget: Boolean(diskSha && diskSha === entry.targetSha256.toLowerCase()),
+        stageReady: Boolean(stagedSha && stagedSha === entry.targetSha256.toLowerCase()),
+      };
+    });
+    const anyTargetUpdated = inspected.some((x) => x.alreadyAtTarget);
+    const allDone = inspected.every((x) => x.alreadyAtTarget);
+    const canRollForward = allDone || (anyTargetUpdated && inspected.every((x) => x.alreadyAtTarget || x.stageReady));
+    if (canRollForward) {
+      for (const item of inspected) {
+        if (!item.alreadyAtTarget) {
+          moveStagedFileToTarget(item.stagedPath, item.targetPath);
+        }
+        const postSha = sha256HexFile(item.targetPath);
+        if (!postSha || postSha !== item.entry.targetSha256.toLowerCase()) {
+          throw new Error(`Roll-forward checksum verification failed for ${item.targetPath}`);
+        }
       }
-      atomicWriteFileSync(targetPath, fs.readFileSync(backupPath));
-    } else if (fs.existsSync(targetPath)) {
-      fs.unlinkSync(targetPath);
+      cleanupRecoveryDirs(absStateDir, journal);
+      fs.unlinkSync(journalPath);
+      return { recovered: true, mode: "rolled_forward", journalPath };
     }
   }
-  if (journal.backupDir) {
-    const absBackupDir = path.resolve(String(journal.backupDir));
-    if (absBackupDir.startsWith(absStateDir + path.sep) && fs.existsSync(absBackupDir)) {
-      fs.rmSync(absBackupDir, { recursive: true, force: true });
+
+  // Roll-back via verified backups (staging copy inside stateDir, zero .tmp in targetDir)
+  const restoreStageDir = path.join(absStateDir, "staging", `recover-${process.pid}-${crypto.randomBytes(4).toString("hex")}`);
+  fs.mkdirSync(restoreStageDir, { recursive: true });
+  try {
+    for (let idx = 0; idx < entries.length; idx += 1) {
+      const entry = entries[idx];
+      const targetPath = path.resolve(String(entry?.targetPath || ""));
+      if (!targetPath) {
+        throw new Error(`Invalid targetPath in ceremony sync journal: ${journalPath}`);
+      }
+      if (entry.existedBefore) {
+        const backupPath = path.resolve(String(entry?.backupPath || ""));
+        if (!backupPath.startsWith(absStateDir + path.sep) || !fs.existsSync(backupPath)) {
+          throw new Error(`Missing backup artifact ${backupPath} for unfinished ceremony sync journal ${journalPath}`);
+        }
+        const expectedPrevSha = typeof entry.prevSha256 === "string" ? entry.prevSha256.toLowerCase() : "";
+        const actualBackupSha = sha256HexFile(backupPath);
+        if (expectedPrevSha && actualBackupSha !== expectedPrevSha) {
+          throw new Error(`Backup checksum mismatch for ${backupPath} (${actualBackupSha} != ${expectedPrevSha})`);
+        }
+        const diskSha = sha256HexFile(targetPath);
+        if (!diskSha || diskSha !== actualBackupSha) {
+          const stagedRestore = path.join(restoreStageDir, `${idx}_${path.basename(targetPath)}.restore`);
+          fs.copyFileSync(backupPath, stagedRestore);
+          moveStagedFileToTarget(stagedRestore, targetPath);
+        }
+      } else if (fs.existsSync(targetPath)) {
+        fs.unlinkSync(targetPath);
+      }
+    }
+  } finally {
+    if (fs.existsSync(restoreStageDir)) {
+      fs.rmSync(restoreStageDir, { recursive: true, force: true });
     }
   }
+  cleanupRecoveryDirs(absStateDir, journal);
   fs.unlinkSync(journalPath);
   return { recovered: true, mode: "restored_backups", journalPath };
-}
-
-function atomicWriteFileSync(destPath, content) {
-  const dir = path.dirname(destPath);
-  fs.mkdirSync(dir, { recursive: true });
-  const tmpName = `.${path.basename(destPath)}.tmp.${process.pid}.${crypto.randomBytes(6).toString("hex")}`;
-  const tmpPath = path.join(dir, tmpName);
-  try {
-    fs.writeFileSync(tmpPath, content);
-    fs.renameSync(tmpPath, destPath);
-  } catch (err) {
-    try {
-      if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
-    } catch {}
-    throw err;
-  }
 }
 
 function parseCliArgs(argv) {
@@ -300,66 +397,80 @@ export async function syncCeremonyArtifacts({
       await terminateGroth16Prover();
     }
 
+    const vkPayloadBytes = Buffer.from(JSON.stringify(exportedVk, null, 2) + "\n", "utf8");
+    const plannedUpdates = [
+      { targetPath: destZkey, content: zkeyBytes },
+      { targetPath: destVk, content: vkPayloadBytes },
+    ];
+
+    // Pre-validate proverFile & prepare its updated content BEFORE mutating disk or creating staging/journal
+    if (updateProver) {
+      if (!absProverFile || !fs.existsSync(absProverFile)) {
+        throw new Error(`Missing proverFile for ceremony sync: ${absProverFile || "(empty)"}`);
+      }
+      const origProver = fs.readFileSync(absProverFile, "utf8");
+      const reZkey = /(export\s+const\s+EXPECTED_ZKEY_SHA256\s*=\s*")0x[0-9a-fA-F]{64}(";)/;
+      const reVk = /(export\s+const\s+EXPECTED_VK_HASH\s*=\s*")0x[0-9a-fA-F]{64}(";)/;
+      if (!reZkey.test(origProver) || !reVk.test(origProver)) {
+        throw new Error(`Unable to locate EXPECTED_ZKEY_SHA256 / EXPECTED_VK_HASH constants in ${absProverFile}`);
+      }
+      const nextProver = origProver
+        .replace(reZkey, `$1${zkeySha256}$2`)
+        .replace(reVk, `$1${vkHash}$2`);
+      plannedUpdates.push({
+        targetPath: absProverFile,
+        content: Buffer.from(nextProver, "utf8"),
+      });
+    }
+
     if (!dryRun) {
-      // 3. Record recovery journal outside frontend/public/ BEFORE mutating target files
+      // 3. Stage all files + backups + recovery journal strictly OUTSIDE frontend/public/ (inside absStateDir)
       const runId = `${process.pid}-${Date.now()}-${crypto.randomBytes(4).toString("hex")}`;
+      const stagingDir = path.join(absStateDir, "staging", runId);
       const backupDir = path.join(absStateDir, "backups", runId);
       const journalPath = path.join(absStateDir, "journal.json");
+      fs.mkdirSync(stagingDir, { recursive: true });
       fs.mkdirSync(backupDir, { recursive: true });
 
-      const targetsToTrack = [destZkey, destVk];
-      if (updateProver && absProverFile && fs.existsSync(absProverFile)) {
-        targetsToTrack.push(absProverFile);
-      }
-      const journalEntries = targetsToTrack.map((targetPath, idx) => {
-        const existedBefore = fs.existsSync(targetPath);
-        const backupPath = existedBefore ? path.join(backupDir, `${idx}_${path.basename(targetPath)}.bak`) : "";
+      const journalEntries = plannedUpdates.map((item, idx) => {
+        const existedBefore = fs.existsSync(item.targetPath);
+        const prevSha256 = existedBefore ? sha256HexFile(item.targetPath) : null;
+        const backupPath = existedBefore ? path.join(backupDir, `${idx}_${path.basename(item.targetPath)}.bak`) : "";
         if (existedBefore) {
-          fs.copyFileSync(targetPath, backupPath);
+          fs.copyFileSync(item.targetPath, backupPath);
         }
-        return { targetPath, backupPath, existedBefore };
+        const stagedPath = path.join(stagingDir, `${idx}_${path.basename(item.targetPath)}.staged`);
+        writeFileFsyncSync(stagedPath, item.content);
+        const targetSha256 = `0x${crypto.createHash("sha256").update(item.content).digest("hex")}`.toLowerCase();
+        return {
+          targetPath: item.targetPath,
+          stagedPath,
+          backupPath,
+          existedBefore,
+          prevSha256,
+          targetSha256,
+        };
       });
-      atomicWriteFileSync(
-        journalPath,
-        JSON.stringify(
-          {
-            status: "in_progress",
-            pid: process.pid,
-            startedAt: new Date().toISOString(),
-            backupDir,
-            zkeySha256,
-            vkHash,
-            entries: journalEntries,
-          },
-          null,
-          2
-        )
-      );
+      writeJsonInsideStateDirSync(journalPath, {
+        status: "in_progress",
+        pid: process.pid,
+        startedAt: new Date().toISOString(),
+        stagingDir,
+        backupDir,
+        zkeySha256,
+        vkHash,
+        entries: journalEntries,
+      });
 
       try {
-        // 4. Atomic writes via temp-file + rename to canonical frontend/public/zk targets
-        atomicWriteFileSync(destZkey, zkeyBytes);
-        atomicWriteFileSync(destVk, JSON.stringify(exportedVk, null, 2) + "\n");
-
-        // 5. Optional atomic update of EXPECTED_ZKEY_SHA256 & EXPECTED_VK_HASH (NEVER touching KNOWN_DEV_LOCAL_VK_HASH!)
-        if (updateProver && absProverFile && fs.existsSync(absProverFile)) {
-          const origProver = fs.readFileSync(absProverFile, "utf8");
-          const reZkey = /(export\s+const\s+EXPECTED_ZKEY_SHA256\s*=\s*")0x[0-9a-fA-F]{64}(";)/;
-          const reVk = /(export\s+const\s+EXPECTED_VK_HASH\s*=\s*")0x[0-9a-fA-F]{64}(";)/;
-          if (!reZkey.test(origProver) || !reVk.test(origProver)) {
-            throw new Error(`Unable to locate EXPECTED_ZKEY_SHA256 / EXPECTED_VK_HASH constants in ${absProverFile}`);
-          }
-          const nextProver = origProver
-            .replace(reZkey, `$1${zkeySha256}$2`)
-            .replace(reVk, `$1${vkHash}$2`);
-          if (nextProver !== origProver) {
-            atomicWriteFileSync(absProverFile, nextProver);
-          }
+        // 4. Promote staged files into targets (ZERO .tmp files ever created inside frontend/public/zk/)
+        for (const entry of journalEntries) {
+          moveStagedFileToTarget(entry.stagedPath, entry.targetPath);
         }
 
-        // Clear journal & backups only after all target writes succeeded
+        // Clear journal, staging & backups only after all target moves succeeded
+        cleanupRecoveryDirs(absStateDir, { stagingDir, backupDir });
         if (fs.existsSync(journalPath)) fs.unlinkSync(journalPath);
-        if (fs.existsSync(backupDir)) fs.rmSync(backupDir, { recursive: true, force: true });
       } catch (writeErr) {
         try {
           checkAndRecoverCeremonyJournal(absStateDir);

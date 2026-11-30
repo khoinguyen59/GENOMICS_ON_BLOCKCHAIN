@@ -663,6 +663,8 @@ def validate_ga4gh_phenopacket_v2_schema(phenopacket: dict) -> tuple[bool, list[
         return False, ["Phenopacket must be a JSON object"]
     if "schemaVersion" in phenopacket:
         errors.append("Top-level 'schemaVersion' is invalid in GA4GH v2 (use metaData.phenopacketSchemaVersion)")
+    if "diagnosis" in phenopacket:
+        errors.append("Top-level 'diagnosis' is invalid in GA4GH v2 (use interpretations[].diagnosis)")
     if not isinstance(phenopacket.get("id"), str) or not phenopacket["id"].strip():
         errors.append("Missing required non-empty string field: id")
 
@@ -720,16 +722,70 @@ def validate_ga4gh_phenopacket_v2_schema(phenopacket: dict) -> tuple[bool, list[
                     ):
                         errors.append(f"files[{idx}].fileAttributes must be map<string, string>")
 
+    extra_curies: list[str] = []
+    if "diseases" in phenopacket and phenopacket["diseases"] is not None:
+        diseases = phenopacket["diseases"]
+        if not isinstance(diseases, list):
+            errors.append("diseases must be a list when provided")
+        else:
+            for idx, dentry in enumerate(diseases):
+                if not isinstance(dentry, dict) or not isinstance(dentry.get("term"), dict):
+                    errors.append(f"diseases[{idx}].term must be an OntologyClass object")
+                    continue
+                dterm = dentry["term"]
+                if not isinstance(dterm.get("id"), str) or ":" not in dterm["id"] or not dterm["id"].strip():
+                    errors.append(f"diseases[{idx}].term.id must be a non-empty CURIE string")
+                else:
+                    extra_curies.append(dterm["id"])
+                if not isinstance(dterm.get("label"), str) or not dterm["label"].strip():
+                    errors.append(f"diseases[{idx}].term.label must be a non-empty string")
+
+    if "interpretations" in phenopacket and phenopacket["interpretations"] is not None:
+        interps = phenopacket["interpretations"]
+        if not isinstance(interps, list):
+            errors.append("interpretations must be a list when provided")
+        else:
+            for idx, interp in enumerate(interps):
+                if not isinstance(interp, dict):
+                    errors.append(f"interpretations[{idx}] must be an object")
+                    continue
+                if not isinstance(interp.get("id"), str) or not interp["id"].strip():
+                    errors.append(f"interpretations[{idx}].id must be a non-empty string")
+                if "diagnosis" in interp and interp["diagnosis"] is not None:
+                    diag = interp["diagnosis"]
+                    if not isinstance(diag, dict):
+                        errors.append(f"interpretations[{idx}].diagnosis must be an object")
+                    else:
+                        diag_dis = diag.get("disease")
+                        if (
+                            not isinstance(diag_dis, dict)
+                            or not isinstance(diag_dis.get("id"), str)
+                            or ":" not in diag_dis["id"]
+                            or not diag_dis["id"].strip()
+                        ):
+                            errors.append(f"interpretations[{idx}].diagnosis missing required disease OntologyClass")
+                        else:
+                            extra_curies.append(diag_dis["id"])
+
     meta = phenopacket.get("metaData")
     if not isinstance(meta, dict):
         errors.append("metaData object is required")
     else:
+        created_val = meta.get("created")
+        if not isinstance(created_val, str) or not re.match(
+            r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$",
+            created_val.strip(),
+        ):
+            errors.append("Missing or invalid ISO-8601 metaData.created timestamp")
+        created_by_val = meta.get("createdBy")
+        if not isinstance(created_by_val, str) or not created_by_val.strip():
+            errors.append("Missing required non-empty metaData.createdBy string")
         schema_ver = meta.get("phenopacketSchemaVersion")
         if schema_ver not in ALLOWED_GENOCHAIN_SCHEMA_VERSIONS:
             errors.append(f"Invalid metaData.phenopacketSchemaVersion: {schema_ver!r}")
         resources = meta.get("resources")
-        if not isinstance(resources, list):
-            errors.append("metaData.resources must be a list")
+        if not isinstance(resources, list) or len(resources) == 0:
+            errors.append("metaData.resources must be a non-empty list")
         else:
             declared_prefixes: set[str] = set()
             for idx, res in enumerate(resources):
@@ -742,8 +798,8 @@ def validate_ga4gh_phenopacket_v2_schema(phenopacket: dict) -> tuple[bool, list[
                 if isinstance(res.get("namespacePrefix"), str) and res["namespacePrefix"].strip():
                     declared_prefixes.add(res["namespacePrefix"].strip())
 
-            # Check CURIE prefixes used in phenotypicFeatures and optional subject.taxonomy
-            curies_to_check: list[str] = []
+            # Check CURIE prefixes used in phenotypicFeatures, optional subject.taxonomy, diseases & interpretations
+            curies_to_check: list[str] = list(extra_curies)
             if isinstance(subj, dict) and isinstance(subj.get("taxonomy"), dict) and isinstance(subj["taxonomy"].get("id"), str):
                 curies_to_check.append(subj["taxonomy"]["id"])
             if isinstance(pheno_features, list):
@@ -1019,11 +1075,16 @@ def main():
         ok_pub_pol, errs_pub_pol = validate_genochain_demo_policy(off_public, layer="public")
         assert ok_pub_pol, f"Public GenoChain policy failed: {errs_pub_pol}"
 
-        # Pure GA4GH v2 proto allows omitting optional `subject` & `taxonomy` while accepting "2.0" / "2.0.0"
+        # Pure GA4GH v2 proto allows omitting optional `subject` & `taxonomy` while requiring created, createdBy & non-empty resources
         minimal_ga4gh = {
             "id": "ga4gh-minimal-no-subject",
             "phenotypicFeatures": [],
-            "metaData": {"phenopacketSchemaVersion": "2.0", "resources": []},
+            "metaData": {
+                "created": "2026-11-30T00:00:00Z",
+                "createdBy": "GenoChain-Offline-Demo",
+                "phenopacketSchemaVersion": "2.0",
+                "resources": [off_clinical["metaData"]["resources"][0]],
+            },
         }
         ok_min, errs_min = validate_ga4gh_phenopacket_v2_schema(minimal_ga4gh)
         assert ok_min, f"Minimal GA4GH v2 packet without optional subject/taxonomy should pass schema: {errs_min}"
@@ -1042,10 +1103,16 @@ def main():
         neg2_ok, neg2_errs = validate_genochain_demo_policy(bad_clinical, layer="clinical")
         assert not neg2_ok and neg2_errs, "Negative test 2 failed: INV-11 PATHOGENIC / diseases was not rejected"
 
-        # Negative test 3: Invalid GA4GH v2 schema (missing id + invalid schemaVersion) MUST fail schema validator
-        bad_schema = {"phenotypicFeatures": [], "metaData": {"phenopacketSchemaVersion": "1.0", "resources": []}}
-        neg3_ok, neg3_errs = validate_ga4gh_phenopacket_v2_schema(bad_schema)
-        assert not neg3_ok and neg3_errs, "Negative test 3 failed: invalid GA4GH v2 schema was not rejected"
+        # Negative test 3: Invalid GA4GH v2 schema (missing id/created/createdBy, empty resources, or diagnosis without disease) MUST fail
+        for bad_schema_case in (
+            {"phenotypicFeatures": [], "metaData": {"phenopacketSchemaVersion": "1.0", "resources": []}},
+            {**minimal_ga4gh, "metaData": {**minimal_ga4gh["metaData"], "created": ""}},
+            {**minimal_ga4gh, "metaData": {k: v for k, v in minimal_ga4gh["metaData"].items() if k != "createdBy"}},
+            {**minimal_ga4gh, "metaData": {**minimal_ga4gh["metaData"], "resources": []}},
+            {**minimal_ga4gh, "interpretations": [{"id": "interp-1", "diagnosis": {"genomicInterpretations": []}}]},
+        ):
+            neg3_ok, neg3_errs = validate_ga4gh_phenopacket_v2_schema(bad_schema_case)
+            assert not neg3_ok and neg3_errs, f"Negative schema case unexpectedly passed: {bad_schema_case}"
 
         print(
             "[*] Chế độ --offline-demo: Xác nhận ABI binding, PDF-1.4 đa dòng, AES-256-GCM, RSA-OAEP-2048, "

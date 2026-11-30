@@ -564,7 +564,25 @@ describe("Cluster C5 — ZK Groth16 Verification Key Pinning, Dataset Attestatio
       expect(badZkeyRejected).to.equal(true);
       expect(fs.existsSync(lockPath)).to.equal(false);
 
-      // 6. syncCeremonyArtifacts writes & clears journal strictly inside stateDir (never inside publicDir/zk)
+      // 6. syncCeremonyArtifacts writes & clears journal + staging strictly inside stateDir (ZERO .tmp/.bak in publicDir/zk)
+      //    and rejects missing/invalid proverFile BEFORE mutating destZkey/destVk; also verifies checksum-based roll-forward & roll-back.
+      const prevZkeyHashBeforeFail = fs.readFileSync(path.join(zkDir, "genomic_variant.zkey"));
+      let proverPrecheckRejected = false;
+      try {
+        await syncCeremonyArtifacts({
+          zkeyPath: path.resolve("frontend/public/zk/genomic_variant.zkey"),
+          vkPath: path.resolve("frontend/public/zk/verification_key.json"),
+          targetDir: zkDir,
+          proverFile: path.join(tmpBase, "nonexistent_prover.js"),
+          updateProver: true,
+          stateDir,
+        });
+      } catch (err) {
+        proverPrecheckRejected = /Missing proverFile/i.test(err.message);
+      }
+      expect(proverPrecheckRejected).to.equal(true);
+      expect(fs.readFileSync(path.join(zkDir, "genomic_variant.zkey")).equals(prevZkeyHashBeforeFail)).to.equal(true);
+
       const syncOut = await syncCeremonyArtifacts({
         zkeyPath: path.resolve("frontend/public/zk/genomic_variant.zkey"),
         vkPath: path.resolve("frontend/public/zk/verification_key.json"),
@@ -574,20 +592,72 @@ describe("Cluster C5 — ZK Groth16 Verification Key Pinning, Dataset Attestatio
         stateDir,
       });
       expect(syncOut.zkeySha256).to.equal(EXPECTED_ZKEY_SHA256.toLowerCase());
-      expect(fs.existsSync(path.join(zkDir, "journal.json"))).to.equal(false);
+      expect(fs.readdirSync(zkDir).sort()).to.deep.equal(["genomic_variant.zkey", "verification_key.json"]);
       expect(fs.existsSync(path.join(publicDir, "journal.json"))).to.equal(false);
       expect(fs.existsSync(journalPath)).to.equal(false);
       expect(fs.existsSync(lockPath)).to.equal(false);
 
-      // 7. Vite plugin holds sync.lock continuously from buildStart through closeBundle, and releases on buildEnd(err)
-      const plugin = createCeremonyArtifactLockPlugin({ stateDir, publicDir, lockTimeoutMs: 500 });
-      plugin.configResolved({ publicDir, command: "build" });
+      // 6b. Checksum-based roll-forward recovery: target 1 already promoted, target 2 verified in stateDir/staging
+      const { checkAndRecoverCeremonyJournal } = await import("../scripts/zk/sync_ceremony_artifacts.mjs");
+      const cryptoNode = await import("node:crypto");
+      const rfStageDir = path.join(stateDir, "staging", "rf1");
+      const rfBackupDir = path.join(stateDir, "backups", "rf1");
+      fs.mkdirSync(rfStageDir, { recursive: true });
+      fs.mkdirSync(rfBackupDir, { recursive: true });
+      const rfStagedVk = path.join(rfStageDir, "1_verification_key.json.staged");
+      const origVkBuf = fs.readFileSync(path.join(zkDir, "verification_key.json"));
+      fs.writeFileSync(rfStagedVk, origVkBuf);
+      fs.copyFileSync(path.join(zkDir, "genomic_variant.zkey"), path.join(rfBackupDir, "0.bak"));
+      fs.copyFileSync(path.join(zkDir, "verification_key.json"), path.join(rfBackupDir, "1.bak"));
+      const zkeySha = `0x${cryptoNode.createHash("sha256").update(fs.readFileSync(path.join(zkDir, "genomic_variant.zkey"))).digest("hex")}`.toLowerCase();
+      const vkSha = `0x${cryptoNode.createHash("sha256").update(origVkBuf).digest("hex")}`.toLowerCase();
+      fs.writeFileSync(path.join(zkDir, "verification_key.json"), Buffer.from("{}")); // simulate partial interruption before 2nd move
+      fs.writeFileSync(
+        journalPath,
+        JSON.stringify({
+          status: "in_progress",
+          stagingDir: rfStageDir,
+          backupDir: rfBackupDir,
+          entries: [
+            { targetPath: path.join(zkDir, "genomic_variant.zkey"), stagedPath: path.join(rfStageDir, "0.staged"), backupPath: path.join(rfBackupDir, "0.bak"), existedBefore: true, prevSha256: zkeySha, targetSha256: zkeySha },
+            { targetPath: path.join(zkDir, "verification_key.json"), stagedPath: rfStagedVk, backupPath: path.join(rfBackupDir, "1.bak"), existedBefore: true, prevSha256: vkSha, targetSha256: vkSha },
+          ],
+        })
+      );
+      const rfOutcome = checkAndRecoverCeremonyJournal(stateDir);
+      expect(rfOutcome.mode).to.equal("rolled_forward");
+      expect(fs.readFileSync(path.join(zkDir, "verification_key.json")).equals(origVkBuf)).to.equal(true);
+      expect(fs.readdirSync(zkDir).sort()).to.deep.equal(["genomic_variant.zkey", "verification_key.json"]);
+
+      // 7. Vite plugin holds sync.lock continuously from buildStart through closeBundle, verifies dist/zk artifacts, and releases on buildEnd(err)
+      const distDir = path.join(tmpBase, "dist");
+      const distZkDir = path.join(distDir, "zk");
+      fs.mkdirSync(distZkDir, { recursive: true });
+      fs.copyFileSync(path.join(zkDir, "genomic_variant.zkey"), path.join(distZkDir, "genomic_variant.zkey"));
+      fs.copyFileSync(path.join(zkDir, "verification_key.json"), path.join(distZkDir, "verification_key.json"));
+
+      const plugin = createCeremonyArtifactLockPlugin({ stateDir, publicDir, outDir: distDir, lockTimeoutMs: 500 });
+      plugin.configResolved({ publicDir, build: { outDir: distDir }, command: "build" });
       await plugin.buildStart();
       expect(fs.existsSync(lockPath), "Vite plugin must hold sync.lock after buildStart").to.equal(true);
       plugin.buildEnd(undefined);
       expect(fs.existsSync(lockPath), "Vite plugin must keep holding sync.lock until closeBundle when no error").to.equal(true);
       plugin.closeBundle();
       expect(fs.existsSync(lockPath), "Vite plugin must release sync.lock in closeBundle").to.equal(false);
+
+      await plugin.buildStart();
+      expect(fs.existsSync(lockPath)).to.equal(true);
+      // Corrupt emitted dist/zk artifact -> closeBundle MUST fail closed AND still release sync.lock in finally!
+      fs.writeFileSync(path.join(distZkDir, "verification_key.json"), JSON.stringify({ corrupted: true }));
+      let distParityRejected = false;
+      try {
+        plugin.closeBundle();
+      } catch (err) {
+        distParityRejected = /ZK-04 dist parity mismatch/i.test(err.message);
+      }
+      expect(distParityRejected).to.equal(true);
+      expect(fs.existsSync(lockPath), "Vite plugin must release sync.lock even if dist verification throws in closeBundle").to.equal(false);
+      fs.copyFileSync(path.join(zkDir, "verification_key.json"), path.join(distZkDir, "verification_key.json"));
 
       await plugin.buildStart();
       expect(fs.existsSync(lockPath)).to.equal(true);
